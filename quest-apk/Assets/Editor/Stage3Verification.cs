@@ -575,6 +575,68 @@ namespace ABPlayer.Editor
             var state = home.State;
             bool Playing(int i) => manager.ActivePlaylistIndex == i && manager.CurrentPlayingFeed?.catalogMedia == state.Items[i] &&
                 player.HasFrame && !player.resumeTransitionActive && home.Presentation.State == CatalogPlaybackTransition.Phase.Playing;
+            bool Episode(int i, int count = 3) => manager.PartCount == count && manager.CurrentPartIndex == i &&
+                manager.ActiveSourceDescriptor.PrimaryVideoUrl.EndsWith("?ep=" + i) &&
+                player.HasFrame && !player.resumeTransitionActive && home.Presentation.State == CatalogPlaybackTransition.Phase.Playing;
+            home.Open(state.Items[0]);
+            yield return Until("external episode picker replaced loading panel", () => Named(home.MainRoot, "Episode 1"));
+            Click(Named(home.MainRoot, "Episode 1"));
+            yield return Until("external detail episode 1", () => Episode(0), 24);
+            Require(manager.SwitchPart(1), "external episode 2 refused");
+            yield return Until("external episode 2 started", () => Episode(1), 24);
+            Require(manager.ActivePlaylistIndex == 1 && manager.CurrentPlayingFeed.title == "Series · Episode 2" &&
+                player.currentTrackedContentId == manager.ActivePlaylist[1].Key && player.PositionMs < 3000,
+                "external switch lost episode identity or sought to the end");
+            string ended = string.Join("\u001f", player.CurrentTrackId, player.currentTrackedContentId, player.currentTrackedPlaySessionId, "");
+            player.OnPlaybackEnded(ended);
+            yield return Until("external automatic episode 3", () => Episode(2), 24);
+            player.OnPlaybackEnded(ended);
+            Require(manager.ActivePlaylistIndex == 2 && manager.SwitchAdjacentMedia(-1), "external swipe lost episode context");
+            yield return Until("external swipe back to episode 2", () => Episode(1), 24);
+            Find<ViewModel>().NavigateBack();
+            yield return closed();
+
+            // A series opened directly in a feed keeps its place among the other shows.
+            home.Open(state.Items[1]);
+            const int seriesLength = 1000;
+            yield return Until("direct series playback", () => Playing(1) && Episode(0, seriesLength) && player.PositionMs > 1500, 24);
+            var popup = Find<TopBarPanelView>().PartsPopup;
+            var parts = Named(home.Presentation.PlayControls, "分段");
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            Click(parts);
+            double openMs = timer.Elapsed.TotalMilliseconds;
+            yield return null;
+            var scroll = popup.Front.GetComponentInChildren<ScrollRect>();
+            var rows = scroll.content.GetComponentsInChildren<Button>(true);
+            var second = Named(popup.Front, "PartRow_2");
+            Require(second && Named(popup.Front, "PartRow_1").GetComponent<ButtonHoverColorEffect>().isSelected,
+                "long series did not open at the first episode");
+            timer.Restart();
+            Click(second);
+            double selectMs = timer.Elapsed.TotalMilliseconds;
+            Debug.Log($"[EpisodePicker] episodes={seriesLength} rows={rows.Length} openMs={openMs:F2} selectMs={selectMs:F2}");
+            Require(!popup.IsOpen && rows.Length <= 12, "episode picker built off-screen rows: " + rows.Length);
+            yield return Until("direct series episode 2", () => Playing(1) && Episode(1, seriesLength), 24);
+            Require(player.PositionMs < 1500 && manager.ActivePlaylist.Count == 20, "series resume leaked across episodes");
+            Click(parts);
+            yield return null;
+            Require(second && second.GetComponent<ButtonHoverColorEffect>().isSelected, "selected row was rebuilt or lost its highlight");
+            scroll.verticalNormalizedPosition = 0f;
+            yield return Until("episode picker scrolled to last episode", () => Named(popup.Front, "PartRow_1000"));
+            var last = Named(popup.Front, "PartRow_1000");
+            Require(rows.Contains(last) && !Named(popup.Front, "PartRow_1") && scroll.content.childCount == rows.Length &&
+                last.GetComponentsInChildren<TMP_Text>().Any(t => t.text.Contains("Episode 1000")),
+                "long series scroll did not recycle and rebind the rows");
+            Click(last);
+            yield return Until("recycled row opened correct episode", () => Playing(1) && Episode(999, seriesLength), 24);
+            Click(parts);
+            yield return null;
+            Require(last && last.GetComponent<ButtonHoverColorEffect>().isSelected && scroll.verticalNormalizedPosition < .001f,
+                "episode picker did not return to the last episode");
+            Click(Named(popup.Front, "关闭"));
+            Find<ViewModel>().NavigateBack();
+            yield return closed();
+
             Toggle Halo() => home.Presentation.PlayControls.GetComponentsInChildren<Toggle>(true).Single();
             var sync = Relighted.GetSyncShaderVariable();
             int saved = PlayerPrefs.GetInt(Relighted.IMMERSIVE_HALO_PREFS_KEY, -1);

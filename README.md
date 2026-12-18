@@ -2,7 +2,7 @@
 
 用 Meta Quest 直接看电脑里的视频和图片。电脑端负责选文件夹、装头显应用和配对；如果你有 NVIDIA 显卡，还能把普通平面电影和照片转成 3D 来看。
 
-[下载 Windows 桌面端](https://github.com/qy4747/abplayer-monorepo/releases/latest/download/ABPlayer-Desktop.exe) · [单独下载 Quest 安装包](https://github.com/qy4747/abplayer-monorepo/releases/latest/download/ABPlayer-Release.apk) · [版本说明](https://github.com/qy4747/abplayer-monorepo/releases/latest)
+[下载 Windows 桌面端](https://github.com/qy4747/abplayer-monorepo/releases/download/v1.2.4/ABPlayer-Desktop.exe) · [Quest 安装包](https://github.com/qy4747/abplayer-monorepo/releases/latest/download/ABPlayer-Release.apk) · [PICO Space Pro 安装包](https://github.com/qy4747/abplayer-monorepo/releases/latest/download/ABPlayer-PICO.apk) · [版本说明](https://github.com/qy4747/abplayer-monorepo/releases/latest)
 
 ## 它现在能做什么
 

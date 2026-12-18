@@ -120,6 +120,19 @@ public class ExternalSourceRulesRegressions
         Assert.Equal(-1, ep);
     }
 
+    [Theory]
+    [InlineData(83, 61, 0)]
+    [InlineData(61, 61, 0)]
+    [InlineData(60, 61, 0)]
+    [InlineData(83, 96, 83)]
+    [InlineData(12, 0, 12)]
+    [InlineData(1, 2, 1)]
+    [InlineData(double.NaN, 90, 0)]
+    public void EpisodeResumeRejectsFinishedOrInvalidPositions(double seconds, double duration, double expected)
+    {
+        Assert.Equal(expected, ExternalSourceRules.EpisodeResumeSeconds(seconds, duration));
+    }
+
     [Fact]
     public void VideoModeAndProtocolHelpersWork()
     {

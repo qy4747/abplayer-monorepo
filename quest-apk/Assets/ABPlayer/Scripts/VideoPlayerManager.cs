@@ -54,7 +54,22 @@ namespace ABPlayer
         readonly List<PlaybackPartInfo> onlineParts = new();
         int onlinePartIndex = -1;
         int pendingPartIndex = -1;
-        public IReadOnlyList<string> PartLabels => partLabels;
+        // The main picker asks for visible summaries only. Build the full label list
+        // only when a control explicitly requests it, never on every selection change.
+        public IReadOnlyList<string> PartLabels
+        {
+            get
+            {
+                if (partLabels.Count == 0)
+                {
+                    bool avm = HasAvmParts;
+                    int count = PartCount;
+                    for (int i = 0; i < count; i++)
+                        partLabels.Add(avm ? FormatPartLabel(i) : FormatOnlinePartLabel(onlineParts[i], i));
+                }
+                return partLabels;
+            }
+        }
         public IReadOnlyList<PlaybackPartInfo> OnlineParts => onlineParts;
         public event Action PartsChanged;
 
@@ -204,16 +219,6 @@ namespace ABPlayer
         void SyncPartLabelsAndNotify()
         {
             partLabels.Clear();
-            if (HasAvmParts)
-            {
-                for (int i = 0; i < ticket.Parts.Count; i++)
-                    partLabels.Add(FormatPartLabel(i));
-            }
-            else if (onlineParts.Count > 0)
-            {
-                for (int i = 0; i < onlineParts.Count; i++)
-                    partLabels.Add(FormatOnlinePartLabel(onlineParts[i], i));
-            }
             PartsChanged?.Invoke();
         }
         static string ResumeKey(string id) => "ABPlayer.Catalog.Resume." + Hash128.Compute(id ?? "");
@@ -562,6 +567,13 @@ namespace ABPlayer
 
         void OnPartEnded()
         {
+            if (CurrentPlayingFeed?.catalogMedia?.Source == ExternalSourceRules.SourceId &&
+                onlineParts.Count > 1 && !plugin.HasFrame)
+            {
+                // An empty stream or failed initial seek must not consume the whole route.
+                plugin.Fail("本集未能起播，请重试或手动选集");
+                return;
+            }
             if (HasAvmParts && ticket.Index + 1 < ticket.Parts.Count)
             {
                 if (SwitchPartCore(ticket.Index + 1, fromPartEnded: true)) return;
@@ -705,16 +717,33 @@ namespace ABPlayer
             feed.spatialCache = null;
             feed.requestedPart = reqPage;
             feed.bilibiliCid = resolved.Cid > 0 ? resolved.Cid : targetPart.Cid;
+            SyncExternalEpisode(feed, resolved);
             ApplyResolvedDescriptor(feed, resolved, preserveExistingParts: true);
-            double startPosSec = !fromPartEnded && resolved.StartPositionMs > 500L ? resolved.StartPositionMs / 1000d : 0d;
-            double savedSec = LoadSavedResumeSeconds(feed, resolved);
             watchedSeconds = 0d;
-            resumeSeconds = requestedResume = savedSec > 0.5 ? savedSec : startPosSec;
+            resumeSeconds = requestedResume = OnlineStartSeconds(feed, resolved, fromPartEnded);
             nextSave = Time.realtimeSinceStartupAsDouble + 5d;
             nextHeartbeatAt = Time.realtimeSinceStartupAsDouble + 15d;
             if (stereoFromConvertedTrack && feed.spatialCache != null) OpenConvertedCacheDecoder(feed.spatialCache);
             else OpenDescriptorDecoder(resolved);
             SyncPartLabelsAndNotify();
+        }
+
+        void SyncExternalEpisode(Feed feed, PlaybackSourceDescriptor resolved)
+        {
+            // Detail pages use one playlist entry per episode. Short feeds use one per series.
+            if (feed.catalogMedia?.Source != ExternalSourceRules.SourceId ||
+                !ExternalSourceRules.TryParseItemUri(feed.catalogMedia.Uri, out var mode, out var item,
+                    out var route, out int episode) || episode < 0 || resolved.PartPage <= 0) return;
+            string uri = ExternalSourceRules.BuildItemUri(mode, item, route, resolved.PartPage - 1);
+            int index = activePlaylist.FindIndex(m => m.Source == ExternalSourceRules.SourceId && m.Uri == uri);
+            if (index < 0) return;
+            activePlaylistIndex = CurrentPlayingIndex = index;
+            var media = feed.catalogMedia = activePlaylist[index];
+            feed.uuid = media.Key;
+            feed.title = media.Title;
+            feed.duration = media.Duration;
+            resolved.ContentKey = media.CanonicalKey;
+            topBar?.UpdateFeedInfo(feed);
         }
 
         IEnumerator ResolveAndSwitchPart(int version, int targetIndex, int targetFileId, bool fromPartEnded)
@@ -1174,6 +1203,16 @@ namespace ABPlayer
             }
         }
 
+        double OnlineStartSeconds(Feed feed, PlaybackSourceDescriptor descriptor, bool fromPartEnded = false)
+        {
+            double saved = LoadSavedResumeSeconds(feed, descriptor);
+            double start = saved > 0.5 ? saved : !fromPartEnded && descriptor.StartPositionMs > 500L
+                ? descriptor.StartPositionMs / 1000d : 0d;
+            if (descriptor.Source == ExternalSourceRules.SourceId && descriptor.Parts.Count > 1)
+                return ExternalSourceRules.EpisodeResumeSeconds(start, descriptor.DurationSeconds);
+            return start;
+        }
+
         double LoadSavedResumeSeconds(Feed feed, PlaybackSourceDescriptor descriptor)
         {
             if (feed == null || !feed.seekable) return 0d;
@@ -1184,6 +1223,9 @@ namespace ABPlayer
             {
                 float saved = PlayerPrefs.GetFloat(primaryKey, 0f);
                 if (saved > 0f) return saved;
+                // External sources never had legacy saves. In a short feed the bare UUID
+                // is the first episode's key, even while playing a later episode.
+                if (feed.catalogMedia?.Source == ExternalSourceRules.SourceId) return 0d;
                 // Legacy fallback key for seamless upgrade of pre-Wave-2 saved positions.
                 string legacyKey = ResumeKey(feed.uuid ?? "");
                 if (!string.Equals(legacyKey, primaryKey, StringComparison.Ordinal))
@@ -1350,9 +1392,7 @@ namespace ABPlayer
                     {
                         StartCoroutine(ResolveBilibiliPartsBackground(resolver, feed.catalogMedia, version, onlineDesc.Cid, onlineDesc.PartPage));
                     }
-                    double startPosSec = onlineDesc.StartPositionMs > 500L ? onlineDesc.StartPositionMs / 1000d : 0d;
-                    double savedSec = LoadSavedResumeSeconds(feed, onlineDesc);
-                    resumeSeconds = requestedResume = savedSec > 0.5 ? savedSec : startPosSec;
+                    resumeSeconds = requestedResume = OnlineStartSeconds(feed, onlineDesc);
                     nextSave = Time.realtimeSinceStartupAsDouble + 5;
                     resolving = false;
                     if (stereoFromConvertedTrack && (feed.spatialCache?.Full == true || feed.spatialCache?.Realtime == true))

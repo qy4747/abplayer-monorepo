@@ -684,19 +684,11 @@ namespace ABPlayer
             var meta = GetMeta(media);
             string routeId = !string.IsNullOrEmpty(meta?.RouteId) ? meta.RouteId : uriRouteId;
             int epIndex = partPage > 0 ? partPage - 1 : (meta != null && meta.EpisodeIndex >= 0 ? meta.EpisodeIndex : Math.Max(0, uriEpIndex));
-            string epId = "";
-            string epExtraJson = "";
-
-            if (cachedEpisodes.TryGetValue(EpisodeCacheKey(modeId, itemId, routeId), out var knownEps) &&
-                knownEps != null && epIndex >= 0 && epIndex < knownEps.Count)
-            {
-                epId = knownEps[epIndex].Id ?? "";
-                epExtraJson = knownEps[epIndex].ExtraJson ?? "";
-            }
-            else if (meta != null && partPage <= 0)
-            {
-                epId = meta.EpisodeId ?? "";
-            }
+            cachedEpisodes.TryGetValue(EpisodeCacheKey(modeId, itemId, routeId), out var knownEps);
+            var episode = knownEps?.Find(e => e.Index == epIndex);
+            // A route can have gaps. Never send another episode's ID or playback parameters.
+            bool matchingMeta = meta != null && (meta.EpisodeIndex < 0 || meta.EpisodeIndex == epIndex);
+            string epId = !string.IsNullOrEmpty(episode?.Id) ? episode.Id : matchingMeta ? meta.EpisodeId : "";
 
             var body = new JObject
             {
@@ -708,7 +700,7 @@ namespace ABPlayer
             if (!string.IsNullOrEmpty(epId)) body["episodeId"] = epId;
             if (!string.IsNullOrEmpty(preferredQuality) && !string.Equals(preferredQuality, "auto", StringComparison.OrdinalIgnoreCase))
                 body["quality"] = preferredQuality;
-            string extraToSend = !string.IsNullOrEmpty(epExtraJson) ? epExtraJson : (meta?.ExtraJson ?? "");
+            string extraToSend = !string.IsNullOrEmpty(episode?.ExtraJson) ? episode.ExtraJson : matchingMeta ? meta.ExtraJson : "";
             if (!string.IsNullOrEmpty(extraToSend))
             {
                 try { body["extra"] = JObject.Parse(extraToSend); }

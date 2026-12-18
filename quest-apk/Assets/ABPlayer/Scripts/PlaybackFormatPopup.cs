@@ -655,7 +655,7 @@ namespace ABPlayer
 
         void RebuildPartPillsIfNeeded(int partCount, int activeIndex, bool keepWindow = false)
         {
-            if (!partPillsHost || cachedStyle == null) return;
+            if (!partPillsHost || !partRow.gameObject.activeSelf || cachedStyle == null) return;
             var labels = manager != null ? manager.PartLabels : null;
             const int windowSize = 4;
             int clampedActive = partCount > 0 ? Mathf.Clamp(activeIndex, 0, partCount - 1) : -1;

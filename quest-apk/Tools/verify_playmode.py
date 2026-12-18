@@ -344,11 +344,24 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
             if self.command != "HEAD":
                 self.wfile.write(body)
 
+        @staticmethod
+        def episodes(count=3):
+            return [dict(index=i, id=f"ep-{i}", title=f"Episode {i+1}", durationSec=28) for i in range(count)]
+
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if self.path == "/api/v1/play":
-                clip = json.loads(body)["id"]
+                request = json.loads(body)
+                clip = request["id"]
                 counts["externalPlay:" + clip] += 1
+                if clip in ("0", "1"):
+                    index = request["episodeIndex"]
+                    if (clip == "0" and request.get("routeId") != "main" or
+                            (clip == "0" or index > 0) and request.get("episodeId") != f"ep-{index}"):
+                        return self.send_error(400)
+                    return self.json(dict(streamUrl=f"/media/a.mp4?ep={index}", streamType="mp4", durationSec=28,
+                                          episodes=self.episodes(1000 if clip == "1" else 3), currentEpisodeIndex=index,
+                                          resumePositionSec=28 if index == 1 else 0))
                 return self.json(dict(streamUrl="/media/a.mp4?clip=" + clip, streamType="mp4", durationSec=28))
             if self.path.startswith("/x/"):
                 if len(self.headers.get_all("Cookie") or []) > 1:
@@ -556,6 +569,9 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 return self.json({"modes": {}})
             if parsed.path == "/api/v1/modes/clips/channels":
                 return self.json({"channels": [dict(id="latest", title="Latest", kind="grid")]})
+            if parsed.path == "/api/v1/modes/clips/detail" and query.get("id") == ["0"]:
+                return self.json(dict(card=dict(id="0", title="Series"),
+                                      routes=[dict(id="main", name="Main", episodes=self.episodes())]))
             if parsed.path == "/api/v1/modes/clips/feed":
                 cursor = query.get("cursor", [""])[0]
                 counts["externalPage:" + cursor] += 1
@@ -564,7 +580,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 start, stop, after = {"": (0, 20, "overlap"), "overlap": (18, 20, "more"),
                                       "more": (19, 26, "retry"), "retry": (26, 32, "tail"),
                                       "tail": (32, 38, "")}[cursor]
-                cards = [dict(id=str(i), title=f"Clip {i}", author="Fixture", avatar="/media/a.jpg",
+                cards = [dict(id=str(i), title=f"Clip {i}", author="Fixture", avatar="/media/a.jpg", totalEpisodes=3 if i == 0 else 0,
                               cover="/api/cover/17") for i in range(start, stop)]
                 return self.json(dict(items=cards, hasMore=bool(after), nextCursor=after))
             if re.match(r"/api/(movies|cover)/107374182[56]\b", parsed.path):

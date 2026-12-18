@@ -287,6 +287,14 @@ namespace ABPlayer
             return !string.IsNullOrEmpty(modeId) && !string.IsNullOrEmpty(itemId);
         }
 
+        public static double EpisodeResumeSeconds(double seconds, double duration)
+        {
+            if (!double.IsFinite(seconds) || seconds <= 0) return 0;
+            // Provider durations can be rounded down to whole seconds.
+            if (duration > 0 && seconds >= duration - Math.Min(2d, duration * 0.1d)) return 0;
+            return seconds;
+        }
+
         public static string MimeTypeForStreamType(string streamType)
         {
             string s = (streamType ?? "").Trim().ToLowerInvariant();

@@ -472,8 +472,9 @@ namespace ABPlayer
                     browseState: canAppend ? State : null);
                 return;
             }
-            int ver = ++extDetailRequestVersion;
             var panel = Popup(media.Title, 140f);
+            // Popup closes the previous panel and invalidates its detail request.
+            int ver = extDetailRequestVersion;
             var loading = PanelText(panel, "Loading", $"正在读取「{media.Title}」选集…", Style.labelSize, Style.muted);
             Box(loading.rectTransform, 24f, 20f, panel.rect.width - 180f, 50f);
             StartCoroutine(LoadExternalDetailRoutine(media, meta, ver));
