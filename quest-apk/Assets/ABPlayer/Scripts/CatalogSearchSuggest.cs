@@ -27,7 +27,7 @@ namespace ABPlayer
         void OnSearchSubmitted(string value)
         {
             string normalized = (value ?? "").Trim();
-            bool isBili = Source == "bilibili" && !InTasks;
+            bool isBili = Source == "bilibili" && !InTasks && State.Tab != "live";
             if (isBili && string.Equals(normalized, State.Search ?? "", StringComparison.Ordinal))
             {
                 if (BilibiliSearchSuggestRules.ShouldFetchAfterSubmit(

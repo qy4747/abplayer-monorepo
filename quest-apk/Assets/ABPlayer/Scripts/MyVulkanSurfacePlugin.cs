@@ -50,6 +50,7 @@ namespace ABPlayer
         public ABPlayer.ReactiveProperty<int> HighestResolutionP { get; } = new ABPlayer.ReactiveProperty<int>(0);
         public int ActiveVideoWidth { get; private set; }
         public int ActiveVideoHeight { get; private set; }
+        public float ActiveVideoFrameRate { get; private set; }
         public static bool SupportsOnDevice3DFrameSize(int width, int height)
         {
             if (width <= 0 || height <= 0) return true;
@@ -760,6 +761,7 @@ namespace ABPlayer
         {
             if (wantsPlay) Pause();
             else Play();
+            PlayerApp.GetUIController()?.OnUserPauseChanged(!wantsPlay);
         }
 
         public void StopAndReleaseDecoder() => StopSession();
@@ -2384,9 +2386,12 @@ namespace ABPlayer
         public void OnVideoDimensionsChanged(string dimsStr)
         {
             if (!TryReadUpdate(dimsStr, out dimsStr) || string.IsNullOrEmpty(dimsStr)) return;
-            var parts = dimsStr.Split('x', 'X');
-            if (parts.Length != 2 || !int.TryParse(parts[0], out int w) || !int.TryParse(parts[1], out int h)) return;
+            var parts = dimsStr.Split('x', 'X', '@');
+            if ((parts.Length != 2 && parts.Length != 3) ||
+                !int.TryParse(parts[0], out int w) || !int.TryParse(parts[1], out int h)) return;
             if (w <= 0 || h <= 0) return;
+            ActiveVideoFrameRate = parts.Length == 3 && float.TryParse(parts[2], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float rate) && float.IsFinite(rate) && rate > 0f ? rate : 0f;
             bool wasUnsupported = IsOnDevice3DResolutionUnsupported;
             bool dimensionsChanged = ActiveVideoWidth != w || ActiveVideoHeight != h;
             ActiveVideoWidth = w;

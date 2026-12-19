@@ -73,6 +73,7 @@ public sealed class PicoXrProbe
 #if UNITY_EDITOR
     public static void CheckQuads()
     {
+        ABPlayer.PicoUiOrientation.Check();
         var q = new PxrLayerQuad2();
         q.sizeLeft.x = q.sizeRight.x = 2;
         q.sizeLeft.y = q.sizeRight.y = 1;

@@ -591,8 +591,25 @@ namespace ABPlayer.Editor
             if (version < 1 || version > 2100000000)
                 throw new ArgumentOutOfRangeException("ABPLAYER_VERSION_CODE");
             BuildReport report;
+            string injected115Asset = Path.Combine(ProjectRoot, "Assets/Resources/" + ABPlayer.CloudDriveRules.Open115DefaultClientIdResource + ".txt");
+            string injected115Meta = injected115Asset + ".meta";
+            bool created115Asset = false;
             try
             {
+                string raw115ClientId = (Environment.GetEnvironmentVariable("ABPLAYER_115_CLIENT_ID") ?? "").Trim();
+                if (!string.IsNullOrEmpty(raw115ClientId))
+                {
+                    if (!ABPlayer.RemoteMediaRules.IsValidOptionalField(raw115ClientId, ABPlayer.RemoteMediaRules.MaxIdentityLength))
+                        throw new ArgumentException("Invalid ABPLAYER_115_CLIENT_ID");
+                    if (!File.Exists(injected115Asset))
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(injected115Asset));
+                        File.WriteAllText(injected115Asset, raw115ClientId, new System.Text.UTF8Encoding(false));
+                        File.WriteAllText(injected115Meta, "fileFormatVersion: 2\nguid: 0e4b7c91a3524d6f8b19c0e4d27a5f90\n", new System.Text.UTF8Encoding(false));
+                        created115Asset = true;
+                        AssetDatabase.ImportAsset("Assets/Resources/" + ABPlayer.CloudDriveRules.Open115DefaultClientIdResource + ".txt", ImportAssetOptions.ForceSynchronousImport);
+                    }
+                }
                 if (version != originalVersion)
                     PlayerSettings.Android.bundleVersionCode = version;
                 if (versionName != null)
@@ -614,6 +631,12 @@ namespace ABPlayer.Editor
             }
             finally
             {
+                if (created115Asset)
+                {
+                    RecycleExistingPath(injected115Asset);
+                    RecycleExistingPath(injected115Meta);
+                    AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+                }
                 if (version != originalVersion)
                     PlayerSettings.Android.bundleVersionCode = originalVersion;
                 if (versionName != null)

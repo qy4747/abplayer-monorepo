@@ -22,6 +22,8 @@ namespace ABPlayer
         public ServiceAvailability SpatialStatus = ServiceAvailability.Unconfigured;
         public bool IsAvmConfigured;
         public bool AvmEnabled = true;
+        public bool CloudDriveEnabled = true;
+        public bool EmbyEnabled = true;
         public bool IsSpatialConfigured;
         public bool BilibiliLoggedIn;
         public string BilibiliUserName = "";
@@ -33,6 +35,8 @@ namespace ABPlayer
         public bool CanBrowseAvm => IsAvmConfigured;
         public bool CanBrowsePcFolders => IsAvmConfigured;
         public bool CanShowAvmLibrary => IsAvmConfigured && AvmEnabled;
+        public bool CanShowCloudDrive => CloudDriveEnabled;
+        public bool CanShowEmby => EmbyEnabled;
         public bool IsAvmOnline => IsAvmConfigured && AvmStatus == ServiceAvailability.Online;
         public string ConversionError = "";
         public bool IsSpatialOnline => IsSpatialConfigured && SpatialStatus == ServiceAvailability.Online;
@@ -191,11 +195,20 @@ namespace ABPlayer
         public long StartPositionMs;
         public long BilibiliEpisodeId;
         public long BilibiliSeasonId;
+        public long BilibiliLiveRoomId;
+        internal bool LiveUnavailable;
+        public string LivePreference = "auto";
+        public bool IsBilibiliLive => BilibiliLiveRoomId > 0;
         public bool IsPgc;
         public int DeliveryId;
         public int AuthVersion;
         public string ActiveQuality = "";
         public string Error = "";
+        public string EmbyServerId = "";
+        public string EmbyItemId = "";
+        public string EmbyPlaySessionId = "";
+        public string EmbyMediaSourceId = "";
+        public string EmbyPlayMethod = "";
 
         public PlaybackTrackSpec VideoTrack;
         public PlaybackTrackSpec AudioTrack;
@@ -309,6 +322,7 @@ namespace ABPlayer
                 ["title"] = Title ?? "",
                 ["mimeType"] = MimeType ?? "",
                 ["seekable"] = Seekable,
+                ["live"] = IsBilibiliLive,
                 ["bypassCache"] = BypassCache,
                 ["isExternalLaunch"] = IsExternalLaunch,
                 ["durationSeconds"] = DurationSeconds,
@@ -462,7 +476,9 @@ namespace ABPlayer
             return trimmed.Equals("Cookie", StringComparison.OrdinalIgnoreCase)
                 || trimmed.Equals("Authorization", StringComparison.OrdinalIgnoreCase)
                 || trimmed.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase)
-                || trimmed.Equals("X-Access-Token", StringComparison.OrdinalIgnoreCase);
+                || trimmed.Equals("X-Access-Token", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("X-Emby-Token", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("X-MediaBrowser-Token", StringComparison.OrdinalIgnoreCase);
         }
 
         static bool IsSafeCrossOriginMediaHeader(string key)

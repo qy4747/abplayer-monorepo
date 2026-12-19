@@ -273,6 +273,7 @@ namespace ABPlayer
             pendingSeekTargetMs = -1;
             NativeBuffersThisSelection = 0;
             ActiveVideoWidth = ActiveVideoHeight = 0;
+            ActiveVideoFrameRate = 0f;
             HighestResolutionWidth.Value = HighestResolutionP.Value = 0;
             HighestBitrate.Value = 0;
             PlaybackError = LastResumeOutcome = null;
@@ -503,6 +504,8 @@ namespace ABPlayer
                 !float.IsFinite(aspect) || aspect <= 0 || !long.TryParse(fields[2], out long position)) return;
             CurrentTrackId = secondaryTrack;
             ActiveDescriptor = secondaryDescriptor;
+            ActiveVideoWidth = ActiveVideoHeight = 0;
+            ActiveVideoFrameRate = 0f;
             ClearNativeSubtitleCues();
             ClearSecondary(syncFeather: layout == 0);
             SetStereoLayout(layout);
@@ -796,6 +799,9 @@ namespace ABPlayer
                 VideoTexture = texture;
                 if (!IsAndroidPlayer && texture.height > 0)
                 {
+                    ActiveVideoWidth = texture.width;
+                    ActiveVideoHeight = texture.height;
+                    ActiveVideoFrameRate = desktopPlayer ? desktopPlayer.frameRate : 0f;
                     lastNativeAspect = (float)texture.width / texture.height * (StereoLayout == 1 ? .5f : StereoLayout == 2 ? 2f : 1f);
                     RefreshDisplayAspect();
                 }

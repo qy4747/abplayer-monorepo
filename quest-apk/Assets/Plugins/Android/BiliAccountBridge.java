@@ -56,10 +56,14 @@ public final class BiliAccountBridge {
     private static final String COOKIE_ALIAS = "com.abplayer.xr.bili.cookies.v1";
     private static final String AVM_ALIAS = "com.abplayer.vr.avm.token.v1";
     private static final String EXT_SOURCE_ALIAS = "com.abplayer.vr.ext.source.v1";
+    private static final String CLOUD_DRIVES_ALIAS = "com.abplayer.vr.cloud.drives.v1";
+    private static final String EMBY_SERVERS_ALIAS = "com.abplayer.vr.emby.servers.v1";
     private static final String PREFS_NAME = "abplayer_bili_account_v1";
     private static final String PREFS_KEY_JAR = "cookie_jar_enc";
     private static final String PREFS_KEY_AVM = "avm_token_enc";
     private static final String PREFS_KEY_EXT_SOURCE = "ext_source_enc";
+    private static final String PREFS_KEY_CLOUD_DRIVES = "cloud_drives_enc";
+    private static final String PREFS_KEY_EMBY_SERVERS = "emby_servers_enc";
     private static final String TRANSFORMATION = "AES/GCM/NoPadding";
     private static final int GCM_IV_LENGTH = 12;
     private static final int GCM_TAG_BITS = 128;
@@ -107,7 +111,11 @@ public final class BiliAccountBridge {
      * so callers never overwrite an unread valid vault with guest visitor cookies after a transient keystore glitch.
      */
     public static String loadCookieJarStatusJson(Context context) {
-        SecretLoadResult res = loadSecretWithStatus(context, PREFS_KEY_JAR, COOKIE_ALIAS);
+        return loadSecretStatusJson(context, PREFS_KEY_JAR, COOKIE_ALIAS);
+    }
+
+    private static String loadSecretStatusJson(Context context, String entry, String alias) {
+        SecretLoadResult res = loadSecretWithStatus(context, entry, alias);
         JSONObject out = new JSONObject();
         try {
             out.put("status", res.status);
@@ -140,6 +148,22 @@ public final class BiliAccountBridge {
     public static String loadExternalSourceCredential(Context context) {
         SecretLoadResult res = loadSecretWithStatus(context, PREFS_KEY_EXT_SOURCE, EXT_SOURCE_ALIAS);
         return "ok".equals(res.status) ? res.value : "";
+    }
+
+    public static boolean saveCloudDriveCredentials(Context context, String plainJson) {
+        return saveSecret(context, PREFS_KEY_CLOUD_DRIVES, CLOUD_DRIVES_ALIAS, plainJson);
+    }
+
+    public static String loadCloudDriveCredentialsStatusJson(Context context) {
+        return loadSecretStatusJson(context, PREFS_KEY_CLOUD_DRIVES, CLOUD_DRIVES_ALIAS);
+    }
+
+    public static boolean saveEmbyCredentials(Context context, String plainJson) {
+        return saveSecret(context, PREFS_KEY_EMBY_SERVERS, EMBY_SERVERS_ALIAS, plainJson);
+    }
+
+    public static String loadEmbyCredentialsStatusJson(Context context) {
+        return loadSecretStatusJson(context, PREFS_KEY_EMBY_SERVERS, EMBY_SERVERS_ALIAS);
     }
 
     private static boolean saveSecret(Context context, String entry, String alias, String plainJson) {

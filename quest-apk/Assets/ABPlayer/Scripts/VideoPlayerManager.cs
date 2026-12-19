@@ -91,6 +91,12 @@ namespace ABPlayer
         bool explicitForce2D, pendingExplicitForce2D;
         bool manualProjectionOverride, manualStereoOverride;
         int autoReResolveCount;
+        double lastAutoReResolveAt = -1d;
+        double sustainedPlaySeconds;
+        bool embyPlayingReported;
+        long lastEmbyTickPosMs = -1L;
+        double nextEmbyProgressAt;
+        string lastEmbySessionKey = "";
         bool forceRefreshNextResolve;
         double originalDescriptorResolvedAt = -1d;
         string lastAppliedQualityKey = "auto";
@@ -106,20 +112,44 @@ namespace ABPlayer
             plugin.ActiveDescriptor?.BilibiliTrialRevision == null &&
             !retriedOriginal && !stereoFromConvertedTrack && lastValidMs > 0 && CurrentPlayingFeed.seekable &&
             HasOriginal2DSource && !IsExpiredOnlineHttpError();
-        bool IsExpiredOnlineHttpError()
+        bool IsExpiredOnlineHttpError(bool includeUnauthorized = false)
         {
             string code = plugin ? plugin.LastPlaybackErrorCode : null;
             if (string.IsNullOrEmpty(code)) return false;
             return code.IndexOf("HTTP_403", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    code.IndexOf("HTTP_410", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   code.IndexOf("HTTP_404", StringComparison.OrdinalIgnoreCase) >= 0;
+                   code.IndexOf("HTTP_404", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   (includeUnauthorized && code.IndexOf("HTTP_401", StringComparison.OrdinalIgnoreCase) >= 0);
         }
-        bool CanAutoReResolveExpiredOnline() =>
-            inFeed && plugin && plugin.PlaybackError != null && !resolving &&
-            plugin.ActiveDescriptor?.BilibiliTrialRevision == null &&
-            CurrentPlayingFeed?.catalogMedia?.Source == "bilibili" &&
-            !CurrentPlayingFeed.isExternalLaunch && PlaybackSourceResolverRegistry.Current != null &&
-            autoReResolveCount < 1 && IsExpiredOnlineHttpError();
+        bool CanAutoReResolveExpiredOnline()
+        {
+            if (!inFeed || !plugin || plugin.PlaybackError == null || resolving ||
+                plugin.ActiveDescriptor?.BilibiliTrialRevision != null ||
+                CurrentPlayingFeed == null || CurrentPlayingFeed.isExternalLaunch ||
+                PlaybackSourceResolverRegistry.Current == null)
+                return false;
+            string src = CurrentPlayingFeed.catalogMedia?.Source;
+            if (src == "bilibili")
+                return originalDescriptor?.IsBilibiliLive == true
+                    ? autoReResolveCount < 2 && playIntent && suspended == Suspension.None
+                    : autoReResolveCount < 1 && IsExpiredOnlineHttpError(false);
+            if (!RemoteMediaRules.IsRemoteMediaSource(src))
+                return false;
+            bool is401 = (plugin.LastPlaybackErrorCode ?? "").IndexOf("HTTP_401", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (is401)
+            {
+                if (src == RemoteMediaRules.CloudDriveSourceId &&
+                    PlayerApp.GetNetworkManager()?.CloudClient?.IsTokenAuthForUri(CurrentPlayingFeed.catalogMedia?.Uri) != true)
+                    return false;
+            }
+            else if (!IsExpiredOnlineHttpError(false))
+            {
+                return false;
+            }
+            double since = lastAutoReResolveAt > 0d ? Time.realtimeSinceStartupAsDouble - lastAutoReResolveAt : double.PositiveInfinity;
+            return RemoteMediaRules.CanAutoReResolve(autoReResolveCount, since, sustainedPlaySeconds, out _);
+        }
+        internal bool PlaybackFinished => reachedEnd;
         public bool HasTerminalPlaybackError =>
             // A previous HTTP error stays on the decoder while the replacement URL is resolving.
             inFeed && !resolving && plugin && !string.IsNullOrEmpty(plugin.PlaybackError) && !CanAutoFallbackTo2D() &&
@@ -349,20 +379,32 @@ namespace ABPlayer
             }
             if (CanAutoReResolveExpiredOnline())
             {
+                double nowRt = Time.realtimeSinceStartupAsDouble;
+                if (RemoteMediaRules.IsRemoteMediaSource(CurrentPlayingFeed?.catalogMedia?.Source) &&
+                    sustainedPlaySeconds >= RemoteMediaRules.AutoReResolveResetSeconds)
+                    autoReResolveCount = 0;
                 autoReResolveCount++;
+                lastAutoReResolveAt = nowRt;
+                sustainedPlaySeconds = 0d;
                 switching = converting = false;
                 ClearJumpStartHint();
                 if (monitor != null) { StopCoroutine(monitor); monitor = null; }
                 StopCompatMonitor();
                 plugin.CancelSecondaryTrack();
-                double resumeAt = RecoveryMs / 1000d;
-                PlayerApp.GetNetworkManager()?.Catalog?.Bilibili?.InvalidateDashCache(originalDescriptor?.Bvid ?? "", CurrentPartCid);
-                CurrentPlayingFeed.sourceDescriptor = null;
+                bool live = originalDescriptor?.IsBilibiliLive == true;
+                double resumeAt = live ? 0d : RecoveryMs / 1000d;
+                if (!live)
+                {
+                    if (CurrentPlayingFeed?.catalogMedia?.Source == "bilibili")
+                        PlayerApp.GetNetworkManager()?.Catalog?.Bilibili?.InvalidateDashCache(originalDescriptor?.Bvid ?? "", CurrentPartCid);
+                    CurrentPlayingFeed.sourceDescriptor = null;
+                }
                 selection++;
                 resolving = true;
                 RefreshPlaybackState();
-                topBar?.ShowFeedback("播放地址已过期，正在自动刷新…", 2.4f);
-                StartCoroutine(ReResolveExpiredOnlineSource(selection, CurrentPlayingFeed, CurrentPartPage, plugin.CurrentQualityKey ?? "auto", resumeAt));
+                topBar?.ShowFeedback(live ? $"直播断开，正在重连（{autoReResolveCount}/2）" : "播放地址已过期，正在自动刷新…", 2.4f);
+                StartCoroutine(ReResolveExpiredOnlineSource(selection, CurrentPlayingFeed, CurrentPartPage,
+                    live ? originalDescriptor.LivePreference : plugin.CurrentQualityKey ?? "auto", resumeAt));
                 return;
             }
             if (plugin && plugin.PlaybackError != null && (switching || converting))
@@ -417,8 +459,16 @@ namespace ABPlayer
                 resumeSeconds = 0;
             }
             if (!plugin.IsPlaying.Value || plugin.resumeTransitionActive) return;
-            watchedSeconds += Math.Min(Time.unscaledDeltaTime, 1);
+            double dt = Math.Min(Time.unscaledDeltaTime, 1);
+            watchedSeconds += dt;
+            if (plugin.PlaybackError == null) sustainedPlaySeconds += dt;
             double now = Time.realtimeSinceStartupAsDouble;
+            if (originalDescriptor?.IsBilibiliLive == true)
+            {
+                if (now - originalDescriptorResolvedAt >= 30d) autoReResolveCount = 0;
+                return;
+            }
+            TickEmbySessionReporting(now);
             if (now >= nextHeartbeatAt)
             {
                 ReportBilibiliHeartbeat();
@@ -431,6 +481,11 @@ namespace ABPlayer
 
         IEnumerator ReResolveExpiredOnlineSource(int version, Feed feed, int partPage, string preferredQuality, double resumeAtSec)
         {
+            if (originalDescriptor?.IsBilibiliLive == true)
+            {
+                yield return new WaitForSecondsRealtime(autoReResolveCount == 1 ? 1f : 3f);
+                if (version != selection || !inFeed || !ReferenceEquals(CurrentPlayingFeed, feed)) yield break;
+            }
             var resolver = PlaybackSourceResolverRegistry.Current;
             if (resolver == null || feed?.catalogMedia == null)
             {
@@ -445,9 +500,10 @@ namespace ABPlayer
             yield return resolver.ResolveOnlineSource(feed.catalogMedia, partPage, preferredQuality, d => refreshed = d, forceRefresh: true);
             if (version != selection || !inFeed || !ReferenceEquals(CurrentPlayingFeed, feed)) yield break;
             resolving = false;
-            if (refreshed == null || !string.IsNullOrEmpty(refreshed.Error) || !refreshed.HasVideo)
+            if (refreshed == null || !string.IsNullOrEmpty(refreshed.Error) || !refreshed.HasVideo || !IsDescriptorFreshForCurrentAuth(refreshed))
             {
-                plugin?.Fail(refreshed?.Error ?? "刷新播放地址失败");
+                if (refreshed?.LiveUnavailable == true) autoReResolveCount = 2;
+                plugin?.Fail(string.IsNullOrEmpty(refreshed?.Error) ? "刷新播放地址失败" : refreshed.Error);
                 RefreshPlaybackState();
                 yield break;
             }
@@ -458,6 +514,7 @@ namespace ABPlayer
 
         void ReportBilibiliHeartbeat(long overridePlayedSeconds = -1L)
         {
+            if (originalDescriptor?.IsBilibiliLive == true) return;
             var feed = CurrentPlayingFeed;
             if (feed == null || feed.avmMovieId > 0 || feed.isExternalLaunch || resolving) return;
             if (overridePlayedSeconds < 0L)
@@ -504,6 +561,7 @@ namespace ABPlayer
 
         void SaveProgress(bool ended = false, bool finished = false, bool flushDisk = true)
         {
+            if (originalDescriptor?.IsBilibiliLive == true) return;
             if (ticket == null)
             {
                 if (CurrentPlayingFeed == null || CurrentPlayingFeed.avmMovieId > 0) return;
@@ -513,6 +571,7 @@ namespace ABPlayer
                         ? Math.Max(0L, plugin.currentTrackedDurationMs / 1000L)
                         : -1L;
                     ReportBilibiliHeartbeat(finalSec);
+                    ReportEmbyStopped(finished && plugin && plugin.currentTrackedDurationMs > 0 ? plugin.currentTrackedDurationMs : (plugin ? plugin.PositionMs : 0L));
                 }
                 if (CurrentPlayingFeed.isExternalLaunch) return;
                 string resumeId = CurrentResumeIdentity(CurrentPlayingFeed);
@@ -567,11 +626,24 @@ namespace ABPlayer
 
         void OnPartEnded()
         {
-            if (CurrentPlayingFeed?.catalogMedia?.Source == ExternalSourceRules.SourceId &&
+            if (!inFeed || reachedEnd || CurrentPlayingFeed == null || !plugin ||
+                plugin.PlaybackError != null || pendingPartIndex >= 0) return;
+            if (originalDescriptor?.IsBilibiliLive == true)
+            {
+                plugin.Fail("直播已中断");
+                return;
+            }
+            if ((CurrentPlayingFeed?.catalogMedia?.Source == ExternalSourceRules.SourceId ||
+                 RemoteMediaRules.IsRemoteMediaSource(CurrentPlayingFeed?.catalogMedia?.Source)) &&
                 onlineParts.Count > 1 && !plugin.HasFrame)
             {
                 // An empty stream or failed initial seek must not consume the whole route.
                 plugin.Fail("本集未能起播，请重试或手动选集");
+                return;
+            }
+            if (!plugin.HasFrame)
+            {
+                plugin.Fail("视频未能起播，请重试");
                 return;
             }
             if (HasAvmParts && ticket.Index + 1 < ticket.Parts.Count)
@@ -582,8 +654,14 @@ namespace ABPlayer
             {
                 if (SwitchPartCore(onlinePartIndex + 1, fromPartEnded: true)) return;
             }
-            SaveProgress(true, true);
             reachedEnd = true;
+            SaveProgress(true, true);
+            var vm = PlayerApp.GetViewModel();
+            if (vm && vm.CurrentView.Value?.IsFeedStream == true)
+            {
+                vm.SettingsOverlayOpen.Value = false;
+                vm.NavigateBack();
+            }
         }
 
         public bool SwitchPart(int index) => SwitchPartCore(index, fromPartEnded: false);
@@ -611,6 +689,11 @@ namespace ABPlayer
                 CancelResolution();
                 pendingPartIndex = index;
                 autoReResolveCount = 0;
+            lastAutoReResolveAt = -1d;
+            sustainedPlaySeconds = 0d;
+            embyPlayingReported = false;
+            lastEmbyTickPosMs = -1L;
+            lastEmbySessionKey = "";
                 ClearLocalConversion();
                 autoFallback2DUsed = false;
 
@@ -645,6 +728,7 @@ namespace ABPlayer
                 else if (watchedSeconds > 0 || plugin.HasFrame)
                 {
                     ReportBilibiliHeartbeat();
+                    ReportEmbyStopped(plugin ? plugin.PositionMs : 0L);
                     SaveProgress(ended: false, finished: false, flushDisk: false);
                 }
             }
@@ -652,6 +736,11 @@ namespace ABPlayer
             CancelResolution();
             pendingPartIndex = index;
             autoReResolveCount = 0;
+            lastAutoReResolveAt = -1d;
+            sustainedPlaySeconds = 0d;
+            embyPlayingReported = false;
+            lastEmbyTickPosMs = -1L;
+            lastEmbySessionKey = "";
             ClearLocalConversion();
             autoFallback2DUsed = false;
 
@@ -730,8 +819,32 @@ namespace ABPlayer
 
         void SyncExternalEpisode(Feed feed, PlaybackSourceDescriptor resolved)
         {
+            if (feed?.catalogMedia == null || resolved == null) return;
+            if (feed.catalogMedia.Source == RemoteMediaRules.EmbySourceId &&
+                resolved.PartPage > 0 && !string.IsNullOrEmpty(resolved.EmbyServerId) && !string.IsNullOrEmpty(resolved.EmbyItemId))
+            {
+                string embyUri = RemoteMediaRules.BuildEmbyItemUri(resolved.EmbyServerId, resolved.EmbyItemId);
+                int eIdx = activePlaylist.FindIndex(m => m.Source == RemoteMediaRules.EmbySourceId && m.Uri == embyUri);
+                if (eIdx >= 0)
+                {
+                    activePlaylistIndex = CurrentPlayingIndex = eIdx;
+                    var embyMedia = feed.catalogMedia = activePlaylist[eIdx];
+                    feed.uuid = embyMedia.Key;
+                    feed.title = embyMedia.Title;
+                    feed.duration = embyMedia.Duration;
+                    resolved.ContentKey = embyMedia.CanonicalKey;
+                    topBar?.UpdateFeedInfo(feed);
+                }
+                else
+                {
+                    if (!string.IsNullOrEmpty(resolved.Title)) feed.title = resolved.Title;
+                    if (resolved.DurationSeconds > 0d) feed.duration = (float)resolved.DurationSeconds;
+                    topBar?.UpdateFeedInfo(feed);
+                }
+                return;
+            }
             // Detail pages use one playlist entry per episode. Short feeds use one per series.
-            if (feed.catalogMedia?.Source != ExternalSourceRules.SourceId ||
+            if (feed.catalogMedia.Source != ExternalSourceRules.SourceId ||
                 !ExternalSourceRules.TryParseItemUri(feed.catalogMedia.Uri, out var mode, out var item,
                     out var route, out int episode) || episode < 0 || resolved.PartPage <= 0) return;
             string uri = ExternalSourceRules.BuildItemUri(mode, item, route, resolved.PartPage - 1);
@@ -822,6 +935,11 @@ namespace ABPlayer
             bool forceRefresh = forceRefreshNextResolve;
             forceRefreshNextResolve = false;
             autoReResolveCount = 0;
+            lastAutoReResolveAt = -1d;
+            sustainedPlaySeconds = 0d;
+            embyPlayingReported = false;
+            lastEmbyTickPosMs = -1L;
+            lastEmbySessionKey = "";
             bool sameMovie = inFeed && ReferenceEquals(CurrentPlayingFeed, feed);
             if (!sameMovie) BeginMovie(feed, pendingExplicitForce2D, pendingExplicit3D);
             pendingExplicit3D = false;
@@ -1205,9 +1323,16 @@ namespace ABPlayer
 
         double OnlineStartSeconds(Feed feed, PlaybackSourceDescriptor descriptor, bool fromPartEnded = false)
         {
+            if (descriptor?.Source == RemoteMediaRules.EmbySourceId)
+            {
+                double embyStart = !fromPartEnded && descriptor.StartPositionMs > 500L ? descriptor.StartPositionMs / 1000d : 0d;
+                return RemoteMediaRules.SanitizeResumeSeconds(embyStart, descriptor.DurationSeconds);
+            }
             double saved = LoadSavedResumeSeconds(feed, descriptor);
             double start = saved > 0.5 ? saved : !fromPartEnded && descriptor.StartPositionMs > 500L
                 ? descriptor.StartPositionMs / 1000d : 0d;
+            if (descriptor?.Source == RemoteMediaRules.CloudDriveSourceId)
+                return RemoteMediaRules.SanitizeResumeSeconds(start, descriptor.DurationSeconds);
             if (descriptor.Source == ExternalSourceRules.SourceId && descriptor.Parts.Count > 1)
                 return ExternalSourceRules.EpisodeResumeSeconds(start, descriptor.DurationSeconds);
             return start;
@@ -1225,7 +1350,8 @@ namespace ABPlayer
                 if (saved > 0f) return saved;
                 // External sources never had legacy saves. In a short feed the bare UUID
                 // is the first episode's key, even while playing a later episode.
-                if (feed.catalogMedia?.Source == ExternalSourceRules.SourceId) return 0d;
+                if (feed.catalogMedia?.Source == ExternalSourceRules.SourceId ||
+                    RemoteMediaRules.IsRemoteMediaSource(feed.catalogMedia?.Source)) return 0d;
                 // Legacy fallback key for seamless upgrade of pre-Wave-2 saved positions.
                 string legacyKey = ResumeKey(feed.uuid ?? "");
                 if (!string.Equals(legacyKey, primaryKey, StringComparison.Ordinal))
@@ -1282,7 +1408,7 @@ namespace ABPlayer
             }
             if (feed.spatialCache != null && observedCache != null && !string.IsNullOrEmpty(feed.spatialCache.Id))
                 feed.spatialCache = observedCache.FindJob(feed.spatialCache.Id) ?? feed.spatialCache;
-            if (feed.catalogMedia?.Source == "bilibili")
+            if (feed.catalogMedia?.Source == "bilibili" && !desc.IsBilibiliLive)
             {
                 feed.catalogMedia = ResolvePartScopedMedia(feed.catalogMedia);
                 if (feed.spatialCache?.Media?.CanonicalKey != feed.catalogMedia.CanonicalKey)
@@ -1310,10 +1436,23 @@ namespace ABPlayer
 
         static bool IsDescriptorFreshForCurrentAuth(PlaybackSourceDescriptor desc)
         {
-            if (desc == null || !string.Equals(desc.Source, "bilibili", StringComparison.OrdinalIgnoreCase))
-                return true;
-            var bili = PlayerApp.GetNetworkManager()?.Catalog?.Bilibili;
-            return bili == null || desc.AuthVersion == bili.AuthVersion;
+            if (desc == null) return true;
+            if (string.Equals(desc.Source, "bilibili", StringComparison.OrdinalIgnoreCase))
+            {
+                var bili = PlayerApp.GetNetworkManager()?.Catalog?.Bilibili;
+                return bili == null || desc.AuthVersion == bili.AuthVersion;
+            }
+            if (string.Equals(desc.Source, RemoteMediaRules.CloudDriveSourceId, StringComparison.Ordinal))
+            {
+                var cs = PlayerApp.GetNetworkManager()?.CloudDrives;
+                return cs == null || desc.AuthVersion == cs.AuthVersion;
+            }
+            if (string.Equals(desc.Source, RemoteMediaRules.EmbySourceId, StringComparison.Ordinal))
+            {
+                var es = PlayerApp.GetNetworkManager()?.EmbyServers;
+                return es == null || desc.AuthVersion == es.AuthVersion;
+            }
+            return true;
         }
 
         IEnumerator OpenSelected(Feed feed, int version, bool forceRefresh = false)
@@ -1344,7 +1483,7 @@ namespace ABPlayer
                 double extStartSec = feed.sourceDescriptor.StartPositionMs > 500L
                     ? feed.sourceDescriptor.StartPositionMs / 1000d
                     : 0d;
-                resumeSeconds = requestedResume = feed.isExternalLaunch
+                resumeSeconds = requestedResume = (feed.isExternalLaunch || feed.sourceDescriptor.Source == RemoteMediaRules.EmbySourceId)
                     ? extStartSec
                     : (extStartSec > 0d ? extStartSec : LoadSavedResumeSeconds(feed, feed.sourceDescriptor));
                 nextSave = Time.realtimeSinceStartupAsDouble + 5;
@@ -1387,7 +1526,7 @@ namespace ABPlayer
                 if (onlineDesc != null && string.IsNullOrEmpty(onlineDesc.Error) && onlineDesc.HasVideo)
                 {
                     ApplyResolvedDescriptor(feed, onlineDesc);
-                    if (string.Equals(feed.catalogMedia.Source, "bilibili", StringComparison.OrdinalIgnoreCase) &&
+                    if (!onlineDesc.IsBilibiliLive && string.Equals(feed.catalogMedia.Source, "bilibili", StringComparison.OrdinalIgnoreCase) &&
                         (onlineDesc.Parts == null || onlineDesc.Parts.Count == 0))
                     {
                         StartCoroutine(ResolveBilibiliPartsBackground(resolver, feed.catalogMedia, version, onlineDesc.Cid, onlineDesc.PartPage));
@@ -1527,7 +1666,8 @@ namespace ABPlayer
         {
             if (CurrentPlayingFeed == null || plugin.PlaybackError != null) return;
             string title = CurrentPlayingFeed.title ?? "";
-            if (!CurrentPlayingFeed.seekable)
+            if (originalDescriptor?.IsBilibiliLive == true) title += " · 直播中";
+            else if (!CurrentPlayingFeed.seekable)
                 title += " · 3D 缓存中 " + Mathf.Clamp(Mathf.RoundToInt(CurrentPlayingFeed.cacheProgress * 100), 0, 99) + "% · 全缓后可拖动";
             var pano = PlayerApp.GetPanoModeController();
             if (pano && pano.videoTitle) pano.videoTitle.text = title;
@@ -1569,12 +1709,14 @@ namespace ABPlayer
             if (!inFeed || CurrentPlayingFeed == null || resolving || suspended != Suspension.None) return;
             if (reachedEnd || plugin.PlaybackError != null || string.IsNullOrEmpty(plugin.currentTrackedPlaySessionId))
             {
+                string retrySrc = CurrentPlayingFeed.catalogMedia?.Source;
                 if (plugin.PlaybackError != null &&
-                    CurrentPlayingFeed.catalogMedia?.Source == "bilibili" &&
+                    (retrySrc == "bilibili" || RemoteMediaRules.IsRemoteMediaSource(retrySrc)) &&
                     !CurrentPlayingFeed.isExternalLaunch &&
                     CurrentPlayingFeed.avmMovieId <= 0)
                 {
-                    PlayerApp.GetNetworkManager()?.Catalog?.Bilibili?.InvalidateDashCache(originalDescriptor?.Bvid ?? "", CurrentPartCid);
+                    if (retrySrc == "bilibili")
+                        PlayerApp.GetNetworkManager()?.Catalog?.Bilibili?.InvalidateDashCache(originalDescriptor?.Bvid ?? "", CurrentPartCid);
                     CurrentPlayingFeed.sourceDescriptor = null;
                     forceRefreshNextResolve = true;
                 }
@@ -1584,6 +1726,8 @@ namespace ABPlayer
             else
             {
                 plugin.Play();
+                PlayerApp.GetUIController()?.OnUserPauseChanged(false);
+                ReportEmbyProgress(plugin.PositionMs, isPaused: false, eventName: "unpause");
             }
         }
 
@@ -1591,8 +1735,62 @@ namespace ABPlayer
         {
             playIntent = false;
             ReportBilibiliHeartbeat();
+            ReportEmbyProgress(plugin ? plugin.PositionMs : 0L, isPaused: true, eventName: "pause");
             SaveProgress();
             plugin?.Pause();
+            PlayerApp.GetUIController()?.OnUserPauseChanged(true);
+        }
+
+        PlaybackSourceDescriptor ActiveEmbyDescriptor()
+        {
+            var d = plugin?.ActiveDescriptor ?? originalDescriptor;
+            return d != null && d.Source == RemoteMediaRules.EmbySourceId && !string.IsNullOrEmpty(d.EmbyItemId) ? d : null;
+        }
+
+        void TickEmbySessionReporting(double now)
+        {
+            var desc = ActiveEmbyDescriptor();
+            if (desc == null || !plugin || !plugin.HasFrame || resolving) return;
+            string key = $"{desc.EmbyServerId}|{desc.EmbyItemId}|{desc.EmbyPlaySessionId}";
+            long posMs = plugin.PositionMs;
+            if (!embyPlayingReported || lastEmbySessionKey != key)
+            {
+                embyPlayingReported = true;
+                lastEmbySessionKey = key;
+                lastEmbyTickPosMs = posMs;
+                nextEmbyProgressAt = now + 15d;
+                var net = PlayerApp.GetNetworkManager();
+                if (net != null) net.StartCoroutine(net.EmbyClient.ReportSessionState("/Sessions/Playing", desc, posMs, false));
+                return;
+            }
+            bool jumped = lastEmbyTickPosMs >= 0L && Math.Abs(posMs - lastEmbyTickPosMs) > 3500L;
+            lastEmbyTickPosMs = posMs;
+            if (jumped || now >= nextEmbyProgressAt)
+            {
+                nextEmbyProgressAt = now + 15d;
+                ReportEmbyProgress(posMs, isPaused: false, eventName: jumped ? "timeupdate" : "");
+            }
+        }
+
+        void ReportEmbyProgress(long positionMs, bool isPaused, string eventName)
+        {
+            if (!embyPlayingReported) return;
+            var desc = ActiveEmbyDescriptor();
+            if (desc == null) return;
+            var net = PlayerApp.GetNetworkManager();
+            if (net != null) net.StartCoroutine(net.EmbyClient.ReportSessionState("/Sessions/Playing/Progress", desc, positionMs, isPaused, eventName));
+        }
+
+        void ReportEmbyStopped(long positionMs)
+        {
+            if (!embyPlayingReported) return;
+            embyPlayingReported = false;
+            lastEmbySessionKey = "";
+            lastEmbyTickPosMs = -1L;
+            var desc = ActiveEmbyDescriptor();
+            if (desc == null) return;
+            var net = PlayerApp.GetNetworkManager();
+            if (net != null) net.StartCoroutine(net.EmbyClient.ReportSessionState("/Sessions/Playing/Stopped", desc, positionMs, false));
         }
 
         public void TogglePlayPause()
@@ -1606,19 +1804,27 @@ namespace ABPlayer
             CatalogHomeView.Instance?.Presentation?.CaptureReturnFrame(plugin);
             CancelResolution();
             inFeed = false;
-            SaveProgress(ended: true, finished: false, flushDisk: false);
+            // The terminal end event already sent the final heartbeat and cleared resume.
+            if (!reachedEnd) SaveProgress(ended: true, finished: false, flushDisk: false);
             if (resumePrefsDirty) pendingPrefsFlushAt = Time.realtimeSinceStartupAsDouble + 0.55;
             PlayerApp.GetPanoModeController()?.TryExitPanoMode();
             plugin?.StopSession();
             plugin?.SetPlaybackSpeed(1.0f, persist: false);
             plugin?.SetStereoLayout(0);
             plugin?.SetProjection(MyVulkanSurfacePlugin.VideoProjection.Flat);
+            if (CurrentPlayingFeed?.sourceDescriptor?.IsBilibiliLive == true)
+                topBar?.DanmakuController?.BindFeed(null);
             CurrentPlayingFeed = null;
             PreferFlatPreviewForCurrentFeed = false;
             BeginMovie(null, false, false);
             pendingExplicitForce2D = pendingExplicit3D = false;
             manualProjectionOverride = manualStereoOverride = false;
             autoReResolveCount = 0;
+            lastAutoReResolveAt = -1d;
+            sustainedPlaySeconds = 0d;
+            embyPlayingReported = false;
+            lastEmbyTickPosMs = -1L;
+            lastEmbySessionKey = "";
             forceRefreshNextResolve = false;
             currentPartNative = currentPartMonoOverride = false;
             onlineParts.Clear();

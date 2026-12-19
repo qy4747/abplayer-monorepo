@@ -6,7 +6,7 @@ using UnityEngine.Events;
 using TMPro;
 namespace ABPlayer.Interaction
 {
-    public class InputDetector : UnityEngine.MonoBehaviour
+    public partial class InputDetector : UnityEngine.MonoBehaviour
     {
         public UnityEngine.Events.UnityEvent OnControllerScrollRight;
         public UnityEngine.Events.UnityEvent OnControllerScrollLeft;
@@ -53,8 +53,8 @@ namespace ABPlayer.Interaction
         private struct PicoCommands
         {
             public Vector2 stick;
-            public bool face, back, faceDown, backDown;
-            public bool Held => face || back || faceDown || backDown ||
+            public bool face, back, faceDown, backDown, stickClick;
+            public bool Held => face || back || faceDown || backDown || stickClick ||
                 stick.sqrMagnitude > ScrollViewJoystickController.Deadzone * ScrollViewJoystickController.Deadzone;
 
             public static PicoCommands Read(bool left)
@@ -64,12 +64,24 @@ namespace ABPlayer.Interaction
                 var secondary = left ? OVRInput.Button.Four : OVRInput.Button.Two;
                 return new PicoCommands {
                     stick = OVRInput.ReadRawStick(side),
+                    stickClick = !left && OVRInput.Get(OVRInput.Button.SecondaryThumbstick, side),
                     face = OVRInput.Get(primary, side),
                     back = OVRInput.Get(secondary, side) || (left && OVRInput.Get(OVRInput.Button.Menu, side)),
                     faceDown = OVRInput.GetDown(primary, side),
                     backDown = OVRInput.GetDown(secondary, side) || (left && OVRInput.GetDown(OVRInput.Button.Menu, side))
                 };
             }
+        }
+
+        // A mirrored panel still hit-tests in world space. Let the user repair
+        // it without aiming at a button, once per uninterrupted press.
+        private float flipHold;
+        private static bool AdvanceFlipHold(ref float held, bool pressed, float dt)
+        {
+            if (!pressed) { held = 0f; return false; }
+            if (held >= 2f) return false;
+            held += dt;
+            return held >= 2f;
         }
 #endif
         private PlaceOnStart placement;
@@ -140,6 +152,7 @@ namespace ABPlayer.Interaction
             }
             OnControllerBButtonPressed?.Invoke();
             var home = ABPlayer.CatalogHomeView.Instance;
+            if (isFeed && home && home.Drawer && home.Drawer.CommentsOpen && home.Drawer.DismissStep()) return;
             if (!isFeed && home != null && home.IsPhotoOpen && playbackBar && playbackBar.CloseAdjustment()) return;
             if (!isFeed && home != null && home.CloseTopOverlay()) return;
             if (!isFeed && ABPlayer.SettingsPanelView.Instance != null && ABPlayer.SettingsPanelView.Instance.DismissModal()) return;
@@ -176,6 +189,10 @@ namespace ABPlayer.Interaction
 #endif
             Vector2 activeStick = secondaryStick.sqrMagnitude >= primaryStick.sqrMagnitude ? secondaryStick : primaryStick;
             float dt = Mathf.Min(Time.unscaledDeltaTime, 1f / 30f);
+#if ABPLAYER_PICO
+            if (AdvanceFlipHold(ref flipHold, right.stickClick && vm != null && vm.CurrentView.Value?.IsPanelView == true, dt))
+                ABPlayer.SettingsPanelView.TogglePicoUiFlip();
+#endif
 
             if (inPano && pano)
             {
@@ -300,6 +317,7 @@ namespace ABPlayer.Interaction
             if (common == null) return;
             SampleGesture(ref leftGesture, true, common.leftHand, common.leftController, common.leftHandRayInteractor, common.leftControllerRayInteractor);
             SampleGesture(ref rightGesture, false, common.rightHand, common.rightController, common.rightHandRayInteractor, common.rightControllerRayInteractor);
+            SampleBackWave(common, vm, isFeed);
         }
 
 #if !ABPLAYER_PICO
@@ -549,6 +567,7 @@ namespace ABPlayer.Interaction
 #if ABPLAYER_PICO && UNITY_EDITOR
         public static void CheckControllerRecovery()
         {
+            CheckPlaybackGestures();
             var state = new ControllerTrackingState();
             void Step(bool tracked, bool held, float time, bool expected)
             {
@@ -582,6 +601,12 @@ namespace ABPlayer.Interaction
             Sample(true, 1.7f, default);
             Sample(true, 1.8f, new PicoCommands { faceDown = true });
             if (!state.commands.faceDown) throw new InvalidOperationException("PICO commands did not rearm");
+            float held = 0f;
+            if (AdvanceFlipHold(ref held, true, 1.9f) || AdvanceFlipHold(ref held, false, .1f) ||
+                AdvanceFlipHold(ref held, true, .2f) || !AdvanceFlipHold(ref held, true, 1.9f) ||
+                AdvanceFlipHold(ref held, true, 3f) || AdvanceFlipHold(ref held, false, .1f) ||
+                !AdvanceFlipHold(ref held, true, 2f))
+                throw new InvalidOperationException("PICO UI shortcut must trigger once per continuous press.");
         }
 #endif
 
@@ -853,6 +878,14 @@ namespace ABPlayer.Interaction
             var common = CommonData.Instance;
             var home = ABPlayer.CatalogHomeView.Instance;
             bool isPhoto = !isFeed && home != null && home.IsPhotoOpen;
+            if (isFeed && home && home.Drawer && home.Drawer.CommentsOpen)
+            {
+                if (y > ScrollViewJoystickController.Deadzone && !CommonData.IsPanelGrabActive && !suspended)
+                    home.Drawer.ScrollComments(-stick.y * 1350f * Mathf.Min(Time.unscaledDeltaTime, 1f / 30f));
+                waitForStickRelease = true;
+                heldDirection = Vector2Int.zero;
+                return;
+            }
             bool sliderActive = CommonData.GetVideoProgressController()?.isDraggingSlider == true ||
                                 CommonData.GetPanoModeController()?.isDraggingSlider == true;
             bool blockedByUi = (!isFeed && !isPhoto) || suspended || CommonData.IsPanelGrabActive || sliderActive ||
@@ -935,7 +968,7 @@ namespace ABPlayer.Interaction
             {
                 if (first) (direction.x > 0 ? OnControllerScrollRight : OnControllerScrollLeft)?.Invoke();
                 ABPlayer.Haptics.Tick();
-                player.StepSeekSeconds(direction.x * seekStepSeconds);
+                player.StepSeekSeconds(direction.x * SeekStep(first, x));
             }
             else
             {
@@ -946,6 +979,7 @@ namespace ABPlayer.Interaction
 
         private void CancelInputs()
         {
+            leftWave = rightWave = default;
             if (owner != Source.None) GestureCancelled?.Invoke();
             owner = Source.None;
             ActiveGestureRay = null;
@@ -957,6 +991,7 @@ namespace ABPlayer.Interaction
             if (leftSelector) leftSelector.Sample(false, false);
             if (rightSelector) rightSelector.Sample(false, false);
             leftCtrlState = rightCtrlState = default;
+            flipHold = 0f;
 #else
             leftCtrlState.needsTriggerRelease = true;
             leftCtrlState.inputReady = false;

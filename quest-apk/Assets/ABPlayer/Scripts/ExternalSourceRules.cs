@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Text;
 
 namespace ABPlayer
 {
@@ -18,6 +20,26 @@ namespace ABPlayer
         public const string AuthNone = "none";
         public const string AuthPassword = "password";
         public const string AuthBearer = "bearer";
+
+        // UI preferences are normalized across sources. Provider IDs are case-sensitive.
+        public static string ProviderQualityId(string preference, IReadOnlyDictionary<string, string> offered)
+        {
+            if (string.IsNullOrWhiteSpace(preference) || string.Equals(preference, "auto", StringComparison.OrdinalIgnoreCase))
+                return "";
+            if (offered != null && offered.TryGetValue(preference, out string id)) return id;
+            // The first play request can precede the provider's list of qualities.
+            return QualityHeight(preference) > 0 ? preference.ToUpperInvariant() : preference;
+        }
+
+        static int QualityHeight(string key) => key switch
+        {
+            "8k" => 4320, "4k" => 2160, "2k" => 1440,
+            "1080p" or "1080p60" => 1080, "720p" or "720p60" => 720,
+            "540p" => 540, "480p" => 480, "360p" => 360, _ => 0
+        };
+
+        public static bool BelowRequestedQuality(string preference, int width, int height) =>
+            width > 0 && height > 0 && Math.Min(width, height) < QualityHeight(preference);
 
         public static string NormalizeAuthMode(string mode)
         {
@@ -301,6 +323,41 @@ namespace ABPlayer
             if (s == "hls") return "application/x-mpegURL";
             if (s == "dash") return "application/dash+xml";
             return "";
+        }
+
+        // tvcore-1 parses "filter" as an inner query string, including on cursor pages.
+        internal static string FeedPath(string mode, string channel, string cursor,
+            IEnumerable<KeyValuePair<string, string>> selections)
+        {
+            var path = new StringBuilder("/api/v1/modes/").Append(Uri.EscapeDataString(mode)).Append("/feed");
+            char separator = '?';
+            void Add(string key, string value)
+            {
+                if (string.IsNullOrEmpty(value)) return;
+                path.Append(separator).Append(key).Append('=').Append(Uri.EscapeDataString(value));
+                separator = '&';
+            }
+            Add("channel", channel);
+            var filter = new StringBuilder();
+            if (selections != null)
+                foreach (var pair in selections)
+                {
+                    if (string.IsNullOrEmpty(pair.Key) || string.IsNullOrEmpty(pair.Value)) continue;
+                    if (filter.Length > 0) filter.Append('&');
+                    filter.Append(Uri.EscapeDataString(pair.Key)).Append('=').Append(Uri.EscapeDataString(pair.Value));
+                }
+            Add("filter", filter.ToString());
+            Add("cursor", cursor);
+            return path.ToString();
+        }
+
+        internal static float CoverAspect(string aspect, bool isVertical)
+        {
+            var parts = aspect?.Split(':');
+            if (parts?.Length == 2 && int.TryParse(parts[0], out int w) && w > 0 &&
+                int.TryParse(parts[1], out int h) && h > 0)
+                return Math.Max(9f / 16f, Math.Min(16f / 9f, (float)w / h));
+            return isVertical ? 9f / 16f : 0f;
         }
 
         public static bool IsPortraitAspect(string aspect, bool isVertical)

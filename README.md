@@ -2,7 +2,7 @@
 
 用 Meta Quest 直接看电脑里的视频和图片。电脑端负责选文件夹、装头显应用和配对；如果你有 NVIDIA 显卡，还能把普通平面电影和照片转成 3D 来看。
 
-[下载 Windows 桌面端](https://github.com/qy4747/abplayer-monorepo/releases/download/v1.2.4/ABPlayer-Desktop.exe) · [Quest 安装包](https://github.com/qy4747/abplayer-monorepo/releases/latest/download/ABPlayer-Release.apk) · [PICO Space Pro 安装包](https://github.com/qy4747/abplayer-monorepo/releases/latest/download/ABPlayer-PICO.apk) · [版本说明](https://github.com/qy4747/abplayer-monorepo/releases/latest)
+[下载 Windows 桌面端](https://github.com/qy4747/abplayer-monorepo/releases/latest/download/ABPlayer-Desktop.exe) · [Quest 安装包](https://github.com/qy4747/abplayer-monorepo/releases/latest/download/ABPlayer-Release.apk) · [PICO Space Pro 安装包](https://github.com/qy4747/abplayer-monorepo/releases/latest/download/ABPlayer-PICO.apk) · [版本说明](https://github.com/qy4747/abplayer-monorepo/releases/latest)
 
 ## 它现在能做什么
 
@@ -83,7 +83,7 @@ copy /Y desktop\dist\ABPlayer-Desktop-PICO-Test.exe "%PICO_ROOT%\outputs\"
 
 两端共用源文件，PICO 的平台差异由 `ABPLAYER_PICO` 与构建脚本控制。只改仓库内的源码和 .meta。构建会同步到 `%PICO_ROOT%\work\abplayer\pico-apk`，保留独立 Library。可加 `--prepare` 仅同步，或加 `--check` 进行 Unity 场景校验。两个工程串行构建。
 
-PICO 的「雾气草原」和「雾气麦浪草原」使用 `quest-apk/Tools/PicoMeadows` 下的轻量资源。构建时按 `Assets` 相对路径替换，沿用原预制体和 GUID。更新植被时应同时核对网格、材质和着色器的 UV 布局。在生成的 PICO 工程运行 `ABPlayer.EnvironmentFilmLight.Check` 可检查植被三角形数、影片联动和退出播放后的环境亮度。
+PICO 的「雾气草原」和「雾气麦浪草原」使用 `quest-apk/Tools/PicoMeadows` 下的高密度近景植被、地面着色器和缩略图。构建时按 `Assets` 相对路径替换，沿用原预制体和 GUID。更新植被时应同时核对网格、材质和着色器的 UV 布局。在生成的 PICO 工程运行 `ABPlayer.EnvironmentFilmLight.Check` 可检查植被三角形数、影片联动和退出播放后的环境亮度。
 
 需要实机排查时用 `py -3 scripts\build_pico.py --field-debug` 生成同签名的诊断包。首页右上角点 LOG 记录数据，点 REC 同时申请录屏，再点停止。抓取手追卡顿优先用 LOG。文件和拉取命令见 [FieldDebugRecorder](quest-apk/Assets/Modules/FieldDebugRecorder/README.md)。普通构建和模拟器回放包默认排除这组诊断组件。
 
@@ -92,6 +92,8 @@ PICO 的「雾气草原」和「雾气麦浪草原」使用 `quest-apk/Tools/Pic
 测试桌面可连接 Space Pro 或 Quest，只允许本地安装。启动时强制使用 `%LOCALAPPDATA%\ABPlayer-PICO-Test` 和 18770、18790 端口，不继承已有的 `ABPLAYER_DATA_DIR`。模拟器联调需要显式设置 `ABPLAYER_PICO_EMULATOR_SERIAL`。
 
 首次联调时先佩戴头显完成系统空间确认，再进入首页。空间数据用于定位墙面与天窗，普通播放无需授权。徒手操作需要允许手势追踪。定位方式跟随 PICO 系统，播放器不再保存单独的偏好。系统关闭眼动、未获得眼动权限或眼动不可用时，用手指向目标并捏合确认。
+
+如果片库界面上下颠倒、封面与高亮框反向滚动，在片库按住右手柄摇杆 2 秒后松开，或在设置里切换「界面上下翻转」。再次操作可恢复默认。修正仅作用于界面合成层，按当前系统版本记忆，系统版本变化后默认关闭。
 
 播放平面影片时，选「空间环境」→「雾灰放映室」。入座后正对约 3.28 米宽的固定幕布，播放时室内灯渐暗，暂停后部分回亮，退出播放恢复照明。「电影氛围联动」控制影片在软包、地毯和家具上的反光。音频选「屏幕锚定」并开启「跟随场景混响」，可按左右落地箱和中置箱的位置模拟声源，配合吸音小厅的短混响。
 

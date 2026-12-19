@@ -92,6 +92,7 @@ $prevCode = $env:ABPLAYER_VERSION_CODE
 $prevVersionName = $env:ABPLAYER_VERSION_NAME
 $prevPackage = $env:ABPLAYER_ANDROID_PACKAGE_ID
 $prevLabel = $env:ABPLAYER_ANDROID_APP_LABEL
+$prev115ClientId = $env:ABPLAYER_115_CLIENT_ID
 $base = if ($prevScratch) { $prevScratch } else { [IO.Path]::GetTempPath() }
 $work = Join-Path $base ("abp-apk-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
@@ -103,6 +104,7 @@ try {
     $env:ABPLAYER_VERSION_NAME = $versionName
     $env:ABPLAYER_ANDROID_PACKAGE_ID = $contract.android_package
     $env:ABPLAYER_ANDROID_APP_LABEL = 'AB Player'
+    if (![string]::IsNullOrWhiteSpace($prev115ClientId)) { $env:ABPLAYER_115_CLIENT_ID = $prev115ClientId.Trim() }
     $apk = Join-Path $work 'Build/ABPlayer.apk'
     Write-Host "Building $($contract.android_package) versionCode=$code versionName=$versionName log=$work/build.log"
     py -3 -B "$PSScriptRoot/unity_batch.py" $Unity -batchmode -nographics -quit -buildTarget Android -projectPath $project -executeMethod $builder -logFile "$work/build.log"
@@ -183,4 +185,5 @@ try {
     $env:ABPLAYER_VERSION_NAME = $prevVersionName
     $env:ABPLAYER_ANDROID_PACKAGE_ID = $prevPackage
     $env:ABPLAYER_ANDROID_APP_LABEL = $prevLabel
+    $env:ABPLAYER_115_CLIENT_ID = $prev115ClientId
 }

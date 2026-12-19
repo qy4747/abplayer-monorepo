@@ -18,12 +18,22 @@ namespace ABPlayer
         MediaCatalogRepository repository;
         ExternalSourceStore externalSources;
         ExternalSourceClient externalClient;
+        CloudDriveStore cloudDrives;
+        CloudDriveClient cloudClient;
+        EmbyStore embyServers;
+        EmbyClient embyClient;
         Coroutine spatialPoll;
         Coroutine avmProbe;
         string appliedAvmToken = "";
         public ExternalSourceStore ExternalSources => externalSources ??= new ExternalSourceStore(
             Connections.IsPreview ? new Dictionary<string, string>() : null);
         internal ExternalSourceClient ExternalClient => externalClient ??= new ExternalSourceClient(ExternalSources);
+        public CloudDriveStore CloudDrives => cloudDrives ??= new CloudDriveStore(
+            Connections.IsPreview ? new Dictionary<string, string>() : null);
+        internal CloudDriveClient CloudClient => cloudClient ??= new CloudDriveClient(CloudDrives);
+        public EmbyStore EmbyServers => embyServers ??= new EmbyStore(
+            Connections.IsPreview ? new Dictionary<string, string>() : null);
+        internal EmbyClient EmbyClient => embyClient ??= new EmbyClient(EmbyServers);
         public MediaCatalogRepository Catalog
         {
             get

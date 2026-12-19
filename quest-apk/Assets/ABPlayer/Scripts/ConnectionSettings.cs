@@ -7,6 +7,7 @@ namespace ABPlayer
     internal sealed class ConnectionSettingsStore
     {
         const string AvmKey = "avm_origin", SpatialKey = "spatial_origin", AvmEnabledKey = "avm_enabled";
+        const string CloudDriveEnabledKey = "cloud_drive_enabled", EmbyEnabledKey = "emby_enabled";
         const string LegacyTokenKey = "avm_token", LegacyOriginKey = "avm_token_origin";
         const string PreviewCredential = "fixture.avm.credential";
         string tokenOrigin = "", tokenValue = "";
@@ -23,6 +24,24 @@ namespace ABPlayer
             set
             {
                 Set(AvmEnabledKey, value ? "1" : "0");
+                Flush();
+            }
+        }
+        internal bool CloudDriveEnabled
+        {
+            get => !Has(CloudDriveEnabledKey) || Get(CloudDriveEnabledKey) != "0";
+            set
+            {
+                Set(CloudDriveEnabledKey, value ? "1" : "0");
+                Flush();
+            }
+        }
+        internal bool EmbyEnabled
+        {
+            get => !Has(EmbyEnabledKey) || Get(EmbyEnabledKey) != "0";
+            set
+            {
+                Set(EmbyEnabledKey, value ? "1" : "0");
                 Flush();
             }
         }
@@ -242,6 +261,20 @@ namespace ABPlayer
         {
             if (Connections.AvmEnabled == enabled) return;
             Connections.AvmEnabled = enabled;
+            Catalog.NotifyAvmEnabledChanged();
+            ConnectionsChanged?.Invoke();
+        }
+        public void SetCloudDriveEnabled(bool enabled)
+        {
+            if (Connections.CloudDriveEnabled == enabled) return;
+            Connections.CloudDriveEnabled = enabled;
+            Catalog.NotifyAvmEnabledChanged();
+            ConnectionsChanged?.Invoke();
+        }
+        public void SetEmbyEnabled(bool enabled)
+        {
+            if (Connections.EmbyEnabled == enabled) return;
+            Connections.EmbyEnabled = enabled;
             Catalog.NotifyAvmEnabledChanged();
             ConnectionsChanged?.Invoke();
         }

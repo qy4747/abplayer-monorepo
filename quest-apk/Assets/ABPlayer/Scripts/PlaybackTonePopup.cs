@@ -48,6 +48,7 @@ namespace ABPlayer
         readonly List<bool> qualityAvailabilities = new();
         string lastQualitySignature = "";
         TMP_Text qualityHint;
+        (PlaybackSourceDescriptor source, bool ready, int width, int height, float fps) displayedStream;
         readonly Button[] speedButtons = new Button[6];
         readonly Button[] presetButtons = new Button[3];
         readonly Slider[] sliders = new Slider[4];
@@ -139,8 +140,8 @@ namespace ABPlayer
             Box(qualityPillsHost, ControlX, 70f, ControlWidth, 38f);
             RebuildQualityPillsIfNeeded();
 
-            qualityHint = PanelText(front, "Quality hint", "", 14f, style.muted);
-            Box(qualityHint.rectTransform, ControlX, 112f, ControlWidth, 20f);
+            qualityHint = PanelText(front, "Quality hint", "", 15.5f, new Color(1f, 1f, 1f, .9f));
+            Box(qualityHint.rectTransform, ControlX, 109f, ControlWidth, 27f);
 
             // Row 2: Playback Speed (0.5x .. 2.0x)
             var spLbl = PanelText(front, "Speed label", "倍速", 17.5f, new Color(1f, 1f, 1f, .92f));
@@ -239,11 +240,17 @@ namespace ABPlayer
                         : $"当前片源暂不支持 {label}");
                 return;
             }
+            if (manager?.ActiveSourceDescriptor?.IsBilibiliLive == true)
+            {
+                if (manager.ReloadWithPreferredQuality(liveKey: key))
+                    feedbackSink?.Invoke($"正在切换直播画质 · {label}");
+                return;
+            }
             string prevKey = player ? player.CurrentQualityKey : "auto";
             player?.SetPreferredQualityKey(key, persist: true);
             if (!manager) manager = PlayerApp.GetVideoPlayerManager();
             bool reloaded = manager != null && manager.ReloadWithPreferredQuality(prevKey);
-            feedbackSink?.Invoke(reloaded ? $"正在重建解码器并续播 · {label}" : $"清晰度偏好 · {label}");
+            feedbackSink?.Invoke(reloaded ? $"正在切换至{label}" : $"清晰度偏好 · {label}");
             RefreshVisuals();
         }
 
@@ -305,7 +312,7 @@ namespace ABPlayer
                     }
                 }
             }
-            else
+            else if (manager?.ActiveSourceDescriptor?.Source != ExternalSourceRules.SourceId)
             {
                 for (int i = 1; i < DefaultQualities.Length; i++)
                     entries.Add((DefaultQualities[i].key, DefaultQualities[i].label, true, false, false));
@@ -342,6 +349,7 @@ namespace ABPlayer
                     () => SelectQualityKey(entry.key, entry.label, entry.available, entry.requiresLogin, entry.requiresVip),
                     cachedStyle, false, false, fontSize);
                 btn.name = "清晰度_" + entry.label;
+                if (count == 1) btn.interactable = false;
                 if (!entry.available)
                 {
                     var txt = btn.GetComponentInChildren<TMP_Text>(true);
@@ -452,7 +460,41 @@ namespace ABPlayer
 
         void LateUpdate()
         {
-            if (IsOpen) host.PlaceAtAnchor(player);
+            if (!IsOpen || !player) return;
+            host.PlaceAtAnchor(player);
+            if (displayedStream != StreamState()) RefreshVisuals();
+        }
+
+        (PlaybackSourceDescriptor, bool, int, int, float) StreamState() =>
+            (manager?.ActiveSourceDescriptor, player.HasFrame, player.ActiveVideoWidth, player.ActiveVideoHeight, player.ActiveVideoFrameRate);
+
+        internal static string QualityHint(MyVulkanSurfacePlugin player, PlaybackSourceDescriptor source,
+            string preference, string label)
+        {
+            string prefix = $"偏好 {label}";
+            if (source?.IsBilibiliLive == true)
+            {
+                var active = source.Qualities.Find(q => q.Key == source.ActiveQuality);
+                prefix = $"直播 · {active?.Label}";
+                if (source.LivePreference != "auto" && source.LivePreference != source.ActiveQuality)
+                    prefix += "（已回退）";
+            }
+            bool external = source?.Source == ExternalSourceRules.SourceId;
+            bool offered = external && preference != "auto" &&
+                source.Qualities.Exists(q => q != null && MyVulkanSurfacePlugin.NormalizeQualityKey(q.Key) == preference);
+            if (external && source.Qualities.Count == 0)
+                prefix = source.Seekable ? "本片未提供可选档位" : "直播 · 自动";
+            else if (external && preference != "auto" && !offered)
+                prefix += "（本片无此档）";
+
+            int w = player.ActiveVideoWidth, h = player.ActiveVideoHeight;
+            if (!player.HasFrame || w <= 0 || h <= 0) return prefix + "  ·  正在读取片源信息";
+            float fps = player.ActiveVideoFrameRate;
+            string rate = fps > 0f ? fps.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + " fps" : "帧率未知";
+            string text = $"{prefix}  ·  实际 {w}×{h}  ·  {rate}";
+            if (offered && ExternalSourceRules.BelowRequestedQuality(preference, w, h))
+                text += "  ·  低于所选档位";
+            return text;
         }
 
         void OnDisable() => FlushPrefs();
@@ -465,7 +507,10 @@ namespace ABPlayer
             try
             {
                 RebuildQualityPillsIfNeeded();
-                string qualityKey = MyVulkanSurfacePlugin.NormalizeQualityKey(player.CurrentQualityKey);
+                var source = manager?.ActiveSourceDescriptor;
+                bool live = source?.IsBilibiliLive == true;
+                string qualityKey = live ? (source.LivePreference == "auto" ? "auto" : source.ActiveQuality)
+                                         : MyVulkanSurfacePlugin.NormalizeQualityKey(player.CurrentQualityKey);
                 string activePrefLabel = FormatQualityLabel(qualityKey, "");
                 for (int i = 0; i < qualityButtons.Count && i < qualityKeys.Count; i++)
                 {
@@ -484,16 +529,16 @@ namespace ABPlayer
                 }
                 if (qualityHint)
                 {
-                    int currentP = player.HighestResolutionP.Value;
-                    string activeQuality = manager?.ActiveSourceDescriptor?.ActiveQuality;
-                    string liveTier = !string.IsNullOrWhiteSpace(activeQuality)
-                        ? $"当前流 {FormatQualityLabel(activeQuality, "")}"
-                        : (currentP > 0 ? $"当前流 {currentP}P" : "正在探测流规格");
-                    qualityHint.text = $"已选 {activePrefLabel} · {liveTier} · 切换在线流会重建解码器并续播";
+                    displayedStream = StreamState();
+                    qualityHint.text = QualityHint(player, displayedStream.source, qualityKey, activePrefLabel);
                 }
-                float curSpeed = player.PlaybackSpeed > 0.01f ? player.PlaybackSpeed : 1.0f;
+                float curSpeed = !live && player.PlaybackSpeed > 0.01f ? player.PlaybackSpeed : 1.0f;
                 for (int i = 0; i < speedButtons.Length; i++)
-                    if (speedButtons[i]) SetPillSelected(speedButtons[i], Mathf.Abs(curSpeed - SpeedChoices[i]) < 0.03f);
+                {
+                    if (!speedButtons[i]) continue;
+                    speedButtons[i].interactable = !live;
+                    SetPillSelected(speedButtons[i], Mathf.Abs(curSpeed - SpeedChoices[i]) < 0.03f);
+                }
 
                 for (int i = 0; i < presetButtons.Length; i++)
                 {

@@ -282,7 +282,7 @@ namespace ABPlayer
 
         const int MaxContentChars = 96;
 
-        static string SanitizeContent(string raw)
+        internal static string SanitizeContent(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return "";
             StringBuilder sb = null;

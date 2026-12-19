@@ -13,6 +13,8 @@ namespace ABPlayer
     public sealed class CatalogMedia
     {
         public string Source, Uri, Title, Author, Cover, Avatar, Layout, Projection, Group, Value;
+        internal string ExternalAuthorChannel;
+        internal float ExternalCoverAspect;
         public int MovieId;
         public string LibraryId;
         public int FileId;
@@ -27,6 +29,7 @@ namespace ABPlayer
         [JsonIgnore] public bool? LibraryFavorite;
         [JsonIgnore] public double ResumeSeconds;
         [JsonIgnore] public long BilibiliCid;
+        [JsonIgnore] internal string BilibiliDescription;
         public long AuthorMid;
         // Only used while sampling the short-video feed. Never part of a cache key or service request.
         internal int ShortTag;
@@ -104,6 +107,8 @@ namespace ABPlayer
             if (u.Length == 0) return s + "|";
             if (s == "local" && TryParseAvmUri(u, out int avmMovieId, out int avmFileId))
                 return "local|" + AvmPartUri(avmMovieId, avmFileId);
+            if (RemoteMediaRules.IsRemoteMediaSource(s))
+                return s + "|" + u;
             if (s == "bilibili" || (s != "local" && u.IndexOf("bilibili.com", StringComparison.OrdinalIgnoreCase) >= 0))
             {
                 var bv = BiliBvRe.Match(u);
@@ -367,6 +372,16 @@ namespace ABPlayer
                 yield return network.ExternalClient.ResolveOnlineSource(media, partPage, preferredQuality, done, forceRefresh);
                 yield break;
             }
+            if (media?.Source == RemoteMediaRules.CloudDriveSourceId)
+            {
+                yield return network.CloudClient.ResolvePlayback(media, forceRefresh, done);
+                yield break;
+            }
+            if (media?.Source == RemoteMediaRules.EmbySourceId)
+            {
+                yield return network.EmbyClient.ResolvePlayback(media, partPage, forceRefresh, done);
+                yield break;
+            }
             if (media?.Source == "local")
             {
                 string url = media.MovieId == 0 ? Spatial.Stream2DUrl("local", media.Uri) : "";
@@ -386,6 +401,8 @@ namespace ABPlayer
             SpatialStatus = spatialStatus,
             IsAvmConfigured = !string.IsNullOrWhiteSpace(network.avmOrigin),
             AvmEnabled = network.Connections.AvmEnabled,
+            CloudDriveEnabled = network.Connections.CloudDriveEnabled,
+            EmbyEnabled = network.Connections.EmbyEnabled,
             IsSpatialConfigured = !string.IsNullOrWhiteSpace(network.spatialOrigin),
             BilingualTranslate = bilingualTranslate,
             TranslatorReason = translatorReason,
@@ -398,7 +415,7 @@ namespace ABPlayer
         void PublishCapabilitiesIfChanged(bool alsoNotifyCatalogChanged = false)
         {
             var snap = BuildCapabilitySnapshot();
-            string sig = $"{(int)snap.AvmStatus}|{(int)snap.SpatialStatus}|{snap.IsAvmConfigured}|{snap.AvmEnabled}|{snap.IsSpatialConfigured}|{snap.BilibiliLoggedIn}|{snap.BilibiliMid}|{snap.BilibiliUserName}|{bilingualTranslate}|{translatorReason}|{conversionError}";
+            string sig = $"{(int)snap.AvmStatus}|{(int)snap.SpatialStatus}|{snap.IsAvmConfigured}|{snap.AvmEnabled}|{snap.CloudDriveEnabled}|{snap.EmbyEnabled}|{snap.IsSpatialConfigured}|{snap.BilibiliLoggedIn}|{snap.BilibiliMid}|{snap.BilibiliUserName}|{bilingualTranslate}|{translatorReason}|{conversionError}";
             if (sig == lastCapabilitySig) return;
             lastCapabilitySig = sig;
             capabilities = snap;
@@ -889,6 +906,11 @@ namespace ABPlayer
             if (media.Source == ExternalSourceRules.SourceId)
             {
                 done?.Invoke("第三方源不支持 PC 3D 转换，请在播放页开启端侧实时 3D");
+                return;
+            }
+            if (RemoteMediaRules.IsRemoteMediaSource(media.Source))
+            {
+                done?.Invoke("网盘与 Emby 暂不支持 PC 3D 转换，请在播放页开启端侧实时 3D");
                 return;
             }
             if (string.IsNullOrWhiteSpace(network.spatialOrigin))

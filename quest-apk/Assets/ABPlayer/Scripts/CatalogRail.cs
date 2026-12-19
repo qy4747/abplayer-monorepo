@@ -23,6 +23,8 @@ namespace ABPlayer
             new("bilibili", "B站", 0),
             new(AvmFolderBrowser.Tab, "PC 文件夹", -1),
             new("local", "AVM 片匣", 2),
+            new(RemoteMediaRules.CloudDriveSourceId, RemoteMediaRules.CloudDriveDisplayName, -1),
+            new(RemoteMediaRules.EmbySourceId, RemoteMediaRules.EmbyDisplayName, -1),
             new(ExternalSourceRules.SourceId, ExternalSourceRules.DefaultDisplayName, -1),
             new("tasks", "任务", 3),
             new("settings", "设置", 4),
@@ -38,6 +40,8 @@ namespace ABPlayer
         bool[] entryVisible;
         TMP_Text tip, count;
         RectTransform rail, tipRoot, badge;
+        Vector2 initialCanvasSize;
+        bool hasInitialCanvasSize;
         int hovered = -1, tooltipShownFor = -1, tasksSlot = -1;
         float entered;
 
@@ -60,7 +64,12 @@ namespace ABPlayer
             // Keep the original canvas, collider, backing, round button and icon dimensions.
             // Custom heights beyond the authored canvas need a matching hit surface.
             var canvasRect = (RectTransform)canvas.transform;
-            var size = Vector2.Max(canvasRect.sizeDelta, Vector2.Scale(rail.sizeDelta, rail.localScale));
+            if (!hasInitialCanvasSize)
+            {
+                initialCanvasSize = canvasRect.sizeDelta;
+                hasInitialCanvasSize = true;
+            }
+            var size = Vector2.Max(initialCanvasSize, Vector2.Scale(rail.sizeDelta, rail.localScale));
             canvasRect.sizeDelta = size;
             var collider = canvas.transform.parent.GetComponentInChildren<BoxCollider>(true);
             if (collider) collider.size = new Vector3(size.x, size.y, collider.size.z);
@@ -86,6 +95,10 @@ namespace ABPlayer
                 icon.enabled = false;
                 if (entry.Route == AvmFolderBrowser.Tab)
                     FolderGlyph(icon.transform, 22f, Color.white);
+                else if (entry.Route == RemoteMediaRules.CloudDriveSourceId)
+                    CloudGlyph(icon.transform, 22f, Color.white);
+                else if (entry.Route == RemoteMediaRules.EmbySourceId)
+                    LibraryGlyph(icon.transform, 22f, Color.white);
                 else if (entry.Route == ExternalSourceRules.SourceId)
                     PluginGlyph(icon.transform, 22f, Color.white);
                 else
@@ -156,6 +169,8 @@ namespace ABPlayer
             var caps = home.Repository?.Capabilities;
             bool showPcFolders = caps != null && caps.CanBrowsePcFolders;
             bool showAvmLibrary = caps != null && caps.CanShowAvmLibrary;
+            bool showCloudDrive = caps == null || caps.CanShowCloudDrive;
+            bool showEmby = caps == null || caps.CanShowEmby;
             bool showExternal = home.Network?.ExternalSources?.HasAnyEndpoint == true;
             bool showTasks = caps != null && caps.IsSpatialConfigured;
 
@@ -165,6 +180,8 @@ namespace ABPlayer
                 string route = entries[i].Route;
                 bool vis = route == "local" ? showAvmLibrary
                     : route == AvmFolderBrowser.Tab ? showPcFolders
+                    : route == RemoteMediaRules.CloudDriveSourceId ? showCloudDrive
+                    : route == RemoteMediaRules.EmbySourceId ? showEmby
                     : route == ExternalSourceRules.SourceId ? showExternal
                     : route == "tasks" ? showTasks : true;
                 entryVisible[i] = vis;
@@ -178,7 +195,8 @@ namespace ABPlayer
                 {
                     rail.sizeDelta = new Vector2(home.Style.railWidth, targetH);
                     var canvasRect = (RectTransform)canvas.transform;
-                    var size = Vector2.Max(canvasRect.sizeDelta, Vector2.Scale(rail.sizeDelta, rail.localScale));
+                    var baseSize = hasInitialCanvasSize ? initialCanvasSize : canvasRect.sizeDelta;
+                    var size = Vector2.Max(baseSize, Vector2.Scale(rail.sizeDelta, rail.localScale));
                     canvasRect.sizeDelta = size;
                     var collider = canvas.transform.parent.GetComponentInChildren<BoxCollider>(true);
                     if (collider) collider.size = new Vector3(size.x, size.y, collider.size.z);

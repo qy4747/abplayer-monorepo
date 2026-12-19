@@ -121,7 +121,7 @@ def prepare(home, project, replay_unity=None, field_debug=False):
         write("Assets/Resources/Environments/" + filename, SRC / "Tools" / filename)
     files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
                                      "--", "Assets", "ProjectSettings", "Tools/VulkanSurface", "Tools/PicoMeadows"], cwd=SRC).decode()
-    # Stage the low-poly opaque fields from 07af40b only on PICO. These meshes
+    # Stage the dense opaque near-field meadows aligned with Quest main (a81ce90). These meshes
     # use a different UV layout, so always stage their shaders and materials too.
     # Keep the prefabs and asset GUIDs shared with Quest.
     sources = {}
@@ -196,6 +196,13 @@ def prepare(home, project, replay_unity=None, field_debug=False):
     if replay_unity:
         from pico_frame_trace import build_trace
         build_trace(home, project, Path(replay_unity), write)
+    client_id_115 = os.environ.get("ABPLAYER_115_CLIENT_ID", "").strip()
+    if client_id_115:
+        if len(client_id_115) > 256 or any(ord(ch) < 32 or ord(ch) == 127 for ch in client_id_115):
+            raise ValueError("Invalid ABPLAYER_115_CLIENT_ID")
+        write("Assets/Resources/open115_client_id.txt", text=client_id_115)
+        write("Assets/Resources/open115_client_id.txt.meta",
+              text="fileFormatVersion: 2\nguid: 0e4b7c91a3524d6f8b19c0e4d27a5f90\n")
     # Only retire previously generated files. Never mirror-delete a Unity project.
     for rel in previous - managed:
         stale = (project / rel).resolve()

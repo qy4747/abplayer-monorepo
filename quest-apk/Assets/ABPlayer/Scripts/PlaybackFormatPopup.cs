@@ -921,16 +921,7 @@ namespace ABPlayer
             if (recenterButton) recenterButton.interactable = true;
 
             if (qualityHint)
-            {
-                int currentP = player.HighestResolutionP.Value;
-                string activeQuality = manager?.ActiveSourceDescriptor?.ActiveQuality;
-                string liveTier = !string.IsNullOrWhiteSpace(activeQuality)
-                    ? $"当前流 {FormatQualityLabel(activeQuality, "")}"
-                    : (currentP > 0 ? $"当前流 {currentP}P" : "正在探测流规格");
-                qualityHint.text = string.Equals(qualityKey, "auto", StringComparison.OrdinalIgnoreCase)
-                    ? $"已选自动清晰度 · {liveTier}"
-                    : $"已选 {activePrefLabel} · {liveTier}（在线 2D 流即时生效）";
-            }
+                qualityHint.text = PlaybackTonePopup.QualityHint(player, manager?.ActiveSourceDescriptor, qualityKey, activePrefLabel);
 
             if (bottomHint)
             {

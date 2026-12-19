@@ -15,6 +15,13 @@ namespace ABPlayer
         // dynamic / history / toview / favorite)
         // ---------------------------------------------------------------------
 
+        // Keep the existing 番剧 picker id. PGC season types and archive region ids are separate namespaces.
+        internal static readonly (string id, string label, int seasonType)[] PgcPartitions =
+        {
+            ("13", "番剧", 1), ("movie", "电影", 2), ("tv", "电视剧", 5),
+            ("documentary", "纪录片", 3), ("guochuang", "国创", 4), ("variety", "综艺", 7)
+        };
+
         public IEnumerator Browse(CatalogBrowseState state, string cursor, Action<CatalogPage> done)
         {
             int version = state.Version;
@@ -28,6 +35,14 @@ namespace ABPlayer
             if (state.Version != version) yield break;
 
             // 1. Direct BV / av / ep / ss / bilibili.com / b23.tv link resolution
+            if (cat == "live" && !IsDirectVideoInput(q))
+            {
+                long roomId = LiveRoomId(q, allowNumber: true);
+                if (roomId > 0) yield return BrowseLiveRoom(roomId, page);
+                else yield return BrowseLive(state, q, page);
+                done?.Invoke(page);
+                yield break;
+            }
             if (!string.IsNullOrEmpty(q) && IsDirectVideoInput(q))
             {
                 yield return BrowseDirectVideo(q, page);
@@ -35,13 +50,14 @@ namespace ABPlayer
                 yield break;
             }
 
-            // 2. Keyword search: in-folder search when on Bilibili account favorites tab; otherwise site-wide WBI search
+            int seasonType = cat == "partition" ? PgcPartitions.FirstOrDefault(p => p.id == state.Partition).seasonType : 0;
+            // 2. Keyword search within account favorites, a PGC category, shorts, or the whole site.
             if (!string.IsNullOrEmpty(q))
             {
                 if (cat == "favorite")
                     yield return BrowseAccountFavorites(state.FavFolderId, pageNum, page, q);
                 else
-                    yield return BrowseSearch(q, cat, pageNum, page);
+                    yield return BrowseSearch(q, cat, seasonType, pageNum, page);
                 done?.Invoke(page);
                 yield break;
             }
@@ -51,6 +67,9 @@ namespace ABPlayer
             {
                 case "popular":
                     yield return BrowsePopular(pageNum, page);
+                    break;
+                case "partition" when seasonType > 0:
+                    yield return BrowseSeasonIndex(seasonType, pageNum, page);
                     break;
                 case "partition":
                     int ridNum = int.TryParse(state.Partition, NumberStyles.Integer, CultureInfo.InvariantCulture, out int r) && r > 0 ? r : 129;
@@ -88,6 +107,12 @@ namespace ABPlayer
             if (NeedsShortUrlResolution(rawInput))
                 yield return ResolveShortUrl(ExtractUrlOrSelf(rawInput), u => resolvedUri = u);
 
+            long roomId = LiveRoomId(resolvedUri);
+            if (roomId > 0)
+            {
+                yield return BrowseLiveRoom(roomId, page);
+                yield break;
+            }
             ViewInfo info = null;
             string error = null;
 
@@ -174,30 +199,101 @@ namespace ABPlayer
             done?.Invoke(suggestions.Take(maxCount).ToList());
         }
 
-        IEnumerator BrowseSearch(string keyword, string category, int pageNum, CatalogPage page)
+        static void AddSeasons(JArray rows, int seasonType, CatalogPage page)
+        {
+            foreach (var row in rows.OfType<JObject>())
+            {
+                if (!TryReadLong(row["season_id"], out long id) || id <= 0) continue;
+                int type = TryReadInt(row["season_type"], out int parsed) ? parsed : seasonType;
+                if (seasonType > 0 && type != seasonType) continue;
+                string key = "ss" + id.ToString(CultureInfo.InvariantCulture);
+                string label = PgcPartitions.FirstOrDefault(p => p.seasonType == type).label
+                    ?? TryReadString(row["season_type_name"], "影视");
+                string badge = TryReadString(row["badge"]);
+                if (badge.Length == 0 && row["badges"] is JArray badges && badges.First is JObject first)
+                    badge = TryReadString(first["text"]);
+                string status = TryReadString(row["index_show"]);
+                if (badge.Length > 0) label += " · " + badge;
+                if (status.Length > 0) label += " · " + status;
+                page.Items.Add(BuildCatalogMedia(key, "https://www.bilibili.com/bangumi/play/" + key,
+                    StripHtmlTags(TryReadString(row["title"])), label, TryReadString(row["cover"]), "", 0, ""));
+            }
+        }
+
+        IEnumerator BrowseSeasonIndex(int seasonType, int pageNum, CatalogPage page)
+        {
+            string url = $"{ApiOrigin}/pgc/season/index/result?season_type={seasonType}&type=1&order=2&sort=0&page={pageNum}&pagesize=16";
+            JObject json = null;
+            long httpCode = 0;
+            yield return SendJsonGet(url, (j, c, _, __) => { json = j; httpCode = c; });
+            var data = json?["data"] as JObject;
+            if (TryReadInt(json?["code"], out int code) && code == 0 && data?["list"] is JArray rows)
+            {
+                AddSeasons(rows, seasonType, page);
+                if (page.Items.Count > 0)
+                {
+                    if (CatalogMedia.Flag(data["has_next"])) page.Next = (pageNum + 1).ToString(CultureInfo.InvariantCulture);
+                    yield break;
+                }
+                if (pageNum > 1 && rows.Count == 0 && !CatalogMedia.Flag(data["has_next"])) yield break;
+            }
+            page.Message = FormatNetworkError(httpCode, "无法获取 B站片单，点此重试");
+        }
+
+        IEnumerator BrowseSearch(string keyword, string category, int seasonType, int pageNum, CatalogPage page)
         {
             var qParams = new Dictionary<string, string>
             {
-                ["search_type"] = "video",
                 ["keyword"] = keyword,
                 ["page"] = pageNum.ToString(CultureInfo.InvariantCulture),
                 ["page_size"] = (category == "short" ? 24 : 20).ToString(CultureInfo.InvariantCulture)
             };
             if (category == "short") qParams["duration"] = "1";
 
-            JObject json = null;
+            JObject data = null;
+            JArray rows = null;
             long httpCode = 0;
-            yield return GetWbiJson("/x/web-interface/wbi/search/type", "/x/web-interface/search/type", qParams,
-                (j, c) => { json = j; httpCode = c; });
+            void Receive(JObject json, long status)
+            {
+                httpCode = status;
+                data = TryReadInt(json?["code"], out int code) && code == 0 ? json["data"] as JObject : null;
+            }
 
-            if (json == null)
+            // Combined search returns separate media groups without BV ids, repeated on subsequent pages.
+            if (category != "short" && seasonType == 0)
+            {
+                yield return GetWbiJson("/x/web-interface/wbi/search/all/v2", "/x/web-interface/search/all/v2", qParams, Receive);
+                if (data?["result"] is JArray groups)
+                {
+                    foreach (var group in groups.OfType<JObject>())
+                    {
+                        if (group["data"] is not JArray items) continue;
+                        string kind = TryReadString(group["result_type"]);
+                        if (kind == "video") rows = items;
+                        else if (pageNum == 1 && kind is "media_bangumi" or "media_ft") AddSeasons(items, 0, page);
+                    }
+                }
+            }
+            // Retain video-only search as a fallback when combined search is unavailable.
+            if (rows == null && page.Items.Count == 0)
+            {
+                qParams["search_type"] = seasonType switch
+                {
+                    0 => "video",
+                    1 or 4 => "media_bangumi",
+                    _ => "media_ft"
+                };
+                yield return GetWbiJson("/x/web-interface/wbi/search/type", "/x/web-interface/search/type", qParams, Receive);
+                rows = data?["result"] as JArray;
+            }
+            if (data == null)
             {
                 page.Message = FormatNetworkError(httpCode, "搜索 B站失败，点此重试");
                 yield break;
             }
-            var data = json["data"] as JObject;
-            var rows = data?["result"] as JArray;
-            if (rows != null)
+            if (seasonType > 0 && rows != null)
+                AddSeasons(rows, seasonType, page);
+            else if (rows != null)
             {
                 foreach (var row in rows.OfType<JObject>())
                 {
@@ -217,8 +313,8 @@ namespace ABPlayer
             }
             int numPages = (int?)data?["numPages"] ?? 0;
             bool hadRawRows = rows != null && rows.Count > 0;
-            // Preserve pagination even when all items on a short-search page were filtered out by duration.
-            bool hasMore = numPages > 0 ? pageNum < numPages : hadRawRows;
+            // The media_* APIs mix several season types. A filtered page can still have more matches.
+            bool hasMore = rows != null && (numPages > 0 ? pageNum < numPages : hadRawRows);
             page.Next = hasMore ? (pageNum + 1).ToString(CultureInfo.InvariantCulture) : "";
         }
 
@@ -296,7 +392,7 @@ namespace ABPlayer
             long code = 0;
             yield return SendJsonGet($"{ApiOrigin}/x/web-interface/ranking/v2?rid={ridNum}&type=all",
                 (j, c, _, __) => { rankJson = j; code = c; }, timeoutSec: 6);
-            var rows = (rankJson?["data"]?["list"] as JArray)?.OfType<JObject>().ToList();
+            var rows = ((rankJson?["data"] as JObject)?["list"] as JArray)?.OfType<JObject>().ToList();
             if (rows != null && rows.Count > 0)
             {
                 if (regionRankCache.Count > 32) regionRankCache.Clear();
@@ -332,7 +428,7 @@ namespace ABPlayer
                 JObject dynJson = null;
                 yield return SendJsonGet($"{ApiOrigin}/x/web-interface/dynamic/region?rid={ridNum}&ps={Math.Max(20, pageSize)}&pn={dynPage}",
                     (j, c, _, __) => { dynJson = j; if (c != 0) code = c; }, timeoutSec: 6);
-                var dynArchives = dynJson?["data"]?["archives"] as JArray;
+                var dynArchives = (dynJson?["data"] as JObject)?["archives"] as JArray;
                 if (dynArchives != null)
                 {
                     foreach (var row in dynArchives.OfType<JObject>())
@@ -354,7 +450,7 @@ namespace ABPlayer
                 JObject nlJson = null;
                 yield return SendJsonGet($"{ApiOrigin}/x/web-interface/newlist?rid={ridNum}&ps={Math.Max(20, pageSize)}&pn={nlPage}",
                     (j, c, _, __) => { nlJson = j; if (c != 0) code = c; }, timeoutSec: 6);
-                var nlArchives = nlJson?["data"]?["archives"] as JArray;
+                var nlArchives = (nlJson?["data"] as JObject)?["archives"] as JArray;
                 if (nlArchives != null)
                 {
                     foreach (var row in nlArchives.OfType<JObject>())
@@ -369,7 +465,7 @@ namespace ABPlayer
                 }
             }
 
-            // 4. classic ranking/region fallback (e.g. rid=13 anime)
+            // 4. classic ranking/region fallback
             if (output.Count == 0)
             {
                 JObject regJson = null;

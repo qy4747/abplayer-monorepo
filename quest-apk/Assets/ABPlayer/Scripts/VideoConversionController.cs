@@ -298,6 +298,7 @@ namespace ABPlayer
                 Source = media.Source,
                 Uri = partUri,
                 BilibiliCid = CurrentPartCid,
+                BilibiliDescription = media.BilibiliDescription,
                 Title = media.Title,
                 Author = media.Author,
                 AuthorMid = media.AuthorMid,
@@ -421,6 +422,7 @@ namespace ABPlayer
             if (!string.IsNullOrEmpty(plugin.PlaybackError)) return plugin.PlaybackError;
             if (!plugin.HasFrame) return "";
             if (warming) return "正在开启端侧 3D · 点击取消";
+            if (originalDescriptor?.IsBilibiliLive == true) return "直播中";
             if (!plugin.CanSeek)
             {
                 if (CurrentPlayingFeed?.isExternalLaunch == true || (!stereo && !displaysStereo && !converting && CurrentPlayingFeed?.spatialCache == null))
@@ -489,11 +491,12 @@ namespace ABPlayer
         {
             if (state != sequentialSource || !HasSequentialSource) return;
             // The catalog already deduplicated these cards. Never pre-resolve a playback session.
+            int previousCount = activePlaylist.Count;
             for (int i = state.Items.Count - added; i < state.Items.Count; i++)
-                activePlaylist.Add(state.Items[i]);
+                if (state.Items[i].ExternalAuthorChannel == null) activePlaylist.Add(state.Items[i]);
             if (!pendingNext) return;
             pendingNext = false;
-            if (added > 0) SwitchAdjacentMedia(1);
+            if (activePlaylist.Count > previousCount) SwitchAdjacentMedia(1);
             else topBar?.ShowFeedback(string.IsNullOrEmpty(state.Next) ? TaskPlaylistRules.LastItemBoundaryHint :
                 "暂未加载到新视频，请稍后再滑动重试", 2.5f);
         }
@@ -651,7 +654,8 @@ namespace ABPlayer
         public void PreloadAdjacentMedia(int direction)
         {
             if (!TryPeekAdjacentTarget(direction, out var target, out _) || target == null) return;
-            if (target.MovieId > 0 || target.Source == ExternalSourceRules.SourceId || PlaybackSourceResolverRegistry.Current is not IPlaybackSourceResolver resolver)
+            if (target.Source == "bilibili" && BilibiliClient.LiveRoomId(target.Uri) > 0) return;
+            if (target.MovieId > 0 || target.Source == ExternalSourceRules.SourceId || RemoteMediaRules.IsRemoteMediaSource(target.Source) || PlaybackSourceResolverRegistry.Current is not IPlaybackSourceResolver resolver)
                 return;
             string key = MediaIdentityKey(target);
             string qKey = plugin?.CurrentQualityKey ?? "auto";
@@ -733,7 +737,7 @@ namespace ABPlayer
                 for (int i = 0; i < items.Count; i++)
                 {
                     var item = items[i];
-                    if (item == null || !string.IsNullOrEmpty(item.Group)) continue;
+                    if (item == null || !string.IsNullOrEmpty(item.Group) || item.ExternalAuthorChannel != null) continue;
                     if (!string.IsNullOrEmpty(item.Key) && !seen.Add(item.Key)) continue;
                     activePlaylist.Add(item);
                 }
@@ -821,7 +825,7 @@ namespace ABPlayer
                 var nextCache = PlayerApp.GetNetworkManager()?.Catalog?.Find(nextMedia);
                 bool forcePc3D = keepRealtime3D && nextCache != null && (nextCache.Full || nextCache.Realtime);
                 Haptics.Confirm();
-                PlaySingleMedia(nextMedia, nextCache, force2D: false, part: -1, preserveRandomHistory: true, force3D: forcePc3D);
+                PlaySingleMedia(nextMedia, nextCache, force2D: false, part: -1, preserveRandomHistory: true, force3D: forcePc3D, hideControls: true);
             }
             else
             {
@@ -834,7 +838,7 @@ namespace ABPlayer
                     : repo?.Find(nextMedia);
                 bool forcePc3D = keepRealtime3D && nextCache != null && (nextCache.Full || nextCache.Realtime);
                 Haptics.Confirm();
-                PlaySingleMedia(nextMedia, nextCache, force2D: false, part: nextPart, force3D: forcePc3D);
+                PlaySingleMedia(nextMedia, nextCache, force2D: false, part: nextPart, force3D: forcePc3D, hideControls: true);
             }
 
             string title = string.IsNullOrWhiteSpace(nextMedia.Title) ? "未命名视频" : nextMedia.Title;
@@ -853,7 +857,7 @@ namespace ABPlayer
             (Time.realtimeSinceStartupAsDouble - originalDescriptorResolvedAt) > BilibiliUrlExpiryThresholdSec &&
             PlaybackSourceResolverRegistry.Current != null;
 
-        public bool ReloadWithPreferredQuality(string previousQualityKey = null)
+        public bool ReloadWithPreferredQuality(string previousQualityKey = null, string liveKey = null)
         {
             var media = CurrentPlayingFeed?.catalogMedia;
             if (!inFeed || media == null || CurrentPlayingFeed.avmMovieId > 0 || CurrentPlayingFeed.isExternalLaunch ||
@@ -862,14 +866,20 @@ namespace ABPlayer
             var resolver = PlaybackSourceResolverRegistry.Current;
             if (resolver == null)
                 return false;
-            string desiredKey = plugin.CurrentQualityKey;
-            if (originalDescriptor != null && !string.IsNullOrEmpty(originalDescriptor.ActiveQuality) &&
+            bool live = originalDescriptor?.IsBilibiliLive == true;
+            if (live && resolving) return false;
+            string desiredKey = live ? liveKey ?? "auto" : plugin.CurrentQualityKey;
+            if (live && desiredKey == originalDescriptor.LivePreference &&
+                (desiredKey == "auto" || desiredKey == originalDescriptor.ActiveQuality)) return false;
+            if (!live && originalDescriptor != null && !string.IsNullOrEmpty(originalDescriptor.ActiveQuality) &&
                 !string.Equals(desiredKey, "auto", StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(MyVulkanSurfacePlugin.NormalizeQualityKey(originalDescriptor.ActiveQuality), desiredKey, StringComparison.OrdinalIgnoreCase))
+                string.Equals(MyVulkanSurfacePlugin.NormalizeQualityKey(originalDescriptor.ActiveQuality), desiredKey, StringComparison.OrdinalIgnoreCase) &&
+                !(originalDescriptor.Source == ExternalSourceRules.SourceId &&
+                  ExternalSourceRules.BelowRequestedQuality(desiredKey, plugin.ActiveVideoWidth, plugin.ActiveVideoHeight)))
             {
                 return false;
             }
-            string rollbackKey = !string.IsNullOrWhiteSpace(previousQualityKey) ? previousQualityKey : lastAppliedQualityKey;
+            string rollbackKey = live ? null : !string.IsNullOrWhiteSpace(previousQualityKey) ? previousQualityKey : lastAppliedQualityKey;
             string expectedSessionId = plugin.currentTrackedPlaySessionId;
             string expectedTrackId = plugin.CurrentTrackId;
             int expectedGen = PlaybackSessionGeneration;
@@ -940,7 +950,12 @@ namespace ABPlayer
                 RefreshPlaybackState();
                 yield break;
             }
-            long livePosMs = plugin ? plugin.EffectivePositionMs : 0L;
+            if (nextDesc.IsBilibiliLive && preferredQuality != "auto" && nextDesc.ActiveQuality != preferredQuality)
+            {
+                string actual = nextDesc.Qualities.Find(q => q.Key == nextDesc.ActiveQuality)?.Label;
+                topBar?.ShowFeedback($"直播间未提供所选画质，当前为{actual}", 3f);
+            }
+            long livePosMs = plugin && !nextDesc.IsBilibiliLive ? plugin.EffectivePositionMs : 0L;
             double liveResumeSec = livePosMs > 500L ? livePosMs / 1000d : 0d;
             ApplyResolvedDescriptor(CurrentPlayingFeed, nextDesc, preserveExistingParts: true);
             resumeSeconds = requestedResume = liveResumeSec;
@@ -989,6 +1004,7 @@ namespace ABPlayer
             ClearAdjacentPreload();
             ClearActivePlaylist();
             PlayerApp.GetViewModel()?.SwitchToFeedStreamView();
+            PlayerApp.GetUIController()?.BeginVideo(hideControls: false, fromLibrary: false);
             PlayFeed(feed, 0);
             PlayerApp.GetAppModel()?.SetCurrentFeed(feed);
         }
@@ -1002,7 +1018,7 @@ namespace ABPlayer
             bool randomMode = false,
             CatalogBrowseState randomBrowseState = null,
             bool preserveRandomHistory = false, bool force3D = false,
-            CatalogBrowseState browseState = null)
+            CatalogBrowseState browseState = null, bool hideControls = false)
         {
             if(media==null)return;
             // Adjacent navigation has no explicit part argument. Preserve the
@@ -1061,8 +1077,10 @@ namespace ABPlayer
             // Save & close any active AVM ticket before clearing it and notifying CurrentFeed subscribers.
             SaveProgress(ended: true, finished: false, flushDisk: false);
             ticket = null;
+            bool fromLibrary = !inFeed;
             PlayerApp.GetAppModel()?.SetCurrentFeed(feed);
             PlayerApp.GetViewModel()?.SwitchToFeedStreamView();
+            PlayerApp.GetUIController()?.BeginVideo(hideControls, fromLibrary);
             PlayFeed(feed,activePlaylistIndex >= 0 ? activePlaylistIndex : 0);
             if (HasSequentialSource && activePlaylistIndex >= activePlaylist.Count - 4)
                 CatalogHomeView.Instance?.RequestMoreExternal(sequentialSource);
@@ -1083,7 +1101,6 @@ namespace ABPlayer
             stereoFromConvertedTrack=stereo && feed?.catalogMedia?.Native!=true;
             var sync = Relighted.GetSyncShaderVariable();
             if (sync) sync._Immersive = feed != null && Relighted.GetImmersiveHaloMode() ? 1f : 0f;
-            PlayerApp.GetUIController()?.ExitImmersiveUIMode();
         }
         public static bool Covered(double duration,double now,double buffered,double rate)
         {

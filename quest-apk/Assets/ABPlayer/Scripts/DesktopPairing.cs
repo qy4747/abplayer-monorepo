@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using UnityEngine;
 using UnityEngine.Networking;
 
 namespace ABPlayer
@@ -25,11 +26,13 @@ namespace ABPlayer
             };
         }
 
-        readonly Item avm = new(), spatial = new(), bili = new(), external = new();
+        readonly Item avm = new(), spatial = new(), bili = new(), external = new(), cloud = new(), emby = new();
         string desktopId, desktopName, sessionId, avmOrigin, spatialOrigin, token, cookie;
         string extName, extOrigin, extDialect, extAuthMode, extSecret;
+        readonly List<(CloudDriveEntry Entry, string Secret)> cloudDrives = new();
+        readonly List<(EmbyServerEntry Entry, string Secret)> embyServers = new();
         bool trustedUsb;
-        bool? avmEnabled;
+        bool? avmEnabled, cloudDriveEnabled, embyEnabled;
         Guid desktop;
 
         static bool ValidField(string value, int limit)
@@ -43,7 +46,7 @@ namespace ABPlayer
 
         internal static DesktopPairing Parse(string body)
         {
-            if (string.IsNullOrEmpty(body) || body.Length > 65536) return null;
+            if (string.IsNullOrEmpty(body) || !RemoteMediaRules.FitsPairingPayloadLimit(body)) return null;
             JObject json;
             try
             {
@@ -60,6 +63,20 @@ namespace ABPlayer
                 if (avmEnabledToken.Type != JTokenType.Boolean) return null;
                 parsedAvmEnabled = (bool)avmEnabledToken;
             }
+            bool? parsedCloudEnabled = null;
+            var cloudEnabledToken = json["cloud_drive_enabled"];
+            if (cloudEnabledToken != null)
+            {
+                if (cloudEnabledToken.Type != JTokenType.Boolean) return null;
+                parsedCloudEnabled = (bool)cloudEnabledToken;
+            }
+            bool? parsedEmbyEnabled = null;
+            var embyEnabledToken = json["emby_enabled"];
+            if (embyEnabledToken != null)
+            {
+                if (embyEnabledToken.Type != JTokenType.Boolean) return null;
+                parsedEmbyEnabled = (bool)embyEnabledToken;
+            }
             var packet = new DesktopPairing
             {
                 sessionId = Read("session_id"), desktopId = Read("desktop_id"), desktopName = Read("desktop_name"),
@@ -69,8 +86,12 @@ namespace ABPlayer
                 extDialect = Read("ext_source_dialect"), extAuthMode = Read("ext_source_auth_mode"),
                 extSecret = Read("ext_source_secret"),
                 trustedUsb = json["trusted_usb"]?.Type == JTokenType.Boolean && (bool)json["trusted_usb"],
-                avmEnabled = parsedAvmEnabled
+                avmEnabled = parsedAvmEnabled,
+                cloudDriveEnabled = parsedCloudEnabled,
+                embyEnabled = parsedEmbyEnabled
             };
+            if (!ParseCloudDrives(json["cloud_drives"], packet.cloudDrives)) return null;
+            if (!ParseEmbyServers(json["emby_servers"], packet.embyServers)) return null;
             if (!Guid.TryParseExact(packet.desktopId, "D", out packet.desktop) || packet.desktop == Guid.Empty
                 || !ValidField(packet.sessionId, 128) || string.IsNullOrWhiteSpace(packet.sessionId)
                 || !ValidField(packet.desktopName, 128) || string.IsNullOrWhiteSpace(packet.desktopName)
@@ -83,9 +104,11 @@ namespace ABPlayer
             packet.spatial.Requested = packet.spatialOrigin.Length > 0;
             packet.bili.Requested = packet.cookie.Length > 0;
             packet.external.Requested = packet.extOrigin.Length > 0;
+            packet.cloud.Requested = packet.cloudDrives.Count > 0 || packet.cloudDriveEnabled.HasValue;
+            packet.emby.Requested = packet.embyServers.Count > 0 || packet.embyEnabled.HasValue;
             if (!packet.external.Requested && packet.extSecret.Length > 0)
                 return null;
-            if (!packet.avm.Requested && (packet.token.Length > 0 || !(packet.spatial.Requested || packet.bili.Requested || packet.external.Requested)))
+            if (!packet.avm.Requested && (packet.token.Length > 0 || !(packet.spatial.Requested || packet.bili.Requested || packet.external.Requested || packet.cloud.Requested || packet.emby.Requested)))
                 return null;
             ConnectionSettingsStore.TryOrigin(packet.avmOrigin, out packet.avmOrigin);
             ConnectionSettingsStore.TryOrigin(packet.spatialOrigin, out packet.spatialOrigin);
@@ -94,13 +117,40 @@ namespace ABPlayer
             return packet;
         }
 
-        internal bool NeedsConsent(ConnectionSettingsStore store, bool loopbackTransport = false, ExternalSourceStore externalStore = null)
+        internal bool NeedsConsent(
+            ConnectionSettingsStore store,
+            bool loopbackTransport = false,
+            ExternalSourceStore externalStore = null,
+            CloudDriveStore cloudStore = null,
+            EmbyStore embyStore = null)
         {
             if (loopbackTransport && trustedUsb) return false;
-            return !store.IsTrusted(desktop)
+            if (!store.IsTrusted(desktop)
                 || (avm.Requested && (avmOrigin.Length == 0 || avmOrigin != store.AvmOrigin))
                 || (spatial.Requested && (spatialOrigin.Length == 0 || spatialOrigin != store.SpatialOrigin))
-                || (external.Requested && (extOrigin.Length == 0 || externalStore == null || extOrigin != externalStore.RemoteOrigin || ExternalSourceRules.NormalizeAuthMode(extAuthMode) != externalStore.RemoteAuthMode));
+                || (external.Requested && (extOrigin.Length == 0 || externalStore == null || extOrigin != externalStore.RemoteOrigin || ExternalSourceRules.NormalizeAuthMode(extAuthMode) != externalStore.RemoteAuthMode)))
+                return true;
+            if (cloud.Requested)
+            {
+                for (int i = 0; i < cloudDrives.Count; i++)
+                {
+                    var d = cloudDrives[i].Entry;
+                    var ex = cloudStore?.FindById(d.Id);
+                    if (ex == null || ex.Kind != d.Kind || ex.BaseUrl != d.BaseUrl || ex.AuthMode != d.AuthMode)
+                        return true;
+                }
+            }
+            if (emby.Requested)
+            {
+                for (int i = 0; i < embyServers.Count; i++)
+                {
+                    var s = embyServers[i].Entry;
+                    var ex = embyStore?.FindById(s.Id);
+                    if (ex == null || ex.Kind != s.Kind || ex.BaseUrl != s.BaseUrl)
+                        return true;
+                }
+            }
+            return false;
         }
 
         internal string ConsentText(string pairUrl)
@@ -110,6 +160,20 @@ namespace ABPlayer
             if (spatial.Requested) lines.Add("PC 3D 转换   " + Display(spatialOrigin));
             if (bili.Requested) lines.Add("B站账号同步（登录态）");
             if (external.Requested) lines.Add("第三方源" + (extSecret.Length > 0 ? "与鉴权" : "") + "   " + Display(extOrigin));
+            if (cloud.Requested)
+            {
+                var names = new List<string>(cloudDrives.Count);
+                for (int i = 0; i < cloudDrives.Count; i++)
+                    names.Add($"{cloudDrives[i].Entry.Name}({cloudDrives[i].Entry.BaseUrl})");
+                lines.Add(names.Count > 0 ? RemoteMediaRules.FormatConsentSummary("网盘", names, 3) : $"网盘侧栏开关：{(cloudDriveEnabled == true ? "开" : "关")}");
+            }
+            if (emby.Requested)
+            {
+                var names = new List<string>(embyServers.Count);
+                for (int i = 0; i < embyServers.Count; i++)
+                    names.Add($"{embyServers[i].Entry.Name}({embyServers[i].Entry.BaseUrl})");
+                lines.Add(names.Count > 0 ? RemoteMediaRules.FormatConsentSummary("Emby", names, 3) : $"Emby 侧栏开关：{(embyEnabled == true ? "开" : "关")}");
+            }
             return string.Join("\n", lines);
         }
 
@@ -199,26 +263,236 @@ namespace ABPlayer
                     external.Message = string.IsNullOrEmpty(extMsg) ? "第三方源验证失败" : extMsg;
                 }
             }
-            if ((avm.Saved || spatial.Saved || bili.Saved || external.Saved) && !store.IsTrusted(desktop))
+            if (cloud.Requested)
+                yield return ApplyCloudDrives(network);
+            if (emby.Requested)
+                yield return ApplyEmbyServers(network);
+            if ((avm.Saved || spatial.Saved || bili.Saved || external.Saved || cloud.Saved || emby.Saved) && !store.IsTrusted(desktop))
                 store.Trust(desktop);
+        }
+
+        IEnumerator ApplyCloudDrives(NetworkManager network)
+        {
+            if (cloudDrives.Count == 0)
+            {
+                if (cloudDriveEnabled.HasValue) network.SetCloudDriveEnabled(cloudDriveEnabled.Value);
+                cloud.Saved = true;
+                cloud.Verified = true;
+                yield break;
+            }
+            if (network.CloudDrives.IsVaultLocked)
+            {
+                cloud.Message = "头显密钥库暂时不可用，已锁定网盘凭据写入";
+                yield break;
+            }
+            int n = cloudDrives.Count;
+            var okFlags = new bool[n];
+            var msgs = new string[n];
+            yield return RunBoundedProbes(network, cloudDrives, 4, 30f, (pair, done) =>
+            {
+                var ex = network.CloudDrives.FindById(pair.Entry.Id);
+                string probeSec = pair.Secret;
+                if (ex != null && RemoteMediaRules.ShouldPreserveSecret(ex.Kind, ex.BaseUrl, ex.AuthMode,
+                    pair.Entry.Kind, pair.Entry.BaseUrl, pair.Entry.AuthMode, probeSec))
+                    probeSec = ex.Secret;
+                return network.CloudClient.Probe(pair.Entry, probeSec, done);
+            }, okFlags, msgs);
+
+            var verified = new List<(CloudDriveEntry Entry, string Secret)>(n);
+            int failed = 0;
+            string firstErr = "";
+            for (int i = 0; i < n; i++)
+            {
+                if (okFlags[i]) verified.Add(cloudDrives[i]);
+                else { failed++; if (string.IsNullOrEmpty(firstErr)) firstErr = string.IsNullOrEmpty(msgs[i]) ? "验证失败" : msgs[i]; }
+            }
+            int savedCount = 0;
+            string saveErr = "";
+            if (verified.Count > 0)
+                network.CloudDrives.TryUpsertBatch(verified, out savedCount, out saveErr);
+            if (cloudDriveEnabled.HasValue) network.SetCloudDriveEnabled(cloudDriveEnabled.Value);
+
+            cloud.Saved = savedCount > 0;
+            cloud.Verified = failed == 0 && savedCount == n;
+            if (!string.IsNullOrEmpty(saveErr)) cloud.Message = saveErr;
+            else if (failed > 0) cloud.Message = $"网盘已保存 {savedCount}/{n}，{failed} 项失败：{firstErr}";
+        }
+
+        IEnumerator ApplyEmbyServers(NetworkManager network)
+        {
+            if (embyServers.Count == 0)
+            {
+                if (embyEnabled.HasValue) network.SetEmbyEnabled(embyEnabled.Value);
+                emby.Saved = true;
+                emby.Verified = true;
+                yield break;
+            }
+            if (network.EmbyServers.IsVaultLocked)
+            {
+                emby.Message = "头显密钥库暂时不可用，已锁定 Emby 凭据写入";
+                yield break;
+            }
+            int n = embyServers.Count;
+            var okFlags = new bool[n];
+            var msgs = new string[n];
+            var resolved = new (EmbyServerEntry Entry, string Secret)[n];
+            yield return RunBoundedProbes(network, embyServers, 4, 30f, (pair, done) =>
+                ProbeAndExchangeEmby(network, pair.Entry, pair.Secret, (ok, msg, outEntry, outSec) =>
+                {
+                    if (ok)
+                    {
+                        for (int k = 0; k < n; k++)
+                            if (ReferenceEquals(embyServers[k].Entry, pair.Entry)) { resolved[k] = (outEntry, outSec); break; }
+                    }
+                    done(ok, msg);
+                }), okFlags, msgs);
+
+            var verified = new List<(EmbyServerEntry Entry, string Secret)>(n);
+            int failed = 0;
+            string firstErr = "";
+            for (int i = 0; i < n; i++)
+            {
+                if (okFlags[i] && resolved[i].Entry != null) verified.Add(resolved[i]);
+                else { failed++; if (string.IsNullOrEmpty(firstErr)) firstErr = string.IsNullOrEmpty(msgs[i]) ? "验证失败" : msgs[i]; }
+            }
+            int savedCount = 0;
+            string saveErr = "";
+            if (verified.Count > 0)
+                network.EmbyServers.TryUpsertBatch(verified, out savedCount, out saveErr);
+            if (embyEnabled.HasValue) network.SetEmbyEnabled(embyEnabled.Value);
+
+            emby.Saved = savedCount > 0;
+            emby.Verified = failed == 0 && savedCount == n;
+            if (!string.IsNullOrEmpty(saveErr)) emby.Message = saveErr;
+            else if (failed > 0) emby.Message = $"Emby 已保存 {savedCount}/{n}，{failed} 项失败：{firstErr}";
+        }
+
+        static IEnumerator ProbeAndExchangeEmby(
+            NetworkManager network,
+            EmbyServerEntry entry,
+            string incomingSecret,
+            Action<bool, string, EmbyServerEntry, string> done)
+        {
+            var ex = network.EmbyServers.FindById(entry.Id);
+            string probeSec = incomingSecret;
+            if (ex != null && RemoteMediaRules.ShouldPreserveSecret(ex.Kind, ex.BaseUrl, ex.AuthMode,
+                entry.Kind, entry.BaseUrl, entry.AuthMode, probeSec))
+                probeSec = ex.Secret;
+            EmbyAuthResult res = null;
+            yield return network.EmbyClient.AuthenticateAndProbe(entry, probeSec, 5, r => res = r);
+            if (res == null || !res.Ok)
+            {
+                done(false, res?.Error ?? "Emby 验证失败", null, "");
+                yield break;
+            }
+            var finalEntry = entry.CloneMeta();
+            finalEntry.Kind = res.DetectedKind;
+            finalEntry.UserId = res.UserId;
+            // Never persist raw password on headset.
+            finalEntry.AuthMode = entry.AuthMode == RemoteMediaRules.AuthApiKey ? RemoteMediaRules.AuthApiKey : RemoteMediaRules.AuthToken;
+            if (string.IsNullOrWhiteSpace(finalEntry.Name) && !string.IsNullOrWhiteSpace(res.ServerName))
+                finalEntry.Name = res.ServerName;
+            done(true, "", finalEntry, res.AccessToken);
+        }
+
+        static IEnumerator RunBoundedProbes<T>(
+            MonoBehaviour runner,
+            IReadOnlyList<T> items,
+            int maxConcurrency,
+            float totalBudgetSec,
+            Func<T, Action<bool, string>, IEnumerator> probeFn,
+            bool[] okFlags,
+            string[] messages)
+        {
+            int n = items.Count;
+            var completed = new bool[n];
+            int next = 0, inFlight = 0, doneCount = 0;
+            bool timedOut = false;
+            double started = Time.realtimeSinceStartupAsDouble;
+
+            while (doneCount < n)
+            {
+                while (inFlight < maxConcurrency && next < n)
+                {
+                    int idx = next++;
+                    inFlight++;
+                    runner.StartCoroutine(probeFn(items[idx], (ok, msg) =>
+                    {
+                        if (timedOut || completed[idx]) return;
+                        completed[idx] = true;
+                        okFlags[idx] = ok;
+                        messages[idx] = msg ?? "";
+                        inFlight--;
+                        doneCount++;
+                    }));
+                }
+                if (Time.realtimeSinceStartupAsDouble - started >= totalBudgetSec)
+                {
+                    timedOut = true;
+                    for (int i = 0; i < n; i++)
+                        if (!completed[i]) { okFlags[i] = false; messages[i] = "验证超时"; }
+                    yield break;
+                }
+                yield return null;
+            }
+        }
+
+        static bool ParseCloudDrives(JToken token, List<(CloudDriveEntry Entry, string Secret)> dest)
+        {
+            if (token == null) return true;
+            if (token is not JArray arr || arr.Count > RemoteMediaRules.MaxEntriesPerKind) return false;
+            for (int i = 0; i < arr.Count; i++)
+            {
+                if (arr[i] is not JObject obj) return false;
+                string Str(string k) => obj[k] == null ? "" : obj[k].Type == JTokenType.String ? (string)obj[k] : null;
+                string id = Str("id"), kind = Str("kind"), name = Str("name"), baseUrl = Str("base_url");
+                string user = Str("username"), cid = Str("client_id"), auth = Str("auth_mode"), sec = Str("secret"), root = Str("root_path");
+                if (id == null || kind == null || name == null || baseUrl == null || user == null || cid == null || auth == null || sec == null || root == null)
+                    return false;
+                var raw = new CloudDriveEntry { Id = id, Kind = kind, Name = name, BaseUrl = baseUrl, Username = user, ClientId = cid, AuthMode = auth, RootPath = root };
+                if (!CloudDriveStore.ValidateAndNormalize(raw, sec, out var clean, out _)) return false;
+                dest.Add((clean, sec));
+            }
+            return true;
+        }
+
+        static bool ParseEmbyServers(JToken token, List<(EmbyServerEntry Entry, string Secret)> dest)
+        {
+            if (token == null) return true;
+            if (token is not JArray arr || arr.Count > RemoteMediaRules.MaxEntriesPerKind) return false;
+            for (int i = 0; i < arr.Count; i++)
+            {
+                if (arr[i] is not JObject obj) return false;
+                string Str(string k) => obj[k] == null ? "" : obj[k].Type == JTokenType.String ? (string)obj[k] : null;
+                string id = Str("id"), kind = Str("kind"), name = Str("name"), baseUrl = Str("base_url");
+                string auth = Str("auth_mode"), user = Str("username"), uid = Str("user_id"), sec = Str("secret");
+                if (id == null || kind == null || name == null || baseUrl == null || auth == null || user == null || uid == null || sec == null)
+                    return false;
+                var raw = new EmbyServerEntry { Id = id, Kind = kind, Name = name, BaseUrl = baseUrl, AuthMode = auth, Username = user, UserId = uid };
+                if (!EmbyStore.ValidateAndNormalize(raw, sec, out var clean, out _)) return false;
+                dest.Add((clean, sec));
+            }
+            return true;
         }
 
         internal JObject Receipt(string decision)
         {
-            bool ok = decision == "allow" && !avm.Failed && !spatial.Failed && !bili.Failed && !external.Failed;
+            bool ok = decision == "allow" && !avm.Failed && !spatial.Failed && !bili.Failed && !external.Failed && !cloud.Failed && !emby.Failed;
             string status = decision == "allow" ? (ok ? "applied" : "partial") : decision;
             string message = status switch
             {
                 "applied" => "同步成功",
                 "rejected" => "已拒绝本次同步",
                 "cancelled" => "本次同步已取消",
-                _ => avm.Failed ? avm.Message : spatial.Failed ? spatial.Message : bili.Failed ? bili.Message : external.Message
+                _ => avm.Failed ? avm.Message : spatial.Failed ? spatial.Message : bili.Failed ? bili.Message : external.Failed ? external.Message : cloud.Failed ? cloud.Message : emby.Message
             };
             var results = new JObject
             {
                 ["avm"] = avm.Receipt(), ["spatial"] = spatial.Receipt(), ["bilibili"] = bili.Receipt()
             };
             if (external.Requested) results["external_source"] = external.Receipt();
+            if (cloud.Requested) results["cloud_drive"] = cloud.Receipt();
+            if (emby.Requested) results["emby"] = emby.Receipt();
             return new JObject
             {
                 ["protocol_version"] = Protocol, ["session_id"] = sessionId,

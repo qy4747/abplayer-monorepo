@@ -1551,7 +1551,8 @@ namespace ABPlayer
             Dictionary<string, string> queryParams,
             Action<JObject, long> done,
             int timeoutSec = 10,
-            string refererOverride = null)
+            string refererOverride = null,
+            bool live = false)
         {
             yield return EnsureVisitorCookies();
 
@@ -1568,7 +1569,7 @@ namespace ABPlayer
                 {
                     long wts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                     string signedQuery = BilibiliWbiSigner.SignQuery(wbiParams, mixinKey, wts, out _);
-                    string url = ApiOrigin + wbiPath + (signedQuery.Length > 0 ? "?" + signedQuery : "");
+                    string url = (live ? LiveApi : ApiOrigin) + wbiPath + (signedQuery.Length > 0 ? "?" + signedQuery : "");
                     yield return SendJsonGet(url, (j, c, _, __) => { result = j; statusCode = c; },
                         timeoutSec: timeoutSec, refererOverride: refererOverride);
 
@@ -1805,7 +1806,7 @@ namespace ABPlayer
                 string nextUrl = resolvedUri.AbsoluteUri;
                 if (!IsAllowedApiUrl(nextUrl))
                     break;
-                if (BvRe.IsMatch(nextUrl) || AvRe.IsMatch(nextUrl) || EpRe.IsMatch(nextUrl) || SsRe.IsMatch(nextUrl))
+                if (LiveRoomId(nextUrl) > 0 || BvRe.IsMatch(nextUrl) || AvRe.IsMatch(nextUrl) || EpRe.IsMatch(nextUrl) || SsRe.IsMatch(nextUrl))
                 {
                     done?.Invoke(nextUrl);
                     yield break;
@@ -1873,6 +1874,7 @@ namespace ABPlayer
                 Source = "bilibili",
                 Uri = uri,
                 Title = cleanTitle,
+                BilibiliDescription = description,
                 Author = string.IsNullOrWhiteSpace(author) ? "B站UP主" : author.Trim(),
                 AuthorMid = authorMid > 0 ? authorMid : 0L,
                 Cover = NormalizeImageUrl(coverUrl),

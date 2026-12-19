@@ -248,6 +248,18 @@ namespace ABPlayer
             breathAlpha = 1f;
         }
 
+        // Live chat arrives in display order, without VOD segments or a seekable history.
+        internal void AppendLive(DanmakuItem item)
+        {
+            if (timeline.Count >= 128)
+            {
+                timeline.RemoveRange(0, 64);
+                nextCursor = Math.Max(0, nextCursor - 64);
+                scrollCursor = Math.Max(0, scrollCursor - 64);
+            }
+            timeline.Add(item);
+        }
+
         public int AddItems(IReadOnlyList<DanmakuItem> items)
         {
             if (items == null || items.Count == 0)

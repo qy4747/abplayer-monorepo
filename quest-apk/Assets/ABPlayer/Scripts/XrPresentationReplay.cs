@@ -180,15 +180,27 @@ namespace ABPlayer
             yield return Click(pano.enterPanoModeButton, "pano-enter");
             yield return Until("pano-open", () => player.IsPanoMode.Value && pano.ControlsVisible &&
                 pano.panoModeParentUI.GetComponent<CanvasGroup>().alpha > .99f && player.PanoSurfaceVisible, 12);
-#if ABPLAYER_PICO
-            // An invisible graphic can still receive a ray click.
-            var eye = Camera.main;
-            foreach (var item in new Selectable[] { pano.playButton, pano.backButton, pano.videoProgressSlider })
-                Require(eye && item.isActiveAndEnabled && item.IsInteractable() &&
-                    (eye.cullingMask & (1 << item.gameObject.layer)) != 0 &&
-                    item.GetComponentsInChildren<Graphic>().Any(g => g.isActiveAndEnabled &&
-                        (eye.cullingMask & (1 << g.gameObject.layer)) != 0),
-                    "PICO panorama control outside eye pass: " + item.name);
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            var barCanvas = pano.playButton.GetComponentInParent<SharedOVROverlayCanvas>();
+            bool BarSubmitted() => barCanvas && !barCanvas.DrawsInWorld && barCanvas.Overlay &&
+                barCanvas.Overlay.isOverlayVisible && barCanvas.Overlay.ReplayFrame >= Time.frameCount - 1 &&
+                barCanvas.Overlay.currentOverlayType == OVROverlay.OverlayType.Overlay &&
+                barCanvas.CapturedUI && barCanvas.CapturedUI.width == 2764 && barCanvas.CapturedUI.height == 672;
+            yield return Until("pano-bar-quad", BarSubmitted, 6);
+            try
+            {
+                SharedOVROverlayCanvas.PicoWorldReplay = true;
+                yield return Frames(2);
+                var eye = Camera.main;
+                foreach (var item in new Selectable[] { pano.playButton, pano.backButton, pano.videoProgressSlider })
+                    Require(eye && item.isActiveAndEnabled && item.IsInteractable() &&
+                        (eye.cullingMask & (1 << item.gameObject.layer)) != 0 &&
+                        item.GetComponentsInChildren<Graphic>().Any(g => g.isActiveAndEnabled &&
+                            (eye.cullingMask & (1 << g.gameObject.layer)) != 0),
+                        "PICO panorama control outside fallback eye pass: " + item.name);
+            }
+            finally { SharedOVROverlayCanvas.PicoWorldReplay = false; }
+            yield return Until("pano-bar-quad-restored", BarSubmitted, 6);
 #endif
             Require(!pano.playButtonImage || pano.playButtonImage.sprite == pano.pause_fill, "pano play button icon should show pause while playing");
             yield return CaptureStep("pano-controls");

@@ -534,6 +534,13 @@ namespace ABPlayer
 
         void DisplayTime(long currentMs)
         {
+            if (PlayerApp.GetVideoPlayerManager()?.ActiveSourceDescriptor?.IsBilibiliLive == true)
+            {
+                if (elapsedClock) elapsedClock.text = "直播";
+                if (durationClock) durationClock.text = "";
+                if (!elapsedClock && playbackTime) playbackTime.text = "直播";
+                return;
+            }
             string curText = FormatTimeMs(currentMs);
             if (elapsedClock)
             {

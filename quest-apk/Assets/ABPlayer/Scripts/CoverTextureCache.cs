@@ -285,7 +285,10 @@ namespace ABPlayer
             {
                 string token = network.Connections.TokenForRequest(network.avmOrigin, url);
                 isBiliImage = false;
-                if (token.Length > 0)
+                if (TryApplyRemoteMediaImageAuth(url, request))
+                {
+                }
+                else if (token.Length > 0)
                 {
                     request.redirectLimit = 0;
                     request.SetRequestHeader("X-Access-Token", token);
@@ -514,7 +517,7 @@ namespace ABPlayer
             loading.Clear();
             queue.Clear();
 
-            var toRemove = textures.Keys.Where(u => u.StartsWith(prefix, System.StringComparison.OrdinalIgnoreCase)).ToList();
+            var toRemove = textures.Keys.Where(u => MatchesOriginPrefix(prefix, u)).ToList();
             for (int i = 0; i < toRemove.Count; i++)
             {
                 string url = toRemove[i];
@@ -527,7 +530,7 @@ namespace ABPlayer
                 RemoveByteAccounting(url);
                 if (order.TryGetValue(url, out var node)) { recent.Remove(node); order.Remove(url); }
             }
-            var failedKeys = failedUntil.Keys.Where(u => u.StartsWith(prefix, System.StringComparison.OrdinalIgnoreCase)).ToList();
+            var failedKeys = failedUntil.Keys.Where(u => MatchesOriginPrefix(prefix, u)).ToList();
             for (int i = 0; i < failedKeys.Count; i++) failedUntil.Remove(failedKeys[i]);
             EvictionEpoch++;
 
@@ -540,18 +543,68 @@ namespace ABPlayer
                     (!string.IsNullOrWhiteSpace(network.avmOrigin) &&
                      string.Equals(network.avmOrigin.Trim().TrimEnd('/'), prefix, System.StringComparison.OrdinalIgnoreCase)) ||
                     (!string.IsNullOrWhiteSpace(network.spatialOrigin) &&
-                     string.Equals(network.spatialOrigin.Trim().TrimEnd('/'), prefix, System.StringComparison.OrdinalIgnoreCase));
+                     string.Equals(network.spatialOrigin.Trim().TrimEnd('/'), prefix, System.StringComparison.OrdinalIgnoreCase)) ||
+                    IsRemotePrefixActive(prefix);
                 foreach (var pair in targets)
                 {
                     string u = pair.Value;
                     if (!pair.Key || string.IsNullOrEmpty(u)) continue;
-                    if (!originStillActive && u.StartsWith(prefix, System.StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!originStillActive && MatchesOriginPrefix(prefix, u)) continue;
                     if (textures.ContainsKey(u)) continue;
                     if (failedUntil.TryGetValue(u, out float retryAt) && Time.unscaledTime < retryAt) continue;
                     if (loading.Add(u)) queue.Enqueue(new PendingLoad(u, TryDeriveRawBilibiliUrl(u)));
                 }
                 PumpQueue();
             }
+        }
+
+        static bool MatchesOriginPrefix(string prefix, string url)
+        {
+            if (RemoteMediaRules.TryNormalizeBaseUrl(prefix, out _))
+                return RemoteMediaRules.MatchesBaseUrlPrefix(prefix, url);
+            return url.StartsWith(prefix, System.StringComparison.OrdinalIgnoreCase) &&
+                   (url.Length == prefix.Length || url[prefix.Length] == '/' || url[prefix.Length] == '?');
+        }
+
+        bool IsRemotePrefixActive(string prefix)
+        {
+            if (!RemoteMediaRules.TryNormalizeBaseUrl(prefix, out string norm)) return false;
+            var emby = network.EmbyServers?.Servers;
+            if (emby != null)
+                for (int i = 0; i < emby.Count; i++)
+                    if (string.Equals(emby[i].BaseUrl, norm, System.StringComparison.Ordinal)) return true;
+            var cloud = network.CloudDrives?.Drives;
+            if (cloud != null)
+                for (int i = 0; i < cloud.Count; i++)
+                    if (string.Equals(cloud[i].BaseUrl, norm, System.StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        bool TryApplyRemoteMediaImageAuth(string url, UnityWebRequest request)
+        {
+            var embyMatch = network.EmbyServers != null
+                ? RemoteMediaRules.SelectBestPrefixMatch(network.EmbyServers.Servers, s => s.Id, s => s.BaseUrl, network.EmbyServers.ActiveServerId, url)
+                : null;
+            var cloudMatch = network.CloudDrives != null
+                ? RemoteMediaRules.SelectBestPrefixMatch(network.CloudDrives.Drives, d => d.Id, d => d.BaseUrl, network.CloudDrives.ActiveDriveId, url)
+                : null;
+            if (embyMatch == null && cloudMatch == null) return false;
+            int eLen = embyMatch?.BaseUrl?.Length ?? -1;
+            int cLen = cloudMatch?.BaseUrl?.Length ?? -1;
+            request.redirectLimit = 0;
+            request.SetRequestHeader("Accept", "image/jpeg, image/png");
+            if (eLen >= cLen)
+            {
+                if (network.EmbyClient != null && network.EmbyClient.TryGetImageRequestAuth(url, out string eHdr, out string eVal, out _) &&
+                    !string.IsNullOrEmpty(eHdr) && !string.IsNullOrEmpty(eVal))
+                    request.SetRequestHeader(eHdr, eVal);
+            }
+            else if (network.CloudClient != null && network.CloudClient.TryGetImageRequestAuth(url, out string cHdr, out string cVal, out _) &&
+                     !string.IsNullOrEmpty(cHdr) && !string.IsNullOrEmpty(cVal))
+            {
+                request.SetRequestHeader(cHdr, cVal);
+            }
+            return true;
         }
 
         public void Clear()

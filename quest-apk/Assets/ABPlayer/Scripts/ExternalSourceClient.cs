@@ -44,6 +44,35 @@ namespace ABPlayer
         public string DisplayName => !string.IsNullOrEmpty(Title) ? Title : Id;
     }
 
+    internal sealed class ExternalFilterGroup
+    {
+        internal string Key, Label;
+        internal readonly List<(string id, string label)> Options = new();
+
+        internal static List<ExternalFilterGroup> Parse(JArray rows)
+        {
+            var result = new List<ExternalFilterGroup>();
+            if (rows == null) return result;
+            foreach (var token in rows)
+            {
+                if (token is not JObject row || row["options"] is not JArray options ||
+                    row["key"]?.Type != JTokenType.String) continue;
+                string key = ((string)row["key"]).Trim();
+                if (key.Length == 0 || result.Exists(g => g.Key == key)) continue;
+                var group = new ExternalFilterGroup { Key = key, Label = row["label"]?.ToString().Trim() };
+                foreach (var opt in options)
+                {
+                    if (opt is not JObject item || item["label"]?.Type != JTokenType.String ||
+                        item["value"] == null || item["value"].HasValues) continue;
+                    string id = item["value"].ToString(), label = ((string)item["label"]).Trim();
+                    if (label.Length > 0 && !group.Options.Exists(o => o.id == id)) group.Options.Add((id, label));
+                }
+                if (group.Options.Count > 0) result.Add(group);
+            }
+            return result;
+        }
+    }
+
     internal sealed class ExternalEpisodeInfo
     {
         public int Index;
@@ -131,6 +160,8 @@ namespace ABPlayer
         readonly Dictionary<string, List<ExternalEpisodeInfo>> cachedEpisodes = new(StringComparer.Ordinal);
         readonly Dictionary<string, List<ExternalChannelTab>> cachedChannels = new(StringComparer.Ordinal);
         readonly List<ExternalModeInfo> cachedModes = new();
+        readonly Dictionary<string, string> qualityIds = new(StringComparer.Ordinal);
+        string qualityMode;
         int cachedStoreVersion = -1;
 #if ABPLAYER_PICO && !UNITY_EDITOR
         int localPlayRequest;
@@ -143,6 +174,8 @@ namespace ABPlayer
 
         public void ClearCache()
         {
+            qualityIds.Clear();
+            qualityMode = null;
             cachedModes.Clear();
             cachedChannels.Clear();
             cachedEpisodes.Clear();
@@ -505,27 +538,19 @@ namespace ABPlayer
             done?.Invoke(new List<ExternalChannelTab>(list), "");
         }
 
-        public IEnumerator FetchFeed(string modeId, string channelId, string cursor, Action<CatalogPage> done)
+        public IEnumerator FetchFeed(string modeId, string channelId, string cursor,
+            IReadOnlyDictionary<string, string> selections, Action<CatalogPage, List<ExternalFilterGroup>> done)
         {
             SyncVersion();
-            var sb = new StringBuilder();
-            sb.Append("/api/v1/modes/").Append(Uri.EscapeDataString(modeId)).Append("/feed");
-            bool hasQ = false;
-            void AddQ(string k, string v)
-            {
-                if (string.IsNullOrEmpty(v)) return;
-                sb.Append(hasQ ? '&' : '?').Append(k).Append('=').Append(Uri.EscapeDataString(v));
-                hasQ = true;
-            }
-            AddQ("channel", channelId);
-            AddQ("cursor", cursor);
-
+            string path = ExternalSourceRules.FeedPath(modeId, channelId, cursor, selections);
+            int version = store.StateVersion;
             JObject json = null;
             string err = "";
-            yield return SendJson(UnityWebRequest.kHttpVerbGET, sb.ToString(), null, 14, (j, _, e) => { json = j; err = e; });
+            yield return SendJson(UnityWebRequest.kHttpVerbGET, path, null, 14, (j, _, e) => { json = j; err = e; });
+            if (version != store.StateVersion) yield break;
             if (!string.IsNullOrEmpty(err))
             {
-                done?.Invoke(new CatalogPage { Message = err });
+                done?.Invoke(new CatalogPage { Message = err }, null);
                 yield break;
             }
             var origin = store.ActiveEndpoint?.Origin ?? "";
@@ -554,7 +579,7 @@ namespace ABPlayer
             bool hasMore = (bool?)json?["hasMore"] == true;
             string nextCursor = (string)json?["nextCursor"] ?? "";
             page.Next = hasMore && !string.IsNullOrEmpty(nextCursor) ? nextCursor : "";
-            done?.Invoke(page);
+            done?.Invoke(page, string.IsNullOrEmpty(cursor) ? ExternalFilterGroup.Parse(json?["filters"] as JArray) : null);
         }
 
         public IEnumerator Search(string modeId, string query, string cursor, Action<CatalogPage> done)
@@ -698,8 +723,8 @@ namespace ABPlayer
             };
             if (!string.IsNullOrEmpty(routeId)) body["routeId"] = routeId;
             if (!string.IsNullOrEmpty(epId)) body["episodeId"] = epId;
-            if (!string.IsNullOrEmpty(preferredQuality) && !string.Equals(preferredQuality, "auto", StringComparison.OrdinalIgnoreCase))
-                body["quality"] = preferredQuality;
+            string qualityId = ExternalSourceRules.ProviderQualityId(preferredQuality, modeId == qualityMode ? qualityIds : null);
+            if (qualityId.Length > 0) body["quality"] = qualityId;
             string extraToSend = !string.IsNullOrEmpty(episode?.ExtraJson) ? episode.ExtraJson : matchingMeta ? meta.ExtraJson : "";
             if (!string.IsNullOrEmpty(extraToSend))
             {
@@ -782,6 +807,8 @@ namespace ABPlayer
                 AttachEndpointAuth(ep, audioUrl, desc.AudioTrack.Headers);
             }
 
+            qualityIds.Clear();
+            qualityMode = modeId;
             if (json?["qualities"] is JArray quals)
             {
                 for (int i = 0; i < quals.Count; i++)
@@ -791,6 +818,8 @@ namespace ABPlayer
                     string qLbl = (string)q["label"] ?? qId;
                     bool active = (bool?)q["active"] == true;
                     if (string.IsNullOrEmpty(qId)) continue;
+                    // Keep the same first entry as the quality picker when aliases coincide.
+                    qualityIds.TryAdd(MyVulkanSurfacePlugin.NormalizeQualityKey(qId), qId);
                     desc.Qualities.Add(new PlaybackQualityOption
                     {
                         Key = qId,
@@ -977,6 +1006,9 @@ namespace ABPlayer
             {
                 Source = ExternalSourceRules.SourceId,
                 Uri = ExternalSourceRules.BuildItemUri(mode, id),
+                ExternalCoverAspect = ExternalSourceRules.CoverAspect(aspect, isVertical),
+                ExternalAuthorChannel = id.StartsWith("user:", StringComparison.Ordinal) && id.Length > 5
+                    && id.Substring(5) == (string)row["authorId"] ? "author:" + id.Substring(5) : null,
                 Title = title.Length > 0 ? title : id,
                 Author = displayAuthor,
                 Cover = ExternalSourceRules.ResolveUrl(origin, (string)row["cover"] ?? ""),

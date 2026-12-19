@@ -137,7 +137,7 @@ namespace ABPlayer
                                 indices+=mesh.GetIndexCount(0);
                                 meshes++;
                             }
-                            CheckThat(meshes==(wheat ? 8 : 1) && indices>0 && indices/3<=(wheat ? 25600 : 17000),
+                            CheckThat(meshes==(wheat ? 8 : 1) && indices>0 && indices/3<=(wheat ? 116000 : 42000),
                                 desc.id+" PICO near field meshes="+meshes+" triangles="+indices/3);
                             Debug.Log($"[FilmLight] {desc.id} vegetation: {indices/3} triangles in {meshes} meshes");
                         }

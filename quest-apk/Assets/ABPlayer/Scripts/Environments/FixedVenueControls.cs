@@ -127,7 +127,9 @@ namespace ABPlayer
                 {
                     playing = !playing;
                     caption.text = playing ? "暂停" : "播放";
-                    if (!playing && !ui.ChromeVisible && player.HasFrame) ui.ExitImmersiveUIMode();
+                    if (!playing && !ui.ChromeVisible && player.HasFrame &&
+                        (player.PlaybackError != null || PlayerApp.GetVideoPlayerManager()?.PlaybackFinished == true))
+                        ui.ExitImmersiveUIMode();
                     hideAfter = Time.unscaledTime + 4f;
                 }
                 if (!playing || !ui.ChromeVisible || ui.UsingPlaybackTools || ui.PointingAtUI())

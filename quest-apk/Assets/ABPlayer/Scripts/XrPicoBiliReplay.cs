@@ -4,6 +4,8 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
+using UnityEngine.UI;
+using TMPro;
 
 namespace ABPlayer
 {
@@ -175,12 +177,93 @@ namespace ABPlayer
             yield return SweepCheckpoint("bili-video");
             sub.SelectBilibiliTrack(1);
             yield return Until("bili-ai", () => sub.ActiveBilibiliTrackIndex == 1 && sub.ActiveTrack?.Kind == "platform_asr", 12);
-            Require(manager.SwitchPart(1), "P2 switch refused");
+            player.SeekToPosition(.90f);
             yield return Until("bili-part-two", () => Playing() && manager.CurrentPartPage == 2 &&
                 sub.ActiveTrack?.Cues.Count > 0 && sub.ActiveTrack.Cues[0].Text.StartsWith("P2", StringComparison.Ordinal), 24);
             Record("bili-switch", new { ai = true, manager.CurrentPartPage, player.PositionMs });
-            top.TopBarBackButton.onClick.Invoke();
-            yield return Until("bili-return", () => home.Grid.isActiveAndEnabled && !player.HasFrame);
+            manager.Pause();
+            AcquireReplayInput();
+            yield return Until("account-heart-ready", () => top.TopBarLikeButton.IsInteractable() &&
+                top.TopBarLikeButtonImage.color.a > .9f);
+            bool Saved() => top.TopBarLikeButtonImage.sprite == top.LikeSprite;
+            Require(!Saved(), "non-default folder lit the heart");
+            yield return Click(top.TopBarLikeButton, "save-account");
+            yield return Until("favorite-on", Saved);
+            Require(!home.Repository.IsFavorite(plain), "Bilibili click wrote a local bookmark");
+            yield return Click(top.TopBarLikeButton, "remove-account");
+            yield return Until("favorite-off", () => !Saved());
+            IEnumerator Hold()
+            {
+                yield return new WaitForSecondsRealtime(.9f);
+                Require(!Saved() && top.TopBarLikeButton.IsInteractable() &&
+                    top.TopBarLikeButton.GetComponent<BilibiliHeartPress>().Held, "lost heart or submitted before release");
+            }
+            IEnumerator CancelHold()
+            {
+                yield return Hold();
+                top.TopBarLikeButton.GetComponent<BilibiliHeartPress>().Cancel();
+            }
+            yield return Click(top.TopBarLikeButton, "cancel-triple", CancelHold);
+            Require(!Saved() && top.TopBarLikeButton.IsInteractable(), "cancelled long press submitted");
+            yield return Click(top.TopBarLikeButton, "hold-triple", Hold);
+            yield return Until("triple-readback", () => Saved() && top.TopBarLikeButton.IsInteractable());
+
+            Button Named(Transform root, string name) => root.GetComponentsInChildren<Button>(false).First(b => b.name == name);
+            yield return Click(Named(home.Presentation.PlayControls, "评论"), "open-comments");
+            var drawer = home.Drawer;
+            TMP_Text Label(string name) => drawer.Front.GetComponentsInChildren<TMP_Text>(false).FirstOrDefault(t => t.name == name);
+            yield return Until("comments-list", () => drawer.CommentsOpen && Label("Comment 81001"));
+            yield return Click(Named(drawer.Front, "下一页"), "comments-next");
+            yield return Until("comments-page-two", () => Label("Comment 81009"));
+            var field = drawer.Front.GetComponentInChildren<TMP_InputField>();
+            field.text = "切换时保留草稿";
+            yield return Click(Named(drawer.Front, "简介"), "open-intro");
+            yield return Until("intro-visible", () => Label("Intro body") && Label("Intro author"));
+            Require(Label("Intro body").text.Contains("第二段　检查字幕位置"), "missing introduction after switching to P2");
+            Require(Label("Intro title").text == plain.Title && !Label("Comment 81009"), "mixed introduction and comments");
+            yield return new WaitForSecondsRealtime(.6f);
+            yield return Click(Named(drawer.Front, "评论"), "back-to-comments");
+            Require(Label("Comment 81009") && field.text == "切换时保留草稿", "description reset page or draft");
+            field.text = "";
+            yield return Click(Named(drawer.Front, "上一页"), "comments-prev");
+            yield return Until("comments-reloaded", () => Label("Comment 81001"));
+            var send = Named(drawer.Front, "发送评论");
+            field.ActivateInputField();
+            yield return Until("comments-keyboard", () => field.isFocused && field.touchScreenKeyboard != null &&
+                field.touchScreenKeyboard.active);
+            field.DeactivateInputField();
+            yield return Until("comments-keyboard-closed", () => !field.isFocused && !TouchScreenKeyboard.visible &&
+                OVRManager.hasInputFocus);
+            field.text = "refuse";
+            yield return Click(send, "comment-rejected");
+            yield return Until("comments-draft", () => field.text == "refuse" && send.IsInteractable() &&
+                Label("Comment result").text == "拒绝测试评论");
+            field.text = "测试 & 评论";
+            yield return Click(send, "post-comment");
+            yield return Until("comments-posted", () => field.text == "" && Label("Comment 81001"));
+            yield return Click(Named(drawer.Front, "1 条回复"), "open-thread");
+            yield return Until("nested-comments", () => Label("Comment 81102"));
+            Named(drawer.Front, "Reply 81102").onClick.Invoke();
+            field.DeactivateInputField();
+            field.text = "回复 + 1";
+            yield return Click(Named(drawer.Front, "简介"), "thread-intro");
+            Require(drawer.DismissStep() && Label("Comment 81102") && field.text == "回复 + 1",
+                "back from intro lost nested reply");
+            yield return Click(send, "post-reply");
+            yield return Until("reply-posted", () => field.text == "" && Label("Comment 81102"));
+            Require(drawer.DismissStep() && drawer.CommentsOpen, "thread back escaped the drawer");
+            yield return Until("comments-back", () => Label("Comment 81001"));
+            yield return Click(Named(drawer.Front, "关闭"), "close-comments");
+            Require(!drawer.IsOpen && manager.CurrentPartPage == 2 && player.HasFrame, "closing comments left playback");
+            Record("bili-interactions", new { account = true, triple = true, thread = true, comment = true });
+            string ended = string.Join("\u001f", player.CurrentTrackId, player.currentTrackedContentId, player.currentTrackedPlaySessionId, "");
+            player.SeekToPosition(.90f);
+            manager.Play();
+            yield return Until("bili-return", () => home.Grid.isActiveAndEnabled && !player.HasFrame, 15);
+            player.OnPlaybackEnded(ended);
+            yield return Frames(3);
+            Require(home.Grid.isActiveAndEnabled && !player.HasFrame, "late end event navigated twice");
+            Record("bili-end", new { continuedPart = true, returned = true });
         }
     }
 }

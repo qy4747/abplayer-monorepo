@@ -120,7 +120,9 @@ public final class ExternalLaunchParser {
         return "authorization".equals(lower)
             || "cookie".equals(lower)
             || "proxy-authorization".equals(lower)
-            || "x-access-token".equals(lower);
+            || "x-access-token".equals(lower)
+            || "x-emby-token".equals(lower)
+            || "x-mediabrowser-token".equals(lower);
     }
 
     public static boolean isSafeCrossOriginMediaHeader(String name) {

@@ -342,6 +342,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         int avmFileId;
         String mimeType = "";
         boolean seekable = true;
+        boolean live;
         boolean bypassCache = true;
         boolean isExternalLaunch;
         boolean bilibiliRangeCompat;
@@ -415,6 +416,7 @@ public final class PlayerAPI implements VideoOutput.Events {
             d.avmFileId = root.optInt("avmFileId", 0);
             d.mimeType = root.optString("mimeType", "");
             d.seekable = root.optBoolean("seekable", true);
+            d.live = root.optBoolean("live", false);
             d.bypassCache = root.optBoolean("bypassCache", true);
             d.isExternalLaunch = root.optBoolean("isExternalLaunch", false);
             d.deliveryId = root.optInt("deliveryId", 0);
@@ -529,6 +531,9 @@ public final class PlayerAPI implements VideoOutput.Events {
         final List<OkHttpClient> clients = new ArrayList<>();
         OkHttpClient client;
         ExoPlayer player;
+        volatile Format frameFormat;
+        int reportedWidth, reportedHeight;
+        float reportedFps;
         boolean ready, firstFlat, firstPano, firstUnityRgb, firstCue, five, minute, exposedToSwitch, forceCommitted, holdingRendezvous;
         boolean endedSent;
         Boolean lastReportedSeekable;
@@ -657,7 +662,7 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     private void setSpeed(Slot slot, float speed) {
         if (slot == null || slot.player == null) return;
-        float clamped = clampSpeed(speed);
+        float clamped = slot.descriptor.live ? 1f : clampSpeed(speed);
         if (slot == active) SpatialAudio.setSyncSpeed(clamped);
         if (Math.abs(slot.speed - clamped) < 0.005f) return;
         slot.speed = clamped;
@@ -1439,7 +1444,8 @@ public final class PlayerAPI implements VideoOutput.Events {
                 + " role=" + failedRole
                 + " videoIdx=" + s.videoUrlIndex + " audioIdx=" + s.audioUrlIndex
                 + " err=" + error.getErrorCodeName());
-            s.player.setMediaSource(nextSource, resumeAt);
+            if (s.descriptor.live) s.player.setMediaSource(nextSource);
+            else s.player.setMediaSource(nextSource, resumeAt);
             s.player.prepare();
             syncSlotPeriodMapping(s, true);
             s.player.setPlayWhenReady(s == active && wantPlay);
@@ -1544,6 +1550,7 @@ public final class PlayerAPI implements VideoOutput.Events {
                     if (format.width > 0 && format.height > 0) {
                         input.width = format.width; input.height = format.height; input.pixelRatio = format.pixelWidthHeightRatio;
                     }
+                    s.frameFormat = format;
                     int source = format.colorInfo != null ? format.colorInfo.colorTransfer : -1;
                     int output = picoPlayer && codec != null && codec.containsKey(android.media.MediaFormat.KEY_COLOR_TRANSFER)
                             ? codec.getInteger(android.media.MediaFormat.KEY_COLOR_TRANSFER) : -1;
@@ -1672,7 +1679,9 @@ public final class PlayerAPI implements VideoOutput.Events {
                     setSpeed(s, playbackSpeed);
                 }
                 MediaSource mediaSource = buildSlotMediaSource(s);
-                s.player.setMediaSource(mediaSource, s.initialSeekMs);
+                // Zero is the beginning of a sliding HLS window, not the live edge.
+                if (s.descriptor.live) s.player.setMediaSource(mediaSource);
+                else s.player.setMediaSource(mediaSource, s.initialSeekMs);
                 s.player.setPlayWhenReady(s == active && wantPlay);
                 s.player.prepare();
                 syncSlotPeriodMapping(s, true);
@@ -1782,6 +1791,8 @@ public final class PlayerAPI implements VideoOutput.Events {
         public void run() {
             Slot s = active; if (s == null) return;
             if (s.player != null) {
+                // Also catches an adaptive change of frame rate without a size change.
+                reportDimensions(s);
                 long pos = s.player.getCurrentPosition(), length = s.player.getDuration();
                 if (length > 0) {
                     if (sendTime) send(s, "UpdateVideoTime", pos + "/" + length);
@@ -1804,6 +1815,20 @@ public final class PlayerAPI implements VideoOutput.Events {
             main.postDelayed(this, 150);
         }
     };
+    private void reportDimensions(Slot s) {
+        int width = s.input.width, height = s.input.height;
+        if (width <= 0 || height <= 0) return;
+        // The render thread supplies the format of a real video frame. Do not use the
+        // maximum supported track or a frame count affected by pause, speed and drops.
+        Format frame = s.frameFormat;
+        float fps = frame != null && frame.frameRate > 0f && Float.isFinite(frame.frameRate) &&
+                (frame.width <= 0 || (frame.width == width && frame.height == height)) ? frame.frameRate : 0f;
+        if (width == s.reportedWidth && height == s.reportedHeight && fps == s.reportedFps) return;
+        s.reportedWidth = width;
+        s.reportedHeight = height;
+        s.reportedFps = fps;
+        send(s, "OnVideoDimensionsChanged", width + "x" + height + "@" + fps);
+    }
     private void reportSize(Slot s) {
         if (s == null || s.input.width <= 0 || s.input.height <= 0) return;
         VideoOutput.Input i = s.input;
@@ -1811,7 +1836,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         send(s, "AspectRatioChangedByNative", Float.toString(i.aspect()));
         if (picoPlayer && s == active)
             send(s, "OnPicoSourceHeight", Integer.toString(i.height / (i.layout == 2 ? 2 : 1)));
-        send(s, "OnVideoDimensionsChanged", i.width + "x" + i.height);
+        reportDimensions(s);
         int edge = Math.min(i.width / (i.layout == 1 ? 2 : 1), i.height / (i.layout == 2 ? 2 : 1)), bitrate = 0;
         if (s.player != null) {
             for (Tracks.Group group : s.player.getCurrentTracks().getGroups()) {
@@ -1829,6 +1854,8 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     private void playing(boolean value) {
         main.post(() -> {
+            if (value && !wantPlay && active != null && active.player != null && active.descriptor.live)
+                active.player.seekToDefaultPosition();
             wantPlay = value;
             if (active != null && active.player != null) active.player.setPlayWhenReady(value);
             if (fading != null && fading.player != null) fading.player.setPlayWhenReady(value);

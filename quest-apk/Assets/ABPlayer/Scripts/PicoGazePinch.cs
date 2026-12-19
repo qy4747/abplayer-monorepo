@@ -7,6 +7,11 @@ using UnityEngine.XR;
 using UnityEngine.XR.Hands;
 using UnityEngine.XR.Management;
 using Handedness = UnityEngine.XR.Hands.Handedness;
+#if UNITY_EDITOR
+using UnityEngine.XR.Hands.Processing;
+using UnityEngine.XR.Hands.ProviderImplementation;
+using ABPlayer.Interaction;
+#endif
 
 // One selector per hand, using the same OpenXR samples for ISDK selection and
 // ABPlayer's screen gestures. XR_FB_hand_tracking_aim is not required.
@@ -22,6 +27,33 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     public bool Pressed { get; private set; }
     public bool GazeTracked { get; private set; }
     public Pose Wrist { get; private set; }
+    internal bool TryWavePose(out Vector3 wrist, out Vector3 index, out Vector3 middle, out Vector3 ring)
+    {
+        wrist = index = middle = ring = default;
+        if (!isActiveAndEnabled || !handAllowed || Pressed || hands == null || !hands.running || !rig || !rig.trackingSpace)
+            return false;
+        var hand = left ? hands.leftHand : hands.rightHand;
+        return hand.isTracked && ReadWavePose(hand, rig.trackingSpace, out wrist, out index, out middle, out ring);
+    }
+
+    bool ReadWavePose(XRHand hand, Transform space, out Vector3 wrist, out Vector3 index, out Vector3 middle, out Vector3 ring)
+    {
+        wrist = index = middle = ring = default;
+        if (hand.handedness != (left ? Handedness.Left : Handedness.Right) ||
+            !float.IsFinite(hand.rootPose.position.sqrMagnitude) ||
+            !hand.GetJoint(XRHandJointID.IndexTip).TryGetPose(out var i) ||
+            !hand.GetJoint(XRHandJointID.MiddleTip).TryGetPose(out var m) ||
+            !hand.GetJoint(XRHandJointID.RingTip).TryGetPose(out var r)) return false;
+        // OpenXR can track an open palm before a usable pointing ray exists.
+        // Verify that it is open directly if the selector hasn't armed yet.
+        if ((!Active || !armed) && (!hand.GetJoint(XRHandJointID.ThumbTip).TryGetPose(out var thumb) ||
+            !(Vector3.Distance(i.position, thumb.position) >= .036f))) return false;
+        wrist = space.TransformPoint(hand.rootPose.position);
+        index = space.TransformPoint(i.position);
+        middle = space.TransformPoint(m.position);
+        ring = space.TransformPoint(r.position);
+        return true;
+    }
     public event Action WhenSelected;
     public event Action WhenUnselected;
 
@@ -472,6 +504,41 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     }
 
 #if UNITY_EDITOR
+    void CheckSingleHandWave()
+    {
+        foreach (var side in new[] { Handedness.Left, Handedness.Right })
+        {
+            left = side == Handedness.Left;
+            var hand = XRHandProviderUtility.CreateHand(side, Unity.Collections.Allocator.Temp);
+            try
+            {
+                var origin = new Vector3(left ? -.2f : .2f, -.18f, .38f);
+                hand.SetRootPose(new Pose(origin, Quaternion.identity));
+                var joints = hand.GetRawJointArray();
+                void Put(XRHandJointID id, Vector3 offset) => joints[id.ToIndex()] =
+                    XRHandProviderUtility.CreateJoint(side, XRHandJointTrackingState.Pose, id, new Pose(origin + offset, Quaternion.identity));
+                InputDetector.Wave wave = default;
+                int backs = 0;
+                for (int n = 0; n <= 50; n++)
+                {
+                    var tilt = Quaternion.AngleAxis((left ? -15 : 15) * (Mathf.PingPong(1 + n / 10f, 2) - 1), Vector3.forward);
+                    Put(XRHandJointID.ThumbTip, tilt * new Vector3(.06f, .08f));
+                    Put(XRHandJointID.IndexTip, tilt * new Vector3(-.02f, .16f));
+                    Put(XRHandJointID.MiddleTip, tilt * Vector3.up * .17f);
+                    Put(XRHandJointID.RingTip, tilt * new Vector3(.02f, .16f));
+                    if (!ReadWavePose(hand, transform, out var w, out var i, out var m, out var r))
+                        throw new InvalidOperationException("Open hand required a pointing ray: " + side);
+                    if (InputDetector.TrackOpenHand(ref wave, transform, w, i, m, r, n / 72f)) backs++;
+                }
+                Put(XRHandJointID.ThumbTip, Vector3.up * .15f);
+                Put(XRHandJointID.IndexTip, Vector3.up * .16f);
+                if (backs != 1 || ReadWavePose(hand, transform, out _, out _, out _, out _))
+                    throw new InvalidOperationException("PICO single-hand wave or pinch failed: " + side);
+            }
+            finally { XRHandProviderUtility.DisposeHand(hand); }
+        }
+    }
+
     public static void CheckSelection()
     {
         PicoGazeAim.Check();
@@ -493,6 +560,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         try
         {
             var pinch = go.AddComponent<PicoGazePinch>();
+            pinch.CheckSingleHandWave();
             pinch.GazeTracked = true;
             int downs = 0, ups = 0;
             pinch.WhenSelected += () => downs++;

@@ -11,21 +11,80 @@ namespace ABPlayer
     public sealed partial class CatalogHomeView
     {
         const float FolderRowHeight = 86f;
+        const string PcFolderViewModePref = "ABPlayer.PcFolders.ViewMode";
+        const string CloudDriveViewModePref = "ABPlayer.CloudDrive.ViewMode";
         FolderCells folderCells;
+        FolderGridCells folderGridCells;
+        bool? pcFolderGridCached;
+        bool? cloudDriveGridCached;
+
+        bool PcFolderGridMode
+        {
+            get => pcFolderGridCached ??= PlayerPrefs.GetInt(PcFolderViewModePref, 0) == 0;
+            set
+            {
+                if (PcFolderGridMode == value) return;
+                pcFolderGridCached = value;
+                if (Network?.Connections?.IsPreview != true)
+                {
+                    PlayerPrefs.SetInt(PcFolderViewModePref, value ? 0 : 1);
+                    PlayerPrefs.Save();
+                }
+            }
+        }
+
+        bool CloudDriveGridMode
+        {
+            get => cloudDriveGridCached ??= PlayerPrefs.GetInt(CloudDriveViewModePref, 0) == 0;
+            set
+            {
+                if (CloudDriveGridMode == value) return;
+                cloudDriveGridCached = value;
+                if (Network?.Connections?.IsPreview != true)
+                {
+                    PlayerPrefs.SetInt(CloudDriveViewModePref, value ? 0 : 1);
+                    PlayerPrefs.Save();
+                }
+            }
+        }
+
+        bool InFolderGrid => (InPcFolders && !InPhotos && PcFolderGridMode) || (InCloudDrive && CloudDriveGridMode);
+
+        void SetPcFolderGridMode(bool grid)
+        {
+            if (PcFolderGridMode == grid) return;
+            PcFolderGridMode = grid;
+            ConfigureBrowserCells();
+            DrawGrid(false);
+            Clear(header);
+            BuildToolbar();
+        }
+
+        void SetCloudDriveGridMode(bool grid)
+        {
+            if (CloudDriveGridMode == grid) return;
+            CloudDriveGridMode = grid;
+            ConfigureBrowserCells();
+            DrawGrid(false);
+            Clear(header);
+            BuildToolbar();
+        }
 
         // Share the scroll controller and input handling, never the library's
-        // card pool. No artwork, recommendations or thumbnail requests here.
+        // card pool. Folder grid uses its own lightweight 16:9 thumbnail tile pool.
         void ConfigureBrowserCells()
         {
             BaseLoopScrollDataSource source = cells;
             if (InPhotos) source = photoCells ??= new PhotoCells(this);
-            else if (InPcFolders) source = folderCells ??= new FolderCells(this);
+            else if (InFolderGrid) source = folderGridCells ??= new FolderGridCells(this);
+            else if (InFolderList) source = folderCells ??= new FolderCells(this);
             if (Grid.prefabSource != source)
             {
                 Grid.ClearCells();
                 Grid.prefabSource = source;
                 Grid.dataSource = source;
             }
+            layout.padding.left = layout.padding.right = ActiveCellInset;
             if (InPhotos)
             {
                 layout.constraintCount = 4;
@@ -33,9 +92,18 @@ namespace ABPlayer
                 layout.cellSize = new Vector2((Style.panel.x - 2 * (Style.gridInset + Style.cellInset) - 72) / 4, 310);
                 return;
             }
-            layout.constraintCount = InPcFolders ? 1 : ActiveColumns;
-            layout.spacing = InPcFolders ? new Vector2(0f, 9f) : new Vector2(ActiveGutter, Style.rowGap);
-            layout.cellSize = InPcFolders
+            if (InFolderGrid)
+            {
+                layout.constraintCount = 4;
+                layout.spacing = new Vector2(24f, 22f);
+                float tileW = (Style.panel.x - 2 * (Style.gridInset + Style.cellInset) - 72f) / 4f;
+                float thumbH = Mathf.Round(tileW * 9f / 16f);
+                layout.cellSize = new Vector2(tileW, thumbH + 84f);
+                return;
+            }
+            layout.constraintCount = InFolderList ? 1 : ActiveColumns;
+            layout.spacing = InFolderList ? new Vector2(0f, 9f) : new Vector2(ActiveGutter, Style.rowGap);
+            layout.cellSize = InFolderList
                 ? new Vector2(Style.panel.x - 2 * (Style.gridInset + Style.cellInset), FolderRowHeight)
                 : new Vector2(ActiveCellWidth, ActiveCoverHeight + Style.captionHeight);
         }
@@ -77,9 +145,16 @@ namespace ABPlayer
                             Feedback("已清空 PC 文件夹最近播放");
                         }), right - 140, y, 140, height);
                 }
-                Column("Name", $"名称    ·    共 {State.Items.Count} 条（仅记录头显本地播放的 PC 文件夹视频）", 100, w - 560);
-                Column("Type", "类型", w - 422, 168);
-                Column("Size", "大小", w - 220, 186);
+                if (PcFolderGridMode)
+                    Column("Name", $"共 {State.Items.Count} 条（仅记录头显本地播放的 PC 文件夹视频）", 0, w - 220);
+                else
+                {
+                    Column("Name", $"名称    ·    共 {State.Items.Count} 条（仅记录头显本地播放的 PC 文件夹视频）", 100, w - 760);
+                    Column("Type", "类型", w - 620, 168);
+                    Column("Size", "大小", w - 420, 186);
+                }
+                At(header, "封面", () => SetPcFolderGridMode(true), x + w - 186, 102, 88, height, PcFolderGridMode);
+                At(header, "列表", () => SetPcFolderGridMode(false), x + w - 90, 102, 88, height, !PcFolderGridMode);
                 return;
             }
 
@@ -109,9 +184,16 @@ namespace ABPlayer
                 Column("Photos", State.Loaded ? $"共 {folders.Total} 项    ·    打开图片后可切换电脑 3D / 端侧 3D" : "图片查看", 0, w);
             else
             {
-                Column("Name", count, 100, w - 560);
-                Column("Type", "类型", w - 422, 168);
-                Column("Size", "大小", w - 220, 186);
+                if (PcFolderGridMode)
+                    Column("Name", State.Loaded ? $"共 {folders.Total} 项{(folders.Scanning ? "    ·    正在扫描，稍后刷新" : "")}" : "视频查看", 0, w - 220);
+                else
+                {
+                    Column("Name", count, 100, w - 760);
+                    Column("Type", "类型", w - 620, 168);
+                    Column("Size", "大小", w - 420, 186);
+                }
+                At(header, "封面", () => SetPcFolderGridMode(true), x + w - 186, 102, 88, height, PcFolderGridMode);
+                At(header, "列表", () => SetPcFolderGridMode(false), x + w - 90, 102, 88, height, !PcFolderGridMode);
             }
 
             void SwitchFolderTab(string tab)
@@ -158,7 +240,7 @@ namespace ABPlayer
                 hover.normalColor = surface.color;
                 hover.hoverColor = new Color(1, 1, 1, .21f);
                 hover.fadeDuration = .1f;
-                button.onClick.AddListener(() => { if (home.InPcFolders && row.Item != null) home.Open(row.Item); });
+                button.onClick.AddListener(() => { if (home.InFolderList && !home.InFolderGrid && row.Item != null) home.Open(row.Item); });
                 row.Folder = Rect(root, "Directory");
                 Box(row.Folder, 28, 21, 44, 44);
                 FolderGlyph(row.Folder, 44, new Color(1, .78f, .34f));
@@ -185,8 +267,8 @@ namespace ABPlayer
             {
                 var row = rows[cell];
                 var item = row.Item = home.State.Items[index];
-                bool folder = item.Group == AvmFolderBrowser.Tab;
-                cell.name = folder ? "PC folder " + index : "PC file " + index;
+                bool folder = item.Group == AvmFolderBrowser.Tab || item.Group == RemoteMediaRules.CloudDriveFolderGroup;
+                cell.name = (home.InCloudDrive ? "Cloud " : "PC ") + (folder ? "folder " : "file ") + index;
                 row.Folder.gameObject.SetActive(folder);
                 row.File.gameObject.SetActive(!folder);
                 row.Name.text = item.Title;
@@ -201,13 +283,150 @@ namespace ABPlayer
                 base.ReturnObject(cell);
             }
 
-            static string FormatSize(long bytes)
+            static string FormatSize(long bytes) => FormatFolderFileSize(bytes);
+        }
+
+        static string FormatFolderFileSize(long bytes)
+        {
+            if (bytes <= 0) return "";
+            if (bytes >= 1_000_000_000) return (bytes / 1e9).ToString("0.##", CultureInfo.InvariantCulture) + " GB";
+            if (bytes >= 1_000_000) return (bytes / 1e6).ToString("0.##", CultureInfo.InvariantCulture) + " MB";
+            if (bytes >= 1000) return (bytes / 1e3).ToString("0.#", CultureInfo.InvariantCulture) + " KB";
+            return bytes + " B";
+        }
+
+        sealed class FolderGridCells : BaseLoopScrollDataSource
+        {
+            static Texture2D transparentPlaceholder;
+            static Texture2D TransparentPlaceholder
             {
-                if (bytes <= 0) return "";
-                if (bytes >= 1_000_000_000) return (bytes / 1e9).ToString("0.##", CultureInfo.InvariantCulture) + " GB";
-                if (bytes >= 1_000_000) return (bytes / 1e6).ToString("0.##", CultureInfo.InvariantCulture) + " MB";
-                if (bytes >= 1000) return (bytes / 1e3).ToString("0.#", CultureInfo.InvariantCulture) + " KB";
-                return bytes + " B";
+                get
+                {
+                    if (!transparentPlaceholder)
+                    {
+                        transparentPlaceholder = new Texture2D(1, 1, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+                        transparentPlaceholder.SetPixel(0, 0, new Color(0f, 0f, 0f, 0f));
+                        transparentPlaceholder.Apply(false, true);
+                    }
+                    return transparentPlaceholder;
+                }
+            }
+
+            sealed class Tile
+            {
+                public CatalogMedia Item;
+                public TMP_Text Title, Meta, PlayBadge;
+                public RawImage Cover;
+                public RectTransform Folder;
+            }
+
+            readonly Dictionary<Transform, Tile> tiles = new();
+            readonly CatalogHomeView home;
+            public FolderGridCells(CatalogHomeView owner) : base(owner, null, owner.pool) => home = owner;
+
+            public override GameObject GetObject(int index)
+            {
+                if (pool.Count != 0) return base.GetObject(index);
+                var tile = new Tile();
+                var root = Rect(parentPool, "Folder grid tile");
+                var size = home.layout.cellSize;
+                float frameW = size.x - 24f;
+                float frameH = size.y - 96f;
+                var surface = RoundedSurface(root, new Color(1, 1, 1, .07f), 20);
+                var hover = root.gameObject.AddComponent<ButtonHoverColorEffect>();
+                hover.normalColor = surface.color;
+                hover.hoverColor = new Color(1, 1, 1, .2f);
+                hover.fadeDuration = .1f;
+                AttachButton(root, surface).onClick.AddListener(() =>
+                {
+                    if (home.InFolderGrid && tile.Item != null) home.Open(tile.Item);
+                });
+
+                var frame = Rect(root, "Preview");
+                Box(frame, 12f, 12f, frameW, frameH);
+                RoundedSurface(frame, new Color(0f, 0f, 0f, .28f), 14f, false);
+                frame.gameObject.AddComponent<RectMask2D>();
+
+                tile.PlayBadge = PanelText(frame, "PlayBadge", "▶", 44f, new Color(1f, 1f, 1f, .42f), true);
+                Stretch(tile.PlayBadge.rectTransform);
+
+                tile.Cover = Rect(frame, "Thumbnail").gameObject.AddComponent<RawImage>();
+                Stretch(tile.Cover.rectTransform);
+                tile.Cover.raycastTarget = false;
+                var fitter = tile.Cover.gameObject.AddComponent<AspectRatioFitter>();
+                fitter.aspectMode = AspectRatioFitter.AspectMode.EnvelopeParent;
+                fitter.aspectRatio = 16f / 9f;
+
+                tile.Folder = Rect(frame, "Directory");
+                Box(tile.Folder, (frameW - 88f) * .5f, (frameH - 88f) * .5f, 88f, 88f);
+                FolderGlyph(tile.Folder, 88f, new Color(1f, .78f, .34f));
+
+                tile.Title = PanelText(root, "Name", "", home.Style.titleSize, home.Style.ink);
+                tile.Title.font = home.Style.cardTemplate.Title.font;
+                tile.Title.textWrappingMode = TextWrappingModes.Normal;
+                tile.Title.overflowMode = SafeEllipsis(tile.Title.font);
+                tile.Title.maxVisibleLines = 2;
+                Box(tile.Title.rectTransform, 14f, frameH + 18f, size.x - 28f, 44f);
+
+                tile.Meta = PanelText(root, "Meta", "", Mathf.Max(15f, home.Style.labelSize - 3f), home.Style.muted);
+                tile.Meta.textWrappingMode = TextWrappingModes.NoWrap;
+                tile.Meta.overflowMode = SafeEllipsis(tile.Meta.font);
+                Box(tile.Meta.rectTransform, 14f, size.y - 30f, size.x - 28f, 24f);
+
+                tiles.Add(root, tile);
+                return root.gameObject;
+            }
+
+            public override void ProvideData(Transform cell, int index)
+            {
+                var tile = tiles[cell];
+                var item = tile.Item = home.State.Items[index];
+                bool folder = item.Group == AvmFolderBrowser.Tab || item.Group == RemoteMediaRules.CloudDriveFolderGroup;
+                cell.name = (home.InCloudDrive ? "Cloud " : "PC ") + (folder ? "folder " : "file ") + index;
+
+                tile.Title.text = item.Title;
+                if (folder)
+                {
+                    tile.Meta.text = item.FolderOffline ? "磁盘离线" : "文件夹";
+                    tile.Folder.gameObject.SetActive(true);
+                    tile.PlayBadge.gameObject.SetActive(false);
+                    tile.Cover.gameObject.SetActive(false);
+                    home.Network.Covers.Unbind(tile.Cover);
+                    return;
+                }
+
+                int dot = (item.Title ?? "").LastIndexOf('.');
+                string ext = dot >= 0 && dot < item.Title.Length - 1 ? item.Title.Substring(dot + 1).ToUpperInvariant() : "视频";
+                string sizeTxt = FormatFolderFileSize(item.FileBytes);
+                tile.Meta.text = string.IsNullOrEmpty(sizeTxt) ? ext : $"{ext}  ·  {sizeTxt}";
+                tile.Folder.gameObject.SetActive(false);
+                tile.PlayBadge.gameObject.SetActive(true);
+
+                string coverUrl = "";
+                if (home.InPcFolders && item.FileId >= AvmFolderBrowser.FirstFileId && !string.IsNullOrEmpty(item.LibraryId))
+                    coverUrl = home.Repository.Avm.Asset(AvmFolderBrowser.VideoThumbPath(item));
+                else if (home.InCloudDrive)
+                    coverUrl = item.Cover ?? "";
+
+                if (!string.IsNullOrEmpty(coverUrl))
+                {
+                    tile.Cover.gameObject.SetActive(true);
+                    home.Network.Covers.Bind(tile.Cover, coverUrl, TransparentPlaceholder);
+                }
+                else
+                {
+                    tile.Cover.gameObject.SetActive(false);
+                    home.Network.Covers.Unbind(tile.Cover);
+                }
+            }
+
+            public override void ReturnObject(Transform cell)
+            {
+                var tile = tiles[cell];
+                tile.Item = null;
+                if (home.Network) home.Network.Covers.Unbind(tile.Cover);
+                tile.Cover.texture = null;
+                base.ReturnObject(cell);
             }
         }
     }

@@ -112,7 +112,7 @@ ABPlayer 通过 `bindService(..., BIND_AUTO_CREATE)` 绑定服务，并在退出
 - `GET /api/v1/modes`
 - `GET /api/v1/auth/status`（可选，用于合并各模式的 `signedIn`、`account`、`canQr`、`canImport`）
 - `GET /api/v1/modes/{mode}/channels`
-- `GET /api/v1/modes/{mode}/feed?channel=&cursor=`
+- `GET /api/v1/modes/{mode}/feed?channel=&cursor=&filter=`。首页可返回 `filters: [{key, label, options: [{value, label}]}]`，首项为默认选项。选择后将筛选键值编码成查询串，再作为单个 `filter` 参数传递（如 `filter=tab%3Dlikes`），后续翻页沿用该筛选。无筛选时省略该参数。
 - `GET /api/v1/search?q=&mode=&cursor=`
 - `GET /api/v1/modes/{mode}/detail?id=&extra=`
 - `POST /api/v1/play`（新非直播点播会话由服务端自动替换旧会话）

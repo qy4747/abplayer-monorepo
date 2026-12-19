@@ -484,6 +484,9 @@ class Emulator:
                         ok &= check_panel(marks, result["steps"]) and counts[".png"] >= 12 and not counts["avmTickets"]
                     if preset == "pico-bili":
                         missing = [key for key, expected in AUTH_AND_PLAYBACK.items() if counts[key] < expected]
+                        for key in ("triple", "post", "reply"):
+                            if counts[key] != 1:
+                                missing.append(f"{key} expected once, got {counts[key]}")
                         if not (counts["bili_durl"] or counts["bili_audio"]):
                             missing.append("muxed stream or separate audio track")
                         if missing:

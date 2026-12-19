@@ -1,6 +1,9 @@
 """Run the real ABPlayer scene in Play Mode against loopback AVM and spatial fixtures."""
 import argparse
 import hashlib
+import base64
+import struct
+import zlib
 import io
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -350,10 +353,48 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if self.path in ("/x/v3/fav/resource/deal", "/x/web-interface/archive/like/triple", "/x/v2/reply/add"):
+                form = parse_qs(body.decode("utf-8"))
+                if form.get("csrf") != ["fixture_csrf"] or "bili_jct=fixture_csrf" not in self.headers.get("Cookie", ""):
+                    return self.json({"code": -111})
+                if self.path.endswith("/deal"):
+                    if form.get("type") != ["2"] or not form.get("rid"):
+                        return self.json({"code": -400})
+                    key = "fav:" + form["rid"][0]
+                    field = "del_media_ids" if counts[key] else "add_media_ids"
+                    if form.get(field) != ["101"] or len(form) != 4:
+                        return self.json({"code": -400})
+                    counts[key] = int(field == "add_media_ids")
+                    return self.json({"code": 0})
+                if self.path.endswith("/triple"):
+                    counts["triple"] += 1
+                    if not form.get("aid") or counts["triple"] != 1:
+                        return self.json({"code": -400})
+                    counts["fav:" + form["aid"][0]] = 1
+                    return self.json({"code": 0, "data": {"like": True, "coin": True, "fav": True}})
+                if form.get("type") != ["1"] or not form.get("oid") or form.get("plat") != ["1"]:
+                    return self.json({"code": -400})
+                msg = form.get("message", [""])[0]
+                if msg == "refuse":
+                    return self.json({"code": 12003, "message": "拒绝测试评论"})
+                if msg == "测试 & 评论" and "root" not in form and "parent" not in form:
+                    counts["post"] += 1
+                elif msg == "回复 + 1" and form.get("root") == ["81001"] and form.get("parent") == ["81102"]:
+                    counts["reply"] += 1
+                else:
+                    return self.json({"code": -400})
+                return self.json({"code": 0, "data": {"rpid": 99999}})
             if self.path == "/api/v1/play":
                 request = json.loads(body)
                 clip = request["id"]
                 counts["externalPlay:" + clip] += 1
+                if clip == "15":
+                    quality = request.get("quality", "HD")
+                    if quality not in ("HD", "1080P"):
+                        return self.send_error(400)
+                    return self.json(dict(streamUrl="/media/a.mp4?clip=15", streamType="mp4", durationSec=28,
+                                          qualities=[dict(id="1080P", label="1080P", active=quality == "1080P"),
+                                                     dict(id="HD", label="720P", active=quality == "HD")]))
                 if clip in ("0", "1"):
                     index = request["episodeIndex"]
                     if (clip == "0" and request.get("routeId") != "main" or
@@ -545,6 +586,41 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
             removed.add(match[1])
             return self.json({"ok":True})
 
+        def live_chat(self):
+            # Loopback-only WebSocket. Exercise the same join and zlib framing as a live room.
+            challenge = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+            accept = base64.b64encode(hashlib.sha1(challenge.encode()).digest()).decode()
+            self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                              f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+            self.close_connection = True
+            self.connection.settimeout(12)
+            def packet(op, body, version=1):
+                return struct.pack("!IHHII", len(body)+16, 16, version, op, 1) + body
+            def send(payload):
+                self.wfile.write(b"\x82\x7e" + struct.pack("!H", len(payload)) + payload if len(payload) >= 126
+                                 else bytes((130, len(payload))) + payload)
+            try:
+                header = self.rfile.read(2)
+                if not header or header[0] != 130 or not header[1] & 128:
+                    return
+                size = header[1] & 127
+                if size == 126:
+                    size = int.from_bytes(self.rfile.read(2), "big")
+                if size > 8192 or size < 16:
+                    return
+                mask = self.rfile.read(4)
+                frame = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size)))
+                auth = json.loads(frame[16:])
+                if int.from_bytes(frame[8:12], "big") != 7 or auth.get("roomid") != 8866 or auth.get("key") != "local-fixture":
+                    return
+                counts["liveJoin"] += 1
+                send(packet(8, b'{"code":0}'))
+                event = lambda msg: packet(5, json.dumps(dict(cmd="DANMU_MSG", info=[[0,1,25,16777215],msg])).encode(), 0)
+                send(packet(5, zlib.compress(event("直播弹幕一") + event("直播弹幕二")), 2))
+                self.rfile.read(1)
+            except OSError:
+                pass
+
         def do_GET(self):
             parsed = urlparse(self.path)
             if parsed.path.startswith("/x/"):
@@ -563,17 +639,103 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                         counts["wave3Recovered"] += 1
                     return self.json(dict(ok=True, library_id=library_id))
             query = parse_qs(parsed.query)
+            if parsed.path == "/x/v3/fav/folder/created/list-all" and "rid" in query:
+                if query.get("up_mid") != ["9527001"] or query.get("type") != ["2"]:
+                    return self.json({"code": -101})
+                return self.json({"code": 0, "data": {"list": [
+                    {"id": 202, "attr": 2, "mid": 9527001, "fav_state": 1},
+                    {"id": 101, "attr": 1, "mid": 9527001, "fav_state": counts["fav:" + query["rid"][0]]}]}})
+            if parsed.path in ("/x/v2/reply/wbi/main", "/x/v2/reply/reply"):
+                def comment(cid, text, replies=0):
+                    return {"rpid": cid, "member": {"uname": "观众" + str(cid % 100)},
+                            "content": {"message": text}, "like": 12, "rcount": replies}
+                if query.get("type") != ["1"] or not query.get("oid"):
+                    return self.json({"code": -400})
+                if parsed.path.endswith("/reply"):
+                    if query.get("root") != ["81001"] or query.get("pn") != ["1"]:
+                        return self.json({"code": -400})
+                    return self.json({"code": 0, "data": {"page": {"count": 1, "size": 20},
+                        "replies": [comment(81102, "回复这条评论试试")]}})
+                if not verify_wbi_signature(parsed.query):
+                    return self.send_error(403)
+                second = json.loads(query["pagination_str"][0])["offset"] == "next"
+                rows = [comment(81009, "第二页")] if second else [
+                    comment(81001, "这个场景看纪录片很舒服，坐着看也能轻松调整进度。", 1),
+                    comment(81002, "视频的色彩和声音都很不错。"),
+                    comment(81003, "下一个场景能做成雨夜的书房吗？"),
+                    comment(81004, "支持一下！")]
+                return self.json({"code": 0, "data": {"replies": rows,
+                    "cursor": {"is_end": second, "pagination_reply": {"next_offset": "next"}}}})
+            if parsed.path == "/sub" and self.headers.get("Sec-WebSocket-Key"):
+                return self.live_chat()
+            live_origin = f"http://127.0.0.1:{self.server.server_port}"
+            if parsed.path == "/xlive/web-room/v1/index/getDanmuInfo":
+                if query.get("id") != ["8866"] or not query.get("w_rid"):
+                    return self.send_error(400)
+                return self.json(dict(code=0, data=dict(token="local-fixture",
+                    host_list=[dict(host="127.0.0.1", wss_port=self.server.server_port)])))
+            if parsed.path in ("/xlive/web-interface/v1/index/getList", "/xlive/web-ucenter/v1/xfetter/GetWebList"):
+                card = dict(roomid=8866, title="湖畔音乐会", uname="测试主播", uid=802, cover=live_origin+"/media/a.jpg")
+                if "xfetter" in parsed.path:
+                    if "SESSDATA=" not in self.headers.get("Cookie", ""):
+                        return self.json(dict(code=-101))
+                    counts["liveFollowing"] += 1
+                    return self.json(dict(code=0, data=dict(rooms=[dict(card, roomid=0, room_id=8866, live_status=1),
+                                                                   dict(card, roomid=9911, live_status=0)])))
+                return self.json(dict(code=0, data=dict(recommend_room_list=[card], room_list=[
+                    dict(module_info=dict(title="音乐"), list=[card]),
+                    dict(module_info=dict(title="游戏"), list=[dict(card, roomid=8867, title="游戏直播")])])))
+            if parsed.path in ("/room/v1/Room/get_info", "/room/v1/Room/room_init"):
+                return self.json(dict(code=0, data=dict(room_id=8866, live_status=0 if query["id"] == ["88"] else 1,
+                    title="湖畔音乐会", user_cover=live_origin+"/media/a.jpg", uid=802)))
+            if parsed.path == "/xlive/web-room/v2/index/getRoomPlayInfo":
+                if query.get("room_id") != ["8866"]:
+                    return self.send_error(400)
+                counts["livePlay"] += 1
+                # Requesting original is deliberately downgraded. The UI must show the actual response.
+                current = 150 if query.get("qn") == ["150"] else 250
+                labels = [dict(qn=10000,desc="原画"),dict(qn=250,desc="超清"),dict(qn=150,desc="高清")]
+                codec = dict(current_qn=current, accept_qn=[10000,250,150], codec_name="avc",
+                             base_url="/media/a.m3u8", url_info=[dict(host="https://untrusted.invalid",extra=""),
+                             dict(host=live_origin, extra=f"?qn={current}")])
+                stream = dict(protocol_name="http_hls", format=[dict(format_name="ts", codec=[codec])])
+                return self.json(dict(code=0, data=dict(live_status=1,playurl_info=dict(
+                    playurl=dict(g_qn_desc=labels, stream=[stream])))))
             if parsed.path == "/api/v1/modes":
                 return self.json({"modes": [dict(id="clips", name="Clips", isVertical=True)]})
             if parsed.path == "/api/v1/auth/status":
                 return self.json({"modes": {}})
             if parsed.path == "/api/v1/modes/clips/channels":
-                return self.json({"channels": [dict(id="latest", title="Latest", kind="grid")]})
+                return self.json({"channels": [dict(id="latest", title="Latest", kind="grid"),
+                                               dict(id="mine", title="Mine", kind="mine"),
+                                               dict(id="quick", title="Quick", kind="short_feed")]})
             if parsed.path == "/api/v1/modes/clips/detail" and query.get("id") == ["0"]:
                 return self.json(dict(card=dict(id="0", title="Series"),
                                       routes=[dict(id="main", name="Main", episodes=self.episodes())]))
             if parsed.path == "/api/v1/modes/clips/feed":
                 cursor = query.get("cursor", [""])[0]
+                channel = query.get("channel", [""])[0]
+                if channel == "quick" and "filter" not in query and cursor in ("", "next"):
+                    start, stop = (60, 80) if cursor else (0, 60)
+                    cards = [dict(id=str(100+i), title=f"Quick {i}", cover="/api/cover/17",
+                                  aspect=("9:16", "16:9", "3:4", "1:1", "9:16")[i % 5]) for i in range(start, stop)]
+                    return self.json(dict(items=cards, hasMore=not cursor, nextCursor="" if cursor else "next"))
+                if channel == "author:uid" and "filter" not in query:
+                    return self.json(dict(items=[dict(id="90", title="Creator post")]))
+                if channel == "mine":
+                    filters = [dict(key="tab", label="个人中心", options=[
+                        dict(value="", label="关注的人"), dict(value="likes", label="喜欢"),
+                        dict(value="collect", label="收藏")])]
+                    tab = parse_qs(query.get("filter", [""])[0]).get("tab", [""])[0]
+                    if not tab and not cursor:
+                        return self.json(dict(filters=filters, items=[dict(id="user:uid", authorId="uid", title="Creator")]))
+                    if tab == "likes" and cursor in ("", "likes#2"):
+                        start = 43 if cursor else 40
+                        return self.json(dict(filters=filters, hasMore=not cursor, nextCursor="" if cursor else "likes#2",
+                                              items=[dict(id=str(i), title=f"Like {i}") for i in range(start, start + 3)]))
+                    if tab == "collect" and not cursor:
+                        return self.json(dict(filters=filters, items=[dict(id="80", title="Saved")]))
+                    return self.send_error(400)
                 counts["externalPage:" + cursor] += 1
                 if cursor == "retry" and counts["externalPage:retry"] == 1:
                     return self.send_error(503)
@@ -871,12 +1033,26 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
             if parsed.path == "/x/web-interface/popular":
                 counts["bili_popular"] += 1
                 return self.json({"code": 0, "data": {"list": bili_archive_rows(), "no_more": True}})
+            def season_row(kind, offset=0):
+                return {"season_id": 48000 + kind + offset, "season_type": kind,
+                        "title": '<em class="keyword">校准</em>片', "badge": "大会员",
+                        "cover": f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}/media/a.jpg"}
+
+            if parsed.path == "/pgc/season/index/result":
+                kind = int(query["season_type"][0])
+                page = int(query["page"][0])
+                if page > 2 or kind not in (1, 2, 3, 4, 5, 7):
+                    return self.json({"code": -404, "data": None})
+                return self.json({"code": 0, "data": {"has_next": int(kind == 1 and page == 1),
+                    "list": [None, {"season_id": 0}, season_row(kind, (page - 1) * 10)]}})
             if parsed.path in ("/x/web-interface/ranking/v2", "/x/web-interface/dynamic/region", "/x/web-interface/newlist"):
                 if query.get("rid"):
                     counts["partition"] += 1
                 rows = [{**r, "duration": max(18, r["duration"])} for r in bili_archive_rows()]
                 # Disjoint, full short-video channels expose first-tag starvation and page replays.
                 rid = int(query.get("rid", ["0"])[0])
+                if rid == 129 and not parsed.path.endswith("/newlist"):
+                    return self.json({"code": -404, "data": None})
                 if rid >= 1000 or (parsed.path.endswith("/newlist") and query.get("ps") == ["32"]):
                     for i, row in enumerate(rows):
                         bv = f"BV1s{rid:04d}{i:04d}"
@@ -886,8 +1062,21 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     # Empty music ranking must fall back to its own latest feed.
                     return self.json({"code": 0, "data": {"list": [] if rid == 1003 else rows}})
                 return self.json({"code": 0, "data": {"archives": rows}})
+            if parsed.path in ("/x/web-interface/wbi/search/all/v2", "/x/web-interface/search/all/v2"):
+                if query.get("keyword") == ["plain"]:
+                    return self.json({"code": -404, "data": None})
+                counts["bili_search"] += 1
+                return self.json({"code": 0, "data": {"numPages": 2, "result": [
+                    {"result_type": "video", "data": bili_archive_rows("plain")},
+                    {"result_type": "media_ft", "data": [season_row(2)]},
+                    {"result_type": "media_bangumi", "data": [season_row(1)]},
+                    {"result_type": "bili_user", "data": [season_row(3)]}]}})
             if parsed.path in ("/x/web-interface/wbi/search/type", "/x/web-interface/search/type"):
                 counts["bili_search"] += 1
+                if query.get("search_type") == ["media_ft"]:
+                    return self.json({"code": 0, "data": {"result": [season_row(3), season_row(2)], "numPages": 1}})
+                if query.get("search_type") == ["media_bangumi"]:
+                    return self.json({"code": 0, "data": {"result": [season_row(4), season_row(1)], "numPages": 1}})
                 term = query.get("keyword", [""])[0].lower()
                 rows = [{**r, "author": r["owner"]["name"]} for r in bili_archive_rows(term)]
                 return self.json({"code": 0, "data": {"result": rows, "numPages": 1}})
@@ -935,6 +1124,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     "aid": 1000000 + idx,
                     "cid": 2000000 + idx,
                     "title": name.capitalize() + " calibration",
+                    "desc": "两段画面分别用于检查色彩和字幕。\n\n第一段　观察明暗变化\n第二段　检查字幕位置和声音同步",
                     "pic": origin + "/media/a.jpg",
                     "duration": dur,
                     "owner": {"mid": 9000 + idx, "name": "影像校准组" if name == "plain" else "Fixture", "face": origin + "/media/a.jpg"},

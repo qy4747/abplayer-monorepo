@@ -151,8 +151,11 @@ namespace ABPlayer
 #if DEVELOPMENT_BUILD
                 if (PicoWorldReplay) return true;
 #endif
-                // In full immersion, a panorama can fill the projection's alpha.
-                // Keep its controls and subtitles in the eye buffer with the picture.
+                // UiPlacement puts these quads above both the sphere and the eye projection.
+                // The inactive library shares layer 7 and also drives the cursor routing.
+                if (isCursorLayer || captureLayer == OverlayCaptureLayers.PanoUI ||
+                    captureLayer == OverlayCaptureLayers.PanoGrabBar)
+                    return false;
                 var player = MyVulkanSurfacePlugin.Instance;
                 return player && player.IsPanoMode.Value;
 #elif UNITY_ANDROID && !UNITY_EDITOR
@@ -196,6 +199,9 @@ namespace ABPlayer
         private static bool adjustedNearClip;
         private bool eyePass;
         private bool hasFrame;
+#if ABPLAYER_PICO
+        private bool frameFlipped;
+#endif
         private bool forceImmediateRedraw;
         readonly OverlayCanvasChanges changes = new();
         internal bool alwaysRedraw;
@@ -427,6 +433,15 @@ namespace ABPlayer
                 if (!group.overlay.isOverlayVisible) continue;
 #endif
                 bool submitted = group.CompositorDrawsEye(cam, group.overlay.isOverlayVisible && !group.overlay.hidden);
+#if ABPLAYER_PICO
+                // In the near-plane fallback, use the original canvas instead of
+                // sampling pixels pre-flipped for the system compositor.
+                if (!submitted && group.frameFlipped)
+                {
+                    group.RestoreLayers();
+                    continue;
+                }
+#endif
                 if (!submitted && group.hole == null) continue;
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
                 group.LastEyePath = submitted ? "compositor" : "captured-texture";
@@ -514,6 +529,10 @@ namespace ABPlayer
                 composite, pixelCount, alwaysRedraw, drawInterval, drawOffset,
                 Time.frameCount, lastRenderFrame, headMoving);
             bool redraw = !hasFrame || poseChanged || forceImmediateRedraw || ((alwaysRedraw || changes.Dirty) && intervalTick);
+#if ABPLAYER_PICO
+            bool flip = composite && PicoUiOrientation.FlipY;
+            redraw |= frameFlipped != flip;
+#endif
             if (redraw)
             {
 #if UNITY_EDITOR || DEVELOPMENT_BUILD || ABPLAYER_FIELD_DEBUG
@@ -534,7 +553,12 @@ namespace ABPlayer
                     var trace = FieldDebug.PicoFieldTrace.Current;
                     double start = trace != null ? Time.realtimeSinceStartupAsDouble : 0;
 #endif
+#if ABPLAYER_PICO
+                    if (flip) PicoUiOrientation.RenderFlipped(capture);
+                    else capture.Render();
+#else
                     capture.Render();
+#endif
 #if UNITY_EDITOR || DEVELOPMENT_BUILD || ABPLAYER_FIELD_DEBUG
                     RenderCount++;
                     if (isCursorLayer || alwaysRedraw) CursorRenderCount++;
@@ -562,6 +586,9 @@ namespace ABPlayer
 #endif
                     changes.Consume();
                     lastRenderFrame = Time.frameCount;
+#if ABPLAYER_PICO
+                    frameFlipped = flip;
+#endif
                 }
                 catch
                 {

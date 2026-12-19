@@ -93,6 +93,31 @@ namespace ABPlayer
                 RoundedSurface(cell, row == 0 && col == 1 ? new Color(color.r, color.g, color.b, color.a * .62f) : color, r, false);
             }
         }
+        public static void CloudGlyph(Transform parent, float size, Color color)
+        {
+            var baseBar = Rect(parent, "CloudBase");
+            Box(baseBar, 0, size * .42f, size, size * .42f);
+            RoundedSurface(baseBar, color, size * .21f, false);
+            var dome = Rect(parent, "CloudDome");
+            Box(dome, size * .22f, size * .18f, size * .50f, size * .46f);
+            RoundedSurface(dome, color, size * .23f, false);
+            var puff = Rect(parent, "CloudPuff");
+            Box(puff, size * .56f, size * .30f, size * .34f, size * .34f);
+            RoundedSurface(puff, color, size * .17f, false);
+        }
+        public static void LibraryGlyph(Transform parent, float size, Color color)
+        {
+            var frame = Rect(parent, "LibFrame");
+            Box(frame, size * .06f, size * .12f, size * .88f, size * .76f);
+            RoundedSurface(frame, new Color(color.r, color.g, color.b, color.a * .28f), size * .14f, false);
+            for (int i = 0; i < 3; i++)
+            {
+                var bar = Rect(parent, $"LibBar{i}");
+                float h = i == 1 ? size * .46f : size * .32f;
+                Box(bar, size * (.22f + i * .22f), (size - h) * .5f, size * .14f, h);
+                RoundedSurface(bar, i == 1 ? color : new Color(color.r, color.g, color.b, color.a * .82f), size * .06f, false);
+            }
+        }
         public static TMP_Text Heading(RectTransform parent,string text,float width,CatalogAppearance style)
         {
             var label=PanelText(parent,"Title",text,style.headingSize,style.ink,true);
@@ -160,7 +185,7 @@ namespace ABPlayer
             var label = Text(rect,"Label",caption,fontSize > 0 ? fontSize : style.labelSize,Color.white,true);
             Stretch(label.rectTransform);
             var pill = rect.gameObject.AddComponent<PillVisual>();
-            pill.Bind(hover,label,ghost);
+            pill.Bind(hover,label);
             pill.Select(selected);
             if (click != null) button.onClick.AddListener(() => click());
             return button;
@@ -221,17 +246,15 @@ namespace ABPlayer
         ButtonHoverColorEffect hover;
         TMP_Text label;
         Graphic icon;
-        bool ghost, selected;
-        internal void Bind(ButtonHoverColorEffect effect, TMP_Text text, bool isGhost) { hover = effect; label = text; ghost = isGhost; }
+        bool selected;
+        internal void Bind(ButtonHoverColorEffect effect, TMP_Text text) { hover = effect; label = text; }
         internal void BindIcon(Graphic glyph) { icon = glyph; Apply(); }
         public void Select(bool value) { selected = value; Apply(); }
         void OnEnable() => Apply();
         void Apply()
         {
             if (!hover || !label) return;
-            hover.normalColor = ghost ? new Color(1f, 1f, 1f, 0f) : new Color(1f, 1f, 1f, .18f);
-            hover.hoverColor = ghost ? new Color(1f, 1f, 1f, .24f) : new Color(1f, 1f, 1f, .32f);
-            hover.selectedColor = new Color(1f, 1f, 1f, .90f);
+            // Retain the button's configured background when re-enabling or changing selection.
             Color ink = selected ? new Color32(24, 24, 30, 255) : Color.white;
             label.color = ink;
             if (icon) icon.color = ink;

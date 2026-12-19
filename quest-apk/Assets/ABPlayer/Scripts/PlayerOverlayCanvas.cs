@@ -121,7 +121,9 @@ namespace ABPlayer
                 float aspect = Mathf.Max(0.001f, bw) / Mathf.Max(0.001f, bh);
                 int edge = Mathf.Clamp(maxTextureSize > 0 ? maxTextureSize : 1024, 16, SystemInfo.maxTextureSize);
 #if ABPLAYER_PICO
-                edge = Mathf.Min(edge * 2, SystemInfo.maxTextureSize);
+                // The panorama controls already have two texels per layout unit on both platforms.
+                if (captureLayerOverride != OverlayCaptureLayers.PanoUI && captureLayerOverride != OverlayCaptureLayers.PanoGrabBar)
+                    edge = Mathf.Min(edge * 2, SystemInfo.maxTextureSize);
 #endif
                 flat.textureResolution = aspect >= 1f ? new Vector2Int(edge, Mathf.Max(2, Mathf.RoundToInt(edge / aspect))) :
                     new Vector2Int(Mathf.Max(2, Mathf.RoundToInt(edge * aspect)), edge);

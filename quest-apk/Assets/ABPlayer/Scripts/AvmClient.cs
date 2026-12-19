@@ -9,6 +9,7 @@ namespace ABPlayer
     public sealed class CatalogBrowseState
     {
         public string Tab = "recommend", Search = "", Sort = "added_desc", Partition = "129", Preset = "dynamic", Collection = "", FavFolderId = "";
+        public string LiveSection = "";
         public long UploaderMid;
         public string UploaderName = "", UploaderAvatar = "", UploaderOrder = "pubdate";
         public int UploaderArchiveCount = -1;

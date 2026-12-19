@@ -119,6 +119,12 @@ namespace ABPlayer
             if (NeedsShortUrlResolution(resolvedUri))
                 yield return ResolveShortUrl(ExtractUrlOrSelf(resolvedUri), u => resolvedUri = u);
 
+            long roomId = LiveRoomId(resolvedUri);
+            if (roomId > 0)
+            {
+                yield return ResolveLive(media, roomId, preferredQuality, done);
+                yield break;
+            }
             bool inputIsPgc = TryExtractPgcId(resolvedUri, out long requestedEpId, out long requestedSeasonId);
             int urlPage = ExtractExplicitPageNumber(resolvedUri);
             int requestedPage = partPage > 0 ? partPage : urlPage;
@@ -154,6 +160,9 @@ namespace ABPlayer
                 yield break;
             }
 
+            // Keep the full view description (or season synopsis) with this item.
+            // The comment drawer can then show it without another network request.
+            media.BilibiliDescription = info.Description;
             if (info.IsPgc)
             {
                 yield return ResolvePgcSourceDescriptor(media, info, partPage, requestedEpId, preferredQuality, forceRefresh, done);

@@ -38,10 +38,10 @@ Shader "Mist Meadow/Grassland"
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 float3 p = v.vertex.xyz;
                 float radius = length(p.xz);
-                half canopy = smoothstep(.35, 4.4, radius);
+                half canopy = smoothstep(2.2, 15.0, radius);
                 if (_ABPlayerGlassCapture > .5) canopy = max(canopy, .85h);
-                half gust = MeadowGust(p.xz) * (1 - smoothstep(9, 26, radius));
-                p.y += canopy * (.205 - .034 * gust);
+                half gust = MeadowGust(p.xz) * (1 - smoothstep(14, 38, radius));
+                p.y += canopy * (.215 - .036 * gust);
                 o.vertex = UnityObjectToClipPos(float4(p, 1));
                 o.field = p.xz;
                 half4 air = MeadowAirAt(p);
@@ -60,9 +60,10 @@ Shader "Mist Meadow/Grassland"
             half4 frag(Raster i) : SV_Target
             {
                 float2 swath = float2(dot(i.field,float2(.90,.43)), dot(i.field,float2(-.43,.90)));
-                half litter = tex2D(_FieldTex, swath * float2(.57,1.12)).g;
-                half broad = tex2D(_FieldTex, swath * float2(.073,.17) + .37).r;
-                half grain = .98h + .87h * (litter - .425h) + .65h * (broad - .444h);
+                half litter = tex2D(_FieldTex, swath * float2(.82, 1.55)).g;
+                half clump = tex2D(_FieldTex, swath * float2(.28, .58) + .17).g;
+                half broad = tex2D(_FieldTex, swath * float2(.085, .19) + .37).r;
+                half grain = .96h + .92h * (litter - .425h) + .54h * (clump - .425h) + .68h * (broad - .444h);
                 return half4(i.light.rgb * lerp(1.0h, grain, i.light.a), 1);
             }
             ENDCG

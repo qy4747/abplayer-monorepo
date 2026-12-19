@@ -7,7 +7,7 @@ using static ABPlayer.CatalogWidgets;
 
 namespace ABPlayer
 {
-    internal sealed class PlaybackToolbar : IDisposable
+    internal sealed partial class PlaybackToolbar : IDisposable
     {
         readonly TopBarPanelView view;
         readonly CatalogHomeView home;
@@ -164,6 +164,9 @@ namespace ABPlayer
             authorLine.gameObject.AddComponent<CatalogHover>().Change = OnCreatorHoverChanged;
             view.TopBarCreatorName = (TextMeshProUGUI)PanelText(authorLine, "CreatorName", "", style.playerCaptionSize, style.muted);
             Stretch(view.TopBarCreatorName.rectTransform);
+            commentsButton = PillButton(transport, "评论", OpenComments, style, false, false, 16f);
+            Box((RectTransform)commentsButton.transform, titleStart, 9f, 64f, 40f);
+            commentsButton.gameObject.SetActive(false);
             var creatorBg = root.Find("CreatorProfileBackground");
             if (creatorBg) creatorBg.gameObject.SetActive(false);
 
@@ -361,6 +364,7 @@ namespace ABPlayer
             favorite = view.TopBarLikeButton ? view.TopBarLikeButton : favoriteRect.GetComponent<Button>();
             favorite.onClick.RemoveAllListeners();
             favorite.onClick.AddListener(ToggleFavorite);
+            heartPress = favorite.gameObject.AddComponent<BilibiliHeartPress>();
             favoriteIcon = view.TopBarLikeButtonImage;
             var favHover = favoriteRect.GetComponent<CatalogHover>() ?? favoriteRect.gameObject.AddComponent<CatalogHover>();
             favHover.Change = over =>
@@ -754,6 +758,7 @@ namespace ABPlayer
             if (immersive) immersive.SetIsOnWithoutNotify(Relighted.GetImmersiveHaloMode());
             if (changed)
             {
+                ResetSocial();
                 feedback = "";
                 hoveredTool = "";
                 ApplyTitleAndTooltipLayout(false, "", force: true);
@@ -766,7 +771,7 @@ namespace ABPlayer
             avatarPending = feed != null;
             if (feed != null)
             {
-                bool showFavorite = feed.catalogMedia != null && repository != null;
+                bool showFavorite = feed.catalogMedia != null && !RemoteMediaRules.IsRemoteMediaSource(feed.catalogMedia.Source) && repository != null;
                 bool showDepth = ShouldShowDepthControl();
                 bool showFormat = ShouldShowFormatControl();
                 bool showUpgradePc = ShouldShowUpgradePcControl();
@@ -881,8 +886,9 @@ namespace ABPlayer
                 if (hoverTipText.text != lastTipText) hoverTipText.text = lastTipText;
                 preferredW = hoverTipText.GetPreferredValues(lastTipText).x;
             }
+            float start = titleStart + (commentsButton && commentsButton.gameObject.activeSelf ? 74f : 0f);
             TopBarPanelView.ComputeTitleAndTooltipLayout(
-                BrightnessController.StandardTopBarWidth, titleStart, currentBaseTitleRight, currentTipRight,
+                BrightnessController.StandardTopBarWidth, start, currentBaseTitleRight, currentTipRight,
                 showTip, preferredW,
                 out float tipWidth, out float effectiveTitleRight, out bool showTitleText);
             bool renderTip = showTip && tipWidth > 0f;
@@ -891,8 +897,8 @@ namespace ABPlayer
                 if (hoverTipRoot.gameObject.activeSelf != renderTip) hoverTipRoot.gameObject.SetActive(renderTip);
                 if (renderTip) RightBox(hoverTipRoot, currentTipRight, 16f, tipWidth, 26f);
             }
-            if (titleMaskRect) InfoLine(titleMaskRect, titleStart, 2f, effectiveTitleRight, 34f);
-            if (authorLineRect) InfoLine(authorLineRect, titleStart, 35f, effectiveTitleRight, 22f);
+            if (titleMaskRect) InfoLine(titleMaskRect, start, 2f, effectiveTitleRight, 34f);
+            if (authorLineRect) InfoLine(authorLineRect, start, 35f, effectiveTitleRight, 22f);
             if (view)
             {
                 if (view.TopBarTittle && view.TopBarTittle.enabled != showTitleText) view.TopBarTittle.enabled = showTitleText;
@@ -958,10 +964,12 @@ namespace ABPlayer
         void RefreshFavorite()
         {
             if (!favorite) return;
+            if (BiliFeed) { RefreshBiliHeart(); return; }
             var media = feed?.catalogMedia;
             bool selected = media != null && repository != null && repository.IsFavorite(media);
             bool busy = media != null && repository != null && repository.Busy(media);
-            favorite.interactable = media != null && !media.IsPcLocalSource && repository != null && !busy;
+            bool isRemoteBlocked = media != null && RemoteMediaRules.IsRemoteMediaSource(media.Source);
+            favorite.interactable = media != null && !media.IsPcLocalSource && !isRemoteBlocked && repository != null && !busy;
             if (favoriteIcon)
             {
                 if (selected && view.LikeSprite) favoriteIcon.sprite = view.LikeSprite;
@@ -972,8 +980,9 @@ namespace ABPlayer
 
         void ToggleFavorite()
         {
+            if (BiliFeed) { ClickBiliHeart(); return; }
             var media = feed?.catalogMedia;
-            if (media == null || media.IsPcLocalSource || repository == null || repository.Busy(media)) return;
+            if (media == null || media.IsPcLocalSource || RemoteMediaRules.IsRemoteMediaSource(media.Source) || repository == null || repository.Busy(media)) return;
             var requestFeed = feed;
             favorite.interactable = false;
             if (favoriteIcon) favoriteIcon.color = new Color(1f, 1f, 1f, .45f);
@@ -1187,6 +1196,7 @@ namespace ABPlayer
             {
                 var media = feed?.catalogMedia;
                 if (media == null) return "";
+                if (BiliFeed) return HeartHint();
                 if (media.IsPcLocalSource) return media.IsDesktopLocalFile ? "电脑本地视频不支持收藏" : "PC 文件不支持收藏";
                 bool isFav = repository != null && repository.IsFavorite(media);
                 bool isAvm = media.Source == "local" && media.MovieId > 0;
@@ -1208,6 +1218,7 @@ namespace ABPlayer
         public void Refresh()
         {
             if (!transport || !manager || !player) return;
+            if (BiliFeed) UpdateSocial();
             if (avatarPending) BindVisibleAvatar();
             RefreshParts();
             RefreshDepthVisibility();
@@ -1287,14 +1298,19 @@ namespace ABPlayer
                 : (danmakuController && (!danmakuController.Enabled || !danmakuController.IsSupportedFeed)) ? new Color(1f, 1f, 1f, .52f) : Color.white);
             if (partHover) partHover.SetSelected(AdjustingParts);
 
+            // A new status row changes the bar height and can move the heart out
+            // from under the ray while it is pressed. Keep this cue inside the title.
+            bool holdingHeart = BiliFeed && heartPress.Holding && favorite.IsInteractable() && Bili.CanInteract;
             if (hoverTipRoot)
             {
                 string tip = hoveredTool.Length > 0 && Time.unscaledTime - hoverEnteredAt >= style.tooltipSeconds
                     ? HoverTooltip(state) : "";
+                if (holdingHeart) tip = heartPress.Held ? "松开三连·投币" : "长按三连·投币";
                 bool showTip = tip.Length > 0;
                 ApplyTitleAndTooltipLayout(showTip, tip);
             }
 
+            if (holdingHeart && player.PlaybackError == null) return;
             string convMsg = state.Message;
             string message = player.PlaybackError ?? (Time.unscaledTime < feedbackUntil && feedback.Length > 0 ? feedback : convMsg);
             bool locked = player.HasFrame && !player.CanSeek && message == convMsg;
@@ -1314,6 +1330,7 @@ namespace ABPlayer
 
         public void Dispose()
         {
+            ResetSocial();
             PlaybackSourceResolverRegistry.Changed -= OnResolverChanged;
             if (subscribedResolver != null)
             {

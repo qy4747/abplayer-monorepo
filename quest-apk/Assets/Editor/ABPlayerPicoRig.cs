@@ -91,9 +91,9 @@ public static class ABPlayerPicoRig
         Debug.Log("[ABPlayerPicoRig] OpenXR camera, hand, gaze and controller sources configured.");
     }
 
-    // PICO draws panorama UI directly into the eyes. The authored Overlay UI
-    // layer is excluded from both eyes. Only remap these two scene subtrees
-    // in the staged PICO project, leaving all other capture layers alone.
+    // Both eyes must see the original controls while the PICO quad is starting
+    // or unavailable. Remap only the panorama subtrees in the staged project.
+    // SharedOVROverlayCanvas restores these layers when submission fails.
     private static void ConfigurePanoramaControls(Camera camera, PanoModeController pano)
     {
         int overlay = LayerMask.NameToLayer("Overlay UI");
@@ -103,6 +103,12 @@ public static class ABPlayerPicoRig
         if (!pano.panoModeParentUI || !pano.loadingParentUI || !pano.playButton || !pano.backButton ||
             !pano.videoProgressSlider || !pano.playButtonImage)
             throw new InvalidOperationException("PICO panorama transport bindings missing.");
+        var bar = pano.playButton.GetComponentInParent<PlayerOverlayCanvas>(true);
+        var rect = bar ? bar.transform as RectTransform : null;
+        if (!rect || !bar._overlayEnabled || bar.captureLayerOverride != 7 ||
+            bar.maxTextureSize != rect.rect.width * 2 || rect.rect.height > 350f)
+            throw new InvalidOperationException("PICO panorama bar requires a tightly cropped 2x capture on layer 7.");
+
         int moved = 0;
         foreach (var root in new[] { pano.panoModeParentUI, pano.loadingParentUI })
         {

@@ -13,13 +13,17 @@ namespace ABPlayer
 {
     public sealed partial class CatalogHomeView
     {
-        static readonly (string id,string label)[] BiliTabs={("recommend","推荐"),("popular","热门"),("short","短视频"),("dynamic","动态"),("partition","分区"),("mine","我的")};
+        static readonly (string id,string label)[] BiliTabs={("recommend","推荐"),("popular","热门"),("live","直播"),("short","短视频"),("dynamic","动态"),("partition","分区"),("mine","我的")};
         static readonly (string id,string label)[] PersonalTabs={("history","历史"),("toview","稍后再看"),("favorite","B站账号收藏"),("cache","已缓存"),("favorites","头显本地收藏")};
         static readonly (string id,string label)[] LocalTabs={("movies","全部影片"),("recent","最近与续播"),("actresses","女优墙"),("collections","片单"),("converted","已转 3D")};
         static readonly (string id,string label)[] Flags={("favorite","收藏"),("unwatched","未看"),("subtitle","中字"),("uncensored","无码"),("hd4k","4K"),("vr","VR")};
         static readonly (string id,string label)[] Sorts={("added_desc","最近入库"),("date_desc","发行日期"),("rating_desc","评分最高"),("play_desc","播放最多"),("code_asc","番号升序"),("size_desc","体积最大"),("random","随机")};
         static readonly (string id,string label,string key)[] Dimensions={("actress","女优","actresses"),("genre","类型","genres"),("tag","标签","tags"),("series","系列","series"),("studio","片商","studios")};
-        static readonly (string id,string label)[] Partitions={("129","舞蹈"),("3","音乐"),("1","动画"),("119","鬼畜"),("4","游戏"),("36","知识"),("188","科技"),("160","生活"),("155","时尚"),("211","美食"),("217","动物圈"),("181","影视"),("13","番剧")};
+        static readonly (string id,string label)[] Partitions = new[]
+        {
+            ("129","舞蹈"),("3","音乐"),("1","动画"),("119","鬼畜"),("4","游戏"),("36","知识"),
+            ("188","科技"),("160","生活"),("155","时尚"),("211","美食"),("217","动物圈"),("181","影视")
+        }.Concat(BilibiliClient.PgcPartitions.Select(p => (p.id, p.label))).ToArray();
         public static readonly (string id,string label)[] ShortTags={("129","舞蹈"),("3","音乐"),("119","搞笑鬼畜"),("4","游戏"),("1","动画"),("217","萌宠"),("36","知识科技"),("160","生活美食")};
         static readonly (string id,string label)[] TaskFilters={("all","全部"),("active","进行中"),("rotating","自动回收"),("retained","已固定"),("error","失败")};
         static readonly (string id,string label)[] TaskSources={("all","全部来源"),("bilibili","B站"),("pc_folder","PC 文件夹"),("local","AVM 片匣")};
@@ -146,6 +150,18 @@ namespace ABPlayer
                 BuildExternalToolbar(y, height, debugReserve);
                 return;
             }
+            if (InCloudDrive)
+            {
+                search = null;
+                BuildCloudDriveToolbar(y, height, debugReserve);
+                return;
+            }
+            if (InEmby)
+            {
+                search = null;
+                BuildEmbyToolbar(y, height, debugReserve);
+                return;
+            }
             if (InUploaderSpace)
             {
                 search = null;
@@ -227,8 +243,12 @@ namespace ABPlayer
             if (switchFolders)
                 At(header,"切换 B站收藏夹",ChooseAccountFolder,x,y,182f,height);
             string hint=State.Tab=="favorites" ? "搜索头显本地收藏" : State.Tab=="favorite" ? "搜索 B站账号收藏" : State.Tab=="cache" ? "搜索已缓存" : local ? "番号、片名或女优" : "搜 B站（支持拼音联想）或贴 BV 号";
+            if (!local && State.Tab == "partition" &&
+                BilibiliClient.PgcPartitions.FirstOrDefault(p => p.id == State.Partition).label is string section)
+                hint = $"搜索{section}或粘贴 B站链接";
+            if (!local && State.Tab == "live") hint = "房间号、直播链接或筛选当前列表";
             search=Input(header,State.Search,hint,Style,OnSearchSubmitted);
-            if (!local)
+            if (!local && State.Tab != "live")
             {
                 search.onValueChanged.AddListener(OnBiliSearchValueChanged);
                 search.onEndEdit.AddListener(OnBiliSearchEndEdit);
@@ -286,6 +306,28 @@ namespace ABPlayer
                 float right=Style.panel.x-Style.inset;
                 for(int i=Flags.Length-1;i>=0;i--){var flag=Flags[i];right-=110; At(header,flag.label,()=>ToggleFilter("flags",flag.id),right,105,Style.tabSize.x,height,State.Selected("flags",flag.id));}
                 if(pinnedTags==null && !loadingTags && !string.IsNullOrWhiteSpace(Network.avmOrigin) && Time.unscaledTime>=nextTagsRetry)StartCoroutine(LoadTags());
+            }
+            else if (State.Tab == "live")
+            {
+                void SelectLive(string section)
+                {
+                    State.LiveSection = section;
+                    State.Search = "";
+                    Reload();
+                }
+                string active = State.LiveSection;
+                bool sectionSelected = active != "" && active != "following";
+                At(header, "热门直播", () => SelectLive(""), Style.inset, 105, 144f, height, active == "");
+                At(header, "我的关注", () => SelectLive("following"), Style.inset + 158f, 105, 144f, height, active == "following");
+                var areas = At(header, sectionSelected ? "直播分区 · " + active : "直播分区", () =>
+                {
+                    var names = Repository.Bilibili.LiveAreas;
+                    if (names.Count == 0) { SelectLive(""); return; }
+                    Choose("选择直播分区", names.Select(n => (n, n)).ToArray(), active, SelectLive);
+                }, Style.inset + 316f, 105, 254f, height, sectionSelected);
+                areas.name = "直播分区";
+                if (Style.dropdownChevron) AddDropdownChevron(areas, 254f);
+                At(header, "刷新直播", Reload, Style.panel.x - Style.inset - 144f, 105, 144f, height);
             }
             else if (State.Tab == "short")
             {
@@ -435,12 +477,9 @@ namespace ABPlayer
             if (tab == "partition" ? state.Partition != value : state.FavFolderId != value)
             {
                 state.Invalidate();
+                state.Search = "";
                 if (tab == "partition") state.Partition = value;
-                else
-                {
-                    state.FavFolderId = value;
-                    state.Search = "";
-                }
+                else state.FavFolderId = value;
                 if (state == State) { ClosePopup(); Show(); return; }
             }
             SelectTab(tab);
@@ -1001,6 +1040,8 @@ namespace ABPlayer
         {
             "local" => "AVM 片匣",
             "bilibili" => "B站",
+            RemoteMediaRules.CloudDriveSourceId => RemoteMediaRules.CloudDriveDisplayName,
+            RemoteMediaRules.EmbySourceId => RemoteMediaRules.EmbyDisplayName,
             "external" => "外部",
             _ => "其他"
         };

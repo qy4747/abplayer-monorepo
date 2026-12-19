@@ -119,7 +119,7 @@ namespace ABPlayer
             get
             {
                 if (string.IsNullOrEmpty(currentSourceUri)) return false;
-                if (boundFeed != null && boundFeed.isExternalLaunch) return false;
+                if (boundFeed != null && (boundFeed.isExternalLaunch || RemoteMediaRules.IsRemoteMediaSource(boundFeed.catalogMedia?.Source))) return false;
                 var resolver = PlaybackSourceResolverRegistry.Current;
                 if (resolver != null)
                     return resolver.Capabilities != null && resolver.Capabilities.IsSpatialOnline;
@@ -763,7 +763,7 @@ namespace ABPlayer
 
         public void StartTranscription(string language = null)
         {
-            if (string.IsNullOrEmpty(currentSourceUri) || (boundFeed != null && boundFeed.isExternalLaunch))
+            if (string.IsNullOrEmpty(currentSourceUri) || (boundFeed != null && (boundFeed.isExternalLaunch || RemoteMediaRules.IsRemoteMediaSource(boundFeed.catalogMedia?.Source))))
             {
                 statusMessage = "当前片源不支持 AI 语音转写";
                 feedbackSink?.Invoke(statusMessage);

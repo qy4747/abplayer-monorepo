@@ -514,7 +514,7 @@ namespace ABPlayer
             libraryInk.interactable=libraryInk.blocksRaycasts=browsing;
             browserInk.interactable=browserInk.blocksRaycasts=browsing;
             libraryRay.enabled=browsing;
-            bool playing=retryTrack == null && !settingsOverlay && (State==Phase.Playing || (State==Phase.Opening && position>=.88f));
+            bool playing=!drawerOpen && retryTrack == null && !settingsOverlay && (State==Phase.Playing || (State==Phase.Opening && position>=.88f));
             playerInk.interactable=playerInk.blocksRaycasts=playing;
             progressInk.interactable=progressInk.blocksRaycasts=playing;
         }

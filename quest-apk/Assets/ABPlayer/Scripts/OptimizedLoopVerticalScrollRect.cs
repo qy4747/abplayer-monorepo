@@ -32,7 +32,13 @@ namespace ABPlayer
             var pos = m_Content.anchoredPosition;
             float spacing = layout is GridLayoutGroup grid ? grid.spacing.y : ((VerticalLayoutGroup)layout).spacing;
             float contentHeight = topPadding + bottomPadding + Mathf.Max(0, RowCount * rowStride - spacing);
-            pos.y = Mathf.Clamp(startItem / columns * rowStride + contentOffset, 0, Mathf.Max(0, contentHeight - viewRect.rect.height));
+            float start = startItem / columns * rowStride;
+            if (layout is CatalogGridLayout cards && cards.Waterfall)
+            {
+                contentHeight = cards.TotalHeight;
+                start = cards.Top(startItem);
+            }
+            pos.y = Mathf.Clamp(start + contentOffset, 0, Mathf.Max(0, contentHeight - viewRect.rect.height));
             m_Content.anchoredPosition = pos;
             m_Velocity = Vector2.zero;
             UpdateWindow(true);
@@ -84,6 +90,12 @@ namespace ABPlayer
 #endif
             int first = firstRow * columns;
             int end = Mathf.Min(totalCount, endRow * columns);
+            var cards = layout as CatalogGridLayout;
+            if (cards && cards.Waterfall)
+            {
+                cards.Window(y, viewRect.rect.height, out first, out end);
+                cards.First = first;
+            }
             if (!force && !refreshExisting && first == itemTypeStart && end == itemTypeEnd) return;
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
             var trace = FieldDebug.PicoFieldTrace.Current;
@@ -119,8 +131,11 @@ namespace ABPlayer
                         dataSource.ProvideData(m_Content.GetChild(i), dataIdx);
                 }
             }
-            layout.padding.top = topPadding + Mathf.RoundToInt(firstRow * rowStride);
-            layout.padding.bottom = bottomPadding + Mathf.RoundToInt((rows - endRow) * rowStride);
+            if (!cards || !cards.Waterfall)
+            {
+                layout.padding.top = topPadding + Mathf.RoundToInt(firstRow * rowStride);
+                layout.padding.bottom = bottomPadding + Mathf.RoundToInt((rows - endRow) * rowStride);
+            }
             LayoutRebuilder.ForceRebuildLayoutImmediate(m_Content);
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
             trace?.Window(start);

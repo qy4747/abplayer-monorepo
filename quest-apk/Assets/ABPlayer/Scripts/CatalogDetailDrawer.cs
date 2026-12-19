@@ -13,7 +13,7 @@ using static ABPlayer.CatalogWidgets;
 
 namespace ABPlayer
 {
-    public sealed class CatalogDetailDrawer : MonoBehaviour
+    public sealed partial class CatalogDetailDrawer : MonoBehaviour
     {
         CatalogHomeView home;
         CatalogAppearance Style => home.Style;
@@ -156,7 +156,7 @@ namespace ABPlayer
         internal void UpdateServiceHint(ServiceCapabilitySnapshot caps)
         {
             if (!retryConnection) return;
-            bool offline = IsOpen && caps.AvmStatus == ServiceAvailability.Offline;
+            bool offline = IsOpen && !CommentsOpen && caps.AvmStatus == ServiceAvailability.Offline;
             retryConnection.gameObject.SetActive(offline);
             if (offline && !lightbox) retryConnection.transform.SetAsLastSibling();
         }
@@ -172,6 +172,7 @@ namespace ABPlayer
         public void Open(CatalogMedia media)
         {
             if (media == null || media.MovieId <= 0) return;
+            if (CommentsOpen) Close();
             StopLoadCoroutines();
             version++;
             pending = media;
@@ -332,6 +333,7 @@ namespace ABPlayer
         public void ScrollBy(float delta)
         {
             if (lightbox) return;
+            if (CommentsOpen) { ScrollComments(delta); return; }
             ScrollRect target = similarScroll;
             bool simCanScroll = similarScroll && similarScroll.content && similarScroll.content.rect.height > similarScroll.viewport.rect.height + 1f;
             bool tagCanScroll = tagScroll && tagScroll.content && tagScroll.content.rect.height > tagScroll.viewport.rect.height + 1f;
@@ -375,6 +377,7 @@ namespace ABPlayer
 
         public bool DismissStep()
         {
+            if (CommentsOpen && DismissCommentStep()) return true;
             if (lightbox && lightbox.gameObject.activeSelf)
             {
                 Lightbox(-1);
@@ -397,6 +400,7 @@ namespace ABPlayer
             version++;
             pending = null;
             if (!IsOpen) return;
+            if (CommentsOpen) ClearComments();
             current = null;
             lastLiveSignature = "";
             lastStructSignature = "";

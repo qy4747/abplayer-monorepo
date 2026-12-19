@@ -130,6 +130,7 @@ namespace ABPlayer
 
         public bool HasLiveCameraFeed => valid;
         public bool IsSamplingPanoBackground => valid && sourceMode == SourcePano;
+        internal bool highContrastBacking;
         public bool IsSamplingEnvironmentBackground => valid && sourceMode == SourceEnvironment;
 
         internal static bool IsHeadMovingNow()
@@ -366,6 +367,13 @@ namespace ABPlayer
             {
                 glass = new Material(frostedMaterialTemplate) { hideFlags = HideFlags.DontSave };
                 glass.SetFloat("_HasWindowHistory", 0);
+                if (highContrastBacking)
+                {
+                    // Limit the live image's contribution even on snow / white frames.
+                    // Values are linear, local to this panel and applied before the edge fade.
+                    glass.SetVector("_FillColor", new Vector4(.010f, .015f, .026f, .92f));
+                    glass.SetVector("_FallbackColor", new Vector4(.016f, .022f, .036f, .96f));
+                }
             }
             background.enabled = originalEnabled;
             background.material = glass;

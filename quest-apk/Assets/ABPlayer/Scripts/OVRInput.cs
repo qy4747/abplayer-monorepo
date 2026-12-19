@@ -12,7 +12,7 @@ using Usages = UnityEngine.InputSystem.CommonUsages;
 public static class OVRInput
 {
     [Flags] public enum Controller { None = 0, LTouch = 1, RTouch = 2, Touch = 3, LHand = 4, RHand = 8, Hands = 12 }
-    public enum Button { One, Two, Three, Four, PrimaryIndexTrigger, SecondaryIndexTrigger, PrimaryHandTrigger, SecondaryHandTrigger, Menu }
+    public enum Button { One, Two, Three, Four, PrimaryIndexTrigger, SecondaryIndexTrigger, PrimaryHandTrigger, SecondaryHandTrigger, Menu, SecondaryThumbstick }
     public enum Axis1D { PrimaryIndexTrigger, PrimaryHandTrigger }
     public enum Axis2D { PrimaryThumbstick, SecondaryThumbstick }
 
@@ -85,6 +85,7 @@ public static class OVRInput
         Button.One or Button.Three => "primaryButton",
         Button.Two or Button.Four => "secondaryButton",
         Button.Menu => "menu",
+        Button.SecondaryThumbstick => "thumbstickClicked",
         Button.PrimaryHandTrigger or Button.SecondaryHandTrigger => "gripPressed",
         _ => "triggerPressed"
     };
@@ -110,6 +111,7 @@ public static class OVRInput
         Check(Button.Three, Controller.LTouch, "primaryButton");
         Check(Button.Four, Controller.LTouch, "secondaryButton");
         Check(Button.Menu, Controller.LTouch, "menu");
+        Check(Button.SecondaryThumbstick, Controller.RTouch, "thumbstickClicked");
         Check(Button.PrimaryIndexTrigger, Controller.LTouch, "triggerPressed");
         Check(Button.SecondaryIndexTrigger, Controller.RTouch, "triggerPressed");
         Check(Button.PrimaryHandTrigger, Controller.LTouch, "gripPressed");

@@ -72,6 +72,11 @@ namespace ABPlayer
         bool testOverrideActive;
         bool danmakuClosed;
         long currentCid;
+        long liveRoom;
+        BilibiliLiveChat liveChat;
+        double liveClock;
+        int nextLiveMessageMs;
+        readonly List<DanmakuItem> liveBatch = new(1);
         long currentAid;
         long pageSizeMs = 360000L;
         int knownSegmentCount;
@@ -349,6 +354,11 @@ namespace ABPlayer
             SavePreferences();
             if (!enabledPref)
             {
+                if (liveRoom > 0)
+                {
+                    CancelActiveRoutines();
+                    layoutEngine.Clear();
+                }
                 prewarmQueue.Clear();
                 prewarmSeen.Clear();
                 layoutEngine.ClearActive();
@@ -496,6 +506,8 @@ namespace ABPlayer
             testOverrideActive = false;
             danmakuClosed = false;
             currentCid = cid;
+            liveRoom = feed?.sourceDescriptor?.BilibiliLiveRoomId ?? 0;
+            liveClock = nextLiveMessageMs = 0;
             currentAid = aid;
             pageSizeMs = 360000L;
             knownSegmentCount = 0;
@@ -524,7 +536,7 @@ namespace ABPlayer
                 return;
             }
 
-            if (cid <= 0L)
+            if (cid <= 0L && liveRoom <= 0L)
             {
                 supportedFeed = false;
                 statusMessage = "正在解析 B站视频信息…";
@@ -581,7 +593,7 @@ namespace ABPlayer
 
         void BeginFetchForCurrentFeed()
         {
-            if (!supportedFeed || currentCid <= 0L) return;
+            if (!supportedFeed || (currentCid <= 0L && liveRoom <= 0L)) return;
             var bilibili = PlayerApp.GetNetworkManager()?.Catalog?.Bilibili;
             if (bilibili == null)
             {
@@ -594,9 +606,58 @@ namespace ABPlayer
             Changed?.Invoke();
 
             int gen = sessionGeneration;
+            if (liveRoom > 0)
+            {
+                StartTrackedCoroutine(ReceiveLiveChat(bilibili, liveRoom, gen));
+                return;
+            }
             StartTrackedCoroutine(FetchViewMetaRoutine(bilibili, currentCid, currentAid, gen));
             long ptsMs = player ? Math.Max(0L, player.PositionMs) : 0L;
             EnsureSegmentsForPts(ptsMs);
+        }
+
+        IEnumerator ReceiveLiveChat(BilibiliClient client, long room, int gen)
+        {
+            int failures = 0;
+            void Status(string message) { statusMessage = message; Changed?.Invoke(); }
+            while (gen == sessionGeneration && enabledPref && failures < 3)
+            {
+                Status(failures == 0 ? "正在连接直播弹幕…" : "正在重新连接直播弹幕…");
+                Uri endpoint = null;
+                string auth = null;
+                int account = client.AuthVersion;
+                yield return client.OpenLiveChat(room, (url, json) => { endpoint = url; auth = json; });
+                if (gen != sessionGeneration || !enabledPref) yield break;
+                if (endpoint == null || account != client.AuthVersion) break;
+                liveChat = new BilibiliLiveChat(endpoint, auth);
+                auth = null;
+                bool connected = false;
+                float start = Time.unscaledTime;
+                while (!liveChat.Finished && client.AuthVersion == account)
+                {
+                    if (!connected && liveChat.Joined) { connected = true; Status("直播弹幕已连接"); }
+                    yield return null;
+                }
+                liveChat.Dispose();
+                liveChat = null;
+                failures = connected && Time.unscaledTime - start > 30f ? 1 : failures + 1;
+                if (failures < 3) yield return new WaitForSecondsRealtime(2f * failures);
+            }
+            if (gen == sessionGeneration && enabledPref) Status("直播弹幕暂不可用，可稍后重新开启");
+        }
+
+        long TickLiveChat(bool playing)
+        {
+            if (playing) liveClock += Time.unscaledDeltaTime * 1000d;
+            int now = (int)liveClock;
+            if (liveChat == null || !playing || now < nextLiveMessageMs || !liveChat.TryTake(out var item)) return now;
+            item.ProgressMs = now;
+            nextLiveMessageMs = now + 170;
+            layoutEngine.AppendLive(item);
+            liveBatch.Clear();
+            liveBatch.Add(item);
+            if (prewarmQueue.Count < 128) EnqueuePrewarmCharacters(liveBatch);
+            return now;
         }
 
         void StartTrackedCoroutine(IEnumerator routine)
@@ -607,6 +668,8 @@ namespace ABPlayer
 
         void CancelActiveRoutines()
         {
+            liveChat?.Dispose();
+            liveChat = null;
             for (int i = 0; i < activeRoutines.Count; i++)
             {
                 if (activeRoutines[i] != null)
@@ -789,6 +852,11 @@ namespace ABPlayer
                 statusMessage = "当前片源不支持弹幕（仅支持 B站视频）";
                 return;
             }
+            if (liveRoom > 0 && !testOverrideActive)
+            {
+                if (liveChat?.Joined == true) statusMessage = "直播弹幕已连接";
+                return;
+            }
             if (layoutEngine.LoadedCount > 0)
             {
                 statusMessage = displayMode == DanmakuDisplayMode.Overlay
@@ -827,8 +895,10 @@ namespace ABPlayer
 
             long ptsMs = Math.Max(0L, player.PositionMs);
             bool playing = player.IsPlaying.Value && !player.resumeTransitionActive;
+            bool live = !testOverrideActive && liveRoom > 0;
+            if (live) ptsMs = TickLiveChat(playing);
 #if ABPLAYER_PICO
-            if (!testOverrideActive && Application.platform == RuntimePlatform.Android)
+            else if (!testOverrideActive && Application.platform == RuntimePlatform.Android)
                 ptsMs = frameClock.Sample(player.BoundVideoPtsMs, ptsMs, Time.realtimeSinceStartupAsDouble,
                     player.PlaybackRequestedByUser && !player.resumeTransitionActive, playing, out playing);
 #endif
@@ -847,7 +917,7 @@ namespace ABPlayer
             var uiCtrl = PlayerApp.GetUIController();
             layoutEngine.ImmersiveQuietMode = uiCtrl != null && uiCtrl.isImmersiveUIMode;
 
-            float playbackSpeed = player.PlaybackSpeed > 0.01f ? player.PlaybackSpeed : 1.0f;
+            float playbackSpeed = !live && player.PlaybackSpeed > 0.01f ? player.PlaybackSpeed : 1.0f;
             float dt = Mathf.Min(Time.unscaledDeltaTime, 1f / 20f);
 
             float wingW = lastBandWidthMeters;

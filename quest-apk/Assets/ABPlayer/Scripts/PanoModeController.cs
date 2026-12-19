@@ -64,7 +64,7 @@ namespace ABPlayer
         RectTransform partSwitcherRoot;
         Button partPrevButton, partNextButton, partPopupButton;
         TMP_Text partLabelText;
-        float baseVideoTitleRightOffset = float.NaN;
+        const float BarRightInset = 42f;
         float lastPanoCapFeedbackAt = -10f;
 
         // Lightweight Pano Toast strip (Underlay -4, captureLayer 16) visible even when controls are hidden.
@@ -235,9 +235,10 @@ namespace ABPlayer
             var glassSprite = baseImage && baseImage.sprite ? baseImage.sprite : (style ? style.panelSprite : null);
             if (glassSprite) bgImage.sprite = glassSprite;
             bgImage.type = Image.Type.Simple;
-            bgImage.color = baseImage ? baseImage.color : new Color(0.96f, 0.96f, 0.96f, 1f);
+            bgImage.color = Color.white;
 
             var glass = panoModeParentUI.AddComponent<PassthroughFrostedPanel>();
+            glass.highContrastBacking = true;
             glass.frostedMaterialTemplate = original.frostedMaterialTemplate;
             glass.gaussianBlurMaterialTemplate = original.gaussianBlurMaterialTemplate;
             glass.windowHistoryMaterialTemplate = original.windowHistoryMaterialTemplate;
@@ -259,93 +260,87 @@ namespace ABPlayer
             if (!parent) return;
             bitrateDropdown.gameObject.SetActive(false);
 
-            panoFormatButton = PillButton(parent, "格式 · VR180", () =>
+            Button PanoPill(Transform row, string caption, Action onClick)
+            {
+                var button = PillButton(row, caption, onClick, style, fontSize: 21f);
+                var hover = button.GetComponent<ButtonHoverColorEffect>();
+                hover.normalColor = new Color(1f, 1f, 1f, .06f);
+                hover.hoverColor = new Color(1f, 1f, 1f, .095f);
+                hover.RefreshVisual();
+                return button;
+            }
+
+            // The authored play target stays at the panel centre. Pack the tools
+            // from the right, leaving the row above for the title and parts.
+            float right = BarRightInset;
+            void PlaceTool(Button button, string name, float width)
+            {
+                button.name = name;
+                var box = (RectTransform)button.transform;
+                box.anchorMin = box.anchorMax = box.pivot = new Vector2(1f, .5f);
+                box.anchoredPosition = new Vector2(-right, 0f);
+                box.sizeDelta = new Vector2(width, 54f);
+                right += width + 16f;
+            }
+
+            panoFormatButton = PanoPill(parent, "格式 · VR180", () =>
             {
                 ResolveTopBar()?.ToggleFormatPopup(panoModeParentUI ? panoModeParentUI.transform : null, placeAbove: true);
-            }, style, false, false, 18f);
-            panoFormatButton.name = "全景格式";
-            var rect = (RectTransform)panoFormatButton.transform;
-            rect.anchorMin = new Vector2(1f, 0.5f);
-            rect.anchorMax = new Vector2(1f, 0.5f);
-            rect.pivot = new Vector2(0.5f, 0.5f);
-            rect.anchoredPosition = new Vector2(-128f, slot.anchoredPosition.y);
-            rect.sizeDelta = new Vector2(172f, Mathf.Max(46f, slot.sizeDelta.y));
+            });
+            PlaceTool(panoFormatButton, "全景格式", 198f);
             panoFormatLabel = panoFormatButton.GetComponentInChildren<TMP_Text>(true);
 
-            panoSubtitleButton = PillButton(parent, "字幕", () =>
+            panoSubtitleButton = PanoPill(parent, "字幕", () =>
             {
                 ResolveTopBar()?.ToggleSubtitlePopup(panoModeParentUI ? panoModeParentUI.transform : null, placeAbove: true);
-            }, style, false, false, 17f);
-            panoSubtitleButton.name = "全景字幕";
-            var subRect = (RectTransform)panoSubtitleButton.transform;
-            subRect.anchorMin = new Vector2(1f, 0.5f);
-            subRect.anchorMax = new Vector2(1f, 0.5f);
-            subRect.pivot = new Vector2(0.5f, 0.5f);
-            subRect.anchoredPosition = new Vector2(-264f, slot.anchoredPosition.y);
-            subRect.sizeDelta = new Vector2(84f, Mathf.Max(46f, slot.sizeDelta.y));
+            });
+            PlaceTool(panoSubtitleButton, "全景字幕", 94f);
 
-            panoToneButton = PillButton(parent, "画质·色调", () =>
+            panoToneButton = PanoPill(parent, "画质·色调", () =>
             {
                 ResolveTopBar()?.ToggleTonePopup(panoModeParentUI ? panoModeParentUI.transform : null, placeAbove: true);
-            }, style, false, false, 16.5f);
-            panoToneButton.name = "全景色调";
-            var toneRect = (RectTransform)panoToneButton.transform;
-            toneRect.anchorMin = new Vector2(1f, 0.5f);
-            toneRect.anchorMax = new Vector2(1f, 0.5f);
-            toneRect.pivot = new Vector2(0.5f, 0.5f);
-            toneRect.anchoredPosition = new Vector2(-368f, slot.anchoredPosition.y);
-            toneRect.sizeDelta = new Vector2(108f, Mathf.Max(46f, slot.sizeDelta.y));
+            });
+            PlaceTool(panoToneButton, "全景色调", 132f);
 
-            panoDanmakuButton = PillButton(parent, "弹幕", () =>
+            panoDanmakuButton = PanoPill(parent, "弹幕", () =>
             {
                 ResolveTopBar()?.ToggleDanmakuPopup(panoModeParentUI ? panoModeParentUI.transform : null, placeAbove: true);
-            }, style, false, false, 17f);
-            panoDanmakuButton.name = "全景弹幕";
-            var dmRect = (RectTransform)panoDanmakuButton.transform;
-            dmRect.anchorMin = new Vector2(1f, 0.5f);
-            dmRect.anchorMax = new Vector2(1f, 0.5f);
-            dmRect.pivot = new Vector2(0.5f, 0.5f);
-            dmRect.anchoredPosition = new Vector2(-472f, slot.anchoredPosition.y);
-            dmRect.sizeDelta = new Vector2(84f, Mathf.Max(46f, slot.sizeDelta.y));
+            });
+            PlaceTool(panoDanmakuButton, "全景弹幕", 94f);
 
-            // Multi-part segment switcher placed cleanly to the left of the danmaku pill (active only when PartCount > 1).
             partSwitcherRoot = Rect(parent, "全景分段切换");
-            partSwitcherRoot.anchorMin = new Vector2(1f, 0.5f);
-            partSwitcherRoot.anchorMax = new Vector2(1f, 0.5f);
-            partSwitcherRoot.pivot = new Vector2(0.5f, 0.5f);
-            partSwitcherRoot.anchoredPosition = new Vector2(-658f, slot.anchoredPosition.y);
-            partSwitcherRoot.sizeDelta = new Vector2(264f, 46f);
+            partSwitcherRoot.anchorMin = partSwitcherRoot.anchorMax = partSwitcherRoot.pivot = new Vector2(1f, .5f);
+            partSwitcherRoot.anchoredPosition = new Vector2(-BarRightInset, slot.anchoredPosition.y);
+            partSwitcherRoot.sizeDelta = new Vector2(362f, 52f);
 
-            partPrevButton = PillButton(partSwitcherRoot, "◀", () => StepPart(-1), style, false, false, 16f);
+            partPrevButton = PanoPill(partSwitcherRoot, "◀", () => StepPart(-1));
             partPrevButton.name = "上一段";
             var prevRect = (RectTransform)partPrevButton.transform;
             prevRect.anchorMin = prevRect.anchorMax = prevRect.pivot = new Vector2(0f, 0.5f);
             prevRect.anchoredPosition = new Vector2(0f, 0f);
-            prevRect.sizeDelta = new Vector2(44f, 44f);
+            prevRect.sizeDelta = new Vector2(52f, 52f);
 
-            partPopupButton = PillButton(partSwitcherRoot, "分段 1/1", () =>
+            partPopupButton = PanoPill(partSwitcherRoot, "分段 1/1", () =>
             {
                 ABPlayer.Haptics.Click();
                 ResolveTopBar()?.TogglePartsPopup(panoModeParentUI ? panoModeParentUI.transform : null, placeAbove: true);
-            }, style, false, false, 15.5f);
+            });
             partPopupButton.name = "分段标签";
             var labelBox = (RectTransform)partPopupButton.transform;
             labelBox.anchorMin = labelBox.anchorMax = labelBox.pivot = new Vector2(0.5f, 0.5f);
             labelBox.anchoredPosition = Vector2.zero;
-            labelBox.sizeDelta = new Vector2(164f, 44f);
+            labelBox.sizeDelta = new Vector2(238f, 52f);
             partLabelText = partPopupButton.GetComponentInChildren<TMP_Text>(true);
             if (partLabelText) partLabelText.fontStyle = FontStyles.Bold;
 
-            partNextButton = PillButton(partSwitcherRoot, "▶", () => StepPart(1), style, false, false, 16f);
+            partNextButton = PanoPill(partSwitcherRoot, "▶", () => StepPart(1));
             partNextButton.name = "下一段";
             var nextRect = (RectTransform)partNextButton.transform;
             nextRect.anchorMin = nextRect.anchorMax = nextRect.pivot = new Vector2(1f, 0.5f);
             nextRect.anchoredPosition = new Vector2(0f, 0f);
-            nextRect.sizeDelta = new Vector2(44f, 44f);
+            nextRect.sizeDelta = prevRect.sizeDelta;
 
-            partSwitcherRoot.gameObject.SetActive(false);
             RefreshPanoFormatLabel();
-            RefreshPartSwitcher();
         }
 
         void StepPart(int delta)
@@ -360,20 +355,26 @@ namespace ABPlayer
             RefreshPartSwitcher();
         }
 
+        void SetPartSwitcherVisible(bool visible)
+        {
+            if (partSwitcherRoot.gameObject.activeSelf != visible)
+                partSwitcherRoot.gameObject.SetActive(visible);
+            // Resize the clipping viewport, not its scrolling text. Both the
+            // marquee and its hit area must stop before the first part button.
+            if (videoTitle && videoTitle.transform.parent is RectTransform viewport)
+            {
+                float reserved = visible ? partSwitcherRoot.rect.width + 24f : 0f;
+                viewport.offsetMax = new Vector2(-BarRightInset - reserved, viewport.offsetMax.y);
+            }
+        }
+
         void RefreshPartSwitcher()
         {
             if (!partSwitcherRoot) return;
             var mgr = _playerManager ? _playerManager : ABPlayer.PlayerApp.GetVideoPlayerManager();
             int count = mgr ? mgr.PartCount : 0;
             bool multiPart = count > 1;
-            if (partSwitcherRoot.gameObject.activeSelf != multiPart)
-                partSwitcherRoot.gameObject.SetActive(multiPart);
-            if (videoTitle)
-            {
-                var tr = videoTitle.rectTransform;
-                if (float.IsNaN(baseVideoTitleRightOffset)) baseVideoTitleRightOffset = tr.offsetMax.x;
-                tr.offsetMax = new Vector2(multiPart ? Mathf.Min(baseVideoTitleRightOffset, -780f) : Mathf.Min(baseVideoTitleRightOffset, -505f), tr.offsetMax.y);
-            }
+            SetPartSwitcherVisible(multiPart);
             if (!multiPart) return;
             int idx = Mathf.Clamp(mgr.SelectedPartIndex, 0, count - 1);
             if (partLabelText)
@@ -394,7 +395,7 @@ namespace ABPlayer
             var style = ABPlayer.CatalogAppearance.Active;
             if (!style) return;
 
-            const float widthPx = 360f, heightPx = 58f;
+            const float widthPx = 360f, heightPx = 76f;
             panoGrabBarRoot = new GameObject("PanoGrabBarRoot");
             panoGrabBarRoot.layer = 0;
             panoGrabBarRoot.transform.SetParent(panoModeParentUI.transform.parent, false);
@@ -441,23 +442,30 @@ namespace ABPlayer
             // Underlay -4 sits cleanly in front of PanoOverlay (-1) and PanoModeUI (-2), behind FormatPopup (-5) and Cursor (-10).
             var overlay = canvasRect.gameObject.AddComponent<PlayerOverlayCanvas>();
             overlay._overlayEnabled = true;
-            overlay.maxTextureSize = 512;
+            overlay.maxTextureSize = 720;
             overlay.renderInterval = 1;
             overlay.layer = 5;
             overlay.captureLayerOverride = OverlayCaptureLayers.PanoGrabBar;
             overlay.SetComposition(OVROverlay.OverlayType.Underlay, -4);
 
+            var backing = Rect(canvasRect, "GrabBacking");
+            backing.anchorMin = backing.anchorMax = backing.pivot = new Vector2(.5f, .5f);
+            backing.anchoredPosition = Vector2.zero;
+            backing.sizeDelta = new Vector2(324f, 68f);
+            RoundedSurface(backing, new Color(.08f, .10f, .15f, .92f), 30f, true);
+
             var pillRect = Rect(canvasRect, "GrabPill");
             pillRect.anchorMin = pillRect.anchorMax = pillRect.pivot = new Vector2(0.5f, 0.5f);
-            pillRect.anchoredPosition = new Vector2(0f, 10f);
-            pillRect.sizeDelta = new Vector2(272f, 18f);
-            grabBarPillImage = RoundedSurface(pillRect, new Color(1f, 1f, 1f, 0.36f), 9f, true);
+            pillRect.anchoredPosition = new Vector2(0f, 15f);
+            pillRect.sizeDelta = new Vector2(252f, 12f);
+            grabBarPillImage = RoundedSurface(pillRect, Color.white, 6f, true);
 
-            grabBarCaption = Text(canvasRect, "GrabHint", "拖住旋转全景视角", 13.5f, new Color(1f, 1f, 1f, 0.62f), true);
+            grabBarCaption = Text(canvasRect, "GrabHint", "拖住旋转全景视角", 19f, Color.white, true);
             var capRect = grabBarCaption.rectTransform;
             capRect.anchorMin = capRect.anchorMax = capRect.pivot = new Vector2(0.5f, 0.5f);
-            capRect.anchoredPosition = new Vector2(0f, -15f);
-            capRect.sizeDelta = new Vector2(320f, 22f);
+            capRect.anchoredPosition = new Vector2(0f, -11f);
+            capRect.sizeDelta = new Vector2(300f, 28f);
+            UpdateGrabBarVisual();
         }
 
         void OnGrabBarStateChanged(InteractableStateChangeArgs args)
@@ -494,13 +502,13 @@ namespace ABPlayer
                     ? new Color(1f, 1f, 1f, 0.98f)
                     : grabBarHovered
                         ? new Color(1f, 1f, 1f, 0.76f)
-                        : new Color(1f, 1f, 1f, 0.36f);
+                        : new Color(1f, 1f, 1f, 0.55f);
             }
             if (grabBarCaption)
             {
                 grabBarCaption.color = (grabBarDragging || grabBarHovered)
-                    ? new Color(1f, 1f, 1f, 0.96f)
-                    : new Color(1f, 1f, 1f, 0.60f);
+                    ? Color.white
+                    : new Color(1f, 1f, 1f, 0.90f);
             }
         }
 
@@ -1067,9 +1075,12 @@ namespace ABPlayer
                 if (t >= 1f && visible && playButton && backButton && videoProgressSlider)
                 {
                     var camera = Camera.main;
-                    bool Included(Selectable item) => camera && (camera.cullingMask & (1 << item.gameObject.layer)) != 0 &&
-                        item.isActiveAndEnabled && item.IsInteractable();
-                    Debug.Log($"[PicoVideo] panorama controls play={Included(playButton)} back={Included(backButton)} seek={Included(videoProgressSlider)}");
+                    var bar = playButton.GetComponentInParent<SharedOVROverlayCanvas>();
+                    bool quad = bar && bar.Overlay && bar.Overlay.isOverlayVisible && !bar.Overlay.hidden;
+                    bool Included(Selectable item) => item.isActiveAndEnabled && item.IsInteractable() &&
+                        (quad ? item.transform.IsChildOf(bar.transform)
+                              : camera && (camera.cullingMask & (1 << item.gameObject.layer)) != 0);
+                    Debug.Log($"[PicoVideo] panorama controls play={Included(playButton)} back={Included(backButton)} seek={Included(videoProgressSlider)} quad={quad}");
                 }
 #endif
                 if (t >= 1f && !visible && panoGrabBarRoot) panoGrabBarRoot.SetActive(false);

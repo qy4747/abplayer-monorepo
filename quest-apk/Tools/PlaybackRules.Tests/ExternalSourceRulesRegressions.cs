@@ -3,6 +3,31 @@ using Xunit;
 
 public class ExternalSourceRulesRegressions
 {
+    [Fact]
+    public void QualityUsesExactProviderIdWhenAvailable()
+    {
+        var ids = new System.Collections.Generic.Dictionary<string, string>
+        {
+            ["720p"] = "HD", ["1080p"] = "1080p", ["custom"] = "CuStoM"
+        };
+        Assert.Equal("", ExternalSourceRules.ProviderQualityId("auto", ids));
+        Assert.Equal("1080P", ExternalSourceRules.ProviderQualityId("1080p", null));
+        Assert.Equal("4K", ExternalSourceRules.ProviderQualityId("4k", ids));
+        Assert.Equal("1080p", ExternalSourceRules.ProviderQualityId("1080p", ids));
+        Assert.Equal("HD", ExternalSourceRules.ProviderQualityId("720p", ids));
+        Assert.Equal("CuStoM", ExternalSourceRules.ProviderQualityId("custom", ids));
+    }
+
+    [Theory]
+    [InlineData("1080p", 720, 1280, true)]
+    [InlineData("1080p60", 1280, 720, true)]
+    [InlineData("1080p", 1080, 1920, false)]
+    [InlineData("4k", 0, 0, false)]
+    [InlineData("auto", 1280, 720, false)]
+    [InlineData("custom", 1280, 720, false)]
+    public void CompareSourceResolutionInEitherOrientation(string key, int w, int h, bool below) =>
+        Assert.Equal(below, ExternalSourceRules.BelowRequestedQuality(key, w, h));
+
     [Theory]
     [InlineData("GET", "/api/v1/modes/a/feed", 502, "upstream", "retry", true)]
     [InlineData("GET", "/api/v1/modes/b/feed", 504, "timeout", "retry", true)]
@@ -156,5 +181,34 @@ public class ExternalSourceRulesRegressions
         Assert.True(ExternalSourceRules.ShouldShowModeAuth(false, false, false, false, true));
         Assert.True(ExternalSourceRules.ShouldShowModeAuth(false, false, true, false, false));
         Assert.True(ExternalSourceRules.ShouldShowModeAuth(true, false, false, false, false));
+    }
+
+    [Theory]
+    [InlineData("9:16", false, .5625f)]
+    [InlineData("1920:1080", true, 1.777778f)]
+    [InlineData("1:1000000", true, .5625f)]
+    [InlineData(null, true, .5625f)]
+    [InlineData("9:0", false, 0)]
+    [InlineData("bad", false, 0)]
+    public void CoverGeometryUsesBoundedProviderAspect(string aspect, bool portrait, float expected)
+        => Assert.Equal(expected, ExternalSourceRules.CoverAspect(aspect, portrait), 5);
+
+    [Theory]
+    [InlineData("likes", "likes")]
+    [InlineData("collect", "collect")]
+    [InlineData("x&y=+%", "x%2526y%253D%252B%2525")]
+    public void PersonalTabsRemainScopedOnCursorPages(string tab, string encoded)
+    {
+        var filters = new System.Collections.Generic.Dictionary<string,string> { ["tab"] = tab };
+        string expected = "/api/v1/modes/clips/feed?channel=mine&filter=tab%3D" + encoded;
+        Assert.Equal(expected, ExternalSourceRules.FeedPath("clips", "mine", "", filters));
+        Assert.Equal(expected + "&cursor=mine%3A2%23x", ExternalSourceRules.FeedPath("clips", "mine", "mine:2#x", filters));
+        filters["tab"] = "";
+        Assert.Equal("/api/v1/modes/clips/feed?channel=mine", ExternalSourceRules.FeedPath("clips", "mine", "", filters));
+        Assert.Equal("/api/v1/modes/a%2Fb/feed", ExternalSourceRules.FeedPath("a/b", "", "", null));
+        filters["tab"] = "posts";
+        filters["sort"] = "1";
+        Assert.Equal("/api/v1/modes/clips/feed?channel=mine&filter=tab%3Dposts%26sort%3D1",
+            ExternalSourceRules.FeedPath("clips", "mine", null, filters));
     }
 }

@@ -457,7 +457,7 @@ namespace ABPlayer
                     yield break;
                 }
                 string decision = "allow";
-                if (packet.NeedsConsent(network.Connections, IsLoopbackPairingUrl(req.Url), network.ExternalSources) && pendingConfigRequest == null)
+                if (packet.NeedsConsent(network.Connections, IsLoopbackPairingUrl(req.Url), network.ExternalSources, network.CloudDrives, network.EmbyServers) && pendingConfigRequest == null)
                 {
                     var eye = PlayerApp.GetPanoModeController().centerEyeAnchor;
                     prompt = new PairingPrompt(this, eye, packet.ConsentText(req.Url), req.DeliveryId);

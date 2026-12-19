@@ -233,7 +233,7 @@ namespace ABPlayer
             float pad=home.FramePadding;
             Box((RectTransform)rim.transform,-pad,-pad,w+2*pad,h+2*pad);
         }
-        public void Bind(CatalogMedia value)
+        public void Bind(CatalogMedia value, float? coverHeight = null)
         {
             bool same=media!=null && media.Key==value.Key;
             titleMarquee?.ResetImmediate();
@@ -258,10 +258,12 @@ namespace ABPlayer
             bool custom=(home.IsAvmGrid || home.IsExternalPortraitGrid) && !group;
             bool isVr360=!group && string.Equals(media.Projection,"VR360",StringComparison.OrdinalIgnoreCase);
             bool showVr=isVr360 || (!group && string.Equals(media.Projection,"VR180",StringComparison.OrdinalIgnoreCase));
-            ApplyLayout(home.ActiveCellWidth,home.ActiveCoverHeight,custom,custom && string.IsNullOrEmpty(media.Avatar),showVr);
+            ApplyLayout(home.ActiveCellWidth,coverHeight ?? home.ActiveCoverHeight,custom,custom && string.IsNullOrEmpty(media.Avatar),showVr);
             var seconds=Mathf.FloorToInt(media.Duration);
             duration.text=TimeSpan.FromSeconds(Math.Max(0,seconds)).ToString(seconds>=3600 ? @"h\:mm\:ss" : @"m\:ss");
-            duration.transform.parent.gameObject.SetActive(seconds>0);
+            bool live = media.Source == "bilibili" && BilibiliClient.LiveRoomId(media.Uri) > 0;
+            if (live) duration.text = "直播中";
+            duration.transform.parent.gameObject.SetActive(live || seconds>0);
             if(highlightBackdrop) highlightBackdrop.SetActive(!group && (seconds>0 || !custom));
             cover.gameObject.SetActive(!group);
             title.transform.parent.gameObject.SetActive(!group); author.transform.parent.gameObject.SetActive(!group);
@@ -345,7 +347,7 @@ namespace ABPlayer
             consumed=false;
             cardPressed=true;
             if (hoverAlpha && hoverAlpha.isHovering) ShowCardHalo();
-            if(media==null || media.Group!=null || media.Source==ExternalSourceRules.SourceId || media.Native || cache?.Full==true || cache?.Active==true ||
+            if(media==null || media.Group!=null || media.Source==ExternalSourceRules.SourceId || RemoteMediaRules.IsRemoteMediaSource(media.Source) || media.Native || cache?.Full==true || cache?.Active==true ||
                home.Repository.Busy(media) || !home.Repository.Capabilities.CanUseRtx3D) return;
             pointer=e; started=Time.unscaledTime;
         }

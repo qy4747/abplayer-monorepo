@@ -15,7 +15,7 @@ namespace ABPlayer
         [NonSerialized] public bool isImmersiveUIMode;
         public event Action OnControllerPositionsUpdated;
         static UIController instance;
-        IDisposable viewSubscription, feedSubscription, aspectSubscription;
+        IDisposable viewSubscription, aspectSubscription;
         ABPlayer.Interaction.InputDetector detector;
         Transform[] chrome;
         PositionController positionController;
@@ -25,7 +25,9 @@ namespace ABPlayer
         Vector3[] standard;
         readonly Tween fade = new();
         bool inFeed, photoViewing, pressedOnUI, pressedOnScreen, suppressNextPinchClick;
-        bool settingsOverlay, restoreChrome;
+        bool settingsOverlay, restoreChrome, hideOnFirstFrame, swipeHidden;
+        enum ResumeControls { KeepVisible, Immersive, SwipeHidden }
+        ResumeControls resumeControls;
         bool screenSwipeTracking, screenSwipeHasStartLocal, swipeHasStartWorldHand, swipeWasArmed;
         Vector2 screenSwipeStartLocal, screenSwipeHandDelta;
         Vector3 swipeStartWorldHand;
@@ -101,7 +103,6 @@ namespace ABPlayer
                 detector.GestureCancelled += CancelScreenSwipe;
             }
             viewSubscription = PlayerApp.GetViewModel()?.CurrentView.Subscribe(OnViewChanged);
-            feedSubscription = PlayerApp.GetAppModel()?.CurrentFeed.Subscribe(OnFeedUpdated);
             if (myVulkanSurfacePlugin) aspectSubscription = myVulkanSurfacePlugin.AspectRatio.Subscribe(ApplyAspect);
             EnvironmentDockButton.EnsureCreated(this);
         }
@@ -110,7 +111,6 @@ namespace ABPlayer
         {
             ResetTiltImmediate();
             viewSubscription?.Dispose();
-            feedSubscription?.Dispose();
             aspectSubscription?.Dispose();
             if (detector)
             {
@@ -138,6 +138,8 @@ namespace ABPlayer
             {
                 CancelScreenSwipe();
                 ResetTiltImmediate();
+                hideOnFirstFrame = swipeHidden = false;
+                resumeControls = ResumeControls.KeepVisible;
                 isImmersiveUIMode = false;
                 for (int i = 0; i < chrome.Length; ++i)
                     if (chrome[i] && (chrome[i]!=TopbarTransform || !CatalogHomeView.Instance)) chrome[i].localPosition = standard[i];
@@ -199,9 +201,36 @@ namespace ABPlayer
             NotifyControllerPositionsUpdated();
         }
 
-        public void OnFeedUpdated(Models.Feed feed)
+        internal void BeginVideo(bool hideControls, bool fromLibrary)
         {
-            if (isImmersiveUIMode) ExitImmersiveUIMode();
+            resumeControls = ResumeControls.KeepVisible;
+            // The library shares the playback canvas. Keep its cancel button until the first frame.
+            hideOnFirstFrame = hideControls && fromLibrary;
+            if (hideControls && !fromLibrary) HideForSwipe();
+            else if (isImmersiveUIMode) ExitImmersiveUIMode();
+        }
+
+        void HideForSwipe()
+        {
+            hideOnFirstFrame = false;
+            swipeHidden = true;
+            EnterImmersiveUIMode();
+        }
+
+        // A dropped frame, buffering and lifecycle suspension can all stop the decoder.
+        // Only an explicit pause should temporarily reveal the playback controls.
+        internal void OnUserPauseChanged(bool paused)
+        {
+            if (!inFeed || settingsOverlay || !myVulkanSurfacePlugin || myVulkanSurfacePlugin.IsPanoMode.Value) return;
+            if (paused)
+            {
+                if (!isImmersiveUIMode && !hideOnFirstFrame) return;
+                var previous = swipeHidden || hideOnFirstFrame ? ResumeControls.SwipeHidden : ResumeControls.Immersive;
+                ExitImmersiveUIMode();
+                resumeControls = previous;
+            }
+            else if (resumeControls == ResumeControls.SwipeHidden) HideForSwipe();
+            else if (resumeControls == ResumeControls.Immersive) EnterImmersiveUIMode();
         }
 
         internal void RefreshTopbarSurfaces()
@@ -435,6 +464,15 @@ namespace ABPlayer
 
         void Update()
         {
+            if (inFeed && !settingsOverlay && myVulkanSurfacePlugin && (hideOnFirstFrame || swipeHidden))
+            {
+                if (myVulkanSurfacePlugin.PlaybackError != null &&
+                    PlayerApp.GetVideoPlayerManager()?.HasTerminalPlaybackError == true)
+                    ExitImmersiveUIMode();
+                else if (hideOnFirstFrame && myVulkanSurfacePlugin.HasFrame &&
+                         !myVulkanSurfacePlugin.resumeTransitionActive)
+                    HideForSwipe();
+            }
             if (!screenSwipeTracking && !swipeTiltActive) return;
             if (!screenSwipeTracking)
             {
@@ -756,6 +794,7 @@ namespace ABPlayer
 
         void OnPinchClick()
         {
+            if (CatalogHomeView.Instance?.Drawer?.CommentsOpen == true) return;
             if (suppressNextPinchClick)
             {
                 suppressNextPinchClick = false;
@@ -775,7 +814,11 @@ namespace ABPlayer
                 return;
             if (!topBar) topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
             if (topBar && topBar.CloseAdjustment()) return;
-            if (!myVulkanSurfacePlugin.HasFrame) return;
+            if (!myVulkanSurfacePlugin.HasFrame)
+            {
+                if (swipeHidden && !pressedOnScreen) ExitImmersiveUIMode();
+                return;
+            }
             if (pressedOnScreen && PointingAtScreen(detector ? detector.ActiveGestureRay : null))
             {
                 var vpm = PlayerApp.GetVideoPlayerManager();
@@ -789,6 +832,7 @@ namespace ABPlayer
 
         void OnControllerClick()
         {
+            if (CatalogHomeView.Instance?.Drawer?.CommentsOpen == true) return;
             if (settingsOverlay) return;
             if (ABPlayer.Interaction.CommonData.IsPanelGrabActive || PointingAtUI())
                 return;
@@ -803,23 +847,30 @@ namespace ABPlayer
                 return;
             if (!topBar) topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
             if (topBar && topBar.CloseAdjustment()) return;
-            if (myVulkanSurfacePlugin.HasFrame) ToggleImmersiveUIMode();
+            if (myVulkanSurfacePlugin.HasFrame || swipeHidden) ToggleImmersiveUIMode();
         }
 
         public void EnterImmersiveUIMode()
         {
+            resumeControls = ResumeControls.KeepVisible;
             if (!topBar) topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
             topBar?.CloseAllAdjustments();
             EnvironmentDockButton.Instance?.ClosePopup();
             isImmersiveUIMode = true;
             ShowChrome(false, .3f);
         }
-        public void ExitImmersiveUIMode() { isImmersiveUIMode = false; ShowChrome(true, .3f); }
+        public void ExitImmersiveUIMode()
+        {
+            resumeControls = ResumeControls.KeepVisible;
+            hideOnFirstFrame = swipeHidden = isImmersiveUIMode = false;
+            ShowChrome(true, .3f);
+        }
         public void ToggleImmersiveUIMode() { if (isImmersiveUIMode) ExitImmersiveUIMode(); else EnterImmersiveUIMode(); }
 
         public void PeekTopbar(bool show)
         {
             if (settingsOverlay || !InMediaView || !isImmersiveUIMode || !groups[3]) return;
+            if (inFeed && (swipeHidden || (show && screenSwipeTracking))) return;
             if (!show) topBar?.videoProgressController?.CancelSliderInteraction();
             var bar = groups[3];
             bar.blocksRaycasts = bar.interactable = show;
@@ -862,7 +913,7 @@ namespace ABPlayer
                 if (handle) FadeHandle(groups[i], itemVisible || (positionController && positionController.IsHoveredHandle(groups[i])), duration);
                 foreach (var ray in surfaces[i])
                     ray.enabled = !settingsOverlay && !hideLeftRailForPhoto && (itemVisible || (handle && ray.transform == chrome[i]) ||
-                        (InMediaView && isImmersiveUIMode && ray == topbarHoverSurface));
+                        (InMediaView && isImmersiveUIMode && !swipeHidden && ray == topbarHoverSurface));
             }
             float from = ChromeAlpha;
             float target = visible ? 1f : 0f;
