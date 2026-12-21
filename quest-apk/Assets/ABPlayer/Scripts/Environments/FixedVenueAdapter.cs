@@ -13,20 +13,26 @@ namespace ABPlayer
         // are enlarged around the seated eye, preserving the centred field of view.
         public const float StreetScale = 2.65f;
         public static bool IsFixedVenueId(string id) =>
-            id == ScreeningRoom.Id || id == "exhibit-07" || id == "table-08" || id == "on-air" || id == "rain-crossing" ||
-            id == "lecture-301" || id == "starsea" || id == "emberlake" || id == "skyline";
+            id == AudienceHall.Id || id == ScreeningRoom.Id || id == "exhibit-07" || id == "table-08" || id == "on-air" || id == "rain-crossing" ||
+            id == "lecture-301" || id == "starsea" || id == "emberlake" || id == "skyline" || id == LastBell.Id || id == InkFrame.Id;
         public static float ScreenScaleFor(string id) => id switch
         {
             ScreeningRoom.Id => ScreeningRoom.Scale,
+            AudienceHall.Id => AudienceHall.Scale,
             "starsea" => 5f,
             "rain-crossing" => StreetScale,
             "emberlake" => 1.5f,
             "skyline" => 1.25f,
+            LastBell.Id => LastBell.Scale,
+            InkFrame.Id => InkFrame.Scale,
             _ => 1f
         };
         public static Vector3 ScreenCenterFor(string id)
         {
             if (id == ScreeningRoom.Id) return ScreeningRoom.Centre;
+            if (id == AudienceHall.Id) return AudienceHall.Centre;
+            if (id == LastBell.Id) return LastBell.Centre;
+            if (id == InkFrame.Id) return InkFrame.Centre;
             if (id == "lecture-301") return new Vector3(0f, 2.17f, 4.56f);
             if (id == "starsea") return new Vector3(0f, 7.125f, 18.8f);
             float scale = ScreenScaleFor(id);
@@ -42,9 +48,18 @@ namespace ABPlayer
         internal bool SwitchingSeats { get; set; }
         internal float SteadyExposure { get; private set; }
         public static bool IsSeated => Current && Current.seated;
+        public static string ActiveVenueId => IsSeated ? Current.descriptorId : "";
+        internal static bool IsConcertSeat => IsSeated && Current.concert;
+        public static AudienceHall Audience => IsSeated && !Current.seatedPhoto ? Current.audience : null;
+        AudienceHall audience;
+        public static bool IsInkSeat => IsSeated && !Current.seatedPhoto && Current.ink != null;
+        InkFrame ink;
         internal static float ActiveScreenScale => IsSeated ? Current.screenScale : 1f;
         internal static bool ProtectUI => Current && !Current.paused && Current.isActiveAndEnabled;
+        public static VenueTuning ActiveTuning => IsSeated && Current.tuning != null ? Current.tuning : VenueTuning.Identity;
         public static Transform Screen => IsSeated ? Current.panel.transform : null;
+        public Vector3 RoomOffset => roomOffset;
+        public Vector3 SeatPosition => transform.position - transform.rotation * roomOffset;
 
         static readonly int Lighting = Shader.PropertyToID("_VenueLighting");
         static readonly int BroadcastLive = Shader.PropertyToID("_BroadcastLive");
@@ -65,9 +80,10 @@ namespace ABPlayer
         bool seated, seatedPhoto, paused, feed, photo, wasHidden, studio, concert, camp, skyline;
         float cinemaProgress, skyTime;
         bool skylineStarted;
-        internal static bool IsConcertSeat => IsSeated && Current.concert;
+        internal LastBell Rooftop { get; private set; }
         static readonly int House = Shader.PropertyToID("_House");
         internal bool Screening { get; private set; }
+        bool houseDimmer;
         internal float HouseLight { get; private set; } = 1;
         float lastPlaying = -10f;
         bool MediaActive => feed || photo;
@@ -78,15 +94,32 @@ namespace ABPlayer
         float level = 1f;
         float screenScale = 1f;
         Color tint = Color.black;
+        string descriptorId = "";
+        bool isCreatorScene;
+        VenueTuning tuning = VenueTuning.Identity;
+        Vector3 roomOffset;
+        Vector3 basePanelLocalPos;
+        Vector3 basePanelLocalScale;
+        Vector3 baseSpeakersLocalPos;
+        bool hasSpeakers;
 
         public override void OnEnvironmentEnter(in EnvironmentEnterContext context)
         {
             Current = this;
-            screenScale = ScreenScaleFor(context.Descriptor.id);
+            descriptorId = context.Descriptor.id;
+            isCreatorScene = context.Descriptor.Creator != null;
+            basePanelLocalPos = panel ? panel.transform.localPosition : Vector3.zero;
+            basePanelLocalScale = panel ? panel.transform.localScale : new Vector3(Width, Height, 1f);
+            hasSpeakers = transform.Find(SceneKit.SceneManifest.Speakers) is Transform speakerRow;
+            baseSpeakersLocalPos = hasSpeakers ? transform.Find(SceneKit.SceneManifest.Speakers).localPosition : Vector3.forward * AudienceHall.RowZ;
+            roomOffset = Vector3.zero;
             studio = context.Descriptor.id == "on-air";
-            concert = context.Descriptor.id == "starsea";
+            var mode = context.Descriptor.Comments;
+            concert = mode == SceneKit.CommentPlacement.ProjectedWings;
+            audience = mode == SceneKit.CommentPlacement.Audience ? new AudienceHall() : null;
             camp = context.Descriptor.id == "emberlake";
             Screening = context.Descriptor.id == ScreeningRoom.Id;
+            houseDimmer = Screening || context.Descriptor.id == AudienceHall.Id;
             lastPlaying = -10f;
             HouseLight = 1f;
             skyline = context.Descriptor.id == "skyline";
@@ -106,10 +139,60 @@ namespace ABPlayer
             properties.SetFloat("_FixedVenue", 1f);
             panel.SetPropertyBlock(properties);
             player = MyVulkanSurfacePlugin.Instance;
+            if (mode == SceneKit.CommentPlacement.Comic) ink = new InkFrame();
+            if (context.Descriptor.id == LastBell.Id)
+            {
+                Rooftop = new LastBell();
+                if (player) player.OnPlaybackEndedEvent?.AddListener(Rooftop.Finish);
+            }
+            ApplyTuning(context.Tuning ?? VenueTuning.Identity);
             feed = PlayerApp.GetViewModel()?.CurrentView.Value?.IsFeedStream == true;
             photo = CatalogHomeView.Instance?.IsPhotoOpen == true;
             paused = player && player.IsPanoMode.Value;
             Bind();
+        }
+
+        public void ApplyTuning(VenueTuning next)
+        {
+            tuning = next ?? VenueTuning.Identity;
+            Vector3 seatPos = SeatPosition;
+            roomOffset = tuning.roomOffset != null ? tuning.roomOffset.ToVector3() : Vector3.zero;
+            transform.position = seatPos + transform.rotation * roomOffset;
+
+            float prefabScale = basePanelLocalScale.x > 0.1f
+                ? basePanelLocalScale.x / Width
+                : (isCreatorScene ? 1f : ScreenScaleFor(descriptorId));
+            screenScale = tuning.screenScale ?? prefabScale;
+
+            if (panel)
+            {
+                panel.transform.localPosition = tuning.screenPosition != null
+                    ? tuning.screenPosition.ToVector3()
+                    : basePanelLocalPos;
+                if (!seated)
+                    panel.transform.localScale = new Vector3(Width * screenScale, Height * screenScale, 1f);
+            }
+
+            if (audience != null)
+            {
+                Vector3 extra = tuning.audience?.originOffset != null ? tuning.audience.originOffset.ToVector3() : Vector3.zero;
+                audience.BubbleOrigin = baseSpeakersLocalPos - Vector3.forward * .14f + extra;
+            }
+
+            if (ink != null && room && lighting != null)
+            {
+                InkFrame.ApplyLetterTuning(lighting, tuning.comic);
+                room.SetPropertyBlock(lighting);
+            }
+
+            if (seated)
+            {
+                float aspect = seatedPhoto
+                    ? (CatalogHomeView.Instance ? CatalogHomeView.Instance.PhotoAspect : 16f / 9f)
+                    : (player ? player.AspectRatio.Value : 16f / 9f);
+                Fit(aspect);
+                AlignControls();
+            }
         }
 
         public static void OnFeed(bool playingView)
@@ -236,7 +319,9 @@ namespace ABPlayer
         internal void AlignControls()
         {
             if (!seated || !parent) return;
-            parent.SetPositionAndRotation(transform.TransformPoint(0f, EyeHeight, ControlsDistance), transform.rotation);
+            parent.SetPositionAndRotation(
+                transform.TransformPoint(-roomOffset + new Vector3(0f, EyeHeight, ControlsDistance)),
+                transform.rotation);
             parent.localScale = Vector3.one * ControlsScale;
             player.SyncFlatTransform();
         }
@@ -331,7 +416,7 @@ namespace ABPlayer
             var sync = Relighted.GetSyncShaderVariable();
             float photoImmersiveDim = seatedPhoto && sync ? Mathf.Lerp(1f, .52f, Mathf.Clamp01(sync.CurrentImmersive)) : 1f;
             SteadyExposure = level * exposure * (1f - .16f * frame.HouseDimming) * photoImmersiveDim;
-            if (Screening)
+            if (houseDimmer)
             {
                 if (seated && feed && player && player.IsPlaying.Value) lastPlaying = Time.unscaledTime;
                 bool rolling = feed && Time.unscaledTime - lastPlaying < .7f;
@@ -349,8 +434,11 @@ namespace ABPlayer
             if (skyline) ApplySkylineLayers(lighting, skyTime, cinemaProgress);
             if (studio)
                 lighting.SetFloat(BroadcastLive, seated && ((frame.HasVideo && player && player.IsPlaying.Value) || hasPhoto) ? 1f : 0f);
-            if (concert || camp)
+            if (concert || camp || audience != null)
                 lighting.SetFloat(BroadcastLive, seated && (camp || hasMedia) ? 1f : 0f);
+            audience?.Apply(lighting);
+            Rooftop?.Tick(lighting, player, feed && !paused, seatedPhoto);
+            ink?.Tick(lighting, player, seated && feed && !paused && !seatedPhoto, in frame, tuning?.comic);
             room.SetPropertyBlock(lighting);
         }
 
@@ -429,11 +517,16 @@ namespace ABPlayer
         public override void OnEnvironmentPausedForPano(bool value)
         {
             paused = value;
+            if (paused) ink?.Reset();
             Bind();
         }
 
         public override void OnEnvironmentExit()
         {
+            if (Rooftop != null && player) player.OnPlaybackEndedEvent?.RemoveListener(Rooftop.Finish);
+            Rooftop = null;
+            ink?.Reset();
+            ink = null;
             if (Current != this) return;
             Release();
             Current = null;

@@ -97,6 +97,11 @@ public final class SpatialAudio {
 
     /** Pass to ExoPlayer.Builder.setRenderersFactory. Each player gets its own processor. */
     public static RenderersFactory renderersFactory(Context context) {
-        return new SpatialAudioProcessor.Renderers(context);
+        return renderersFactory(context, null);
+    }
+
+    /** Pass to ExoPlayer.Builder.setRenderersFactory. Each player gets its own processor. */
+    static RenderersFactory renderersFactory(Context context, FilmDynamics dynamics) {
+        return new SpatialAudioProcessor.Renderers(context, dynamics);
     }
 }

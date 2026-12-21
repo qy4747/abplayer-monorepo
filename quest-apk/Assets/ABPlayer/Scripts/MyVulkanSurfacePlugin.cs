@@ -731,12 +731,17 @@ namespace ABPlayer
         {
 #if ABPLAYER_PICO
             CallPlayerApi("InitializePicoPlayer", gameObject.name);
+            SyncPicoFlatOrientation();
 #else
             CallPlayerApi("InitializePlayer", gameObject.name);
 #endif
             if (Mathf.Abs(PlaybackSpeed - 1f) >= 0.005f)
                 CallPlayerApi("SetPlaybackSpeed", PlaybackSpeed);
         }
+
+#if ABPLAYER_PICO
+        internal void SyncPicoFlatOrientation() => CallPlayerApi("SetPicoFlatFlipY", PicoUiOrientation.FlipY);
+#endif
 
         public void Play()
         {
@@ -914,7 +919,16 @@ namespace ABPlayer
 
         public void SeekToPositionMs(long targetMs)
         {
-            if (!CanSeek || PlaybackError != null || targetMs < 0) return;
+            if (!CanSeek) return;
+            SeekTrackToMs(targetMs);
+        }
+
+        // PlayerAPI also supports a zero-position restart for non-seekable VOD.
+        internal void RestartFromBeginning() => SeekTrackToMs(0L);
+
+        void SeekTrackToMs(long targetMs)
+        {
+            if (PlaybackError != null || targetMs < 0) return;
             ClearNativeSubtitleCues();
             if (!IsAndroidPlayer) desktopGeneration++;
             onDeviceDepth?.NotifySeekOrDiscontinuity();

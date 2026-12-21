@@ -359,7 +359,7 @@ namespace ABPlayer
             }
 
             // ZTest [_ZTest] is fixed-function render state and must be set on the Material (not MPB).
-            int protectUi = FixedVenueAdapter.ProtectUI ? 1 : 0;
+            int protectUi = VirtualEnvironmentManager.ProtectUIFromScenery ? 1 : 0;
             if (protectUi != lastProtectUi)
             {
                 lastProtectUi = protectUi;

@@ -82,6 +82,7 @@ namespace ABPlayer
         void OnExternalSourcesChanged()
         {
             if (!ready) return;
+            OnLoungeExternalSourcesChanged();
             var store = Network.ExternalSources;
             if (extEndpointVersion != store.StateVersion)
             {
@@ -151,6 +152,7 @@ namespace ABPlayer
 
         internal void OnExternalAppResumed()
         {
+            OnLoungeAppResumed();
             if (!extPendingAuthRefresh) return;
             extPendingAuthRefresh = false;
             ResetExternalFilters();
@@ -220,7 +222,7 @@ namespace ABPlayer
                 float w = Mathf.Min(168f, right - x);
                 if (w < 64f) break;
                 var filterBtn = At(header, label, () => Choose(group.Label ?? group.Key, options.ToArray(), selected,
-                    id => SelectExternalFilter(group.Key, id)), x, y, w, height);
+                    id => SelectExternalFilter(group.Key, id)), x, y, w, height, extFilters.Count == 1 && !selectedVisible);
                 if (Style.dropdownChevron) AddDropdownChevron(filterBtn, w);
                 x += w + 12f;
             }

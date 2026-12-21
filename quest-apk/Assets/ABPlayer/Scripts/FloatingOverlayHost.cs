@@ -27,6 +27,9 @@ namespace ABPlayer
 #if ABPLAYER_PICO
         public const int CardHover = 21; // 17–19 are also used by the extra pointers, 20 by scenery.
 #endif
+        // Layers 17, 18, 19 are dynamically claimed by CursorUnderlayRenderer for multi-cursor capture (i = 1, 2, 3).
+        // Layer 20 is reserved for VirtualEnvironmentManager.EnvironmentRenderLayer.
+        public const int LoungeComic = 22;
     }
 
     /// <summary>
@@ -68,7 +71,8 @@ namespace ABPlayer
             Transform sharedUiParent,
             TopBarPanelView owner,
             int compositionDepth = -5,
-            int maxTextureSize = 1024)
+            int maxTextureSize = 1024,
+            bool withFrostedBackground = true)
         {
             this.captureLayer = captureLayer;
             panelSize = initialSize;
@@ -133,19 +137,22 @@ namespace ABPlayer
                 Overlay.SetFixedTextureBounds(fixedTextureSize);
             Overlay.SetComposition(OVROverlay.OverlayType.Underlay, compositionDepth);
 
-            var sharedBg = uiParent ? uiParent.Find("SharedBackgroundPanel") : null;
-            var original = sharedBg ? sharedBg.GetComponent<PassthroughFrostedPanel>() : null;
-            var baseImage = original ? original.GetComponentInChildren<Image>(true) : null;
-            var face = Rect(Front, "Panel background");
-            Stretch(face);
-            Surface(face, baseImage ? baseImage.color : (style ? style.surface : new Color(.1f, .11f, .14f, .92f)), true, style ? style.panelSprite : null);
-            if (original)
+            if (withFrostedBackground)
             {
-                var glass = Front.gameObject.AddComponent<PassthroughFrostedPanel>();
-                glass.frostedMaterialTemplate = original.frostedMaterialTemplate;
-                glass.gaussianBlurMaterialTemplate = original.gaussianBlurMaterialTemplate;
-                glass.windowHistoryMaterialTemplate = original.windowHistoryMaterialTemplate;
-                glass.gaussianBlurSigmaPixels = original.gaussianBlurSigmaPixels;
+                var sharedBg = uiParent ? uiParent.Find("SharedBackgroundPanel") : null;
+                var original = sharedBg ? sharedBg.GetComponent<PassthroughFrostedPanel>() : null;
+                var baseImage = original ? original.GetComponentInChildren<Image>(true) : null;
+                var face = Rect(Front, "Panel background");
+                Stretch(face);
+                Surface(face, baseImage ? baseImage.color : (style ? style.surface : new Color(.1f, .11f, .14f, .92f)), true, style ? style.panelSprite : null);
+                if (original)
+                {
+                    var glass = Front.gameObject.AddComponent<PassthroughFrostedPanel>();
+                    glass.frostedMaterialTemplate = original.frostedMaterialTemplate;
+                    glass.gaussianBlurMaterialTemplate = original.gaussianBlurMaterialTemplate;
+                    glass.windowHistoryMaterialTemplate = original.windowHistoryMaterialTemplate;
+                    glass.gaussianBlurSigmaPixels = original.gaussianBlurSigmaPixels;
+                }
             }
         }
 
@@ -172,6 +179,39 @@ namespace ABPlayer
             panelSize = size;
             if (Front) Front.sizeDelta = size;
             if (HitCollider) HitCollider.size = new Vector3(size.x * .001f, size.y * .001f, .00001f);
+            if (Overlay) Overlay.SetFixedTextureBounds(size);
+        }
+
+        public void SetPose(Vector3 position, Quaternion rotation, float scale = 1f)
+        {
+            if (!Root) return;
+            Root.SetPositionAndRotation(position, rotation);
+            Root.localScale = Vector3.one * Mathf.Max(0.1f, scale);
+            if (Front)
+            {
+                Front.localPosition = Vector3.zero;
+                Front.localRotation = Quaternion.identity;
+                Front.localScale = Vector3.one * .001f;
+            }
+        }
+
+        public void ShowDirect()
+        {
+            if (!Root) return;
+            if (FrontAlpha) FrontAlpha.alpha = 1f;
+            if (!Root.gameObject.activeSelf) Root.gameObject.SetActive(true);
+        }
+
+        public void HideDirect()
+        {
+            if (!Root) return;
+            hovered = false;
+            if (Root.gameObject.activeSelf) Root.gameObject.SetActive(false);
+        }
+
+        public void SetRenderInterval(int interval)
+        {
+            if (Overlay) Overlay.renderInterval = Mathf.Max(1, interval);
         }
 
         public void Open(MonoBehaviour owner, MyVulkanSurfacePlugin player, Transform customAnchor = null, bool placeAbove = false)

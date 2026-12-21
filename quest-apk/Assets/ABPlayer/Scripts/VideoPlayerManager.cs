@@ -9,6 +9,8 @@ using ABPlayer.Models;
 
 namespace ABPlayer
 {
+    internal enum PlaybackEndMode { Repeat = 0, Next = 1, Return = 2 }
+
     public partial class VideoPlayerManager : MonoBehaviour
     {
         public ReactiveProperty<bool> isCurrentVideoReadyAndPlaying { get; } = new ReactiveProperty<bool>(false);
@@ -78,6 +80,39 @@ namespace ABPlayer
         bool inFeed;
         bool resolving;
         bool reachedEnd;
+        const string EndModeKey = "ABPlayer.OnlinePlayback.EndMode";
+        PlaybackEndMode? endMode;
+        internal PlaybackEndMode EndMode => endMode ??= PlayerApp.GetNetworkManager()?.Connections.IsPreview == false
+            ? PlayerPrefs.GetInt(EndModeKey, 0) switch
+            {
+                (int)PlaybackEndMode.Next => PlaybackEndMode.Next,
+                (int)PlaybackEndMode.Return => PlaybackEndMode.Return,
+                _ => PlaybackEndMode.Repeat
+            }
+            : PlaybackEndMode.Repeat;
+
+        internal static bool SupportsEndMode(Feed feed) => feed != null && !feed.isExternalLaunch &&
+            feed.avmMovieId <= 0 && (feed.catalogMedia?.Source switch
+            {
+                "bilibili" => feed.sourceDescriptor?.IsBilibiliLive != true,
+                // The external provider maps live streams to non-seekable descriptors.
+                ExternalSourceRules.SourceId => feed.sourceDescriptor?.Seekable != false,
+                _ => false
+            });
+
+        internal void CycleEndMode()
+        {
+            endMode = EndMode switch
+            {
+                PlaybackEndMode.Repeat => PlaybackEndMode.Next,
+                PlaybackEndMode.Next => PlaybackEndMode.Return,
+                _ => PlaybackEndMode.Repeat
+            };
+            if (PlayerApp.GetNetworkManager()?.Connections.IsPreview != false) return;
+            PlayerPrefs.SetInt(EndModeKey, (int)EndMode);
+            PlayerPrefs.Save();
+        }
+
         NetworkManager.AvmPlayback ticket;
         double watchedSeconds, nextSave, nextHeartbeatAt, resumeSeconds;
         Coroutine compatMonitor;
@@ -189,6 +224,14 @@ namespace ABPlayer
         {
             int page = part != null && part.Page > 0 ? part.Page : (index + 1);
             string raw = part?.Label?.Trim() ?? "";
+            if (part?.PgcSection != null)
+            {
+                if (part.PgcSection.Length > 0)
+                    return (part.PgcSection == "预告" ? "预告" : "附加") + page;
+                int space = raw.IndexOf(' ');
+                string number = space > 0 ? raw.Substring(0, space) : raw;
+                return number.Length is > 0 and <= 6 ? number : $"第{page}集";
+            }
             if (string.IsNullOrEmpty(raw)) return $"P{page}";
             if (HasPartPagePrefix(raw, page))
                 return raw.Length > 14 ? raw.Substring(0, 14) + "…" : raw;
@@ -215,7 +258,7 @@ namespace ABPlayer
                 string raw = part?.Label?.Trim() ?? "";
                 if (string.IsNullOrEmpty(raw))
                     title = $"P{page}";
-                else if (HasPartPagePrefix(raw, page))
+                else if (part?.PgcSection != null || HasPartPagePrefix(raw, page))
                     title = raw;
                 else
                     title = $"P{page} {raw}";
@@ -275,6 +318,10 @@ namespace ABPlayer
         bool playIntent;
         [Flags] enum Suspension { None = 0, Application = 1, Window = 2, Vr = 4, Input = 8, Unmounted = 16 }
         Suspension suspended;
+
+        // Decoder activity can drop during buffering, seeking or track swaps without a user pause.
+        internal bool HasPlaybackIntent => inFeed && playIntent;
+        internal bool IsSuspended => suspended != Suspension.None;
 
         void Awake()
         {
@@ -360,7 +407,7 @@ namespace ABPlayer
             if (pendingPrefsFlushAt >= 0 && Time.realtimeSinceStartupAsDouble >= pendingPrefsFlushAt)
                 FlushPendingPrefs();
             if (refresh2D != null) return;
-            if (inFeed && randomStreamActive) TickShortStream();
+            if (inFeed) TickAdjacentPreload();
             if (inFeed) TickFlatPlayback();
             if (CanAutoFallbackTo2D())
             {
@@ -561,6 +608,8 @@ namespace ABPlayer
 
         void SaveProgress(bool ended = false, bool finished = false, bool flushDisk = true)
         {
+            // PlaySingleMedia and PlayFeed also close a departing session on manual switches.
+            if (reachedEnd && !finished) return;
             if (originalDescriptor?.IsBilibiliLive == true) return;
             if (ticket == null)
             {
@@ -646,16 +695,44 @@ namespace ABPlayer
                 plugin.Fail("视频未能起播，请重试");
                 return;
             }
+            var mode = SupportsEndMode(CurrentPlayingFeed) ? EndMode : PlaybackEndMode.Return;
+            if (mode == PlaybackEndMode.Repeat)
+            {
+                SaveProgress(ended: true, finished: true, flushDisk: false);
+                RepeatCurrentPart();
+                return;
+            }
             if (HasAvmParts && ticket.Index + 1 < ticket.Parts.Count)
             {
                 if (SwitchPartCore(ticket.Index + 1, fromPartEnded: true)) return;
             }
-            else if (!HasAvmParts && onlineParts.Count > 0 && onlinePartIndex >= 0 && onlinePartIndex + 1 < onlineParts.Count)
+            else if (HasNextOnlinePart)
             {
                 if (SwitchPartCore(onlinePartIndex + 1, fromPartEnded: true)) return;
             }
             reachedEnd = true;
             SaveProgress(true, true);
+            if (mode == PlaybackEndMode.Next && !IsPanoramicPlayback)
+            {
+                StartCoroutine(AdvanceAfterEnd(selection));
+                return;
+            }
+            ReturnAfterEnd();
+        }
+
+        void RepeatCurrentPart()
+        {
+            reachedEnd = false;
+            watchedSeconds = resumeSeconds = requestedResume = 0d;
+            nextHeartbeatAt = Time.realtimeSinceStartupAsDouble + 15d;
+            nextSave = Time.realtimeSinceStartupAsDouble + 5d;
+            // Keep the selected part, decoder, playback speed and current 3D track.
+            plugin.RestartFromBeginning();
+            if (playIntent && suspended == Suspension.None) plugin.Play();
+        }
+
+        void ReturnAfterEnd()
+        {
             var vm = PlayerApp.GetViewModel();
             if (vm && vm.CurrentView.Value?.IsFeedStream == true)
             {
@@ -778,7 +855,21 @@ namespace ABPlayer
             int reqPage = targetPart != null && targetPart.Page > 0 ? targetPart.Page : (targetIndex + 1);
             if (resolver != null && feed?.catalogMedia != null)
             {
-                yield return resolver.ResolveOnlineSource(feed.catalogMedia, reqPage, plugin?.CurrentQualityKey ?? "auto", d => resolved = d);
+                // Episode IDs survive reordering and new releases. Only ordinary
+                // multi-part videos use a positional page as their stream identity.
+                bool pgc = targetPart?.EpisodeId > 0 && feed.catalogMedia.Source == "bilibili";
+                var media = pgc ? ResolvePartScopedMedia(feed.catalogMedia, targetPart) : feed.catalogMedia;
+                int page = pgc ? 0 : reqPage;
+                string quality = plugin?.CurrentQualityKey ?? "auto";
+                if (preloadMediaKey != null)
+                {
+                    yield return TryConsumePreloadedOnlineSource(media, page, quality, d => resolved = d);
+                    if (version != selection || !inFeed) yield break;
+                }
+                if (resolved == null)
+                    yield return resolver.ResolveOnlineSource(media, page, quality, d => resolved = d);
+                if (pgc && resolved?.HasVideo == true && resolved.BilibiliEpisodeId != targetPart.EpisodeId)
+                    resolved.Error = "分集列表已变化，请重新选集";
             }
             else if (targetPart != null && !string.IsNullOrEmpty(targetPart.Url))
             {
@@ -804,7 +895,7 @@ namespace ABPlayer
             if (keepPc3D) play3DClick = true;
             onlinePartIndex = targetIndex;
             feed.spatialCache = null;
-            feed.requestedPart = reqPage;
+            feed.requestedPart = resolved.IsPgc ? resolved.PartPage : reqPage;
             feed.bilibiliCid = resolved.Cid > 0 ? resolved.Cid : targetPart.Cid;
             SyncExternalEpisode(feed, resolved);
             ApplyResolvedDescriptor(feed, resolved, preserveExistingParts: true);
@@ -1506,7 +1597,7 @@ namespace ABPlayer
                 int reqPage = feed.requestedPart > 0 ? feed.requestedPart : 0;
                 string desiredQuality = plugin?.CurrentQualityKey ?? "auto";
                 PlaybackSourceDescriptor onlineDesc = null;
-                if (!forceRefresh)
+                if (!forceRefresh && preloadMediaKey != null)
                     yield return TryConsumePreloadedOnlineSource(feed.catalogMedia, reqPage, desiredQuality, d => onlineDesc = d);
                 if (version != selection || !inFeed) yield break;
                 if (onlineDesc == null)
@@ -1630,7 +1721,7 @@ namespace ABPlayer
                 descriptor.VideoTrack.HeaderScopeOrigin = descriptor.PrimaryVideoUrl;
                 descriptor.VideoTrack.Headers["X-Access-Token"] = headers["X-Access-Token"];
             }
-            plugin.PlayDescriptor(descriptor, CurrentPlayingFeed.uuid, Guid.NewGuid().ToString("N"), directStartMs);
+            plugin.PlayDescriptor(descriptor, CurrentPlayingFeed.uuid, null, directStartMs);
             if (directStartMs > 0) resumeSeconds = 0;
             plugin.SetNativeEyeFlatten(0f);
             plugin.SetSeekAvailable(seekable);

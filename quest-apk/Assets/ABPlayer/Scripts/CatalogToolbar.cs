@@ -138,6 +138,12 @@ namespace ABPlayer
 #endif
             uploaderHeaderAvatar = null;
             uploaderHeaderTitle = null;
+            if (IsComicReaderOpen)
+            {
+                search = null;
+                BuildComicReaderToolbar(y, height, debugReserve);
+                return;
+            }
             if (InPcFolders)
             {
                 search = null;
@@ -160,6 +166,12 @@ namespace ABPlayer
             {
                 search = null;
                 BuildEmbyToolbar(y, height, debugReserve);
+                return;
+            }
+            if (InLounge)
+            {
+                search = null;
+                BuildLoungeToolbar(y, height, debugReserve);
                 return;
             }
             if (InUploaderSpace)

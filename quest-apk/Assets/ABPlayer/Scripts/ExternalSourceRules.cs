@@ -384,6 +384,15 @@ namespace ABPlayer
         public static bool ShouldShowModeAuth(bool signedIn, bool needsLogin, bool canQr, bool hasQrCap, bool supportsProviderAuth) =>
             signedIn || supportsProviderAuth || canQr || hasQrCap || needsLogin;
 
+        static bool HasCapability(string[] capabilities, string name) =>
+            capabilities != null && Array.Exists(capabilities,
+                c => string.Equals(c?.Trim(), name, StringComparison.OrdinalIgnoreCase));
+
+        public static bool IsComicMode(string group, string[] capabilities) => HasCapability(capabilities, "comic");
+        public static bool IsMusicMode(string group, string[] capabilities) => HasCapability(capabilities, "music");
+        public static bool IsLoungeMode(string group, string[] capabilities) =>
+            IsComicMode(group, capabilities) || IsMusicMode(group, capabilities);
+
         public static bool IsVideoMode(string group, string[] capabilities)
         {
             string g = (group ?? "").Trim().ToLowerInvariant();

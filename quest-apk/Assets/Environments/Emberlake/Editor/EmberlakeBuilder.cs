@@ -109,7 +109,14 @@ namespace ABPlayer.Editor
                 d.transitionVeilColor = new Color(.035f,.055f,.088f);
                 d.resourcesPrefabPath = "Environments/Emberlake/Emberlake";
                 d.usesAmbientFilmTint = d.supportsFilmLink = true;
-                d.requiresFilmMirrorTexture = d.hasReverb = false;
+                d.requiresFilmMirrorTexture = false;
+                d.ambienceLoop = AssetDatabase.LoadAssetAtPath<AudioClip>("Assets/Environments/Ambience/Hearth.ogg");
+                d.hasReverb = true;
+                d.reverbName = "湖畔营地";
+                d.reverbRoomDb = -27f;
+                d.reverbDecay = .22f;
+                d.reverbDampHz = 4650f;
+                d.reverbSize = 1.18f;
                 EditorUtility.SetDirty(d);
                 CaptureCamp(cam,venue,props);
                 Debug.Log($"[Emberlake] {mesh.vertexCount} vertices, {mats.Length} batches");

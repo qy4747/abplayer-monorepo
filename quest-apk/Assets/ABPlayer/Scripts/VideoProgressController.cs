@@ -42,6 +42,9 @@ namespace ABPlayer
         float lastCapFeedbackAt = -10f;
         TMP_Text elapsedClock, durationClock;
         RawImage scrubPreview;
+        GameObject scrubPreviewCard;
+        Canvas scrubPreviewCanvas;
+        SharedOVROverlayCanvas scrubSharedOverlay;
         UnityWebRequest previewRequest;
         string dragTrack, loadedSheet, requestedSheet;
         (string Url, string Bvid, long Cid) previewSource;
@@ -49,10 +52,14 @@ namespace ABPlayer
         Coroutine shotLookup;
         float nextPreviewAt, previewRequestedAt, lastPointerMoveAt, lastStaleAbortAt = -10f;
         long previewMs = -1, loadedPreviewMs = -1, lastScrubMs = -1;
-        bool wasSliderHidden;
-        float smoothedProgress;
+        bool wasSliderHidden, gestureSeekPreview;
+        float smoothedProgress, nativeProgress;
+        long nativePosMs;
+        string gestureTrack;
+        Image gestureOriginMark;
         bool hasSmoothedProgress;
         internal bool ShowingScrubPreview => scrubPreview && scrubPreview.enabled && scrubPreview.texture;
+        internal bool IsGestureSeekPreviewActive => gestureSeekPreview;
 
         internal void BindToolbarClocks(TMP_Text elapsed, TMP_Text duration)
         {
@@ -62,14 +69,14 @@ namespace ABPlayer
             DisplayTime(_vulkanPlugin ? _vulkanPlugin.PositionMs : 0);
         }
 
-        internal void PlaceInToolbar(RectTransform shell, float inset, float row)
+        internal void PlaceInToolbar(RectTransform shell, float inset, float row, float endInset)
         {
             var host = videoProgressSliderTransform;
-            var center = host.parent.InverseTransformPoint(shell.TransformPoint(new Vector3(shell.rect.center.x,shell.rect.yMax-row)));
+            var center = host.parent.InverseTransformPoint(shell.TransformPoint(new Vector3(shell.rect.center.x - endInset * .5f,shell.rect.yMax-row)));
             center.z = host.localPosition.z;
             host.localPosition = center;
             var slider = (RectTransform)videoProgressSlider.transform;
-            var span = shell.TransformVector(Vector3.right * (shell.rect.width-2*inset));
+            var span = shell.TransformVector(Vector3.right * (shell.rect.width-2*inset-endInset));
             float width = slider.InverseTransformVector(span).magnitude;
             slider.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal,width);
             BackgroundImage.rectTransform.parent.GetComponent<RectTransform>().SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal,width);
@@ -81,7 +88,7 @@ namespace ABPlayer
 
         bool IsSliderVisuallyHidden()
         {
-            if (isDraggingSlider || hoveringOnVideoProgressSlider) return false;
+            if (isDraggingSlider || hoveringOnVideoProgressSlider || gestureSeekPreview) return false;
             if (videoProgressSliderCanvasGroup && videoProgressSliderCanvasGroup.alpha <= 0.001f) return true;
             var topBar = ResolveTopBar();
             return topBar && topBar.topbarCanvasGroup && topBar.topbarCanvasGroup.alpha <= 0.001f;
@@ -98,6 +105,12 @@ namespace ABPlayer
                     smoothedProgress = videoProgressSlider.value;
                     hasSmoothedProgress = true;
                 }
+                return;
+            }
+            if (gestureSeekPreview)
+            {
+                if (!_vulkanPlugin || gestureTrack != _vulkanPlugin.CurrentTrackId) EndGestureSeekPreview(false);
+                else if (previewSource != default) UpdateScrubPreview();
                 return;
             }
             if (videoProgressSlider)
@@ -185,19 +198,48 @@ namespace ABPlayer
                     var texture = DownloadHandlerTexture.GetContent(completed);
                     if (!scrubPreview)
                     {
+                        var shell = CatalogHomeView.Instance?.Presentation?.Shell;
+                        var barCanvas = shell ? shell.parent as RectTransform : null;
+                        var cardParent = barCanvas ? barCanvas : (RectTransform)elapsedClock.transform.parent;
+                        scrubPreviewCard = new GameObject("Seek preview card", typeof(RectTransform));
+                        scrubPreviewCard.layer = cardParent.gameObject.layer;
+                        var cardRect = (RectTransform)scrubPreviewCard.transform;
+                        cardRect.SetParent(cardParent, false);
+                        if (barCanvas)
+                        {
+                            cardRect.localScale = shell.localScale;
+                            cardRect.anchorMin = cardRect.anchorMax = new Vector2(.5f, 1f);
+                            cardRect.pivot = new Vector2(.5f, 0f);
+                            cardRect.sizeDelta = new Vector2(200f, 116f);
+                            var border = scrubPreviewCard.AddComponent<Image>();
+                            border.color = new Color(.06f, .08f, .11f, .92f);
+                            border.raycastTarget = false;
+                            scrubPreviewCanvas = scrubPreviewCard.AddComponent<Canvas>();
+                            scrubSharedOverlay = barCanvas.GetComponentInParent<SharedOVROverlayCanvas>();
+                            if (scrubSharedOverlay) scrubSharedOverlay.RegisterRuntimeCanvas(scrubPreviewCanvas);
+                        }
+                        else
+                        {
+                            cardRect.anchorMin = cardRect.anchorMax = cardRect.pivot = new Vector2(.5f, 1f);
+                            cardRect.sizeDelta = new Vector2(192f, 108f);
+                        }
                         var host = new GameObject("Seek preview", typeof(RectTransform), typeof(RawImage));
-                        host.layer = elapsedClock.gameObject.layer;
+                        host.layer = cardParent.gameObject.layer;
                         scrubPreview = host.GetComponent<RawImage>();
                         scrubPreview.raycastTarget = false;
                         var rect = scrubPreview.rectTransform;
-                        rect.SetParent(elapsedClock.transform.parent, false);
-                        rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(.5f, 1);
-                        rect.sizeDelta = new Vector2(96, 54);
+                        rect.SetParent(cardRect, false);
+                        rect.anchorMin = Vector2.zero;
+                        rect.anchorMax = Vector2.one;
+                        float pad = barCanvas ? 4f : 0f;
+                        rect.offsetMin = new Vector2(pad, pad);
+                        rect.offsetMax = new Vector2(-pad, -pad);
                     }
                     if (scrubPreview.texture) Destroy(scrubPreview.texture);
                     scrubPreview.texture = texture;
                     loadedSheet = requestedSheet;
                     loadedPreviewMs = bili ? -1 : previewMs;
+                    if (scrubPreviewCard) scrubPreviewCard.SetActive(true);
                     scrubPreview.enabled = true;
                 }
                 else if (completed.result == UnityWebRequest.Result.Success)
@@ -235,15 +277,30 @@ namespace ABPlayer
             }
             if (scrubPreview)
             {
-                if (bili) scrubPreview.enabled = loadedSheet == sheet && scrubPreview.texture;
-                else scrubPreview.enabled = scrubPreview.texture && loadedPreviewMs >= 0 && Math.Abs(ms - loadedPreviewMs) <= staleToleranceMs;
+                bool showPreview = bili
+                    ? loadedSheet == sheet && scrubPreview.texture
+                    : scrubPreview.texture && loadedPreviewMs >= 0 && Math.Abs(ms - loadedPreviewMs) <= staleToleranceMs;
+                scrubPreview.enabled = showPreview;
+                if (scrubPreviewCard && scrubPreviewCard.activeSelf != showPreview)
+                    scrubPreviewCard.SetActive(showPreview);
                 if (scrubPreview.uvRect != uv) scrubPreview.uvRect = uv;
-                var parent = (RectTransform)scrubPreview.rectTransform.parent;
-                var slider = (RectTransform)videoProgressSlider.transform;
-                float x = parent.InverseTransformPoint(slider.TransformPoint(
-                    new Vector3(Mathf.Lerp(slider.rect.xMin, slider.rect.xMax, value), 0))).x - parent.rect.center.x;
-                float half = Mathf.Max(0, parent.rect.width * .5f - 52);
-                scrubPreview.rectTransform.anchoredPosition = new Vector2(Mathf.Clamp(x, -half, half), -2);
+                if (showPreview)
+                {
+                    var cardRect = scrubPreviewCard ? (RectTransform)scrubPreviewCard.transform : scrubPreview.rectTransform;
+                    var parent = (RectTransform)cardRect.parent;
+                    var slider = (RectTransform)videoProgressSlider.transform;
+                    var shell = CatalogHomeView.Instance?.Presentation?.Shell;
+                    bool aboveBar = scrubPreviewCanvas != null && shell && parent == shell.parent;
+                    if (aboveBar) cardRect.localScale = shell.localScale;
+                    float x = parent.InverseTransformPoint(slider.TransformPoint(
+                        new Vector3(Mathf.Lerp(slider.rect.xMin, slider.rect.xMax, value), 0))).x - parent.rect.center.x;
+                    float scaleX = Mathf.Abs(cardRect.localScale.x);
+                    float scaleY = Mathf.Abs(cardRect.localScale.y);
+                    float halfCard = cardRect.rect.width * .5f * scaleX + 4f * scaleX;
+                    float half = Mathf.Max(0f, parent.rect.width * .5f - halfCard);
+                    float y = aboveBar ? 10f * scaleY : -2f;
+                    cardRect.anchoredPosition = new Vector2(Mathf.Clamp(x, -half, half), y);
+                }
             }
             if (previewRequest != null || now < nextPreviewAt) return;
             if (bili ? loadedSheet == sheet : previewMs >= 0 && Math.Abs(ms - previewMs) < 100) return;
@@ -283,6 +340,7 @@ namespace ABPlayer
             scrubPreview.enabled = false;
             if (scrubPreview.texture) Destroy(scrubPreview.texture);
             scrubPreview.texture = null;
+            if (scrubPreviewCard) scrubPreviewCard.SetActive(false);
         }
 
         void SetHoverVisual(bool hovered, float duration)
@@ -298,7 +356,7 @@ namespace ABPlayer
             Alpha(FillImage, hovered ? 1f : .9f);
             Alpha(BackgroundImage, hovered ? .72f : .55f);
             bool canSeek = _vulkanPlugin == null || _vulkanPlugin.CanSeek;
-            bool showHandle = canSeek && (hovered || isDraggingSlider);
+            bool showHandle = canSeek && (hovered || isDraggingSlider || gestureSeekPreview);
             if (handle && handle.activeSelf != showHandle) handle.SetActive(showHandle);
             if (playbackTimeCanvasGroup && !elapsedClock)
             {
@@ -355,6 +413,7 @@ namespace ABPlayer
             wasSliderHidden = false;
             hasSmoothedProgress = false;
             smoothVelocity = 0f;
+            EndGestureSeekPreview(false);
             CancelSliderInteraction();
             SetHoverVisual(false, 0f);
         }
@@ -362,7 +421,9 @@ namespace ABPlayer
         private void OnDestroy()
         {
             ClearScrubPreview();
-            if (scrubPreview) Destroy(scrubPreview.gameObject);
+            if (scrubSharedOverlay && scrubPreviewCanvas) scrubSharedOverlay.UnregisterRuntimeCanvas(scrubPreviewCanvas);
+            if (scrubPreviewCard) Destroy(scrubPreviewCard);
+            else if (scrubPreview) Destroy(scrubPreview.gameObject);
             if (playButton) playButton.onClick.RemoveListener(OnPlayButtonClick);
             if (videoProgressSlider) videoProgressSlider.onValueChanged.RemoveListener(OnSliderValueChanged);
             if (videoProgressSliderInteractable)
@@ -415,6 +476,7 @@ namespace ABPlayer
         public void OnSliderBeginInteract()
         {
             if (isDraggingSlider || _vulkanPlugin?.CanSeek != true) return;
+            EndGestureSeekPreview(false);
             isDraggingSlider = true;
             dragTrack = _vulkanPlugin.CurrentTrackId;
             previewSource = PlayerApp.GetVideoPlayerManager()?.ScrubSource ?? default;
@@ -473,10 +535,98 @@ namespace ABPlayer
         {
             if (!available)
             {
+                EndGestureSeekPreview(false);
                 CancelSliderInteraction();
                 if (handle) handle.SetActive(false);
             }
             if (videoProgressSlider) videoProgressSlider.interactable = available;
+        }
+
+        void EnsureGestureOriginMark()
+        {
+            if (gestureOriginMark || !videoProgressSlider || !videoProgressSlider.fillRect) return;
+            var track = videoProgressSlider.fillRect.parent as RectTransform;
+            if (!track) return;
+            var go = new GameObject("GestureSeekOrigin", typeof(RectTransform), typeof(Image));
+            go.layer = track.gameObject.layer;
+            var rect = (RectTransform)go.transform;
+            rect.SetParent(track, false);
+            rect.pivot = new Vector2(.5f, .5f);
+            rect.anchoredPosition = Vector2.zero;
+            rect.sizeDelta = new Vector2(4f, 14f);
+            gestureOriginMark = go.GetComponent<Image>();
+            gestureOriginMark.color = new Color(1f, 1f, 1f, .88f);
+            gestureOriginMark.raycastTarget = false;
+            go.SetActive(false);
+        }
+
+        internal void BeginGestureSeekPreview(long baseMs, long durationMs)
+        {
+            if (isDraggingSlider || _vulkanPlugin == null || !_vulkanPlugin.CanSeek) return;
+            if (durationMs > 0) totalDurationOfCurrentVideo = durationMs;
+            nativePosMs = baseMs;
+            nativeProgress = totalDurationOfCurrentVideo > 0
+                ? Mathf.Clamp01((float)((double)baseMs / totalDurationOfCurrentVideo))
+                : targetProgress;
+            gestureSeekPreview = true;
+            gestureTrack = _vulkanPlugin.CurrentTrackId;
+            if (previewSource == default)
+            {
+                previewSource = PlayerApp.GetVideoPlayerManager()?.ScrubSource ?? default;
+                if (previewSource.Cid > 0)
+                {
+                    var source = previewSource;
+                    shotLookup = StartCoroutine(PlayerApp.GetNetworkManager().Catalog.Bilibili.FetchVideoShots(
+                        source.Bvid, source.Cid, result => { if (source == previewSource) shots = result; }));
+                }
+            }
+            EnsureGestureOriginMark();
+            if (gestureOriginMark && totalDurationOfCurrentVideo > 0)
+            {
+                float originNorm = Mathf.Clamp01((float)((double)baseMs / totalDurationOfCurrentVideo));
+                var rect = gestureOriginMark.rectTransform;
+                rect.anchorMin = rect.anchorMax = new Vector2(originNorm, .5f);
+                rect.anchoredPosition = Vector2.zero;
+                gestureOriginMark.gameObject.SetActive(true);
+                gestureOriginMark.transform.SetAsLastSibling();
+            }
+            SetHoverVisual(true, .08f);
+            UpdateGestureSeekPreview(baseMs, durationMs);
+        }
+
+        internal void UpdateGestureSeekPreview(long targetMs, long durationMs)
+        {
+            if (isDraggingSlider) return;
+            if (!gestureSeekPreview) BeginGestureSeekPreview(targetMs, durationMs);
+            if (!gestureSeekPreview) return;
+            if (durationMs > 0) totalDurationOfCurrentVideo = durationMs;
+            if (videoProgressSlider && totalDurationOfCurrentVideo > 0)
+            {
+                float norm = Mathf.Clamp01((float)((double)targetMs / totalDurationOfCurrentVideo));
+                wasSliderHidden = false;
+                targetProgress = smoothedProgress = norm;
+                hasSmoothedProgress = true;
+                smoothVelocity = 0f;
+                videoProgressSlider.SetValueWithoutNotify(norm);
+            }
+            DisplayTime(targetMs);
+        }
+
+        internal void EndGestureSeekPreview(bool committed)
+        {
+            if (!gestureSeekPreview) return;
+            gestureSeekPreview = false;
+            if (!isDraggingSlider) ClearScrubPreview();
+            if (gestureOriginMark) gestureOriginMark.gameObject.SetActive(false);
+            if (!isDraggingSlider && !hoveringOnVideoProgressSlider) SetHoverVisual(false, .15f);
+            if (!committed && !isDraggingSlider)
+            {
+                targetProgress = smoothedProgress = nativeProgress;
+                hasSmoothedProgress = true;
+                smoothVelocity = 0f;
+                if (videoProgressSlider) videoProgressSlider.SetValueWithoutNotify(nativeProgress);
+                DisplayTime(nativePosMs);
+            }
         }
 
         private void OnSliderValueChanged(float val)
@@ -512,8 +662,9 @@ namespace ABPlayer
 
         public void UpdateProgressFromNative(float normalizedProgress)
         {
-            if (isDraggingSlider) return;
-            targetProgress = Mathf.Clamp01(normalizedProgress);
+            nativeProgress = Mathf.Clamp01(normalizedProgress);
+            if (isDraggingSlider || gestureSeekPreview) return;
+            targetProgress = nativeProgress;
             if (targetProgress == 0f && videoProgressSlider)
             {
                 smoothVelocity = 0;
@@ -525,11 +676,12 @@ namespace ABPlayer
 
         public void UpdateTimeDisplay(long currentMs, long durationMs)
         {
+            nativePosMs = currentMs;
             if (durationMs > 0)
             {
                 totalDurationOfCurrentVideo = durationMs;
             }
-            if (!isDraggingSlider) DisplayTime(currentMs);
+            if (!isDraggingSlider && !gestureSeekPreview) DisplayTime(currentMs);
         }
 
         void DisplayTime(long currentMs)

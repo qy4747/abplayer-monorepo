@@ -10,7 +10,7 @@
 | 文档 | 目标 | 内部执行节奏 | 门禁要求 |
 |---|---|---|---|
 | **总纲**（本文件） | 已拍板决策、目录拓扑、三阶段分发切换、跨端契约 A–F、定量性能基线、20+ 项 3D 验收表、18 条禁区 | — | 全波次唯一契约真源 |
-| [WAVE-0-MONOREPO-BOOTSTRAP.md](./WAVE-0-MONOREPO-BOOTSTRAP.md) | 建 `H:\Workspace\abplayer-monorepo`、只读迁入五个旧源码目录工作区（迁入前/后 A/B/C 哈希校验）、解耦运行数据目录（分发版默认 `%LOCALAPPDATA%\ABPlayer`）、落齐**最小可用**导出/构建/递增版本号/验证脚本与独立打包黑名单 | 主代理算基线哈希 A 并锁结构 → 3 路分目录迁入 → 主代理 A/B/C 哈希校验与全量基线验证 | Tier 1 离线全绿（含 `race`/Unity/APK 试编）；旧目录零改动 |
+| [WAVE-0-MONOREPO-BOOTSTRAP.md](./WAVE-0-MONOREPO-BOOTSTRAP.md) | 建 `H:\dengji85\abplayer-monorepo`、只读迁入五个旧源码目录工作区（迁入前/后 A/B/C 哈希校验）、解耦运行数据目录（分发版默认 `%LOCALAPPDATA%\ABPlayer`）、落齐**最小可用**导出/构建/递增版本号/验证脚本与独立打包黑名单 | 主代理算基线哈希 A 并锁结构 → 3 路分目录迁入 → 主代理 A/B/C 哈希校验与全量基线验证 | Tier 1 离线全绿（含 `race`/Unity/APK 试编）；旧目录零改动 |
 | [WAVE-1-SAFETY-AND-PAIRING.md](./WAVE-1-SAFETY-AND-PAIRING.md) | **P0 数据安全 + 服务底座 + 配对凭据**：AVM 全入口显式删除与扫描保护、桌面服务归属与 `portkill` fail-closed、**双服务同步落齐 `library_id`/健康/注销基础契约**、ADB/LAN 配对协议与凭据隔离、APK 加密令牌与首连确认 | 主代理锁契约 → 4 路严格按目录并行 → 主代理集成联调 | Tier 1 全绿；Tier 2 真机配对（设备离线可挂待验清单） |
 | [WAVE-2-PLAYBACK-3D-AND-STABILITY.md](./WAVE-2-PLAYBACK-3D-AND-STABILITY.md) | **分 2A → 2B 两阶段**：**2A** 统一多版本/分段/分 P/文件级进度/`stream2d`/固定缓存桌面独占/Spatial 线程与原子 HLS 及全量+单任务指标快照/桌面拆超时与修清缓存；**2B** 极简全局 3D 开关与平面驻留（严禁进入 VR180/360）+ 改前真机基线 | 先跑 **Stage 2A**（4 路按目录）并过测 → 再跑 **Stage 2B**（APK 3D 专项） | Tier 1 全绿；**3D 体验项必须过 Tier 2/3 真机验收** |
 | [WAVE-3-PERF-UX-AND-RELEASE.md](./WAVE-3-PERF-UX-AND-RELEASE.md) | **渲染性能 + 体验打磨 + 正式分发加固**：APK 共享画布按需重绘/进度环/列表虚拟化/断网保活/覆盖设置/首页收敛；桌面虚拟化/停空闲波形/10 项交互断点；模型 0 字节与依赖检测；全新分发包名正式签名与隔离数据实测 | 主代理锁 UI/发布清单 → 3 路按目录并行 → 真机 A/B 性能对照 + 隔离真实数据全链路验收 | **Tier 1–3 与 Tier 4A 全部通过**后方可执行 Tier 4B 正式切换 |
@@ -20,12 +20,12 @@
 ## 二、已拍板的产品与架构总决策（硬约束，禁止擅改）
 
 1. **全新分发版 Monorepo + 全新分发包名，自用版全程不动**：
-   - 新仓定位为**正式分发版**，路径 `H:\Workspace\abplayer-monorepo`，对应四个模块（桌面、AVM、Spatial、Quest APK）。
+   - 新仓定位为**正式分发版**，路径 `H:\dengji85\abplayer-monorepo`，对应四个模块（桌面、AVM、Spatial、Quest APK）。
    - 日常在跑的五个旧源码目录（`ab-player-desktop`、`avm-review` 及其线上 8770 进程与真实 `data/library.db`、`avm-server`、`spatial-3d-server`、`ab-player`）作为**自用基线全程保留、零改动、不中途切换**。
    - **全新分发 APK 包名**：新仓采用独立分发包名 **`com.abplayer.vr`**（可在 `contracts/schema_version.json` 单源配置）配正式发布签名，与头显里日常在用的自用包 `com.abplayer.xr`（Debug 签名）**天然并存、永不覆盖冲突**。
-   - **分发版默认数据目录**：业务代码默认使用 `%LOCALAPPDATA%\ABPlayer`（首次使用允许用户为大型模型与 3D 缓存选择其他磁盘，避免挤爆 C 盘）；本机开发期通过启动配置/环境变量 `ABPLAYER_DATA_DIR=H:\Workspace\abplayer-data` 覆盖，**严禁将 H 盘硬编码进业务代码**。
+   - **分发版默认数据目录**：业务代码默认使用 `%LOCALAPPDATA%\ABPlayer`（首次使用允许用户为大型模型与 3D 缓存选择其他磁盘，避免挤爆 C 盘）；本机开发期通过启动配置/环境变量 `ABPLAYER_DATA_DIR=H:\dengji85\abplayer-data` 覆盖，**严禁将 H 盘硬编码进业务代码**。
 2. **AVM 唯一源码基线（绝不同步旧前端）**：
-   - 以当前线上运行且最完善的 `H:\Workspace\avm-review` 工作区为唯一基线（含 `app/roots.py`、增强 `parser.split_volume` 及线上 `web_dist`）。
+   - 以当前线上运行且最完善的 `H:\dengji85\avm-review` 工作区为唯一基线（含 `app/roots.py`、增强 `parser.split_volume` 及线上 `web_dist`）。
    - **严禁**从 `avm-server` 同步前端；仅在 Wave 2A 择优吸纳 `avm-server` 纯后端的 `app/multipart.py` 与 `app/quest.py`（多版本分组、缺段 409、playback 回传 `files`/`start_index`、`file_id` 作用域状态）。
 3. **固定缓存（Pin / Retain）收归 PC 桌面端独占写入**：
    - 端侧 3D 纯实时无需缓存，PC 也向实时拖动演进；固定缓存仅在显卡性能不足需要离线整片全缓时才有意义。
@@ -48,16 +48,16 @@
 
 | 阶段 | 使用的数据目录 | 允许的操作与安全硬约束 | 退出 / 切换条件 |
 |---|---|---|---|
-| **阶段 1：开发期**（Wave 0–3） | 开发配置指向 `H:\Workspace\abplayer-data\`（空库 + 合成媒体库）；分发默认 `%LOCALAPPDATA%\ABPlayer` | 全部读写、破坏性误删回归测试、Schema 升级（写入 `library_id`）；**禁止连接或读写旧自用 8770/8790 与 `avm-review\data\`** | 不触碰旧自用目录与真实媒体 |
-| **阶段 2：分发版隔离验证期**（Tier 4A，Wave 3 产出 EXE+APK 后） | 独立隔离目录 `H:\Workspace\abplayer-staging-data\`（以 **SQLite 一致性在线备份/WAL 快照** 复制 `library.db` + `covers/` + `previews/` + `avatars/` + `fanarts/` + 清洗后配置） | **⚠️ 数据库隔离 ≠ 真实媒体隔离**（库内记录仍指向真实 `E:/F:/D:/Y:` 文件！）：<br>1. 隔离启动前必须清洗端口、扫描目录、服务地址与凭据，严禁连向旧服；<br>2. **真实媒体严格只读**（仅验证库兼容、封面加载、2D/3D 播放，**严禁执行任何物理删除/移动/覆盖/清理**）；<br>3. 所有删除、回收站、清理、扫描误标验证**一律只在独立合成媒体目录执行** | Tier 4A 通过：真实 2,400+ 片库兼容、播放与封面加载零回归 |
+| **阶段 1：开发期**（Wave 0–3） | 开发配置指向 `H:\dengji85\abplayer-data\`（空库 + 合成媒体库）；分发默认 `%LOCALAPPDATA%\ABPlayer` | 全部读写、破坏性误删回归测试、Schema 升级（写入 `library_id`）；**禁止连接或读写旧自用 8770/8790 与 `avm-review\data\`** | 不触碰旧自用目录与真实媒体 |
+| **阶段 2：分发版隔离验证期**（Tier 4A，Wave 3 产出 EXE+APK 后） | 独立隔离目录 `H:\dengji85\abplayer-staging-data\`（以 **SQLite 一致性在线备份/WAL 快照** 复制 `library.db` + `covers/` + `previews/` + `avatars/` + `fanarts/` + 清洗后配置） | **⚠️ 数据库隔离 ≠ 真实媒体隔离**（库内记录仍指向真实 `E:/F:/D:/Y:` 文件！）：<br>1. 隔离启动前必须清洗端口、扫描目录、服务地址与凭据，严禁连向旧服；<br>2. **真实媒体严格只读**（仅验证库兼容、封面加载、2D/3D 播放，**严禁执行任何物理删除/移动/覆盖/清理**）；<br>3. 所有删除、回收站、清理、扫描误标验证**一律只在独立合成媒体目录执行** | Tier 4A 通过：真实 2,400+ 片库兼容、播放与封面加载零回归 |
 | **阶段 3：正式自然切换与回退**（Tier 4B） | 正式数据目录（先对旧 `avm-review\data\` 整目录做只读时间戳备份，再切至分发版接管） | 1. 核对 8770/8790 确认旧进程已优雅停服（**严禁新旧 AVM 同时读写同一 `library.db`**）；<br>2. 启动新分发版 `ABPlayer-Desktop.exe` 并核对内嵌服务哈希与预期一致；<br>3. 核对桌面显示的库路径、`library_id` 与影片总数；<br>4. 保留旧自用目录与备份包作为可回退基线（旧程序风险警告永久保留于旧版说明中） | 异常时停新服、还原备份、拉起旧自用目录无损回退 |
 
 ---
 
-## 四、Monorepo 目录拓扑（`H:\Workspace\abplayer-monorepo`）
+## 四、Monorepo 目录拓扑（`H:\dengji85\abplayer-monorepo`）
 
 ```text
-H:\Workspace\abplayer-monorepo\
+H:\dengji85\abplayer-monorepo\
 ├── AGENTS.md                        # 新仓统一规范（模块入口、验证命令、单源规则、回收站规则）
 ├── .gitignore                       # 严格按模块限定路径（避免 bare data/models/cache 误杀源码）
 ├── docs\blueprint\                  # 本施工蓝图目录（v1.1）
@@ -91,7 +91,7 @@ H:\Workspace\abplayer-monorepo\
   {
     "ok": true,
     "library_id": "550e8400-e29b-41d4-a716-446655440000",
-    "db_path": "H:\\Workspace\\abplayer-data\\avm\\library.db",
+    "db_path": "H:\\dengji85\\abplayer-data\\avm\\library.db",
     "bind_scope": "lan",
     "version": "1.13.1-mono"
   }
@@ -103,7 +103,7 @@ H:\Workspace\abplayer-monorepo\
     "ok": true,
     "engine_state": "ready",
     "worker_alive": true,
-    "avm_db_path": "H:\\Workspace\\abplayer-data\\avm\\library.db",
+    "avm_db_path": "H:\\dengji85\\abplayer-data\\avm\\library.db",
     "avm_library_id": "550e8400-e29b-41d4-a716-446655440000",
     "avm_library_match": true,
     "capabilities": {

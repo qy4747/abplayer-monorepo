@@ -90,6 +90,19 @@ namespace ABPlayer
             {
                 At(header, "刷新", () => { if (!State.Loading) { Network.CloudClient.ClearTransientCaches(); Reload(); } }, right - 92, y, 92, height);
                 right -= 104;
+                var folderImages = new List<CatalogMedia>();
+                if (State?.Items != null)
+                    for (int i = 0; i < State.Items.Count; i++)
+                        if (State.Items[i] != null && State.Items[i].Group != RemoteMediaRules.CloudDriveFolderGroup &&
+                            LoungeRules.IsPicture(State.Items[i].Title))
+                            folderImages.Add(State.Items[i]);
+                if (folderImages.Count > 0)
+                {
+                    string readLbl = $"漫画阅读({folderImages.Count}页)";
+                    float readW = Mathf.Clamp(readLbl.Length * Style.labelSize * 0.85f + 30f, 140f, 198f);
+                    At(header, readLbl, () => OpenCloudDriveComicImages(active, folderImages), right - readW, y, readW, height, true);
+                    right -= readW + 12f;
+                }
                 bool hasPaging = cloudBrowser.HasPrevious || cloudBrowser.HasNext;
                 if (cloudBrowser.HasNext)
                     At(header, "下一页", () => { if (!State.Loading && cloudBrowser.ChangePage(1)) Reload(); }, right - 100, y, 100, height);
@@ -142,7 +155,7 @@ namespace ABPlayer
             if (store.IsVaultLocked) return "系统密钥库暂时不可用，已锁定凭据保护\n请点击「管理网盘」重试解锁";
             if (cloudShowRecent) return "暂无网盘最近播放记录";
             if (store.Drives.Count == 0) return "尚未添加网盘连接\n请点击右上角「管理网盘」添加 WebDAV / OpenList / 115，或在桌面端 ABPlayer 一键同步";
-            return cloudBrowser.IsRoot ? "该网盘根目录暂无可播放的视频" : "这个文件夹中没有可播放的视频";
+            return cloudBrowser.IsRoot ? "该网盘根目录暂无可播放的视频、漫画或音乐" : "这个文件夹中没有可播放的视频、漫画或音乐";
         }
 
         IEnumerator BrowseCloudDrive(CatalogBrowseState state, string cursor, Action<CatalogPage> done)
@@ -202,6 +215,32 @@ namespace ABPlayer
                 Show();
                 return;
             }
+            var activeDrive = Network.CloudDrives.ActiveDrive;
+            if (activeDrive != null && !cloudShowRecent)
+            {
+                if (LoungeRules.IsArchive(media.Title))
+                {
+                    OpenCloudDriveComicArchive(activeDrive, media, State?.Items);
+                    return;
+                }
+                if (LoungeRules.IsPicture(media.Title))
+                {
+                    var imgs = new List<CatalogMedia>();
+                    if (State?.Items != null)
+                        for (int i = 0; i < State.Items.Count; i++)
+                            if (State.Items[i] != null && State.Items[i].Group != RemoteMediaRules.CloudDriveFolderGroup &&
+                                LoungeRules.IsPicture(State.Items[i].Title))
+                                imgs.Add(State.Items[i]);
+                    if (imgs.Count == 0) imgs.Add(media);
+                    OpenCloudDriveComicImages(activeDrive, imgs, media);
+                    return;
+                }
+                if (LoungeRules.IsMusic(media.Title))
+                {
+                    PlayCloudDriveAudio(activeDrive, media, State?.Items);
+                    return;
+                }
+            }
             if (RemoteMediaRules.TryParseCloudItemUri(media.Uri, out string driveId, out string itemId))
                 Network.CloudDrives.RecordRecent(driveId, itemId, media.Title, media.FileBytes);
             var playable = new List<CatalogMedia>();
@@ -210,7 +249,8 @@ namespace ABPlayer
                 for (int i = 0; i < State.Items.Count; i++)
                 {
                     var item = State.Items[i];
-                    if (item != null && item.Group != RemoteMediaRules.CloudDriveFolderGroup)
+                    if (item != null && item.Group != RemoteMediaRules.CloudDriveFolderGroup &&
+                        RemoteMediaRules.IsVideoFilename(item.Title))
                         playable.Add(item);
                 }
             }

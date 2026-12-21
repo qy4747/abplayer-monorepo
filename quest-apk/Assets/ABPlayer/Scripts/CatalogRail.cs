@@ -26,6 +26,7 @@ namespace ABPlayer
             new(RemoteMediaRules.CloudDriveSourceId, RemoteMediaRules.CloudDriveDisplayName, -1),
             new(RemoteMediaRules.EmbySourceId, RemoteMediaRules.EmbyDisplayName, -1),
             new(ExternalSourceRules.SourceId, ExternalSourceRules.DefaultDisplayName, -1),
+            new("lounge", "漫听空间", -1),
             new("tasks", "任务", 3),
             new("settings", "设置", 4),
         };
@@ -87,13 +88,23 @@ namespace ABPlayer
                 var b = rect.GetComponentInChildren<Button>(true);
                 b.name = entry.Name;
                 effects[i] = b.GetComponent<ButtonHoverAlphaEffect>();
-                b.onClick.AddListener(() => { ClearHover(); home.Navigate(entry.Route); });
+                b.onClick.AddListener(() =>
+                {
+                    ClearHover();
+                    home.Navigate(entry.Route);
+                });
                 var stripe = Rect(rect, "Selected");
                 Box(stripe, -4, 13, 2, 18);
                 stripes[i] = Surface(stripe, style.accent, false);
                 var icon = b.transform.Find("icon").GetComponent<Image>();
                 icon.enabled = false;
-                if (entry.Route == AvmFolderBrowser.Tab)
+                if (entry.Route == "lounge")
+                {
+                    var label = Text(icon.transform, "漫听", "漫听", 11, Color.white, true);
+                    Stretch(label.rectTransform);
+                    label.rectTransform.sizeDelta = new Vector2(12, 0);
+                }
+                else if (entry.Route == AvmFolderBrowser.Tab)
                     FolderGlyph(icon.transform, 22f, Color.white);
                 else if (entry.Route == RemoteMediaRules.CloudDriveSourceId)
                     CloudGlyph(icon.transform, 22f, Color.white);

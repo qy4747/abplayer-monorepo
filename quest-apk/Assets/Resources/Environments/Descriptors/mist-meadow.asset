@@ -26,6 +26,7 @@ MonoBehaviour:
   filmMirrorSize: {x: 256, y: 144}
   usesAmbientFilmTint: 1
   glassExposure: 0.88
+  ambienceLoop: {fileID: 8300000, guid: 767410d3837140d2a5495f926ebb0516, type: 3}
   hasReverb: 1
   reverbName: "\u96FE\u6C14\u8349\u539F"
   reverbRoomDb: -19

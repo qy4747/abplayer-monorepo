@@ -7,6 +7,7 @@ namespace ABPlayer
     {
         public bool HasVideo;
         internal Texture2D PhotoSource;
+        internal RenderTexture UnfilteredVideo;
         internal bool HasLinkedImage => FilmLinkEnabled && (HasVideo || PhotoSource);
         public bool FilmLinkEnabled;
         public RenderTexture FilmMirrorTexture;
@@ -67,15 +68,18 @@ namespace ABPlayer
         public readonly VirtualEnvironmentDescriptor Descriptor;
         public readonly Transform EnvironmentRoot;
         public readonly VirtualEnvironmentManager Manager;
+        public readonly VenueTuning Tuning;
 
         public EnvironmentEnterContext(
             VirtualEnvironmentDescriptor descriptor,
             Transform environmentRoot,
-            VirtualEnvironmentManager manager)
+            VirtualEnvironmentManager manager,
+            VenueTuning tuning = null)
         {
             Descriptor = descriptor;
             EnvironmentRoot = environmentRoot;
             Manager = manager;
+            Tuning = tuning;
         }
     }
 
@@ -89,6 +93,7 @@ namespace ABPlayer
         public const int MaxSafeEnvironmentRenderQueue = 2750;
         public const int MinNormalizedTransparentQueue = 2600;
         public const int ForbiddenQueueThreshold = 2850;
+        public AudioClip bundledAmbience;
 
         readonly List<Material> ownedQueueClones = new List<Material>();
 

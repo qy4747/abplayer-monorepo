@@ -1,0 +1,220 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text.RegularExpressions;
+
+namespace ABPlayer
+{
+    internal static class LoungeRules
+    {
+        internal const int MaxImageBytes = 24 * 1024 * 1024;
+        internal const int MaxLyricsBytes = 1024 * 1024;
+        internal const int MaxEdge = 4096;
+        internal const int ComicMaxEdge = 2048;
+        internal const int MaxRequests = 3;
+        internal const float ComicBaseWidth = 1.92f;
+        internal const float ComicBaseHeight = 1.08f;
+        internal const float ComicChromeMinScale = 1.0f;
+        internal const float ComicChromeMaxScale = 1.45f;
+        internal static bool InWindow(int index, int current) => index >= current - 2 && index <= current + 3;
+
+        internal static void ComputeComicChromeLayout(
+            float readerScale,
+            out float chromeWidth,
+            out float chromeHeight,
+            out float sizeHandleX,
+            out float sizeHandleY,
+            out float positionBarY)
+        {
+            float clamped = float.IsFinite(readerScale) ? readerScale : ComicChromeMinScale;
+            if (clamped < ComicChromeMinScale) clamped = ComicChromeMinScale;
+            else if (clamped > ComicChromeMaxScale) clamped = ComicChromeMaxScale;
+            chromeWidth = ComicBaseWidth * clamped;
+            chromeHeight = ComicBaseHeight * clamped;
+            sizeHandleX = 0.5f * chromeWidth - 0.05f;
+            sizeHandleY = -0.5f * chromeHeight - 0.031f;
+            positionBarY = -0.5f * chromeHeight - 0.06f;
+        }
+
+        internal static bool TryParseRawRgbaHeader(sbyte[] packet, int maxEdge, out int width, out int height)
+        {
+            width = height = 0;
+            if (packet == null || packet.Length < 12) return false;
+            int w = ((byte)packet[0]) | (((byte)packet[1]) << 8) | (((byte)packet[2]) << 16) | (((byte)packet[3]) << 24);
+            int h = ((byte)packet[4]) | (((byte)packet[5]) << 8) | (((byte)packet[6]) << 16) | (((byte)packet[7]) << 24);
+            if (w <= 0 || h <= 0 || w > maxEdge || h > maxEdge) return false;
+            long expected = 8L + (long)w * h * 4L;
+            if (expected != packet.Length) return false;
+            width = w;
+            height = h;
+            return true;
+        }
+
+        internal static int ResolveComicSlideSign(int pageDelta, bool rtl)
+        {
+            if (pageDelta == 0) return 0;
+            int sign = pageDelta > 0 ? 1 : -1;
+            return rtl ? -sign : sign;
+        }
+
+        internal static float CubicEaseOut(float t)
+        {
+            if (t <= 0f) return 0f;
+            if (t >= 1f) return 1f;
+            float u = 1f - t;
+            return 1f - u * u * u;
+        }
+
+        internal static bool IsTrack(string kind, int count) =>
+            string.IsNullOrWhiteSpace(kind) ? count <= 1 : kind.Equals("track", StringComparison.OrdinalIgnoreCase);
+        internal static bool IsPicture(string name) =>
+            Path.GetExtension(name)?.ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".webp";
+        internal static bool IsArchive(string name) =>
+            Path.GetExtension(name)?.ToLowerInvariant() is ".zip" or ".cbz";
+        internal static bool IsMusic(string name) =>
+            Path.GetExtension(name)?.ToLowerInvariant() is ".mp3" or ".flac" or ".m4a" or ".aac" or ".ogg" or ".wav";
+        internal static bool IsFile(string name) => IsMusic(name) || IsArchive(name) || IsPicture(name) ||
+            name.EndsWith(".lrc", StringComparison.OrdinalIgnoreCase);
+
+        // Compare digit runs by significant length first. Even long catalogue numbers need no conversion to int.
+        internal static int Natural(string a, string b)
+        {
+            int i = 0, j = 0;
+            bool Digit(char c) => c >= '0' && c <= '9';
+            while (i < a.Length && j < b.Length)
+            {
+                if (Digit(a[i]) && Digit(b[j]))
+                {
+                    while (i < a.Length && a[i] == '0') i++;
+                    while (j < b.Length && b[j] == '0') j++;
+                    int p = i, q = j;
+                    while (i < a.Length && Digit(a[i])) i++;
+                    while (j < b.Length && Digit(b[j])) j++;
+                    int d = (i - p).CompareTo(j - q);
+                    if (d == 0) d = string.CompareOrdinal(a, p, b, q, i - p);
+                    if (d != 0) return d;
+                }
+                else
+                {
+                    int d = char.ToUpperInvariant(a[i++]).CompareTo(char.ToUpperInvariant(b[j++]));
+                    if (d != 0) return d;
+                }
+            }
+            int rest = (a.Length - i).CompareTo(b.Length - j);
+            return rest != 0 ? rest : string.CompareOrdinal(a, b);
+        }
+
+        internal static bool Webtoon(string mode, IEnumerable<float> ratios)
+        {
+            if (mode == "webtoon") return true;
+            if (mode == "page") return false;
+            var sample = ratios.Where(r => r > 0 && float.IsFinite(r)).OrderBy(r => r).ToArray();
+            int n = sample.Length;
+            return n > 0 && (sample[n / 2] + sample[(n - 1) / 2]) * .5f >= 2.2f;
+        }
+
+        internal static string PagesPath(string mode, string item, string chapter, int chapterIndex,
+            string route, string episodeExtra, string cardExtra)
+        {
+            string Escape(string value) => Uri.EscapeDataString(value ?? "");
+            string extra = string.IsNullOrEmpty(episodeExtra) ? cardExtra : episodeExtra;
+            return "/api/v1/modes/" + Escape(mode) + "/pages?id=" + Escape(item)
+                + "&chapterId=" + Escape(chapter) + "&chapterIndex=" + chapterIndex.ToString(CultureInfo.InvariantCulture)
+                + (string.IsNullOrEmpty(route) ? "" : "&routeId=" + Escape(route))
+                + (string.IsNullOrEmpty(extra) ? "" : "&extra=" + Escape(extra));
+        }
+
+        internal static string[] ListPages(Stream input)
+        {
+            using var zip = new ZipArchive(input, ZipArchiveMode.Read);
+            var pages = new List<string>();
+            foreach (var entry in zip.Entries)
+            {
+                string name = entry.FullName.Replace('\\', '/');
+                if (!IsPicture(name) || name.StartsWith("/") || name.Split('/').Any(
+                    p => p.Length == 0 || p.StartsWith(".") || p == "__MACOSX")) continue;
+                pages.Add(entry.FullName);
+            }
+            pages.Sort(Natural);
+            return pages.ToArray();
+        }
+
+        internal static byte[] ReadPage(Stream input, string name)
+        {
+            using var zip = new ZipArchive(input, ZipArchiveMode.Read);
+            var entry = zip.GetEntry(name);
+            if (entry == null) throw new InvalidDataException("漫画页已变动，请重新打开");
+            using var data = entry.Open();
+            return ReadBytes(data, entry.Length, MaxImageBytes);
+        }
+
+        internal static byte[] ReadBytes(Stream input, long length, int limit)
+        {
+            if (length < 1 || length > limit) throw new InvalidDataException("文件过大或为空");
+            var bytes = new byte[(int)length];
+            int offset = 0;
+            while (offset < bytes.Length)
+            {
+                int count = input.Read(bytes, offset, bytes.Length - offset);
+                if (count <= 0) throw new EndOfStreamException();
+                offset += count;
+            }
+            if (input.ReadByte() != -1) throw new InvalidDataException("文件长度有变动");
+            return bytes;
+        }
+    }
+
+    internal sealed class LoungeLyrics
+    {
+        internal readonly List<(long ms, string text, string translation)> Lines = new();
+        static readonly Regex Stamp = new(@"\[(\d{1,4}):([0-5]\d)(?:\.(\d{1,3}))?\]");
+        static readonly Regex Offset = new(@"\[offset:\s*([+-]?\d+)\]", RegexOptions.IgnoreCase);
+        internal static LoungeLyrics Parse(string lrc, string translated = null, bool plain = false)
+        {
+            var result = new LoungeLyrics();
+            var translations = new Dictionary<long, string>();
+            void Read(string source, bool isTranslation)
+            {
+                if (string.IsNullOrWhiteSpace(source)) return;
+                int.TryParse(Offset.Match(source).Groups[1].Value, out int offset);
+                foreach (string row in source.TrimStart('\uFEFF').Split('\n'))
+                {
+                    var matches = Stamp.Matches(row);
+                    string text = Stamp.Replace(row, "").Trim();
+                    if (text.Length == 0) continue;
+                    foreach (Match match in matches)
+                    {
+                        long ms = int.Parse(match.Groups[1].Value) * 60000L + int.Parse(match.Groups[2].Value) * 1000L
+                            + int.Parse(match.Groups[3].Value.PadRight(3, '0')) - offset;
+                        if (isTranslation) translations[ms] = text;
+                        else result.Lines.Add((ms, text, translations.TryGetValue(ms, out var trans) ? trans : ""));
+                    }
+                }
+            }
+            if (!plain)
+            {
+                Read(translated, true);
+                Read(lrc, false);
+            }
+            result.Lines.Sort((a, b) => a.ms.CompareTo(b.ms));
+            if (result.Lines.Count == 0 && !string.IsNullOrWhiteSpace(lrc))
+                result.Lines.Add((0, lrc.Trim(), ""));
+            return result;
+        }
+
+        internal int IndexAt(long ms)
+        {
+            int lo = 0, hi = Lines.Count;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) / 2;
+                if (Lines[mid].ms <= ms) lo = mid + 1;
+                else hi = mid;
+            }
+            return lo - 1;
+        }
+    }
+}

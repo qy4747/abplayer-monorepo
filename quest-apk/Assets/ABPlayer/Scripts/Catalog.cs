@@ -18,6 +18,7 @@ namespace ABPlayer
         MediaCatalogRepository repository;
         ExternalSourceStore externalSources;
         ExternalSourceClient externalClient;
+        ExternalSourceClient loungeExternalClient;
         CloudDriveStore cloudDrives;
         CloudDriveClient cloudClient;
         EmbyStore embyServers;
@@ -28,6 +29,7 @@ namespace ABPlayer
         public ExternalSourceStore ExternalSources => externalSources ??= new ExternalSourceStore(
             Connections.IsPreview ? new Dictionary<string, string>() : null);
         internal ExternalSourceClient ExternalClient => externalClient ??= new ExternalSourceClient(ExternalSources);
+        internal ExternalSourceClient LoungeExternalClient => loungeExternalClient ??= new ExternalSourceClient(ExternalSources, lounge: true);
         public CloudDriveStore CloudDrives => cloudDrives ??= new CloudDriveStore(
             Connections.IsPreview ? new Dictionary<string, string>() : null);
         internal CloudDriveClient CloudClient => cloudClient ??= new CloudDriveClient(CloudDrives);

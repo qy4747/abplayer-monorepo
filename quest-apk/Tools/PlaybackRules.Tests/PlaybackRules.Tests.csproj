@@ -11,6 +11,7 @@
     <Compile Include="../../Assets/ABPlayer/Scripts/PhotoViewerRules.cs" Link="PhotoViewerRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/BilibiliSearchSuggestRules.cs" Link="BilibiliSearchSuggestRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/ExternalSourceRules.cs" Link="ExternalSourceRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/LoungeRules.cs" Link="LoungeRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/RemoteMediaRules.cs" Link="RemoteMediaRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/WebDavXmlParser.cs" Link="WebDavXmlParser.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/CloudDriveRules.cs" Link="CloudDriveRules.cs" />

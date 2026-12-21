@@ -5,7 +5,16 @@
 # 首次远程访问前在宿主机设置 AVM_ACCESS_TOKEN，日志不显示令牌。
 services:
   avm:
-    build: .
+    # 默认使用 GitHub Actions 自动构建的多架构镜像（NAS 免编译，推荐）
+    #   docker compose pull && docker compose up -d
+    # 如需本地构建：注释掉下面的 image，取消 build 段注释
+    image: ghcr.io/dengji85/avm:latest
+    # build:
+    #   context: .
+    #   args:
+    #     # 1=内置 chromium（av-wiki 的 CDP 抓取可用，镜像更大）
+    #     # 0=精简，不含 chromium（其余数据源不受影响）
+    #     INSTALL_CHROMIUM: "1"
     container_name: avm
     restart: unless-stopped
     environment:

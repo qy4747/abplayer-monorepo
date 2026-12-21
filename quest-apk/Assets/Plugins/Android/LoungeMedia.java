@@ -1,0 +1,231 @@
+package com.abplayer.xr;
+
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.datasource.okhttp.OkHttpDataSource;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import com.unity3d.player.UnityPlayer;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.nio.ByteBuffer;
+import java.util.Map;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+
+/** Audio on the Android main looper. No VideoOutput, Surface, or video decoder slot. */
+public final class LoungeMedia {
+    private static final String TAG = "LoungeMedia";
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final OkHttpClient HTTP = new OkHttpClient();
+    private static ExoPlayer player;
+    private static volatile int state;
+    private static volatile long position, duration;
+    private static volatile int generation;
+    private static volatile String lastError = "";
+
+    private LoungeMedia() {}
+
+    private static final Runnable sample = new Runnable() {
+        @Override public void run() {
+            if (player == null) return;
+            position = Math.max(0, player.getCurrentPosition());
+            duration = Math.max(0, player.getDuration());
+            if (state != -1) {
+                state = player.getPlaybackState() == Player.STATE_ENDED ? 4 :
+                    player.isPlaying() ? 2 : player.getPlayWhenReady() ? 1 : 3;
+            }
+            MAIN.postDelayed(this, 100);
+        }
+    };
+
+    private static void release() {
+        MAIN.removeCallbacks(sample);
+        if (player != null) { player.release(); player = null; }
+    }
+
+    public static void play(String url, String mime, String headerJson, long startMs) {
+        final int request = ++generation;
+        final Map<String, String> headers = ExternalLaunchParser.parseHeadersJson(headerJson);
+        final String origin = ExternalLaunchParser.extractOrigin(url);
+        MAIN.post(() -> {
+            if (request != generation) return;
+            release();
+            position = duration = 0;
+            lastError = "";
+            state = 1;
+            try {
+                android.content.Context context = UnityPlayer.currentActivity.getApplicationContext();
+                OkHttpClient client = HTTP.newBuilder().addNetworkInterceptor(chain -> {
+                    Request req = chain.request();
+                    Request.Builder next = req.newBuilder();
+                    for (Map.Entry<String, String> h : headers.entrySet()) {
+                        next.removeHeader(h.getKey());
+                        if (ExternalLaunchParser.isSameOrigin(origin, req.url().toString()) &&
+                            ExternalLaunchParser.isHeaderAllowedForTarget(h.getKey(), true, origin, req.url().toString()))
+                            next.header(h.getKey(), h.getValue());
+                    }
+                    return chain.proceed(next.build());
+                }).build();
+                OkHttpDataSource.Factory http = new OkHttpDataSource.Factory(client);
+                DefaultMediaSourceFactory sources = new DefaultMediaSourceFactory(
+                    origin.isEmpty() ? new DefaultDataSource.Factory(context) : http);
+                MediaItem.Builder item = new MediaItem.Builder().setUri(origin.isEmpty() ? Uri.fromFile(new File(url)) : Uri.parse(url));
+                if (mime != null && !mime.isEmpty()) item.setMimeType(mime);
+                SpatialAudio.setSyncSpeed(1f);
+                SpatialAudio.setSyncDelayMs(0);
+                player = new ExoPlayer.Builder(context)
+                    .setRenderersFactory(SpatialAudio.renderersFactory(context)).build();
+                player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build());
+                player.addListener(new Player.Listener() {
+                    @Override public void onPlayerError(PlaybackException error) {
+                        if (request != generation) return;
+                        String detail = describeError(error);
+                        lastError = detail;
+                        Log.w(TAG, "Audio playback failed (" + detail + "): " + error.getMessage(), error);
+                        state = -1;
+                    }
+                });
+                player.setMediaSource(sources.createMediaSource(item.build()), Math.max(0, startMs));
+                player.prepare();
+                player.play();
+                sample.run();
+            } catch (RuntimeException ex) {
+                Log.w(TAG, "Audio startup failed: " + ex.getMessage(), ex);
+                lastError = ex.getClass().getSimpleName() + (ex.getMessage() != null ? ": " + ex.getMessage() : "");
+                release();
+                state = -1;
+            }
+        });
+    }
+
+    private static String describeError(PlaybackException error) {
+        if (error == null) return "未知错误";
+        Throwable cause = error.getCause();
+        while (cause != null) {
+            if (cause instanceof HttpDataSource.InvalidResponseCodeException httpErr) {
+                return "HTTP " + httpErr.responseCode;
+            }
+            cause = cause.getCause();
+        }
+        String codeName = error.getErrorCodeName();
+        return codeName != null && !codeName.isEmpty() ? codeName : ("错误码 " + error.errorCode);
+    }
+
+    public static void pause(boolean pause) { MAIN.post(() -> { if (player != null) player.setPlayWhenReady(!pause); }); }
+    public static void seek(long ms) { MAIN.post(() -> { if (player != null) player.seekTo(Math.max(0, ms)); }); }
+    public static void stop() {
+        ++generation;
+        MAIN.post(() -> { release(); state = 0; position = duration = 0; lastError = ""; });
+    }
+    public static long[] status() { return new long[] { state, position, duration }; }
+    public static String lastError() { return lastError != null ? lastError : ""; }
+
+    // Run on the file worker, before LoadImage can allocate a too-large GPU texture.
+    public static byte[] prepareImage(byte[] src, int maxEdge) {
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(src, 0, src.length, opts);
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null;
+        int side = Math.max(opts.outWidth, opts.outHeight);
+        if (side <= maxEdge && ("image/jpeg".equals(opts.outMimeType) || "image/png".equals(opts.outMimeType)))
+            return src;
+        if (!"image/webp".equals(opts.outMimeType) && !"image/jpeg".equals(opts.outMimeType)
+            && !"image/png".equals(opts.outMimeType)) return null;
+        opts.inJustDecodeBounds = false;
+        opts.inSampleSize = 1;
+        while ((long)side > (long)maxEdge * opts.inSampleSize) opts.inSampleSize *= 2;
+        Bitmap decoded = BitmapFactory.decodeByteArray(src, 0, src.length, opts);
+        if (decoded == null) return null;
+        try {
+            if (decoded.getWidth() > maxEdge || decoded.getHeight() > maxEdge) return null;
+            ByteArrayOutputStream dst = new ByteArrayOutputStream();
+            if (!decoded.compress(decoded.hasAlpha() ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG, 96, dst))
+                return null;
+            return dst.toByteArray();
+        } finally {
+            decoded.recycle();
+        }
+    }
+
+    // Decodes JPEG/PNG/WebP entirely on the background worker into Unity-ready bottom-up RGBA8888:
+    // [0..3] little-endian width, [4..7] little-endian height, [8..] width*height*4 RGBA bytes.
+    // Eliminates synchronous main-thread Texture2D.LoadImage + CPU mipmap stalls in VR.
+    public static byte[] decodeRgba(byte[] src, int maxEdge) {
+        if (src == null || src.length == 0 || maxEdge <= 0) return null;
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(src, 0, src.length, opts);
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null;
+        int side = Math.max(opts.outWidth, opts.outHeight);
+        opts.inJustDecodeBounds = false;
+        opts.inScaled = false;
+        opts.inPremultiplied = false;
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        opts.inSampleSize = 1;
+        while ((long) side >= (long) maxEdge * opts.inSampleSize * 2L) {
+            opts.inSampleSize *= 2;
+        }
+        Bitmap work = BitmapFactory.decodeByteArray(src, 0, src.length, opts);
+        if (work == null) return null;
+        try {
+            int w = work.getWidth();
+            int h = work.getHeight();
+            if (w <= 0 || h <= 0) return null;
+            if (w > maxEdge || h > maxEdge) {
+                float scale = Math.min((float) maxEdge / w, (float) maxEdge / h);
+                int nw = Math.max(1, Math.round(w * scale));
+                int nh = Math.max(1, Math.round(h * scale));
+                Bitmap scaled = Bitmap.createScaledBitmap(work, nw, nh, true);
+                if (scaled != work) {
+                    work.recycle();
+                    work = scaled;
+                }
+                w = work.getWidth();
+                h = work.getHeight();
+            }
+            if (work.getConfig() != Bitmap.Config.ARGB_8888) {
+                Bitmap converted = work.copy(Bitmap.Config.ARGB_8888, false);
+                if (converted == null) return null;
+                work.recycle();
+                work = converted;
+            }
+            long byteCount = (long) w * (long) h * 4L;
+            if (byteCount <= 0L || byteCount > 64L * 1024L * 1024L) return null;
+            int pixelBytes = (int) byteCount;
+            byte[] topDown = new byte[pixelBytes];
+            work.copyPixelsToBuffer(ByteBuffer.wrap(topDown));
+            byte[] out = new byte[8 + pixelBytes];
+            out[0] = (byte) (w & 0xFF);
+            out[1] = (byte) ((w >>> 8) & 0xFF);
+            out[2] = (byte) ((w >>> 16) & 0xFF);
+            out[3] = (byte) ((w >>> 24) & 0xFF);
+            out[4] = (byte) (h & 0xFF);
+            out[5] = (byte) ((h >>> 8) & 0xFF);
+            out[6] = (byte) ((h >>> 16) & 0xFF);
+            out[7] = (byte) ((h >>> 24) & 0xFF);
+            int stride = w * 4;
+            for (int y = 0; y < h; y++) {
+                System.arraycopy(topDown, (h - 1 - y) * stride, out, 8 + y * stride, stride);
+            }
+            return out;
+        } catch (OutOfMemoryError oom) {
+            Log.w(TAG, "decodeRgba OOM", oom);
+            return null;
+        } finally {
+            work.recycle();
+        }
+    }
+}

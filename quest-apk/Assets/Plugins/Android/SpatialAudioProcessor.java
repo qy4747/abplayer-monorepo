@@ -97,6 +97,8 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
 
     /** Delays PCM audio in lockstep with held video frames before spatial DSP sees head pose. */
     static final class SyncDelayProcessor extends BaseAudioProcessor {
+        private final FilmDynamics dynamics;
+        SyncDelayProcessor(FilmDynamics dynamics) { this.dynamics = dynamics; }
         private static final int MAX_RING_MS = 300;
         private static final int XFADE_MS = 4;
 
@@ -169,6 +171,7 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
                 output.put(input);
                 input.limit(limit);
                 output.flip();
+                if (dynamics != null) dynamics.observe(output, channels, rate, isFloat);
                 return;
             }
 
@@ -268,9 +271,11 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
             input.position(input.position() + frames * bytesPerFrame);
             output.position(output.position() + frames * bytesPerFrame);
             output.flip();
+            if (dynamics != null) dynamics.observe(output, channels, rate, isFloat);
         }
 
         @Override protected void onFlush() {
+            if (dynamics != null) dynamics.flush();
             rate = inputAudioFormat.sampleRate;
             channels = inputAudioFormat.channelCount;
             isFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT;
@@ -300,6 +305,7 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
         }
 
         @Override protected void onReset() {
+            if (dynamics != null) dynamics.flush();
             setCounted(false);
             ring16 = new short[0];
             ringF = new float[0];
@@ -354,10 +360,14 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
     static final class Renderers extends DefaultRenderersFactory {
         private final boolean pico;
         private final boolean swanPcm;
-        Renderers(Context context) { this(context, false, false); }
-        Renderers(Context context, boolean pico, boolean emulator) {
+        private final FilmDynamics dynamics;
+        Renderers(Context context) { this(context, false, false, null); }
+        Renderers(Context context, FilmDynamics dynamics) { this(context, false, false, dynamics); }
+        Renderers(Context context, boolean pico, boolean emulator) { this(context, pico, emulator, null); }
+        Renderers(Context context, boolean pico, boolean emulator, FilmDynamics dynamics) {
             super(context);
             this.pico = pico;
+            this.dynamics = dynamics;
             swanPcm = pico && !emulator && "B3110".equals(android.os.Build.MODEL);
             if (!pico) return;
             setEnableDecoderFallback(true);
@@ -413,7 +423,7 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessors(new AudioProcessor[] {
-                    new SyncDelayProcessor(),
+                    new SyncDelayProcessor(dynamics),
                     new SpatialAudioProcessor(SpatialAudio.CONTROL)
                 })
                 .setAudioTrackBufferSizeProvider(new Buffers());

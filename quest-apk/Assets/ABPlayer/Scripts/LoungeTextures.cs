@@ -1,0 +1,194 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using UnityEngine;
+
+namespace ABPlayer
+{
+    internal sealed class LoungeTextures : IDisposable
+    {
+        readonly MonoBehaviour owner;
+        readonly Dictionary<int, Slot> slots = new();
+        readonly Action changed;
+        readonly Func<int, bool> shouldDeferUpload;
+        internal int Count => slots.Count;
+        static int lastUploadFrame = -10;
+
+        sealed class Slot : IDisposable
+        {
+            internal readonly CancellationTokenSource Cancel = new();
+            internal Texture2D Image;
+            internal string Error;
+            public void Dispose()
+            {
+                Cancel.Cancel();
+                if (Image) UnityEngine.Object.Destroy(Image);
+            }
+        }
+
+        internal LoungeTextures(MonoBehaviour owner, Action changed = null, Func<int, bool> shouldDeferUpload = null)
+        {
+            this.owner = owner;
+            this.changed = changed;
+            this.shouldDeferUpload = shouldDeferUpload;
+        }
+
+        internal Texture2D Get(int index) => slots.TryGetValue(index, out var slot) ? slot.Image : null;
+        internal string Error(int index) => slots.TryGetValue(index, out var slot) ? slot.Error : null;
+
+        internal void Window(List<LoungeFile> pages, int current)
+        {
+            foreach (int index in slots.Keys.Where(i => !LoungeRules.InWindow(i, current)).ToArray())
+            {
+                slots[index].Dispose();
+                slots.Remove(index);
+            }
+            foreach (int delta in new[] { 0, 1, -1, 2, -2, 3 })
+            {
+                int index = current + delta;
+                if (index < 0 || index >= pages.Count || slots.ContainsKey(index)) continue;
+                var file = pages[index];
+                Load(index, file, LoungeRules.ComicMaxEdge, texture =>
+                {
+                    if (!texture) return;
+                    file.Width = texture.width;
+                    file.Height = texture.height;
+                });
+            }
+        }
+
+        internal void Load(int index, LoungeFile file, int limit, Action<Texture2D> bind)
+        {
+            if (file == null || slots.ContainsKey(index)) return;
+            var slot = slots[index] = new Slot();
+            owner.StartCoroutine(Decode(index, slot, file, limit, bind));
+        }
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+        static sbyte[] DecodeRgbaOnWorker(LoungeFile file, int limit, CancellationToken token)
+        {
+            var bytes = LoungeIO.Bytes(file, true, token);
+            token.ThrowIfCancellationRequested();
+            if (bytes == null || bytes.Length == 0) return null;
+
+            AndroidJNI.AttachCurrentThread();
+            IntPtr cls = IntPtr.Zero;
+            IntPtr jSrc = IntPtr.Zero;
+            IntPtr jRes = IntPtr.Zero;
+            try
+            {
+                cls = AndroidJNI.FindClass("com/abplayer/xr/LoungeMedia");
+                if (cls == IntPtr.Zero) return null;
+                IntPtr mid = AndroidJNI.GetStaticMethodID(cls, "decodeRgba", "([BI)[B");
+                if (mid == IntPtr.Zero) return null;
+
+                var srcSBytes = new sbyte[bytes.Length];
+                Buffer.BlockCopy(bytes, 0, srcSBytes, 0, bytes.Length);
+                jSrc = AndroidJNI.ToSByteArray(srcSBytes);
+                if (jSrc == IntPtr.Zero) return null;
+
+                var args = new jvalue[2];
+                args[0].l = jSrc;
+                args[1].i = limit;
+                jRes = AndroidJNI.CallStaticObjectMethod(cls, mid, args);
+                IntPtr exc = AndroidJNI.ExceptionOccurred();
+                if (exc != IntPtr.Zero)
+                {
+                    AndroidJNI.ExceptionClear();
+                    AndroidJNI.DeleteLocalRef(exc);
+                    return null;
+                }
+                if (jRes == IntPtr.Zero) return null;
+                return AndroidJNI.FromSByteArray(jRes);
+            }
+            finally
+            {
+                if (jRes != IntPtr.Zero) AndroidJNI.DeleteLocalRef(jRes);
+                if (jSrc != IntPtr.Zero) AndroidJNI.DeleteLocalRef(jSrc);
+                if (cls != IntPtr.Zero) AndroidJNI.DeleteLocalRef(cls);
+                AndroidJNI.DetachCurrentThread();
+            }
+        }
+#endif
+
+        IEnumerator Decode(int index, Slot slot, LoungeFile file, int limit, Action<Texture2D> bind)
+        {
+            var token = slot.Cancel.Token;
+            LoungeFile resolved = null;
+            yield return file.Resolve((f, e) => { resolved = f; slot.Error = e; });
+            if (token.IsCancellationRequested) yield break;
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+            sbyte[] rgbaPacket = null;
+            if (resolved != null)
+                yield return LoungeIO.Run(() => DecodeRgbaOnWorker(resolved, limit, token),
+                    (packet, e) => { rgbaPacket = packet; slot.Error = e; }, token);
+
+            // Never interrupt an active 90Hz slide animation with background prefetch uploads,
+            // and space GPU texture uploads across frames so VrApi stays locked at 90/90 Stale=0.
+            while (!token.IsCancellationRequested &&
+                   ((shouldDeferUpload != null && shouldDeferUpload(index)) || Time.frameCount - lastUploadFrame < 2))
+                yield return null;
+            if (token.IsCancellationRequested) yield break;
+
+            if (LoungeRules.TryParseRawRgbaHeader(rgbaPacket, limit, out int w, out int h))
+            {
+                lastUploadFrame = Time.frameCount;
+                var texture = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false, linear: false)
+                {
+                    wrapMode = TextureWrapMode.Clamp,
+                    filterMode = FilterMode.Bilinear,
+                    name = "Lounge page"
+                };
+                bool valid = false;
+                try
+                {
+                    texture.SetPixelData(rgbaPacket, 0, 8);
+                    texture.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+                    valid = true;
+                }
+                catch (Exception) { }
+                if (valid) slot.Image = texture;
+                else UnityEngine.Object.Destroy(texture);
+            }
+#else
+            byte[] data = null;
+            if (resolved != null)
+                yield return LoungeIO.Run(() => LoungeIO.Bytes(resolved, true, token),
+                    (bytes, e) => { data = bytes; slot.Error = e; }, token);
+
+            while (!token.IsCancellationRequested &&
+                   ((shouldDeferUpload != null && shouldDeferUpload(index)) || Time.frameCount - lastUploadFrame < 2))
+                yield return null;
+            if (token.IsCancellationRequested) yield break;
+
+            if (data != null)
+            {
+                lastUploadFrame = Time.frameCount;
+                var texture = new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: false, linear: false)
+                {
+                    wrapMode = TextureWrapMode.Clamp,
+                    filterMode = FilterMode.Bilinear,
+                    name = "Lounge page"
+                };
+                bool valid = false;
+                try { valid = texture.LoadImage(data, true) && texture.width <= LoungeRules.MaxEdge && texture.height <= LoungeRules.MaxEdge; }
+                catch (Exception) { }
+                if (valid) slot.Image = texture;
+                else UnityEngine.Object.Destroy(texture);
+            }
+#endif
+            if (!slot.Image && string.IsNullOrEmpty(slot.Error)) slot.Error = "图片格式不支持或尺寸过大";
+            bind?.Invoke(slot.Image);
+            changed?.Invoke();
+        }
+
+        public void Dispose()
+        {
+            foreach (var slot in slots.Values) slot.Dispose();
+            slots.Clear();
+        }
+    }
+}

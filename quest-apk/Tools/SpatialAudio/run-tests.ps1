@@ -21,7 +21,11 @@ try {
 
 & (Join-Path $Jdk 'bin\javac.exe') -Xlint:all -encoding UTF-8 -d $out `
     (Join-Path $root 'Assets\Plugins\Android\SpatialDsp.java') `
-    (Join-Path $PSScriptRoot 'SpatialDspTest.java')
+    (Join-Path $PSScriptRoot 'SpatialDspTest.java') `
+    (Join-Path $root 'Assets\Plugins\Android\FilmDynamics.java') `
+    (Join-Path $PSScriptRoot 'FilmDynamicsTest.java')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp $out com.abplayer.xr.FilmDynamicsTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $vectors = ''

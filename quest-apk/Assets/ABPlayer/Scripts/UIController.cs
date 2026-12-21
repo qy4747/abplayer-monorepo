@@ -24,7 +24,7 @@ namespace ABPlayer
         RayInteractable[][] surfaces;
         Vector3[] standard;
         readonly Tween fade = new();
-        bool inFeed, photoViewing, pressedOnUI, pressedOnScreen, suppressNextPinchClick;
+        bool inFeed, photoViewing, comicViewing, comicTopBarVisible, pressedOnUI, pressedOnScreen, suppressNextPinchClick;
         bool settingsOverlay, restoreChrome, hideOnFirstFrame, swipeHidden;
         enum ResumeControls { KeepVisible, Immersive, SwipeHidden }
         ResumeControls resumeControls;
@@ -59,6 +59,7 @@ namespace ABPlayer
         internal float DebugToolbarAlpha => groups != null && groups.Length > 3 && groups[3] ? groups[3].alpha : 0;
 #endif
         public bool IsPhotoViewing => photoViewing;
+        public bool IsComicViewing => comicViewing;
         bool InMediaView => inFeed || photoViewing;
         public Vector3 CurrentSwipeTiltOffset => currentTiltPos;
         public Quaternion CurrentSwipeTiltRotation => currentTiltRot;
@@ -105,6 +106,7 @@ namespace ABPlayer
             viewSubscription = PlayerApp.GetViewModel()?.CurrentView.Subscribe(OnViewChanged);
             if (myVulkanSurfacePlugin) aspectSubscription = myVulkanSurfacePlugin.AspectRatio.Subscribe(ApplyAspect);
             EnvironmentDockButton.EnsureCreated(this);
+            LoungeMusicDockButton.EnsureCreated(this);
         }
 
         void OnDestroy()
@@ -128,7 +130,7 @@ namespace ABPlayer
         {
             if (view == null) return;
             inFeed = view.IsFeedStream;
-            if (inFeed) photoViewing = false;
+            if (inFeed) { photoViewing = false; comicViewing = false; comicTopBarVisible = false; }
             FixedVenueAdapter.OnFeed(inFeed);
             if (inFeed)
             {
@@ -146,6 +148,55 @@ namespace ABPlayer
                 NotifyControllerPositionsUpdated();
             }
             ShowChrome(!InMediaView || !isImmersiveUIMode, 0f);
+        }
+
+        internal void SetComicViewing(bool active, bool showTopBar = false, float readerScale = 1f)
+        {
+            bool nextTop = active && showTopBar;
+            if (comicViewing == active && comicTopBarVisible == nextTop)
+            {
+                if (active && !inFeed && !photoViewing) ApplyComicScale(readerScale);
+                return;
+            }
+            comicViewing = active;
+            comicTopBarVisible = nextTop;
+            if (!inFeed && !photoViewing)
+            {
+                if (active)
+                {
+                    ApplyComicScale(readerScale);
+                }
+                else
+                {
+                    if (chrome != null && standard != null)
+                    {
+                        for (int i = 0; i < chrome.Length; ++i)
+                            if (chrome[i] && (chrome[i] != TopbarTransform || !CatalogHomeView.Instance)) chrome[i].localPosition = standard[i];
+                    }
+                    CatalogHomeView.Instance?.Presentation?.SetComicMode(false);
+                    NotifyControllerPositionsUpdated();
+                }
+                ShowChrome(ChromeVisible || !active, 0.16f);
+            }
+        }
+
+        internal void ApplyComicScale(float readerScale)
+        {
+            if (!comicViewing || inFeed || photoViewing) return;
+            LoungeRules.ComputeComicChromeLayout(
+                readerScale,
+                out _,
+                out float chromeHeight,
+                out float sizeHandleX,
+                out float sizeHandleY,
+                out float positionBarY);
+            SetXY(SizeControllerTransform, sizeHandleX, sizeHandleY);
+            SetXY(LeftSizeControllerTransform, -sizeHandleX, sizeHandleY);
+            var presentation = CatalogHomeView.Instance?.Presentation;
+            if (presentation) presentation.SetComicHeight(chromeHeight);
+            else SetXY(TopbarTransform, standard[3].x, .5f * chromeHeight + .265f);
+            SetXY(PositionControllerTransform, 0f, positionBarY);
+            NotifyControllerPositionsUpdated();
         }
 
         internal void SetPhotoViewing(bool active, float aspect = 0f)
@@ -322,6 +373,8 @@ namespace ABPlayer
             hasRestScreenPose = false;
             if (photoViewing)
                 ApplyPhotoAspect(CatalogHomeView.Instance ? CatalogHomeView.Instance.PhotoAspect : 16f / 9f);
+            else if (comicViewing)
+                ApplyComicScale(CatalogHomeView.Instance?.ComicReader ? CatalogHomeView.Instance.ComicReader.ReaderScale : 1f);
             else if (myVulkanSurfacePlugin)
                 ApplyAspect(myVulkanSurfacePlugin.AspectRatio.Value);
             if (!FixedVenueAdapter.IsSeated) RestoreFreeScreenHandles();
@@ -352,7 +405,8 @@ namespace ABPlayer
 
         internal bool UsingPlaybackTools => settingsOverlay || (topBar && (topBar.Adjusting ||
             (topBar.videoProgressController && topBar.videoProgressController.isDraggingSlider))) ||
-            CatalogHomeView.Instance?.Drawer?.IsOpen == true || EnvironmentDockButton.Instance?.IsPopupOpen == true;
+            CatalogHomeView.Instance?.Drawer?.IsOpen == true || EnvironmentDockButton.Instance?.IsPopupOpen == true ||
+            LoungeMusicDockButton.Instance?.IsPopupOpen == true;
 
         bool CanRunScreenSwipe()
         {
@@ -362,6 +416,7 @@ namespace ABPlayer
             if (topBar && topBar.Adjusting) return false;
             if (CatalogHomeView.Instance?.Drawer?.IsOpen == true) return false;
             if (EnvironmentDockButton.Instance?.IsPopupOpen == true) return false;
+            if (LoungeMusicDockButton.Instance?.IsPopupOpen == true) return false;
             if (photoViewing)
                 return CatalogHomeView.Instance?.IsPhotoOpen == true;
             if (!inFeed || !myVulkanSurfacePlugin || !myVulkanSurfacePlugin.HasFrame || myVulkanSurfacePlugin.IsPanoMode.Value)
@@ -856,6 +911,7 @@ namespace ABPlayer
             if (!topBar) topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
             topBar?.CloseAllAdjustments();
             EnvironmentDockButton.Instance?.ClosePopup();
+            LoungeMusicDockButton.Instance?.ClosePopup();
             isImmersiveUIMode = true;
             ShowChrome(false, .3f);
         }
@@ -867,14 +923,14 @@ namespace ABPlayer
         }
         public void ToggleImmersiveUIMode() { if (isImmersiveUIMode) ExitImmersiveUIMode(); else EnterImmersiveUIMode(); }
 
-        public void PeekTopbar(bool show)
+        public void PeekTopbar(bool show, bool allowWhenSwipeHidden = false)
         {
             if (settingsOverlay || !InMediaView || !isImmersiveUIMode || !groups[3]) return;
-            if (inFeed && (swipeHidden || (show && screenSwipeTracking))) return;
+            if (inFeed && ((swipeHidden && !allowWhenSwipeHidden) || (show && screenSwipeTracking))) return;
             if (!show) topBar?.videoProgressController?.CancelSliderInteraction();
             var bar = groups[3];
             bar.blocksRaycasts = bar.interactable = show;
-            foreach (var ray in surfaces[3]) ray.enabled = show || ray == topbarHoverSurface;
+            foreach (var ray in surfaces[3]) ray.enabled = show || (!swipeHidden && ray == topbarHoverSurface);
             float start = bar.alpha;
             topbarFade.Play(this, .15f, t => bar.alpha = Mathf.Lerp(start, show ? 1f : 0f, t));
         }
@@ -888,6 +944,7 @@ namespace ABPlayer
                 FieldDebug.FieldDebugRecorder.RecordCustomEvent("settings_overlay", new { open, ChromeVisible });
 #endif
             EnvironmentDockButton.Instance?.ClosePopup();
+            LoungeMusicDockButton.Instance?.ClosePopup();
             if (open)
             {
                 restoreChrome = ChromeVisible;
@@ -906,29 +963,33 @@ namespace ABPlayer
             for (int i = 0; i < groups.Length; i++)
             {
                 if (!groups[i]) continue;
-                bool hideLeftRailForPhoto = photoViewing && chrome[i] == LeftTabPanelTransform;
-                bool itemVisible = visible && !hideLeftRailForPhoto;
+                bool hideLeftRail = (photoViewing || comicViewing) && chrome[i] == LeftTabPanelTransform;
+                bool hideComicTopBar = comicViewing && !comicTopBarVisible && chrome[i] == TopbarTransform;
+                bool itemVisible = visible && !hideLeftRail && !hideComicTopBar;
                 groups[i].blocksRaycasts = groups[i].interactable = itemVisible;
                 bool handle = handleFades.ContainsKey(groups[i]);
                 if (handle) FadeHandle(groups[i], itemVisible || (positionController && positionController.IsHoveredHandle(groups[i])), duration);
                 foreach (var ray in surfaces[i])
-                    ray.enabled = !settingsOverlay && !hideLeftRailForPhoto && (itemVisible || (handle && ray.transform == chrome[i]) ||
+                    ray.enabled = !settingsOverlay && !hideLeftRail && !hideComicTopBar && (itemVisible || (handle && ray.transform == chrome[i]) ||
                         (InMediaView && isImmersiveUIMode && !swipeHidden && ray == topbarHoverSurface));
             }
             float from = ChromeAlpha;
             float target = visible ? 1f : 0f;
+            float topBarTarget = (comicViewing && !comicTopBarVisible) ? 0f : target;
             var groupStarts = new float[groups.Length];
             var groupTargets = new float[groups.Length];
             for (int i = 0; i < groups.Length; i++)
             {
                 groupStarts[i] = groups[i] ? groups[i].alpha : from;
-                groupTargets[i] = (photoViewing && chrome[i] == LeftTabPanelTransform) ? 0f : target;
+                bool hideLeftRail = (photoViewing || comicViewing) && chrome[i] == LeftTabPanelTransform;
+                bool hideComicTopBar = comicViewing && !comicTopBarVisible && chrome[i] == TopbarTransform;
+                groupTargets[i] = (hideLeftRail || hideComicTopBar) ? 0f : target;
             }
             // Drive TopBar alpha exclusively through topbarFade so PeekTopbar never races with ShowChrome fade.
             if (groups.Length > 3 && groups[3])
             {
                 float barStart = groups[3].alpha;
-                topbarFade.Play(this, duration, t => groups[3].alpha = Mathf.Lerp(barStart, target, t));
+                topbarFade.Play(this, duration, t => groups[3].alpha = Mathf.Lerp(barStart, topBarTarget, t));
             }
             fade.Play(this, duration, t =>
             {
@@ -951,7 +1012,8 @@ namespace ABPlayer
                 tween.Stop(this);
                 return;
             }
-            tween.Play(this, duration, t => group.alpha = Mathf.Lerp(start, target, t));
+            float dur = PassthroughFrostedPanel.IsHeadMovingNow() ? 0f : duration;
+            tween.Play(this, dur, t => group.alpha = Mathf.Lerp(start, target, t));
         }
 
         internal void RefreshHiddenHandles()

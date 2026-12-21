@@ -273,13 +273,15 @@ namespace ABPlayer
             (IsOnDevice3DActive || stereo || !IsOnDevice3DBlockedByResolution);
         public bool CanUpgradePcDepth => OrdinaryFlat && CanUsePcRtx3DForCurrentFeed && HasCurrentFrame &&
             !switching && !resolving && !stereo;
-        internal CatalogMedia ResolvePartScopedMedia(CatalogMedia media)
+        internal CatalogMedia ResolvePartScopedMedia(CatalogMedia media, PlaybackPartInfo targetEpisode = null)
         {
             if (media == null) return null;
             if (!string.Equals(media.Source, "bilibili", StringComparison.OrdinalIgnoreCase))
                 return media;
             string partUri = null;
-            if (onlineParts != null && onlinePartIndex >= 0 && onlinePartIndex < onlineParts.Count &&
+            if (targetEpisode?.EpisodeId > 0)
+                partUri = targetEpisode.Url;
+            else if (onlineParts != null && onlinePartIndex >= 0 && onlinePartIndex < onlineParts.Count &&
                 onlineParts[onlinePartIndex] != null && onlineParts[onlinePartIndex].EpisodeId > 0)
             {
                 partUri = "https://www.bilibili.com/bangumi/play/ep" + onlineParts[onlinePartIndex].EpisodeId;
@@ -297,7 +299,7 @@ namespace ABPlayer
             {
                 Source = media.Source,
                 Uri = partUri,
-                BilibiliCid = CurrentPartCid,
+                BilibiliCid = targetEpisode?.Cid ?? CurrentPartCid,
                 BilibiliDescription = media.BilibiliDescription,
                 Title = media.Title,
                 Author = media.Author,
@@ -466,9 +468,14 @@ namespace ABPlayer
         string preloadMediaKey, preloadQualityKey;
         int preloadPartPage;
         bool preloadInFlight;
-        float preloadResolvedAt;
+        float preloadStartedAt, preloadResolvedAt;
         PlaybackSourceDescriptor preloadedDescriptor;
         Coroutine preloadCoroutine;
+        enum PreloadReason { Short, End, Swipe }
+        PreloadReason preloadReason;
+        float nextPreloadCheck;
+        bool HasNextOnlinePart => !HasAvmParts && onlinePartIndex >= 0 && onlinePartIndex + 1 < onlineParts.Count &&
+            onlineParts[onlinePartIndex].PgcSection == onlineParts[onlinePartIndex + 1].PgcSection;
 
         public IReadOnlyList<CatalogMedia> ActivePlaylist => activePlaylist;
         public int ActivePlaylistIndex => activePlaylistIndex;
@@ -516,8 +523,9 @@ namespace ABPlayer
             pendingRandomPrevMedia = null;
         }
 
-        void ClearAdjacentPreload()
+        void ClearAdjacentPreload(bool consumed = false)
         {
+            if (!consumed && plugin) plugin.CancelAdjacentPreload();
             if (preloadCoroutine != null)
             {
                 StopCoroutine(preloadCoroutine);
@@ -527,12 +535,14 @@ namespace ABPlayer
             preloadQualityKey = null;
             preloadPartPage = 0;
             preloadInFlight = false;
-            preloadResolvedAt = 0f;
+            preloadStartedAt = preloadResolvedAt = 0f;
             preloadedDescriptor = null;
+            preloadReason = default;
         }
 
         public void CancelAdjacentSwipePreview()
         {
+            if (preloadReason == PreloadReason.Swipe) ClearAdjacentPreload();
             if (MediaIdentityKey(pendingRandomNextMedia) != preloadMediaKey) pendingRandomNextMedia = null;
             pendingRandomPrevMedia = null;
         }
@@ -547,10 +557,10 @@ namespace ABPlayer
         static string MediaIdentityKey(CatalogMedia media) =>
             media == null ? "" : (!string.IsNullOrEmpty(media.CanonicalKey) ? media.CanonicalKey : (media.Key ?? ""));
 
-        CatalogMedia PickRandomUnseenMedia(CatalogMedia exclude)
+        CatalogMedia PickRandomUnseenMedia(CatalogMedia exclude, Predicate<CatalogMedia> eligible = null)
         {
             var pick = randomWatchHistory.Pick(activePlaylist, randomHistory[randomHistoryCursor],
-                exclude, randomSeenKeys, randomTagCounts);
+                exclude, randomSeenKeys, randomTagCounts, eligible);
             if (pick != null && randomSourceState?.Loading == true &&
                 (randomSeenKeys.Contains(pick.Key) || randomWatchHistory.Seen(pick))) return null;
             return pick;
@@ -558,21 +568,22 @@ namespace ABPlayer
 
         void MaybeExpandRandomPoolInBackground()
         {
-            if (!randomStreamActive || randomSourceState == null || randomSourceState.Loading ||
+            if (!randomStreamActive || randomSourceState == null || randomSourceState.Generation != sequentialGeneration || randomSourceState.Loading ||
                 string.IsNullOrEmpty(randomSourceState.Next)) return;
             int unseen = 0;
             foreach (var item in activePlaylist)
                 if (!randomSeenKeys.Contains(item.Key) && !randomWatchHistory.Seen(item) && ++unseen > 20) return;
-            CatalogHomeView.Instance?.RequestMoreShorts(randomSourceState);
+            CatalogHomeView.Instance?.RequestMoreBilibili(randomSourceState);
         }
 
         // A grid append may already be in flight when playback starts. Only the grid owns its cursor.
-        internal void OnShortPageAppended(CatalogBrowseState state, int added)
+        internal void OnBilibiliPageAppended(CatalogBrowseState state, int added)
         {
-            if (!randomStreamActive || randomSourceState != state) return;
+            if (!inFeed || state != (randomStreamActive ? randomSourceState : sequentialSource) ||
+                state.Generation != sequentialGeneration || CurrentPlayingFeed?.catalogMedia?.Source != "bilibili") return;
             for (int i = state.Items.Count - added; i < state.Items.Count; i++)
-                activePlaylist.Add(state.Items[i]);
-            if (added > 0) MaybeExpandRandomPoolInBackground();
+                if (string.IsNullOrEmpty(state.Items[i].Group)) activePlaylist.Add(state.Items[i]);
+            if (randomStreamActive && added > 0) MaybeExpandRandomPoolInBackground();
         }
 
         void RememberDisplayedShort()
@@ -587,13 +598,43 @@ namespace ABPlayer
             shortPreloadAt = Time.unscaledTime + .65f;
         }
 
-        void TickShortStream()
+        void TickAdjacentPreload()
         {
-            if (resolving || !plugin || !plugin.HasFrame || plugin.resumeTransitionActive) return;
-            RememberDisplayedShort();
-            if (shortPreloadAt < 0f || Time.unscaledTime < shortPreloadAt) return;
+            if (resolving || reachedEnd || !plugin) return;
+            if (randomStreamActive) RememberDisplayedShort();
+            float now = Time.unscaledTime;
+            if (now < nextPreloadCheck) return;
+            nextPreloadCheck = now + .35f;
+            if (preloadMediaKey != null && (preloadQualityKey != plugin.CurrentQualityKey ||
+                (!preloadInFlight && !FreshPreload) || suspended != Suspension.None ||
+                switching || IsPanoramicPlayback || plugin.PlaybackError != null))
+                ClearAdjacentPreload();
+            if (preloadReason == PreloadReason.Swipe || !HasCurrentFrame || !playIntent || switching ||
+                suspended != Suspension.None || plugin.resumeTransitionActive || IsPanoramicPlayback) return;
+
+            // Use the same end policy as OnPartEnded. A swipe owns the slot until release.
+            var feed = CurrentPlayingFeed;
+            long remaining = plugin.currentTrackedDurationMs - plugin.PositionMs;
+            bool nearEnd = plugin.currentTrackedDurationMs > 0 && remaining >= 0 && remaining <= 15_000 * plugin.PlaybackSpeed;
+            if (nearEnd && SupportsEndMode(feed) && feed.catalogMedia.Source == "bilibili" &&
+                EndMode != PlaybackEndMode.Repeat && (HasNextOnlinePart || EndMode == PlaybackEndMode.Next))
+            {
+                if (HasNextOnlinePart)
+                {
+                    var part = onlineParts[onlinePartIndex + 1];
+                    var target = part.EpisodeId > 0 ? ResolvePartScopedMedia(feed.catalogMedia, part) : feed.catalogMedia;
+                    int page = part.EpisodeId > 0 ? 0 : part.Page > 0 ? part.Page : onlinePartIndex + 2;
+                    PreloadOnlineTarget(target, page, feed.uuid, PreloadReason.End, nextPart: true);
+                }
+                else if (TryPeekContinuation(out var next, out _))
+                    PreloadOnlineTarget(next, 0, next.Key, PreloadReason.End);
+                return;
+            }
+            if (preloadReason == PreloadReason.End) ClearAdjacentPreload();
+            if (!randomStreamActive || shortPreloadAt < 0f || now < shortPreloadAt) return;
             shortPreloadAt = -1f;
-            if (pendingRandomPrevMedia == null && !preloadInFlight) PreloadAdjacentMedia(1);
+            if (pendingRandomPrevMedia == null && !preloadInFlight && TryPeekAdjacentTarget(1, out var random, out _))
+                PreloadOnlineTarget(random, 0, random.Key, PreloadReason.Short);
         }
 
         public bool TryPeekAdjacentTarget(int direction, out CatalogMedia target, out string boundaryHint)
@@ -653,71 +694,92 @@ namespace ABPlayer
 
         public void PreloadAdjacentMedia(int direction)
         {
-            if (!TryPeekAdjacentTarget(direction, out var target, out _) || target == null) return;
-            if (target.Source == "bilibili" && BilibiliClient.LiveRoomId(target.Uri) > 0) return;
-            if (target.MovieId > 0 || target.Source == ExternalSourceRules.SourceId || RemoteMediaRules.IsRemoteMediaSource(target.Source) || PlaybackSourceResolverRegistry.Current is not IPlaybackSourceResolver resolver)
+            if (!TryPeekAdjacentTarget(direction, out var target, out _)) return;
+            PreloadOnlineTarget(target, 0, target.Key, PreloadReason.Swipe);
+        }
+
+        bool FreshPreload => HasPreloadedAdjacentDescriptor && IsDescriptorFreshForCurrentAuth(preloadedDescriptor) &&
+            Time.unscaledTime - preloadResolvedAt < 60f;
+
+        bool MatchesPreload(string key, int page, string quality) => !string.IsNullOrEmpty(key) &&
+            preloadMediaKey == key && preloadPartPage == page && preloadQualityKey == quality;
+
+        void PreloadOnlineTarget(CatalogMedia target, int page, string content, PreloadReason reason, bool nextPart = false)
+        {
+            // Never open a provider play session or request a rate-limited cloud link on speculation.
+            if (target.MovieId > 0 || target.Source == ExternalSourceRules.SourceId || RemoteMediaRules.IsRemoteMediaSource(target.Source) ||
+                (target.Source == "bilibili" && BilibiliClient.LiveRoomId(target.Uri) > 0) ||
+                PlaybackSourceResolverRegistry.Current is not IPlaybackSourceResolver resolver)
+            {
+                ClearAdjacentPreload();
                 return;
+            }
             string key = MediaIdentityKey(target);
             string qKey = plugin?.CurrentQualityKey ?? "auto";
             if (string.IsNullOrEmpty(key)) return;
-            if (preloadMediaKey == key && preloadQualityKey == qKey && preloadPartPage == 0 &&
-                (preloadInFlight || (preloadedDescriptor != null && (Time.unscaledTime - preloadResolvedAt) < 60f &&
-                 IsDescriptorFreshForCurrentAuth(preloadedDescriptor))))
+            if (MatchesPreload(key, page, qKey) && (preloadInFlight || FreshPreload))
+            {
+                preloadReason = reason;
                 return;
+            }
 
             ClearAdjacentPreload();
             preloadMediaKey = key;
             preloadQualityKey = qKey;
-            preloadPartPage = 0;
+            preloadPartPage = page;
+            preloadReason = reason;
             preloadInFlight = true;
-            preloadCoroutine = StartCoroutine(PreloadOnlineMediaRoutine(resolver, target, 0, qKey));
+            preloadStartedAt = Time.unscaledTime;
+            preloadCoroutine = StartCoroutine(PreloadOnlineMediaRoutine(resolver, target, page, qKey, content, nextPart, selection));
         }
 
-        IEnumerator PreloadOnlineMediaRoutine(IPlaybackSourceResolver resolver, CatalogMedia target, int reqPage, string qKey)
+        IEnumerator PreloadOnlineMediaRoutine(IPlaybackSourceResolver resolver, CatalogMedia target, int reqPage,
+            string qKey, string content, bool nextPart, int version)
         {
             string expectedKey = MediaIdentityKey(target);
             PlaybackSourceDescriptor desc = null;
             yield return resolver.ResolveOnlineSource(target, reqPage, qKey, d => desc = d, forceRefresh: false);
-            if (preloadMediaKey != expectedKey || preloadQualityKey != qKey || preloadPartPage != reqPage)
+            if (!MatchesPreload(expectedKey, reqPage, qKey))
                 yield break;
             preloadInFlight = false;
             preloadCoroutine = null;
-            if (desc != null && string.IsNullOrEmpty(desc.Error) && desc.HasVideo)
+            if (desc != null && string.IsNullOrEmpty(desc.Error) && desc.HasVideo && IsDescriptorFreshForCurrentAuth(desc))
             {
                 preloadedDescriptor = desc;
                 preloadResolvedAt = Time.unscaledTime;
+                // A fast release can already be waiting for this result in OpenSelected.
+                if (version != selection || !HasCurrentFrame || switching || resolving ||
+                    suspended != Suspension.None || plugin.CurrentQualityKey != qKey) yield break;
+                var plannedFeed = new Feed { uuid = content, catalogMedia = target, seekable = desc.Seekable };
+                long position = (long)Math.Round(OnlineStartSeconds(plannedFeed, desc, nextPart) * 1000d);
+                plugin.PrepareAdjacent(desc, content, position);
             }
             else
             {
                 ClearAdjacentPreload();
+                nextPreloadCheck = Time.unscaledTime + 5f;
             }
         }
 
         IEnumerator TryConsumePreloadedOnlineSource(CatalogMedia media, int reqPage, string desiredQuality, Action<PlaybackSourceDescriptor> done)
         {
             string key = MediaIdentityKey(media);
-            if (string.IsNullOrEmpty(key) || preloadMediaKey != key || preloadPartPage != reqPage || preloadQualityKey != desiredQuality)
+            if (!MatchesPreload(key, reqPage, desiredQuality))
             {
+                ClearAdjacentPreload();
                 done?.Invoke(null);
                 yield break;
             }
-            if (preloadInFlight)
-            {
-                float deadline = Time.unscaledTime + 8f;
-                while (preloadInFlight && preloadMediaKey == key && Time.unscaledTime < deadline)
-                    yield return null;
-            }
-            if (preloadMediaKey == key && preloadedDescriptor != null &&
-                string.IsNullOrEmpty(preloadedDescriptor.Error) && preloadedDescriptor.HasVideo &&
-                IsDescriptorFreshForCurrentAuth(preloadedDescriptor) &&
-                (Time.unscaledTime - preloadResolvedAt) < 60f)
-            {
-                var hit = preloadedDescriptor;
-                ClearAdjacentPreload();
-                done?.Invoke(hit);
-                yield break;
-            }
-            done?.Invoke(null);
+            int version = selection;
+            // Join the same request on a quick flick. Count time already spent resolving
+            // toward the watchdog so a stale preview never gets another full wait.
+            float deadline = preloadStartedAt + 5f;
+            while (version == selection && preloadInFlight && MatchesPreload(key, reqPage, desiredQuality) &&
+                Time.unscaledTime < deadline) yield return null;
+            if (version != selection || !MatchesPreload(key, reqPage, desiredQuality)) yield break;
+            var hit = FreshPreload ? preloadedDescriptor : null;
+            ClearAdjacentPreload(consumed: hit != null);
+            done?.Invoke(hit);
         }
 
         void ClearActivePlaylist()
@@ -753,6 +815,79 @@ namespace ABPlayer
             }
         }
 
+        static bool IsLiveCard(CatalogMedia media) =>
+            (media.Source == "bilibili" && BilibiliClient.LiveRoomId(media.Uri) > 0) ||
+            (media.Source == ExternalSourceRules.SourceId && PlayerApp.GetNetworkManager()?.ExternalClient?.GetMeta(media)?.IsLive == true);
+
+        // The end preview and the actual handoff must agree. Keep the original
+        // indices (including live rooms) for manual swipes in both directions.
+        bool TryPeekContinuation(out CatalogMedia target, out int index)
+        {
+            target = null;
+            index = randomStreamActive ? randomHistoryCursor : activePlaylistIndex;
+            var source = CurrentPlayingFeed?.catalogMedia?.Source;
+            if (!inFeed || IsPanoramicPlayback || source == null || index < 0) return false;
+            var items = randomStreamActive ? randomHistory : activePlaylist;
+            for (++index; index < items.Count; index++)
+            {
+                var item = items[index];
+                if (item?.Source != source) return false; // Mixed task list boundary.
+                if (IsLiveCard(item)) continue;
+                target = item;
+                return true;
+            }
+            if (!randomStreamActive) return false;
+            bool Eligible(CatalogMedia item) => item.Source == source && !IsLiveCard(item) && !randomSeenKeys.Contains(item.Key);
+            if (pendingRandomNextMedia == null || !Eligible(pendingRandomNextMedia))
+                pendingRandomNextMedia = PickRandomUnseenMedia(null, Eligible);
+            target = pendingRandomNextMedia;
+            return target != null;
+        }
+
+        IEnumerator AdvanceAfterEnd(int version)
+        {
+            pendingNext = false;
+            if (randomStreamActive) RememberDisplayedShort();
+            if (TryPeekContinuation(out var next, out int index))
+            {
+                SwitchToAdjacent(next, 1, index, automatic: true);
+                yield break;
+            }
+
+            // Join the grid's page request. A manual switch or leaving the player owns the
+            // next selection, even if the old request finishes much later.
+            var state = randomStreamActive ? randomSourceState : sequentialSource;
+            var home = CatalogHomeView.Instance;
+            // Bound automatic paging even if a feed consists entirely of live rooms.
+            for (int page = 0; page < 3 && home && state != null && state.Generation == sequentialGeneration &&
+                index == (randomStreamActive ? randomHistory.Count : activePlaylist.Count) && EndMode == PlaybackEndMode.Next; page++)
+            {
+                int before = activePlaylist.Count;
+                string cursor = state.Next;
+                if (!(CurrentPlayingFeed.catalogMedia.Source == "bilibili"
+                    ? home.RequestMoreBilibili(state)
+                    : home.RequestMoreExternal(state))) break;
+                topBar?.ShowFeedback("正在加载下一条…", 1.8f);
+                while (state.Loading && activePlaylist.Count == before && state.Generation == sequentialGeneration &&
+                    version == selection && reachedEnd && EndMode == PlaybackEndMode.Next)
+                    yield return null;
+                if (!inFeed || version != selection || !reachedEnd) yield break;
+                if (EndMode == PlaybackEndMode.Repeat)
+                {
+                    RepeatCurrentPart();
+                    yield break;
+                }
+                if (EndMode != PlaybackEndMode.Next || state.Generation != sequentialGeneration || activePlaylist.Count <= before) break;
+                if (TryPeekContinuation(out next, out index))
+                {
+                    SwitchToAdjacent(next, 1, index, automatic: true);
+                    yield break;
+                }
+                if (state.Next == cursor) break;
+            }
+            ReturnAfterEnd();
+        }
+
         public bool SwitchAdjacentMedia(int direction)
         {
             if (!inFeed || direction == 0 || IsPanoramicPlayback) return false;
@@ -776,7 +911,12 @@ namespace ABPlayer
                 }
                 return false;
             }
+            SwitchToAdjacent(nextMedia, step, (randomStreamActive ? randomHistoryCursor : activePlaylistIndex) + step, automatic: false);
+            return true;
+        }
 
+        void SwitchToAdjacent(CatalogMedia nextMedia, int step, int index, bool automatic)
+        {
             bool keepRealtime3D = !explicitForce2D && !pendingExplicitForce2D && refresh2D == null &&
                 ((!switching && stereoFromConvertedTrack && stereo && (plugin == null || plugin.NativeEyeFlatten < 1f)) ||
                  pendingExplicit3D || play3DClick);
@@ -786,9 +926,9 @@ namespace ABPlayer
             {
                 if (step > 0)
                 {
-                    if (randomHistoryCursor + 1 < randomHistory.Count)
+                    if (index < randomHistory.Count)
                     {
-                        randomHistoryCursor++;
+                        randomHistoryCursor = index;
                         prefix = "下一部";
                     }
                     else
@@ -824,12 +964,12 @@ namespace ABPlayer
                 if (idx >= 0) activePlaylistIndex = idx;
                 var nextCache = PlayerApp.GetNetworkManager()?.Catalog?.Find(nextMedia);
                 bool forcePc3D = keepRealtime3D && nextCache != null && (nextCache.Full || nextCache.Realtime);
-                Haptics.Confirm();
+                if (!automatic) Haptics.Confirm();
                 PlaySingleMedia(nextMedia, nextCache, force2D: false, part: -1, preserveRandomHistory: true, force3D: forcePc3D, hideControls: true);
             }
             else
             {
-                activePlaylistIndex += step;
+                activePlaylistIndex = index;
                 prefix = step > 0 ? "下一部" : "上一部";
                 var repo = PlayerApp.GetNetworkManager()?.Catalog;
                 int nextPart = nextMedia.FileId > 0 ? nextMedia.FileId : -1;
@@ -837,13 +977,12 @@ namespace ABPlayer
                     ? repo?.FindForPart(nextMedia, nextPart, partIndex: -1, partCount: 2)
                     : repo?.Find(nextMedia);
                 bool forcePc3D = keepRealtime3D && nextCache != null && (nextCache.Full || nextCache.Realtime);
-                Haptics.Confirm();
+                if (!automatic) Haptics.Confirm();
                 PlaySingleMedia(nextMedia, nextCache, force2D: false, part: nextPart, force3D: forcePc3D, hideControls: true);
             }
 
             string title = string.IsNullOrWhiteSpace(nextMedia.Title) ? "未命名视频" : nextMedia.Title;
             topBar?.ShowFeedback($"{prefix}：{title}", 2.2f);
-            return true;
         }
 
         const double BilibiliUrlExpiryThresholdSec = 90d * 60d;
@@ -874,6 +1013,10 @@ namespace ABPlayer
             if (!live && originalDescriptor != null && !string.IsNullOrEmpty(originalDescriptor.ActiveQuality) &&
                 !string.Equals(desiredKey, "auto", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(MyVulkanSurfacePlugin.NormalizeQualityKey(originalDescriptor.ActiveQuality), desiredKey, StringComparison.OrdinalIgnoreCase) &&
+                !(originalDescriptor.Source == "bilibili" &&
+                  (BilibiliClient.BelowRequestedResolution(desiredKey, plugin.ActiveVideoWidth, plugin.ActiveVideoHeight) ||
+                   (desiredKey == "4k" && previousQualityKey == "auto" &&
+                    originalDescriptor.Qualities.Exists(q => q.Key == "4k" && q.Qn == 122)))) &&
                 !(originalDescriptor.Source == ExternalSourceRules.SourceId &&
                   ExternalSourceRules.BelowRequestedQuality(desiredKey, plugin.ActiveVideoWidth, plugin.ActiveVideoHeight)))
             {
@@ -911,7 +1054,9 @@ namespace ABPlayer
                 yield break;
             }
             PlaybackSourceDescriptor nextDesc = null;
-            yield return resolver.ResolveOnlineSource(media, partPage, preferredQuality, d => nextDesc = d);
+            bool retryLowerStream = media.Source == "bilibili" && originalDescriptor?.IsBilibiliLive == false &&
+                BilibiliClient.BelowRequestedResolution(preferredQuality, plugin.ActiveVideoWidth, plugin.ActiveVideoHeight);
+            yield return resolver.ResolveOnlineSource(media, partPage, preferredQuality, d => nextDesc = d, forceRefresh: retryLowerStream);
             if (nextDesc != null && !IsDescriptorFreshForCurrentAuth(nextDesc))
             {
                 nextDesc = null;
@@ -1030,7 +1175,7 @@ namespace ABPlayer
             {
                 SetActivePlaylist(playlist, media);
                 sequentialSource = browseState;
-                sequentialGeneration = browseState?.Generation ?? 0;
+                sequentialGeneration = (randomMode ? randomBrowseState : browseState)?.Generation ?? 0;
             }
             else if(activePlaylist.Count==0) SetActivePlaylist(new[] { media },media);
             else

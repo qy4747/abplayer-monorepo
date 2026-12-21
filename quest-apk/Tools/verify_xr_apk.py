@@ -743,11 +743,12 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
         methods = managed_methods(apk.read(UNITY + "Managed/Metadata/global-metadata.dat"))
         missing = PLAYER_METHODS - methods.get("ABPlayer.MyVulkanSurfacePlugin", set())
         if pico:
-            missing |= {"OnPicoVideoSurface", "OnPicoSourceHeight"} - methods.get("ABPlayer.MyVulkanSurfacePlugin", set())
+            missing |= {"OnPicoVideoSurface", "OnPicoSourceHeight", "SyncPicoFlatOrientation"} - methods.get(
+                "ABPlayer.MyVulkanSurfacePlugin", set())
             require(all(control in shader for control in (b"uHdrTransfer", b"uSharedMono", b"uRoomTransmission")),
                     "PICO shader controls missing")
             symbols = {b"InitializePicoPlayer", b"BindPicoSurface", b"RetirePicoSurface", b"EnablePicoMeshOutput",
-                       b"SetFlatRoomTransmission", b"SetPicoSceneVideo"}
+                       b"SetFlatRoomTransmission", b"SetPicoSceneVideo", b"SetPicoFlatFlipY"}
             for entry in names:
                 if entry.endswith(".dex"):
                     dex = apk.read(entry)

@@ -259,16 +259,27 @@ public final class PlayerAPI implements VideoOutput.Events {
         return false;
     }
 
-    private static DefaultLoadControl buildLoadControl(Descriptor d) {
+    private static DefaultLoadControl buildLoadControl(Descriptor d, boolean standby) {
         long bw = (d != null && d.videoTrack != null) ? Math.max(0L, d.videoTrack.bandwidth) : 0L;
         boolean isLocal = d != null && ("local".equalsIgnoreCase(d.source) || isLocalNetworkUrl(d.primaryUrl()));
+        boolean high = bw >= HIGH_BITRATE_BPS || (isLocal && bw >= LOCAL_HIGH_BITRATE_BPS);
+        if (d != null && VodLoadControl.applies(d.primaryUrl(), d.live, d.seekable)) {
+            long audio = d.hasAudioTrack() ? Math.max(0L, d.audioTrack.bandwidth) : 0;
+            long total = bw <= 0 ? 0 : Math.min(bw, Integer.MAX_VALUE) + Math.min(audio, Integer.MAX_VALUE);
+            Log.i("PlayerAPI", "buffer_profile bw=" + total + " local=" + isLocal
+                + " minMs=" + VodLoadControl.MIN_MS + " maxMs=" + VodLoadControl.MAX_MS
+                + " heapMiB=" + Runtime.getRuntime().maxMemory() / (1024 * 1024)
+                + " adaptive=true vod=true standby=" + standby);
+            return new VodLoadControl(high, total, standby);
+        }
+        // Keep the original live, local-file and growing HLS profiles.
         int minMs;
         int maxMs;
         int playMs;
         int rebufferMs;
         int targetBytes;
         boolean prioritizeTime;
-        if (bw >= HIGH_BITRATE_BPS || (isLocal && bw >= LOCAL_HIGH_BITRATE_BPS)) {
+        if (high) {
             minMs = 8000;
             maxMs = 25000;
             playMs = 1200;
@@ -516,7 +527,12 @@ public final class PlayerAPI implements VideoOutput.Events {
     private final Context context = UnityPlayer.currentActivity.getApplicationContext();
     final VideoOutput output = new VideoOutput(context, this, this);
     private String receiver = "MyVulkanSurfacePlugin";
-    Slot active, spare, fading;
+    volatile Slot active;
+    Slot spare, fading;
+    public int pollFilmDynamics() {
+        Slot slot = active;
+        return slot == null ? 0 : slot.dynamics.poll(System.nanoTime());
+    }
     private float playbackVolume = 1f;
     private float playbackSpeed = 1f;
     private boolean wantPlay, flat = true, pano, sendTime = true, sendProgress = true;
@@ -524,11 +540,15 @@ public final class PlayerAPI implements VideoOutput.Events {
 
     static final class Slot {
         final VideoOutput.Input input;
+        final FilmDynamics dynamics = new FilmDynamics();
         final String url, headers;
         final Descriptor descriptor;
         final String descriptorSignature;
         final boolean adjacent;
+        boolean adjacentOpened;
         final List<OkHttpClient> clients = new ArrayList<>();
+        VodLoadControl vod;
+        BilibiliMirror mirror;
         OkHttpClient client;
         ExoPlayer player;
         volatile Format frameFormat;
@@ -639,6 +659,10 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     private void cancelSlotCalls(Slot slot) {
         if (slot == null) return;
+        if (slot.mirror != null) {
+            slot.mirror.cancel();
+            slot.mirror = null;
+        }
         for (OkHttpClient c : slot.clients) {
             if (c == null) continue;
             for (Call call : c.dispatcher().queuedCalls())
@@ -773,17 +797,21 @@ public final class PlayerAPI implements VideoOutput.Events {
             if (picoPlayer) Log.i("PicoVideo", "startMs=" + clampedStart + " replacing=" + (active != null)
                 + " sameContent=" + (active != null && active.input != null && content != null && content.equals(active.input.content)));
             clearActive(); wantPlay = true; sendProgress = sendTime = true;
-            if (clampedStart == 0L && spare != null && spare.ready && spare.adjacent
-                    && spare.player != null
+            // A fast swipe may commit during prepare. Keep that load in flight.
+            if (spare != null && spare.adjacent && spare.adjacentOpened
+                    && spare.input.requestedMs == clampedStart
                     && spare.descriptorSignature.equals(sig)
                     && spare.input.track.equals(track)
                     && spare.input.content.equals(content)
                     && spare.input.session.equals(session)) {
                 active = spare; spare = null; active.input.layout = layout;
+                Log.i("PlayerAPI", "adjacent_promoted ready=" + active.ready);
                 output.promoteAdjacent(active.input); setGain(active, 1f); setSpeed(active, playbackSpeed);
                 if (active.player != null) {
                     active.player.play();
                     output.setPlaying(active.player.isPlaying());
+                    send(active, "IsLoadingStatusChangedByNative", Boolean.toString(active.player.getPlaybackState() == Player.STATE_BUFFERING));
+                    send(active, "IsPlayStatusChangedByNative", Boolean.toString(active.player.isPlaying()));
                     reportSize(active);
                     reportSeekableIfKnown(active);
                     reportTextTrackAvailability(active, active.player.getCurrentTracks());
@@ -823,10 +851,39 @@ public final class PlayerAPI implements VideoOutput.Events {
         long clampedAt = Math.max(0L, at);
         main.post(() -> {
             if (active == null || (!adjacent && (!active.input.content.equals(content) || !active.input.session.equals(session)))) return;
+            if (adjacent && (fading != null || (spare != null && !spare.adjacent) ||
+                    !VodLoadControl.applies(descriptor.primaryUrl(), descriptor.live, descriptor.seekable))) return;
             clearSpare(); clearFading();
             spare = new Slot(descriptor, content, session, track, clampedAt, layout, headers, adjacent);
-            output.open(spare.input, false);
+            if (adjacent) updateAdjacent();
+            else output.open(spare.input, false);
         });
+    }
+
+    public void CancelAdjacentPreload() {
+        main.post(() -> { if (spare != null && spare.adjacent) clearSpare(); });
+    }
+
+    private void updateAdjacent() {
+        if (spare == null || !spare.adjacent || active == null || active.player == null) return;
+        ExoPlayer current = active.player;
+        long remaining = current.getDuration() - current.getCurrentPosition();
+        if (VodLoadControl.canPreload(current.getPlaybackState() == Player.STATE_READY,
+                current.getTotalBufferedDuration(), remaining, playbackSpeed, spare.adjacentOpened)) {
+            if (!spare.adjacentOpened) {
+                spare.adjacentOpened = true;
+                output.open(spare.input, false);
+            }
+        } else if (spare.adjacentOpened && current.getPlaybackState() != Player.STATE_ENDED) {
+            // Unity still owns this plan. Release speculative I/O and the decoder,
+            // then wait for the full start reserve with a fresh, unopened input.
+            // A late callback for the released input cannot match its replacement.
+            Slot planned = spare;
+            clearSpare();
+            VideoOutput.Input input = planned.input;
+            spare = new Slot(planned.descriptor, input.content, input.session, input.track,
+                    input.requestedMs, input.layout, planned.headers, true);
+        }
     }
 
     public void CancelSecondaryTrack() {
@@ -948,6 +1005,17 @@ public final class PlayerAPI implements VideoOutput.Events {
                 }
                 return chain.proceed(next.build());
             });
+        Descriptor d = s.descriptor;
+        if (s.vod != null && "video".equals(trackRole) && "bilibili".equals(d.source)
+                && d.contentKey.startsWith("bili:") && !d.isExternalLaunch && !effectiveStrict
+                && d.videoTrack != null && d.durlSegments.isEmpty() && bypassCache
+                && d.videoTrack.urls.size() > s.videoUrlIndex + 1) {
+            // Only the scoped network interceptor is shared with the alternate request.
+            // It already has explicit byte bounds and cannot affect normal error failover.
+            s.mirror = new BilibiliMirror(clientBuilder.build(), d.videoTrack.urls, s.videoUrlIndex,
+                () -> s.vod.slowDemandBps);
+            clientBuilder.addInterceptor(s.mirror);
+        }
         if (trackRole != null && !trackRole.isEmpty()) {
             clientBuilder.addInterceptor(chain -> {
                 try {
@@ -1495,11 +1563,12 @@ public final class PlayerAPI implements VideoOutput.Events {
         main.post(() -> {
             Slot s = find(input); if (s == null) return;
             try {
-                DefaultLoadControl load = buildLoadControl(s.descriptor);
+                DefaultLoadControl load = buildLoadControl(s.descriptor, s != active);
+                s.vod = load instanceof VodLoadControl ? (VodLoadControl) load : null;
                 s.player = new ExoPlayer.Builder(context)
                     .setLoadControl(load)
-                    .setRenderersFactory(picoPlayer ? new SpatialAudioProcessor.Renderers(context, true, IsPicoEmulator())
-                            : SpatialAudio.renderersFactory(context))
+                    .setRenderersFactory(picoPlayer ? new SpatialAudioProcessor.Renderers(context, true, IsPicoEmulator(), s.dynamics)
+                            : SpatialAudio.renderersFactory(context, s.dynamics))
                     .build();
                 if (picoPlayer) {
                     // The Android display viewport may be much smaller than the XR layer.
@@ -1675,7 +1744,7 @@ public final class PlayerAPI implements VideoOutput.Events {
                     }
                 });
                 setGain(s, s == active ? 1f : 0f);
-                if (Math.abs(playbackSpeed - 1f) >= 0.005f) {
+                if (!(s == spare && s.adjacent) && Math.abs(playbackSpeed - 1f) >= 0.005f) {
                     setSpeed(s, playbackSpeed);
                 }
                 MediaSource mediaSource = buildSlotMediaSource(s);
@@ -1695,7 +1764,8 @@ public final class PlayerAPI implements VideoOutput.Events {
     private void failSlot(Slot s, String reason) {
         if (s == null) return;
         if (s == spare) {
-            send(s, s.adjacent ? "OnPreloadFailed" : "OnSecondaryTrackFailed", reason); clearSpare();
+            if (!s.adjacent) send(s, "OnSecondaryTrackFailed", reason);
+            clearSpare();
         } else if (s == active) { clearFading(); send(s, "OnTrackedPlaybackError", reason); }
     }
     @Override public void failed(VideoOutput.Input i, String reason) { main.post(() -> failSlot(find(i), reason)); }
@@ -1703,8 +1773,8 @@ public final class PlayerAPI implements VideoOutput.Events {
         main.post(() -> {
             if (spare == null || spare.input != i || spare.ready) return;
             spare.ready = true;
-            send(spare, spare.adjacent ? "OnPreloadReady" : "OnSecondaryTrackReady",
-                    Long.toString(spare.adjacent ? i.requestedMs : slotPosMs(spare)));
+            if (spare.adjacent) Log.i("PlayerAPI", "adjacent_first_frame");
+            else send(spare, "OnSecondaryTrackReady", Long.toString(slotPosMs(spare)));
         });
     }
     @Override public void presented(VideoOutput.Input i, boolean spherical, long pts, boolean switched) {
@@ -1800,6 +1870,7 @@ public final class PlayerAPI implements VideoOutput.Events {
                 }
                 if (!s.five && pos >= 5000) { s.five = true; send(s, "OnPlayedFiveSeconds", ""); }
                 if (!s.minute && pos >= 60000) { s.minute = true; send(s, "OnPlayedOneMinute", ""); }
+                updateAdjacent();
                 if (spare != null && spare.exposedToSwitch) {
                     long now = SystemClock.uptimeMillis();
                     if (now - spare.commitAt > 12000) output.cancelCommit(spare.input, "switch_alignment_timeout");
@@ -2110,6 +2181,9 @@ public final class PlayerAPI implements VideoOutput.Events {
     public void SetFlatRelightBlend(float v) { output.geometry(v, 9); }
     public void SetFlatOutwardPad(float v) { output.geometry(v, 10); }
     public void SetFlatRoomTransmission(float v) { output.geometry(v, 11); }
+    public void SetPicoFlatFlipY(boolean enabled) {
+        if (picoPlayer && !disposed) output.setPicoFlatFlipY(enabled);
+    }
     public void SetPicoSceneVideo(boolean enabled) {
         if (!picoPlayer || disposed) return;
         main.post(() -> {

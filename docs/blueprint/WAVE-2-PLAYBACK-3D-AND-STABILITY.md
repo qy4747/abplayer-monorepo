@@ -12,7 +12,7 @@
 ### 2A-AVM（独占 `services/avm/`，严禁碰旧前端）
 
 #### W2-A1 择优合入纯后端多版本与连续分段协议
-- **参考来源**：`H:\Workspace\avm-server\app\multipart.py` 与 `app/quest.py:74-167`（仅纯后端，严禁同步任何前端）。
+- **参考来源**：`H:\dengji85\avm-server\app\multipart.py` 与 `app/quest.py:74-167`（仅纯后端，严禁同步任何前端）。
 - **涉及文件**：`services/avm/app/multipart.py`（新增）、`services/avm/app/quest.py`、`services/avm/app/parser.py:321`
 - **核心约束**：
   1. `POST /api/quest/playback/{movie_id}` 严格区分多版本（1080p vs 4K）与连续分段（CD1/CD2/VR 分卷），绝不把多版本拼成连播；显式 `file_id` 最高优先；缺段返回 HTTP `409` 及缺失段号。

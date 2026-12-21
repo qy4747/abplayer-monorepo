@@ -255,7 +255,7 @@ namespace ABPlayer
             if (authorButton) authorButton.interactable = canOpenUploader;
             if (authorHitSurface) authorHitSurface.raycastTarget = canOpenUploader;
             if (author.color != defaultAuthorColor) author.color = defaultAuthorColor;
-            bool custom=(home.IsAvmGrid || home.IsExternalPortraitGrid) && !group;
+            bool custom=(home.IsAvmGrid || home.IsExternalPortraitGrid || home.InLounge) && !group;
             bool isVr360=!group && string.Equals(media.Projection,"VR360",StringComparison.OrdinalIgnoreCase);
             bool showVr=isVr360 || (!group && string.Equals(media.Projection,"VR180",StringComparison.OrdinalIgnoreCase));
             ApplyLayout(home.ActiveCellWidth,coverHeight ?? home.ActiveCoverHeight,custom,custom && string.IsNullOrEmpty(media.Avatar),showVr);
@@ -347,7 +347,7 @@ namespace ABPlayer
             consumed=false;
             cardPressed=true;
             if (hoverAlpha && hoverAlpha.isHovering) ShowCardHalo();
-            if(media==null || media.Group!=null || media.Source==ExternalSourceRules.SourceId || RemoteMediaRules.IsRemoteMediaSource(media.Source) || media.Native || cache?.Full==true || cache?.Active==true ||
+            if(media==null || media.Group!=null || media.Source==ExternalSourceRules.SourceId || media.Source==CatalogHomeView.LoungeSourceId || RemoteMediaRules.IsRemoteMediaSource(media.Source) || media.Native || cache?.Full==true || cache?.Active==true ||
                home.Repository.Busy(media) || !home.Repository.Capabilities.CanUseRtx3D) return;
             pointer=e; started=Time.unscaledTime;
         }

@@ -78,6 +78,25 @@ namespace ABPlayer.Editor
             }
         }
 
+        static void CheckAmbience()
+        {
+            var envCatalog = Resources.Load<VirtualEnvironmentCatalog>(VirtualEnvironmentCatalog.ResourcesPath);
+            if (!envCatalog) throw new BuildFailedException("Missing environment catalog");
+            foreach (var (id, name) in new[] { ("rain-crossing", "Drizzle"), ("emberlake", "Hearth"),
+                ("pelagic", "Deep"), ("mist-meadow", "Breeze"), ("mist-meadow-wheat", "Breeze") })
+            {
+                var environment = envCatalog.FindById(id);
+                var loop = environment ? environment.ambienceLoop : null;
+                if (!loop || loop.name != name || loop.channels != 2 || loop.length < 30f ||
+                    loop.loadType != AudioClipLoadType.CompressedInMemory || loop.preloadAudioData ||
+                    !loop.loadInBackground || !environment.TryGetReverbProfile(out _))
+                    throw new BuildFailedException($"Invalid ambience, import settings or reverb for '{id}'");
+            }
+            var windows = envCatalog.FindById("pelagic-mr");
+            if (!windows || windows.ambienceLoop || envCatalog.GetDefaultPassthrough().ambienceLoop)
+                throw new BuildFailedException("Room windows and passthrough should be quiet");
+        }
+
         public static void Check()
         {
             var contract = JObject.Parse(File.ReadAllText(Environment.GetEnvironmentVariable("ABPLAYER_PICO_CONTRACT")));
@@ -105,6 +124,10 @@ namespace ABPlayer.Editor
                 if (!features.Contains(name)) throw new BuildFailedException("Missing feature " + name);
             var scene = EditorSceneManager.OpenScene(Scene);
             ABPlayerPicoRig.Configure(scene);
+            CheckAmbience();
+            if (scene.GetRootGameObjects().SelectMany(root => root.GetComponentsInChildren<AudioListener>())
+                .Count(listener => listener.enabled) != 1)
+                throw new BuildFailedException("Expected one active audio listener on the PICO rig");
             CheckTrackingSpace();
             PicoXrProbe.CheckQuads();
             foreach (var root in scene.GetRootGameObjects())

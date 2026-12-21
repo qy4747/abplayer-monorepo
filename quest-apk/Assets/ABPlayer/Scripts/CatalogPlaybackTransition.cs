@@ -31,11 +31,11 @@ namespace ABPlayer
         RayInteractable libraryRay;
         MyVulkanSurfacePlugin decoder;
         VideoUIManager video;
-        float headerHeight, pixelRatio, playHeight, position, videoTop, photoTop, waitingElapsed;
+        float headerHeight, pixelRatio, playHeight, position, videoTop, photoTop, comicTop, waitingElapsed;
         float waitStartAlpha = 1f, waitBrowseAlpha = 1f, waitCancelAlpha = 0f;
         float lastMorph = -1f, lastBarTargetH = -1f;
         int openReadyFrames;
-        bool drawerOpen, hasStatus, hasBrightnessStatus, hasPhotoStatus, photoMode, lastPhotoBarInitialized, lastPhotoBarBright, lastHadProgress, returningFromWait;
+        bool drawerOpen, hasStatus, hasBrightnessStatus, hasPhotoStatus, photoMode, comicMode, lastPhotoBarInitialized, lastPhotoBarBright, lastHadProgress, returningFromWait;
         GameObject still, stillBackdrop, stillEnvSkirt;
         Material stillMaterial, stillBackdropMaterial, stillEnvSkirtMaterial;
         RenderTexture stillTexture, stillBorderTexture;
@@ -129,6 +129,14 @@ namespace ABPlayer
         internal void ShowBrightnessStatus(bool value) => hasBrightnessStatus=value;
         internal void ShowPhotoStatus(bool value) => hasPhotoStatus=value;
 
+        float timelineEndInset;
+        internal void SetTimelineEndInset(float inset)
+        {
+            if (timelineEndInset == inset) return;
+            timelineEndInset = inset;
+            lastMorph = -1f;
+        }
+
         void SyncGeometry()
         {
             barCanvas.sizeDelta=Vector2.Scale(Shell.sizeDelta,Shell.localScale);
@@ -136,7 +144,7 @@ namespace ABPlayer
             var hit=brightness.topbarBoxCollider;
             hit.size=new Vector3(barCanvas.rect.width,barCanvas.rect.height,hit.size.z);
             if(!photoMode && progressInk.alpha>0 && !brightness.brightnessMode)
-                timeline.PlaceInToolbar(Shell,home.Style.playerTimelineInset,home.Style.playerBarHeight-19);
+                timeline.PlaceInToolbar(Shell,home.Style.playerTimelineInset,home.Style.playerBarHeight-19,timelineEndInset);
         }
 
         internal void SetVideoHeight(float height)
@@ -151,15 +159,33 @@ namespace ABPlayer
             if(photoMode) PlaceBar();
         }
 
+        internal void SetComicHeight(float height)
+        {
+            comicTop=height*.5f/libraryCanvas.localScale.y;
+            if(comicMode) PlaceBar();
+        }
+
         void PlaceBar()
         {
             var top=libraryCanvas.rect;
             float lift=photoMode
                 ? Mathf.Max(0,photoTop-top.yMax)
-                : Mathf.Max(0,videoTop-top.yMax)*ShellMorph(position);
+                : comicMode
+                    ? Mathf.Max(0,comicTop-top.yMax)
+                    : Mathf.Max(0,videoTop-top.yMax)*ShellMorph(position);
             var bottom=libraryCanvas.TransformPoint(new Vector3(top.center.x,top.yMax+home.Style.toolbarGap+lift));
             var center=bottom+barCanvas.TransformVector(Vector3.up*(barCanvas.rect.height*.5f));
             barCanvas.parent.position+=center-barCanvas.position;
+        }
+
+        internal void SetComicMode(bool active)
+        {
+            if (comicMode == active) return;
+            comicMode = active;
+            if (!active) comicTop = 0f;
+            SyncBackingVisibility();
+            Sample();
+            if (!active && barCanvas && libraryCanvas) PlaceBar();
         }
 
         internal void SetPhotoMode(bool active)
@@ -260,6 +286,7 @@ namespace ABPlayer
         {
             HideBilibiliRetry();
             const ViewModel.PlayerViewType library=ViewModel.PlayerViewType.Search, feed=ViewModel.PlayerViewType.FeedStream;
+            if(target!=library && comicMode) { comicMode=false; comicTop=0f; }
             if(target!=library && photoMode)
             {
                 photoMode=false;
@@ -489,10 +516,10 @@ namespace ABPlayer
         void SyncBackingVisibility()
         {
             if (!backing) return;
-            bool visible = settingsOverlay || (State == Phase.Library && !photoMode) || HoldsLibrary;
+            bool visible = settingsOverlay || (State == Phase.Library && !photoMode && !comicMode) || HoldsLibrary;
             backing.gameObject.SetActive(visible);
             if (backingInk)
-                backingInk.alpha = settingsOverlay ? 1f : (State == Phase.Library && photoMode ? 0f : libraryInk.alpha);
+                backingInk.alpha = settingsOverlay ? 1f : (State == Phase.Library && (photoMode || comicMode) ? 0f : libraryInk.alpha);
         }
 
         internal void SetSettingsOverlay(bool open)
@@ -511,9 +538,10 @@ namespace ABPlayer
                 return;
             }
             bool browsing=State==Phase.Library && !drawerOpen;
-            libraryInk.interactable=libraryInk.blocksRaycasts=browsing;
+            bool browsingGrid=browsing && !comicMode;
+            libraryInk.interactable=libraryInk.blocksRaycasts=browsingGrid;
             browserInk.interactable=browserInk.blocksRaycasts=browsing;
-            libraryRay.enabled=browsing;
+            libraryRay.enabled=browsingGrid;
             bool playing=!drawerOpen && retryTrack == null && !settingsOverlay && (State==Phase.Playing || (State==Phase.Opening && position>=.88f));
             playerInk.interactable=playerInk.blocksRaycasts=playing;
             progressInk.interactable=progressInk.blocksRaycasts=playing;
@@ -549,8 +577,8 @@ namespace ABPlayer
             else if(State==Phase.Returning && returningFromWait) panelAlpha=Mathf.Lerp(1f,waitStartAlpha,Mathf.SmoothStep(0f,1f,t));
             else if(State==Phase.Returning) panelAlpha=1f-Mathf.SmoothStep(0f,1f,Mathf.InverseLerp(.12f,.86f,t));
             else panelAlpha=1f-Blend;
-            libraryInk.alpha=panelAlpha;
-            backingInk.alpha=settingsOverlay ? 1f : (State==Phase.Library && photoMode ? 0f : panelAlpha);
+            libraryInk.alpha=(State==Phase.Library && comicMode) ? 0f : panelAlpha;
+            backingInk.alpha=settingsOverlay ? 1f : (State==Phase.Library && (photoMode || comicMode) ? 0f : panelAlpha);
 
             // 2. Choreographed TopBar dissolve (pure alpha cross-dissolve, no text-mesh scale churn):
             //    Browse controls fade cleanly out during wait (0.22s) before the pill narrows;

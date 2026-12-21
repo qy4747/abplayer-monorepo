@@ -46,8 +46,9 @@ namespace ABPlayer
         CanvasGroup group;
         RayInteractable surface;
         ABPlayer.Interaction.InputDetector detector;
-        bool inPano, shown, pressedOnUI, savedLeft, savedRight;
-        float flatDistance, progressTarget, velocity;
+        bool inPano, shown, pressedOnUI, savedLeft, savedRight, gestureSeekPreview;
+        float flatDistance, progressTarget, velocity, nativeProgress;
+        long nativePosMs;
         Vector3 flatScale;
         bool preserveFreePose;
         string lastFeedUuid;
@@ -69,6 +70,7 @@ namespace ABPlayer
 
         // Lightweight Pano Toast strip (Underlay -4, captureLayer 16) visible even when controls are hidden.
         GameObject panoToastRoot;
+        RectTransform panoToastCanvasRect, panoToastBarTrack, panoToastBarFill, panoToastBarOrigin;
         TMP_Text panoToastText;
         CanvasGroup panoToastGroup;
         readonly Tween panoToastFade = new();
@@ -105,7 +107,7 @@ namespace ABPlayer
                 bool showLoad = _playerManager ? _playerManager.IsLoadingVisual : (_vulkanPlugin.IsLoading || _vulkanPlugin.resumeTransitionActive);
                 loading.SetLoading(loadingicon, showLoad);
             }
-            if (!isDraggingSlider && videoProgressSlider)
+            if (!isDraggingSlider && !gestureSeekPreview && videoProgressSlider)
                 videoProgressSlider.SetValueWithoutNotify(Mathf.SmoothDamp(videoProgressSlider.value, progressTarget, ref velocity, .2f));
             UpdateGrabBarDrag();
             UpdateGripDrag();
@@ -113,7 +115,11 @@ namespace ABPlayer
             UpdatePanoToast();
         }
 
-        void OnDisable() => CancelSliderInteraction();
+        void OnDisable()
+        {
+            EndGestureSeekPreview(false);
+            CancelSliderInteraction();
+        }
 
         void OnDestroy()
         {
@@ -714,6 +720,7 @@ namespace ABPlayer
             panoToastRoot.SetActive(false);
 
             var canvasRect = Rect(panoToastRoot.transform, "ToastCanvas");
+            panoToastCanvasRect = canvasRect;
             canvasRect.sizeDelta = new Vector2(540f, 56f);
             canvasRect.localScale = Vector3.one * 0.001f;
             canvasRect.localPosition = Vector3.zero;
@@ -731,7 +738,7 @@ namespace ABPlayer
             overlay.renderInterval = 1;
             overlay.layer = 5;
             overlay.captureLayerOverride = OverlayCaptureLayers.PanoToast;
-            overlay.SetFixedTextureBounds(canvasRect.sizeDelta);
+            overlay.SetFixedTextureBounds(new Vector2(540f, 68f));
             overlay.SetComposition(OVROverlay.OverlayType.Underlay, -4);
 
             var sharedUi = FloatingOverlayHost.ResolveSharedUiParent(CatalogHomeView.Instance, ResolveTopBar());
@@ -757,14 +764,55 @@ namespace ABPlayer
             }
             panoToastText = Text(canvasRect, "Text", "", 19f, Color.white, true);
             Stretch(panoToastText.rectTransform);
+            panoToastBarTrack = Rect(canvasRect, "ToastBarTrack");
+            panoToastBarTrack.anchorMin = panoToastBarTrack.anchorMax = panoToastBarTrack.pivot = new Vector2(.5f, 0f);
+            panoToastBarTrack.anchoredPosition = new Vector2(0f, 12f);
+            panoToastBarTrack.sizeDelta = new Vector2(440f, 6f);
+            RoundedSurface(panoToastBarTrack, new Color(1f, 1f, 1f, .24f), 3f, false);
+            panoToastBarFill = Rect(panoToastBarTrack, "Fill");
+            panoToastBarFill.anchorMin = Vector2.zero;
+            panoToastBarFill.anchorMax = new Vector2(1f, 1f);
+            panoToastBarFill.offsetMin = panoToastBarFill.offsetMax = Vector2.zero;
+            RoundedSurface(panoToastBarFill, new Color(.36f, .92f, 1f, .98f), 3f, false);
+            panoToastBarOrigin = Rect(panoToastBarTrack, "Origin");
+            panoToastBarOrigin.anchorMin = panoToastBarOrigin.anchorMax = panoToastBarOrigin.pivot = new Vector2(.5f, .5f);
+            panoToastBarOrigin.anchoredPosition = Vector2.zero;
+            panoToastBarOrigin.sizeDelta = new Vector2(4f, 12f);
+            Surface(panoToastBarOrigin, new Color(1f, 1f, 1f, .92f), false, null);
+            panoToastBarOrigin.gameObject.SetActive(false);
+            panoToastBarTrack.gameObject.SetActive(false);
         }
 
-        public void ShowToast(string message, float seconds = 2.2f)
+        public void ShowToast(string message, float seconds = 2.2f, float meter01 = -1f, float meterOrigin01 = -1f)
         {
             if (!inPano || string.IsNullOrEmpty(message)) return;
             EnsurePanoToast();
             if (!panoToastRoot || !panoToastText) return;
+            bool showBar = meter01 >= 0f && panoToastBarTrack != null;
+            if (panoToastCanvasRect)
+                panoToastCanvasRect.sizeDelta = new Vector2(540f, showBar ? 68f : 56f);
+            panoToastText.rectTransform.offsetMin = new Vector2(16f, showBar ? 18f : 0f);
+            panoToastText.rectTransform.offsetMax = new Vector2(-16f, 0f);
             panoToastText.text = message;
+            if (panoToastBarTrack)
+            {
+                panoToastBarTrack.gameObject.SetActive(showBar);
+                if (showBar)
+                {
+                    panoToastBarFill.anchorMax = new Vector2(Mathf.Clamp01(meter01), 1f);
+                    bool showOrigin = meterOrigin01 >= 0f && panoToastBarOrigin != null;
+                    if (panoToastBarOrigin)
+                    {
+                        panoToastBarOrigin.gameObject.SetActive(showOrigin);
+                        if (showOrigin)
+                        {
+                            float ox = Mathf.Clamp01(meterOrigin01);
+                            panoToastBarOrigin.anchorMin = panoToastBarOrigin.anchorMax = new Vector2(ox, .5f);
+                            panoToastBarOrigin.anchoredPosition = Vector2.zero;
+                        }
+                    }
+                }
+            }
             panoToastUntil = Time.unscaledTime + Mathf.Max(0.8f, seconds);
             bool wasActive = panoToastRoot.activeSelf;
             panoToastRoot.SetActive(true);
@@ -1153,6 +1201,7 @@ namespace ABPlayer
         public void OnSliderBeginInteract()
         {
             if (isDraggingSlider || _vulkanPlugin?.CanSeek != true) return;
+            EndGestureSeekPreview(false);
             isDraggingSlider = true;
             velocity = 0f;
             _vulkanPlugin?.StopSendingProgress(); _vulkanPlugin?.StopSendingTimeUpdate();
@@ -1186,21 +1235,64 @@ namespace ABPlayer
 
         public void SetSeekAvailable(bool available)
         {
-            if (!available) CancelSliderInteraction();
+            if (!available)
+            {
+                EndGestureSeekPreview(false);
+                CancelSliderInteraction();
+            }
             if (videoProgressSlider) videoProgressSlider.interactable = available;
+        }
+
+        internal void UpdateGestureSeekPreview(long baseMs, long targetMs, long durationMs)
+        {
+            if (!inPano || isDraggingSlider) return;
+            if (durationMs > 0) totalDurationOfCurrentVideo = durationMs;
+            if (!gestureSeekPreview)
+            {
+                nativePosMs = baseMs;
+                nativeProgress = totalDurationOfCurrentVideo > 0
+                    ? Mathf.Clamp01((float)((double)baseMs / totalDurationOfCurrentVideo))
+                    : progressTarget;
+                gestureSeekPreview = true;
+            }
+            if (videoProgressSlider && totalDurationOfCurrentVideo > 0)
+            {
+                float norm = Mathf.Clamp01((float)((double)targetMs / totalDurationOfCurrentVideo));
+                progressTarget = norm;
+                velocity = 0f;
+                videoProgressSlider.SetValueWithoutNotify(norm);
+            }
+            if (currentTimeText != null)
+                currentTimeText.text = VideoProgressController.FormatTimeMs(targetMs);
+        }
+
+        internal void EndGestureSeekPreview(bool committed)
+        {
+            if (!gestureSeekPreview) return;
+            gestureSeekPreview = false;
+            if (!committed && !isDraggingSlider)
+            {
+                progressTarget = nativeProgress;
+                velocity = 0f;
+                if (videoProgressSlider) videoProgressSlider.SetValueWithoutNotify(nativeProgress);
+                if (currentTimeText != null)
+                    currentTimeText.text = VideoProgressController.FormatTimeMs(nativePosMs);
+            }
         }
 
         public void UpdateProgressFromNative(float normalizedProgress)
         {
-            if (isDraggingSlider) return;
-            progressTarget = Mathf.Clamp01(normalizedProgress);
+            nativeProgress = Mathf.Clamp01(normalizedProgress);
+            if (isDraggingSlider || gestureSeekPreview) return;
+            progressTarget = nativeProgress;
             if (progressTarget == 0f && videoProgressSlider) { velocity = 0f; videoProgressSlider.SetValueWithoutNotify(0f); }
         }
 
         public void UpdateTimeDisplay(long currentMs, long durationMs)
         {
+            nativePosMs = currentMs;
             if (durationMs > 0) totalDurationOfCurrentVideo = durationMs;
-            if (!isDraggingSlider && currentTimeText != null)
+            if (!isDraggingSlider && !gestureSeekPreview && currentTimeText != null)
                 currentTimeText.text = VideoProgressController.FormatTimeMs(currentMs);
             if (totalDurationText != null)
                 totalDurationText.text = VideoProgressController.FormatTimeMs(totalDurationOfCurrentVideo);

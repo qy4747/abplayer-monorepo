@@ -422,6 +422,12 @@ namespace ABPlayer
 #if ABPLAYER_PICO && !UNITY_EDITOR
         internal void RecheckLocalBindingOnNextRequest()
         {
+            try
+            {
+                using var bridge = new AndroidJavaClass("com.abplayer.xr.ExternalProviderBridge");
+                if (bridge.CallStatic<bool>("wasRecentlyWoken")) return;
+            }
+            catch (Exception) { }
             var ep = ActiveEndpoint;
             // Coalesce Android and XR callbacks. On Swan the freeze/unbind can
             // finish just after focus returns. Never wake an unused provider.

@@ -50,16 +50,26 @@ namespace ABPlayer
         const string ModePrefsKey = "abplayer.spatialAudio.mode";
         const string PresetPrefsKey = "abplayer.spatialAudio.preset";
         const string FollowSceneReverbPrefsKey = "abplayer.spatialAudio.followSceneReverb";
+        const string AmbiencePrefsKey = "abplayer.spatialAudio.ambience";
+        const string AmbienceLevelPrefsKey = "abplayer.spatialAudio.ambienceLevel";
+
+        public const int AmbienceOff = 0;
+        public const int AmbienceLow = 1;
+        public const int AmbienceStandard = 2;
+        public const int AmbienceHigh = 3;
 
         // Mirrors SpatialDsp.PRESETS for the editor and desktop, where no Java side exists.
         static readonly string[] FallbackPresetNames = { "Standard", "Cinema", "Dialogue", "Night", "Music" };
         static readonly string[] PresetDisplayNames = { "标准", "影院", "对白", "夜间", "音乐" };
+        static readonly float[] AmbienceGains = { 0f, 0.18f, 0.32f, 0.50f };
+        static readonly string[] AmbienceLevelNames = { "关", "轻", "标准", "强" };
         static readonly bool android = Application.platform == RuntimePlatform.Android;
 
         static AndroidJavaClass api;
         static bool apiFailed, loaded, pushed;
         static int mode, preset;
         static bool followSceneReverb = true;
+        static int ambienceLevel = AmbienceStandard;
         static EnvironmentReverbProfile? activeEnvironmentReverb;
 
         public static event Action Changed;
@@ -67,6 +77,10 @@ namespace ABPlayer
         public static int Mode { get { EnsureLoaded(); return mode; } }
         public static int Preset { get { EnsureLoaded(); return preset; } }
         public static bool FollowSceneReverb { get { EnsureLoaded(); return followSceneReverb; } }
+        public static int AmbienceLevel { get { EnsureLoaded(); return ambienceLevel; } }
+        public static bool AmbienceEnabled => AmbienceLevel > AmbienceOff;
+        public static float AmbienceGain => AmbienceGains[Mathf.Clamp(AmbienceLevel, AmbienceOff, AmbienceHigh)];
+        public static string AmbienceLevelDisplayName => AmbienceLevelNames[Mathf.Clamp(AmbienceLevel, AmbienceOff, AmbienceHigh)];
         public static EnvironmentReverbProfile? ActiveEnvironmentReverb => activeEnvironmentReverb;
         public static string CurrentPresetName => PresetName(Preset);
         public static string CurrentPresetDisplayName => PresetDisplayName(Preset);
@@ -149,6 +163,29 @@ namespace ABPlayer
             Changed?.Invoke();
         }
 
+        public static void SetAmbienceLevel(int level)
+        {
+            EnsureLoaded();
+            level = Mathf.Clamp(level, AmbienceOff, AmbienceHigh);
+            if (level == ambienceLevel) return;
+            ambienceLevel = level;
+            if (CanPersist())
+            {
+                PlayerPrefs.SetInt(AmbienceLevelPrefsKey, level);
+                PlayerPrefs.SetInt(AmbiencePrefsKey, level > AmbienceOff ? 1 : 0);
+                PlayerPrefs.Save();
+            }
+            Changed?.Invoke();
+        }
+
+        public static void CycleAmbienceLevel() => SetAmbienceLevel((AmbienceLevel + 1) % AmbienceGains.Length);
+
+        public static void SetAmbienceEnabled(bool enabled)
+        {
+            EnsureLoaded();
+            SetAmbienceLevel(enabled ? (ambienceLevel > AmbienceOff ? ambienceLevel : AmbienceStandard) : AmbienceOff);
+        }
+
         /// <summary>Called by immersive scenes to apply a space-matched reverb profile.</summary>
         public static void SetEnvironmentReverb(EnvironmentReverbProfile profile)
         {
@@ -203,6 +240,10 @@ namespace ABPlayer
             mode = Mathf.Clamp(PlayerPrefs.GetInt(ModePrefsKey, ModeAnchored), ModeOff, ModeAnchored);
             preset = Mathf.Clamp(PlayerPrefs.GetInt(PresetPrefsKey, 0), 0, FallbackPresetNames.Length - 1);
             followSceneReverb = PlayerPrefs.GetInt(FollowSceneReverbPrefsKey, 1) != 0;
+            if (PlayerPrefs.HasKey(AmbienceLevelPrefsKey))
+                ambienceLevel = Mathf.Clamp(PlayerPrefs.GetInt(AmbienceLevelPrefsKey, AmbienceStandard), AmbienceOff, AmbienceHigh);
+            else
+                ambienceLevel = PlayerPrefs.GetInt(AmbiencePrefsKey, 1) != 0 ? AmbienceStandard : AmbienceOff;
         }
 
         static bool EnsureApi()

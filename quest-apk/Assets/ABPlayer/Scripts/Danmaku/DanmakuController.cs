@@ -14,11 +14,19 @@ namespace ABPlayer
     /// with frustum width compensation for 2D/3D and curved pano projection),
     /// rendered via a single-mesh batched SDF renderer (zero Canvas, zero extra OVROverlay slots).
     /// </summary>
+    public enum SceneDanmakuStyle
+    {
+        VenueDefault = 0,
+        DualWing = 1,
+        Overlay = 2
+    }
+
     [DefaultExecutionOrder(100)] // Follow environment (85) and flat video (95) visibility this frame.
     public sealed class DanmakuController : MonoBehaviour
     {
         const string EnabledPrefsKey = "ABPlayer.Danmaku.Enabled";
         const string DisplayModePrefsKey = "ABPlayer.Danmaku.DisplayMode";
+        const string VenueStylePrefsPrefix = "ABPlayer.Danmaku.VenueStyle.";
         const string LaneCountPrefsKey = "ABPlayer.Danmaku.LaneCount";
         const string OpacityTierPrefsKey = "ABPlayer.Danmaku.OpacityTier";
         const string SpeedTierPrefsKey = "ABPlayer.Danmaku.SpeedTier";
@@ -53,9 +61,14 @@ namespace ABPlayer
 
         readonly DanmakuLayoutEngine layoutEngine = new();
         DanmakuMeshRenderer meshRenderer;
+        static readonly int SceneChat = Shader.PropertyToID("_ABPSceneChat");
+        public static DanmakuCrowdPulse ActiveCrowdPulse { get; private set; }
+        string lastChatText;
+        DanmakuReaction lastChatMood;
 
         bool enabledPref = true;
         DanmakuDisplayMode displayMode = DanmakuDisplayMode.DualWing;
+        readonly Dictionary<string, SceneDanmakuStyle> venueStyleOverrides = new(StringComparer.Ordinal);
         int laneCountPref = 5;
         int opacityTier = 2;
         int speedTier = 1;
@@ -112,7 +125,6 @@ namespace ABPlayer
         bool panoAnchorInitialized;
         float lastWingEdgeClearanceMeters;
 
-#if ABPLAYER_PICO
         // Media3's progress UI runs every 150 ms and can be suspended during a
         // scrub. Use the image actually accepted by Unity for cue scheduling.
         // Keep animation on the headset clock between consecutive images.
@@ -140,12 +152,15 @@ namespace ABPlayer
                 // A single seek, a paused redraw or a stale state notification
                 // must not start movement. Explicit pause always wins.
                 moving = requested && (reported || (advances >= 2 && age <= .16));
-                return imageMs >= 0 && (age <= .35 || !moving) ? imageMs : Math.Max(0L, uiMs);
+                // A seek while paused may replace the progress clock before
+                // the next exported texture. Never pin cues to that old segment.
+                bool pausedFrame = !moving && Math.Abs(imageMs - uiMs) <= 1200;
+                return imageMs >= 0 && (age <= .35 || pausedFrame) ? imageMs : Math.Max(0L, uiMs);
             }
         }
         FrameClock frameClock;
 #if UNITY_EDITOR
-        public static void CheckPicoDanmakuClock()
+        public static void CheckDanmakuClock()
         {
             foreach (DanmakuDisplayMode mode in new[] { DanmakuDisplayMode.DualWing, DanmakuDisplayMode.Overlay })
             {
@@ -180,13 +195,27 @@ namespace ABPlayer
                 bool overlay = mode == DanmakuDisplayMode.Overlay;
                 if (stalled || paused || jumped || layout.ActiveCount != (overlay ? 2 : 1) ||
                     (overlay && layout.ActiveItems[0].Id != 2) || layout.ActiveItems[layout.ActiveCount - 1].Id != 3 ||
+                    clock.Sample(9300, 15750, 1.65, false, false, out _) != 15750 ||
                     clock.Sample(-1, 9750, 1.7, true, true, out _) != 9750)
                     throw new InvalidOperationException("Danmaku pause, seek or fallback failed " + mode);
             }
-            Debug.Log("[ABPlayerPICO] Danmaku clock and re-enable checks passed in both modes");
+            // Verify per-venue style overrides resolve cleanly without mutating global preference.
+            ResolvePresentation(DanmakuDisplayMode.Overlay, true, false, SceneDanmakuStyle.VenueDefault, out var m0, out bool c0, out bool a0);
+            ResolvePresentation(DanmakuDisplayMode.Overlay, true, false, SceneDanmakuStyle.DualWing, out var m1, out bool c1, out bool a1);
+            ResolvePresentation(DanmakuDisplayMode.DualWing, false, true, SceneDanmakuStyle.Overlay, out var m2, out bool c2, out bool a2);
+            ResolvePresentation(DanmakuDisplayMode.Overlay, false, false, SceneDanmakuStyle.DualWing, out var m3, out bool c3, out bool a3);
+            if (m0 != DanmakuDisplayMode.DualWing || !c0 || a0 ||
+                m1 != DanmakuDisplayMode.DualWing || c1 || a1 ||
+                m2 != DanmakuDisplayMode.Overlay || c2 || a2 ||
+                m3 != DanmakuDisplayMode.Overlay || c3 || a3)
+                throw new InvalidOperationException("Venue danmaku presentation resolution failed");
+            Debug.Log("[ABPlayer] Danmaku clock, re-enable and venue style checks passed");
         }
+#if ABPLAYER_PICO
+        public static void CheckPicoDanmakuClock() => CheckDanmakuClock();
 #endif
-#if ABPLAYER_FIELD_DEBUG
+#endif
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
         double traceAt, maxWorkMs;
         int ticks, movingTicks, recoveredTicks, advancedTicks, visibleTicks;
         ActiveDanmaku watched;
@@ -221,13 +250,33 @@ namespace ABPlayer
         static void Trace(string line) => Debug.LogFormat(LogType.Log, LogOption.NoStacktrace, null,
             "[ABPlayerDanmaku] {0}", line);
 #endif
-#endif
 
         public event Action Changed;
 
         public bool Enabled => enabledPref;
         public DanmakuDisplayMode DisplayMode => displayMode;
         public bool IsOverlayMode => displayMode == DanmakuDisplayMode.Overlay;
+        bool IsPanoActive => player && player.IsPanoMode.Value;
+        public bool HasAudienceVenueStyle => !IsPanoActive && FixedVenueAdapter.Audience != null;
+        public bool HasComicVenueStyle => !IsPanoActive && FixedVenueAdapter.IsInkSeat;
+        public bool HasVenueSpecialStyle => HasAudienceVenueStyle || HasComicVenueStyle;
+        public string ActiveSpecialVenueId => HasVenueSpecialStyle ? FixedVenueAdapter.ActiveVenueId : "";
+        public SceneDanmakuStyle ActiveSceneStyle =>
+            HasVenueSpecialStyle
+                ? GetVenueStyle(FixedVenueAdapter.ActiveVenueId)
+                : (displayMode == DanmakuDisplayMode.Overlay ? SceneDanmakuStyle.Overlay : SceneDanmakuStyle.DualWing);
+        public bool IsEffectiveAudienceMode
+        {
+            get { ResolveEffectivePresentation(out _, out _, out bool useAudience); return useAudience; }
+        }
+        public bool IsEffectiveComicMode
+        {
+            get { ResolveEffectivePresentation(out _, out bool useComic, out _); return useComic; }
+        }
+        public bool IsEffectiveOverlayMode
+        {
+            get { ResolveEffectivePresentation(out var mode, out bool useComic, out bool useAudience); return !useComic && !useAudience && mode == DanmakuDisplayMode.Overlay; }
+        }
         public bool IsStereoVideoActive => (manager && manager.DisplaysStereo) || (player && player.OnDevice3DActive);
         public int LaneCount => laneCountPref;
         public int OpacityTier => opacityTier;
@@ -268,10 +317,28 @@ namespace ABPlayer
             Transform commonRoot = pano && pano.flatModeParentUI ? pano.flatModeParentUI.transform.parent : null;
             meshRenderer = new DanmakuMeshRenderer(commonRoot);
             cachedMeasureWidth = MeasureNormalizedWidthForStep;
+            FixedVenueAdapter.SeatChanged -= HandleSeatChanged;
+            FixedVenueAdapter.SeatChanged += HandleSeatChanged;
         }
 
-        float MeasureNormalizedWidthForStep(string txt, float fsMult) =>
-            meshRenderer != null ? meshRenderer.MeasureNormalizedWidth(txt, fsMult, lastLaneHeightMeters, lastBandWidthMeters) : 0.08f;
+        void HandleSeatChanged()
+        {
+            overlayPullInitialized = false;
+            lastOverlayPullMeters = 0f;
+            ApplyPreferencesToEngine();
+            meshRenderer?.ClearMesh();
+            RefreshStatusSummary();
+            Changed?.Invoke();
+        }
+
+        float MeasureNormalizedWidthForStep(string txt, float fsMult)
+        {
+            if (meshRenderer == null) return 0.08f;
+            float effectiveMult = layoutEngine.SpeechPanels
+                ? fsMult * FixedVenueAdapter.ActiveTuning.comic.fontScale
+                : fsMult;
+            return meshRenderer.MeasureNormalizedWidth(txt, effectiveMult, lastLaneHeightMeters, lastBandWidthMeters);
+        }
 
         static bool CanPersist()
         {
@@ -314,10 +381,65 @@ namespace ABPlayer
             PlayerPrefs.Save();
         }
 
+        internal SceneDanmakuStyle GetVenueStyle(string venueId)
+        {
+            if (string.IsNullOrEmpty(venueId)) return SceneDanmakuStyle.VenueDefault;
+            if (venueStyleOverrides.TryGetValue(venueId, out var cached)) return cached;
+            int raw = CanPersist()
+                ? PlayerPrefs.GetInt(VenueStylePrefsPrefix + venueId, (int)SceneDanmakuStyle.VenueDefault)
+                : (int)SceneDanmakuStyle.VenueDefault;
+            var resolved = raw is >= (int)SceneDanmakuStyle.VenueDefault and <= (int)SceneDanmakuStyle.Overlay
+                ? (SceneDanmakuStyle)raw
+                : SceneDanmakuStyle.VenueDefault;
+            venueStyleOverrides[venueId] = resolved;
+            return resolved;
+        }
+
+        internal static void ResolvePresentation(
+            DanmakuDisplayMode globalMode,
+            bool hasComicVenue,
+            bool hasAudienceVenue,
+            SceneDanmakuStyle venueChoice,
+            out DanmakuDisplayMode effectiveMode,
+            out bool useComic,
+            out bool useAudience)
+        {
+            if (hasComicVenue || hasAudienceVenue)
+            {
+                if (venueChoice == SceneDanmakuStyle.VenueDefault)
+                {
+                    effectiveMode = DanmakuDisplayMode.DualWing;
+                    useComic = hasComicVenue;
+                    useAudience = hasAudienceVenue;
+                    return;
+                }
+                effectiveMode = venueChoice == SceneDanmakuStyle.Overlay
+                    ? DanmakuDisplayMode.Overlay
+                    : DanmakuDisplayMode.DualWing;
+                useComic = false;
+                useAudience = false;
+                return;
+            }
+            effectiveMode = globalMode;
+            useComic = false;
+            useAudience = false;
+        }
+
+        void ResolveEffectivePresentation(out DanmakuDisplayMode effectiveMode, out bool useComic, out bool useAudience)
+        {
+            bool hasComic = HasComicVenueStyle;
+            bool hasAudience = HasAudienceVenueStyle;
+            var venueChoice = hasComic || hasAudience
+                ? GetVenueStyle(FixedVenueAdapter.ActiveVenueId)
+                : SceneDanmakuStyle.VenueDefault;
+            ResolvePresentation(displayMode, hasComic, hasAudience, venueChoice, out effectiveMode, out useComic, out useAudience);
+        }
+
         void ApplyPreferencesToEngine()
         {
-            layoutEngine.DisplayMode = displayMode;
-            if (displayMode == DanmakuDisplayMode.DualWing)
+            ResolveEffectivePresentation(out var effectiveMode, out bool useComic, out bool useAudience);
+            layoutEngine.SetPresentation(effectiveMode, useComic, useAudience);
+            if (layoutEngine.DisplayMode == DanmakuDisplayMode.DualWing && !useComic)
                 layoutEngine.LaneCount = laneCountPref;
             layoutEngine.Opacity = OpacityValues[opacityTier];
             layoutEngine.SpeedMultiplier = SpeedValues[speedTier];
@@ -328,13 +450,34 @@ namespace ABPlayer
             layoutEngine.MinWeight = smartShieldWeight;
         }
 
+        public void SetSceneStyle(SceneDanmakuStyle style)
+        {
+            string venueId = ActiveSpecialVenueId;
+            if (string.IsNullOrEmpty(venueId))
+            {
+                if (style == SceneDanmakuStyle.Overlay) SetDisplayMode(DanmakuDisplayMode.Overlay);
+                else if (style == SceneDanmakuStyle.DualWing) SetDisplayMode(DanmakuDisplayMode.DualWing);
+                return;
+            }
+            if (GetVenueStyle(venueId) == style) return;
+            venueStyleOverrides[venueId] = style;
+            if (CanPersist())
+            {
+                PlayerPrefs.SetInt(VenueStylePrefsPrefix + venueId, (int)style);
+                PlayerPrefs.Save();
+            }
+            overlayPullInitialized = false;
+            lastOverlayPullMeters = 0f;
+            ApplyPreferencesToEngine();
+            meshRenderer?.ClearMesh();
+            RefreshStatusSummary();
+            Changed?.Invoke();
+        }
+
         public void SetDisplayMode(DanmakuDisplayMode mode)
         {
             if (displayMode == mode) return;
             displayMode = mode;
-#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
-            Trace($"modeChanged={mode}");
-#endif
             overlayPullInitialized = false;
             lastOverlayPullMeters = 0f;
             ApplyPreferencesToEngine();
@@ -348,9 +491,6 @@ namespace ABPlayer
         {
             if (enabledPref == value) return;
             enabledPref = value;
-#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
-            Trace($"enabled={value} loaded={LoadedCount} active={ActiveCount}");
-#endif
             SavePreferences();
             if (!enabledPref)
             {
@@ -498,10 +638,8 @@ namespace ABPlayer
 
             CancelActiveRoutines();
             sessionGeneration++;
-#if ABPLAYER_PICO
-            frameClock = default;
-#endif
             boundFeed = feed;
+            frameClock = default;
             currentBindingKey = nextKey;
             testOverrideActive = false;
             danmakuClosed = false;
@@ -777,9 +915,6 @@ namespace ABPlayer
 
             if (gen != sessionGeneration) yield break;
             inFlightSegments.Remove(segIndex);
-#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
-            Trace($"segment={segIndex} status={statusCode} bytes={payload?.Length ?? 0}");
-#endif
 
             if (statusCode >= 200 && statusCode < 300 && payload != null)
             {
@@ -859,9 +994,14 @@ namespace ABPlayer
             }
             if (layoutEngine.LoadedCount > 0)
             {
-                statusMessage = displayMode == DanmakuDisplayMode.Overlay
-                    ? $"已加载 {layoutEngine.LoadedCount} 条弹幕 · 常规 {GetOverlayAreaLabel(laneCountPref)}"
-                    : $"已加载 {layoutEngine.LoadedCount} 条弹幕 · 双翼每侧 {laneCountPref} 行";
+                ResolveEffectivePresentation(out var effectiveMode, out bool useComic, out bool useAudience);
+                statusMessage = useAudience
+                    ? $"已加载 {layoutEngine.LoadedCount} 条弹幕 · 观众席 {AudienceHall.Capacity(laneCountPref)} 人"
+                    : useComic
+                        ? $"已加载 {layoutEngine.LoadedCount} 条弹幕 · 漫画对话框"
+                        : effectiveMode == DanmakuDisplayMode.Overlay
+                            ? $"已加载 {layoutEngine.LoadedCount} 条弹幕 · 常规 {GetOverlayAreaLabel(laneCountPref)}"
+                            : $"已加载 {layoutEngine.LoadedCount} 条弹幕 · 双翼每侧 {laneCountPref} 行";
             }
             else if (inFlightSegments.Count > 0)
                 statusMessage = "正在加载弹幕…";
@@ -872,6 +1012,7 @@ namespace ABPlayer
         void LateUpdate()
         {
             if (meshRenderer == null) return;
+            if (lastChatText != null && !meshRenderer.Visible) ClearChatSignal();
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
             double started = Time.realtimeSinceStartupAsDouble;
 #endif
@@ -884,6 +1025,8 @@ namespace ABPlayer
                 !Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying();
             if (!enabledPref || !videoVisible || (!supportedFeed && !testOverrideActive) || danmakuClosed)
             {
+                ActiveCrowdPulse = default;
+                ClearChatSignal();
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
                 if (enabledPref && supportedFeed && player)
                     TraceHidden(danmakuClosed ? "closed" : !player.HasFrame ? "frame" :
@@ -904,9 +1047,16 @@ namespace ABPlayer
 #endif
             if (supportedFeed && !testOverrideActive)
                 EnsureSegmentsForPts(ptsMs);
+            ActiveCrowdPulse = FixedVenueAdapter.IsInkSeat && !IsPanoActive
+                ? layoutEngine.SampleCrowdPulse(ptsMs)
+                : default;
 
+            ResolveEffectivePresentation(out var effectiveMode, out bool useComic, out bool useAudience);
+            var audience = useAudience ? FixedVenueAdapter.Audience : null;
+            layoutEngine.SetPresentation(effectiveMode, useComic, audience != null);
             if (!UpdateWorldPlacement())
             {
+                ClearChatSignal();
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
                 TraceHidden("placement", started);
 #endif
@@ -930,11 +1080,19 @@ namespace ABPlayer
                 playbackSpeed,
                 cachedMeasureWidth);
 
-            if (active.Count == 0 || (displayMode == DanmakuDisplayMode.DualWing && layoutEngine.BreathAlpha <= 0.005f))
+            if (active.Count == 0 || (layoutEngine.DisplayMode == DanmakuDisplayMode.DualWing && layoutEngine.BreathAlpha <= 0.005f))
             {
+                ClearChatSignal();
                 meshRenderer.ClearMesh();
+                return;
             }
-            else if (displayMode == DanmakuDisplayMode.Overlay)
+
+            if (audience != null && layoutEngine.InAudience)
+            {
+                meshRenderer.RebuildAudience(active, !blockColor, FixedVenueAdapter.ActiveTuning.audience);
+                audience.React(active, !blockColor);
+            }
+            else if (layoutEngine.DisplayMode == DanmakuDisplayMode.Overlay)
             {
                 meshRenderer.RebuildOverlayMesh(
                     active,
@@ -951,6 +1109,10 @@ namespace ABPlayer
             }
             else
             {
+                var venueTuning = FixedVenueAdapter.ActiveTuning;
+                var comic = layoutEngine.SpeechPanels ? venueTuning.comic : null;
+                float fontScale = layoutEngine.FontSizeScale * (comic != null ? comic.fontScale : 1f);
+                float? cantDeg = layoutEngine.SpeechPanels ? (float?)null : venueTuning.wing.cantDeg;
                 meshRenderer.RebuildMesh(
                     active,
                     layoutEngine.LaneCount,
@@ -958,14 +1120,35 @@ namespace ABPlayer
                     baseRowH,
                     lastInnerEdgeOffsetMeters,
                     lastWingBottomOffsetMeters,
-                    layoutEngine.FontSizeScale,
+                    fontScale,
                     lastCurvedMode,
                     PanoMinElevDeg,
-                    lastPanoMaxElevDeg);
+                    lastPanoMaxElevDeg,
+                    layoutEngine.SpeechPanels,
+                    comic,
+                    cantDeg);
             }
+            if (VirtualEnvironmentManager.Instance?.ActiveDescriptor?.Creator != null && meshRenderer.Visible)
+            {
+                var newest = active[active.Count-1];
+                if (lastChatText != newest.Text)
+                {
+                    lastChatText = newest.Text;
+                    lastChatMood = DanmakuKeywords.Classify(newest.Text);
+                }
+                Shader.SetGlobalVector(SceneChat,new Vector4(active.Count,(int)lastChatMood,newest.AgeSec,newest.Alpha));
+            }
+            else ClearChatSignal();
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
             TraceStep(ptsMs, playing, started);
 #endif
+        }
+
+        void ClearChatSignal()
+        {
+            if (lastChatText==null) return;
+            lastChatText=null;
+            Shader.SetGlobalVector(SceneChat,Vector4.zero);
         }
 
         Transform ResolveHead()
@@ -983,14 +1166,14 @@ namespace ABPlayer
             return Relighted.GetScreenTransform();
         }
 
-        internal static (Vector3 origin, float scale) FlatWingPlane(Transform screen, Transform concertEye)
+        internal static (Vector3 origin, float scale) FlatWingPlane(Transform screen, Transform concertEye, float projectedScale = .70f)
         {
             Vector3 origin = screen.position - screen.forward * .012f;
             if (!concertEye) return (origin, 1f);
             // The Starsea screen is 18.8 m away, behind the side towers and lights
             // at 15.7–18 m. Project both wings to ~13 m about the centre eye.
             // Scale their geometry and glyph metrics together to keep angular size.
-            const float scale = .70f;
+            float scale = Mathf.Clamp(projectedScale, .25f, 1f);
             return (Vector3.Lerp(concertEye.position, origin, scale), scale);
         }
 
@@ -1005,7 +1188,7 @@ namespace ABPlayer
             var meshTx = meshRenderer?.Transform;
             if (!meshTx) return false;
 
-            if (displayMode == DanmakuDisplayMode.Overlay)
+            if (layoutEngine.DisplayMode == DanmakuDisplayMode.Overlay)
             {
                 return (player && player.IsPanoMode.Value)
                     ? UpdateOverlayPanoPlacement(meshTx)
@@ -1015,24 +1198,53 @@ namespace ABPlayer
             if (player && player.IsPanoMode.Value)
                 return UpdatePanoPlacement(meshTx);
 
+            if (layoutEngine.InAudience)
+            {
+                var hall = FixedVenueAdapter.Current.transform;
+                var aud = FixedVenueAdapter.ActiveTuning.audience;
+                meshTx.SetPositionAndRotation(hall.TransformPoint(FixedVenueAdapter.Audience.BubbleOrigin), hall.rotation);
+                lastBandWidthMeters = aud.EffectiveBoxWidth;
+                lastLaneHeightMeters = .2f;
+                lastWingEdgeClearanceMeters = lastOverlayPullMeters = 0f;
+                lastCurvedMode = false;
+                layoutEngine.LaneCount = laneCountPref;
+                return true;
+            }
+
             var screen = ResolveFlatScreen();
             if (!screen) return false;
 
-            Transform concertEye = null;
-#if ABPLAYER_PICO
-            if (FixedVenueAdapter.IsConcertSeat) concertEye = ResolveHead();
-#endif
-            var (origin, scale) = FlatWingPlane(screen, concertEye);
+            if (layoutEngine.SpeechPanels)
+            {
+                // The ink frame keeps its full aperture even for a portrait film.
+                var comic = FixedVenueAdapter.ActiveTuning.comic;
+                screen = FixedVenueAdapter.Screen;
+                InkFrame.PlaceSpeechMesh(meshTx, screen, comic, FixedVenueAdapter.ActiveScreenScale);
+                InkFrame.ComputeSpeechMetrics(comic, FixedVenueAdapter.ActiveScreenScale,
+                    out lastBandWidthMeters, out lastLaneHeightMeters,
+                    out lastInnerEdgeOffsetMeters, out lastWingBottomOffsetMeters);
+                lastWingEdgeClearanceMeters = comic.belowScreen
+                    ? 0f
+                    : lastInnerEdgeOffsetMeters - screen.lossyScale.x * .5f;
+                lastOverlayPullMeters = 0f;
+                lastCurvedMode = false;
+                layoutEngine.LaneCount = 1;
+                return true;
+            }
+
+            var wingTuning = FixedVenueAdapter.ActiveTuning.wing;
+            Transform concertEye = FixedVenueAdapter.IsConcertSeat ? ResolveHead() : null;
+            var (origin, scale) = FlatWingPlane(screen, concertEye, wingTuning.projectedScale);
             float screenW = Mathf.Max(0.4f, Mathf.Abs(screen.lossyScale.x));
             float screenH = Mathf.Max(0.25f, Mathf.Abs(screen.lossyScale.y));
 
             float venueScale = FixedVenueAdapter.ActiveScreenScale;
-            float wingGap = Mathf.Clamp(screenW * 0.042f, 0.042f * venueScale, 0.10f * venueScale);
-            float wingW = Mathf.Clamp(screenW * 0.44f, 0.36f * venueScale, 0.80f * venueScale);
-            float baseRowH = Mathf.Clamp(screenH * 0.082f, 0.044f * venueScale, 0.108f * venueScale);
+            float wingGap = Mathf.Clamp(screenW * 0.042f, 0.042f * venueScale, 0.10f * venueScale) * wingTuning.gapScale;
+            float wingW = Mathf.Clamp(screenW * 0.44f, 0.36f * venueScale, 0.80f * venueScale) * wingTuning.widthScale;
+            float baseRowH = Mathf.Clamp(screenH * 0.082f, 0.044f * venueScale, 0.160f * venueScale);
             float approxBubblePitch = baseRowH * 1.45f * layoutEngine.FontSizeScale;
             float liveStackH = layoutEngine.LaneCount * approxBubblePitch;
-            float wingBottomY = -Mathf.Min(screenH * 0.38f, liveStackH * 0.46f);
+            float wingBottomY = -Mathf.Min(screenH * 0.38f, liveStackH * 0.46f) + wingTuning.bottomOffset;
 
             meshTx.SetPositionAndRotation(origin, screen.rotation);
 
@@ -1091,7 +1303,7 @@ namespace ABPlayer
             float topInset = effectiveH * 0.03f;
             float areaHeight = Mathf.Max(0.08f, (effectiveH - topInset) * GetOverlayAreaFraction(laneCountPref));
 
-            float baseRowH = Mathf.Clamp(effectiveH * 0.082f, 0.036f * venueScale, 0.115f * venueScale);
+            float baseRowH = Mathf.Clamp(effectiveH * 0.082f, 0.040f * venueScale, 0.215f * venueScale);
             float nominalGlyphH = Mathf.Max(0.011f, baseRowH * 0.72f * Mathf.Clamp(layoutEngine.FontSizeScale, 0.38f, 1.60f));
             float lanePitch = Mathf.Max(0.018f, nominalGlyphH * 1.36f);
             int computedLanes = Mathf.Clamp(Mathf.FloorToInt(areaHeight / lanePitch), 2, DanmakuLayoutEngine.MaxLanes);
@@ -1206,6 +1418,9 @@ namespace ABPlayer
 
         void OnDestroy()
         {
+            ActiveCrowdPulse = default;
+            FixedVenueAdapter.SeatChanged -= HandleSeatChanged;
+            ClearChatSignal();
             CancelActiveRoutines();
             meshRenderer?.Dispose();
             meshRenderer = null;

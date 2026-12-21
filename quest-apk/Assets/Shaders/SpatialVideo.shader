@@ -61,13 +61,10 @@ Shader "Unlit/SpatialVideo"
             fixed4 frag(ABPlayerVideoVaryings i) : SV_Target {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float eye = ABPlayerResolveEye(unity_StereoEyeIndex);
-                float2 sampleUV;
+                float2 baseUV = ABPlayerVideoEyeUV(i.uv, eye, _StereoLayout);
                 bool device3D = _OnDevice3D > 0.5 && _StereoLayout < 0.5;
-                if (device3D)
-                    sampleUV = ABPlayerOnDevice3DWarpUV(i.uv, eye);
-                else
-                    sampleUV = ABPlayerVideoEyeUV(i.uv, eye, _StereoLayout);
-                fixed4 c = tex2D(_MainTex, sampleUV);
+                float2 sampleUV = device3D ? ABPlayerOnDevice3DWarpUV(i.uv, eye) : baseUV;
+                fixed4 c = tex2Dgrad(_MainTex, sampleUV, ddx(baseUV), ddy(baseUV));
                 if (_SourceIsGamma > 0.5)
                     c.rgb = GammaToLinearSpace(c.rgb);
                 c.rgb = saturate(c.rgb * _VideoToneGain.rgb + _VideoToneOffset.rgb);

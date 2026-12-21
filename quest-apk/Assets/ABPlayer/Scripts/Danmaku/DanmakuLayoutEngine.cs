@@ -10,6 +10,22 @@ namespace ABPlayer
         Overlay = 1
     }
 
+    public readonly struct DanmakuCrowdPulse
+    {
+        public readonly float Density;
+        public readonly float Hype;
+        public readonly float Tension;
+        public readonly float RawPerSec;
+
+        public DanmakuCrowdPulse(float density, float hype, float tension, float rawPerSec)
+        {
+            Density = density;
+            Hype = hype;
+            Tension = tension;
+            RawPerSec = rawPerSec;
+        }
+    }
+
     /// <summary>
     /// Active danmaku entry shared by dual-wing live-stream mode and Z-floated overlay mode:
     /// in DualWing mode, <c>Side</c> is <c>0</c> (Left) or <c>1</c> (Right) and <c>VisualSlot</c> steps vertically;
@@ -30,6 +46,8 @@ namespace ABPlayer
         public Color32 Color;
         public float Alpha;
         public string Text;
+        public DanmakuReaction Reaction;
+        public int Seat;
         public float Speed;
         public float AgeSec;
         public float LifetimeSec;
@@ -82,6 +100,19 @@ namespace ABPlayer
         bool hasLastPts;
         int totalDroppedForCollision;
         int nextSideToggle;
+        internal bool SpeechPanels { get; private set; }
+        public bool InAudience { get; private set; }
+        int nextSpeaker;
+
+        public void SetPresentation(DanmakuDisplayMode preference, bool panels, bool audience = false)
+        {
+            var next = panels || audience ? DanmakuDisplayMode.DualWing : preference;
+            if (panels == SpeechPanels && audience == InAudience && next == displayMode) return;
+            InAudience = audience;
+            SpeechPanels = panels;
+            displayMode = next;
+            ClearActive();
+        }
         readonly float[] wingCooldownSec = new float[2];
         float idleSinceSpawnSec;
         float breathAlpha = 1f;
@@ -94,7 +125,6 @@ namespace ABPlayer
                 if (displayMode == value) return;
                 displayMode = value;
                 ClearActive();
-                hasLastPts = false;
             }
         }
 
@@ -223,17 +253,13 @@ namespace ABPlayer
             ClearActive();
             nextCursor = 0;
             lastPtsMs = -1L;
-            hasLastPts = false;
             totalDroppedForCollision = 0;
         }
 
         public void ClearActive()
         {
-#if ABPLAYER_PICO
-            // Re-enabling at the same time must repopulate the visible window.
-            // Keep the loaded segments and reset only the scheduling cursor.
+            // Re-enable at the same position by reseeding the visible window.
             hasLastPts = false;
-#endif
             for (int i = 0; i < active.Count; i++)
             {
                 active[i].Text = null;
@@ -242,6 +268,7 @@ namespace ABPlayer
             active.Clear();
             recentTextCounts.Clear();
             recentTextQueue.Clear();
+            nextSpeaker = 0;
             wingCooldownSec[0] = 0f;
             wingCooldownSec[1] = 0f;
             idleSinceSpawnSec = 0f;
@@ -788,28 +815,29 @@ namespace ABPlayer
 
             float elapsedSec = Mathf.Max(0f, (currentPtsMs - item.ProgressMs) * 0.001f);
             float baseLifetime = Mathf.Clamp(scrollDurationSec / speedMultiplier, 2.8f, 9.5f);
+            if (SpeechPanels) baseLifetime = Mathf.Clamp(3.2f / speedMultiplier, 2.4f, 4f);
+            if (InAudience)
+                baseLifetime = Mathf.Clamp((2.55f + Mathf.Min(item.Content.Length, 24) * .105f) / speedMultiplier, 2.1f, 6f);
             float remainingSec = baseLifetime - elapsedSec;
             if (remainingSec <= 0.35f)
                 return false;
 
-            int side = SelectTargetWing(isBackfill);
-            if (side < 0)
+            int seat = InAudience ? AudienceHall.Pick(active, nextSpeaker, laneCount) : -1;
+            int side = InAudience ? 0 : SelectTargetWing(isBackfill);
+            if (InAudience ? seat < 0 : side < 0)
             {
                 totalDroppedForCollision++;
                 return false;
             }
 
             // Push existing items in this wing up by 1 live-chat slot.
-            int activeInWing = 0;
-            for (int i = 0; i < active.Count; i++)
+            for (int i = 0; !InAudience && i < active.Count; i++)
             {
                 var existing = active[i];
                 if (existing.Side != side) continue;
                 existing.LaneIndex++;
                 if (existing.LaneIndex >= laneCount)
                     existing.RemainingSec = Mathf.Min(existing.RemainingSec, 0.22f);
-                else
-                    activeInWing++;
             }
 
             // Cap hard pool size by retiring oldest overflow item if needed.
@@ -842,6 +870,9 @@ namespace ABPlayer
             node.Side = side;
             node.LaneIndex = 0;
             node.VisualSlot = isBackfill ? 0f : -0.32f;
+            node.Seat = seat;
+            if (InAudience) nextSpeaker++;
+            if (SpeechPanels || InAudience) node.Reaction = DanmakuKeywords.Classify(item.Content);
             node.X = 0f;
             node.Width = Mathf.Clamp(width, 0.04f, 2.0f);
             node.RawBaseSize = rawBase;
@@ -850,7 +881,7 @@ namespace ABPlayer
             node.Alpha = opacity * breathAlpha;
             node.Text = item.Content;
             node.Speed = 0f;
-            node.AgeSec = isBackfill ? Mathf.Max(0.2f, elapsedSec) : 0f;
+            node.AgeSec = InAudience ? elapsedSec : isBackfill ? Mathf.Max(0.2f, elapsedSec) : 0f;
             node.LifetimeSec = baseLifetime;
             node.RemainingSec = remainingSec;
             node.SpawnPtsMs = currentPtsMs;
@@ -877,6 +908,8 @@ namespace ABPlayer
             }
 
             int preferred = count0 < count1 ? 0 : (count1 < count0 ? 1 : nextSideToggle);
+            // A busy chat cannot replace a balloon that is still being read.
+            if (SpeechPanels) return count0 != 0 && count1 != 0 ? -1 : preferred;
             int alternate = 1 - preferred;
             if (isBackfill || wingCooldownSec[preferred] <= 0.001f)
                 return preferred;
@@ -891,6 +924,46 @@ namespace ABPlayer
             a.Text = null;
             active.RemoveAt(index);
             pool.Push(a);
+        }
+
+        // Zero-allocation crowd surge & mood probe over the sorted timeline for
+        // audio-visual-danmaku tri-source cue fusion (e.g. InkFrame).
+        public DanmakuCrowdPulse SampleCrowdPulse(long ptsMs)
+        {
+            if (timeline.Count == 0 || ptsMs < 0L)
+                return default;
+            int winStartMs = (int)Math.Max(0L, ptsMs - 1200L);
+            int winEndMs = (int)Math.Min(int.MaxValue, ptsMs + 800L);
+            int lo = LowerBound(winStartMs);
+            int total = 0, hype = 0, tension = 0;
+            const int maxScan = 64;
+            for (int i = lo; i < timeline.Count && total < maxScan; i++)
+            {
+                var item = timeline[i];
+                if (item.ProgressMs > winEndMs) break;
+                if (item.Weight < minWeight) continue;
+                total++;
+                var mood = DanmakuKeywords.Classify(item.Content);
+                if (mood == DanmakuReaction.Cheer || mood == DanmakuReaction.Surprise) hype++;
+                else if (mood == DanmakuReaction.Tension) tension++;
+            }
+            if (total == 0) return default;
+
+            // Estimate this video's baseline rate over the preceding 10 s via O(log N) bounds.
+            int baseStartMs = (int)Math.Max(0L, ptsMs - 12000L);
+            int baseEndMs = (int)Math.Max(0L, ptsMs - 2000L);
+            float baselinePerSec = 0f;
+            if (baseEndMs > baseStartMs)
+            {
+                int baseCount = LowerBound(baseEndMs) - LowerBound(baseStartMs);
+                baselinePerSec = Mathf.Max(0f, baseCount) / ((baseEndMs - baseStartMs) * 0.001f);
+            }
+            float curPerSec = total * 0.5f; // 2.0 s window
+            float surge = curPerSec / Mathf.Max(1.5f, baselinePerSec);
+            float density = Mathf.Clamp01((surge - 1.35f) / 2.65f) * Mathf.Clamp01(total / 4f);
+            float hypeScore = Mathf.Clamp01(hype / 3.0f) * Mathf.Clamp01(0.45f + 0.55f * density);
+            float tensionScore = Mathf.Clamp01(tension / 2.5f);
+            return new DanmakuCrowdPulse(density, hypeScore, tensionScore, curPerSec);
         }
 
         int LowerBound(int targetMs)

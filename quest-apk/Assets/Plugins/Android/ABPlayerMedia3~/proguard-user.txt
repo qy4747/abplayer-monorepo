@@ -22,6 +22,7 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 -keep class com.abplayer.xr.SpatialAudio { public *; }
+-keep class com.abplayer.xr.LoungeMedia { public static *; }
 -keep,allowoptimization class com.abplayer.xr.VideoOutput
 -keep,allowoptimization class com.abplayer.xr.SpatialAudioProcessor
 -keep,allowoptimization class com.abplayer.xr.SpatialDsp

@@ -1,8 +1,11 @@
 using System;
 using UnityEngine;
+using UnityEngine.Serialization;
 
 namespace ABPlayer
 {
+    public enum EnvironmentContentSource { BuiltIn, AssetBundle }
+
     [CreateAssetMenu(fileName = "VirtualEnvironmentDescriptor", menuName = "ABPlayer/Environments/Environment Descriptor")]
     public sealed class VirtualEnvironmentDescriptor : ScriptableObject
     {
@@ -23,8 +26,24 @@ namespace ABPlayer
         public Sprite thumbnail;
 
         [Header("Runtime Loading")]
-        [Tooltip("Prefab path under Assets/Resources (without extension). Empty for passthrough.")]
-        public string resourcesPrefabPath = "";
+        public EnvironmentContentSource contentSource;
+        [FormerlySerializedAs("resourcesPrefabPath")] public string contentKey = "";
+        public string resourcesPrefabPath { get => contentKey; set => contentKey = value; }
+        public bool IsExternal => contentSource == EnvironmentContentSource.AssetBundle;
+        [NonSerialized] public SceneKit.SceneManifest Creator;
+        public SceneKit.CommentPlacement commentPlacement;
+        public SceneKit.CommentPlacement Comments => Creator?.comments ?? (id switch
+        {
+            "starsea" => SceneKit.CommentPlacement.ProjectedWings,
+            "ink-frame" => SceneKit.CommentPlacement.Comic,
+            _ => commentPlacement
+        });
+
+        public void SetContent(string key, EnvironmentContentSource source = EnvironmentContentSource.BuiltIn)
+        {
+            contentKey = key;
+            contentSource = source;
+        }
 
         [Header("Film Atmosphere Linkage")]
         public bool supportsFilmLink = true;
@@ -34,6 +53,9 @@ namespace ABPlayer
 
         [Header("Frosted Glass Capture")]
         [Range(0.25f, 2.5f)] public float glassExposure = 1.0f;
+
+        [Header("Ambience")]
+        public AudioClip ambienceLoop;
 
         [Header("Spatial Audio Reverb")]
         public bool hasReverb;

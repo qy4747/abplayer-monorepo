@@ -27,9 +27,10 @@ MonoBehaviour:
   filmMirrorSize: {x: 256, y: 144}
   usesAmbientFilmTint: 1
   glassExposure: 1
-  hasReverb: 0
-  reverbName: 
-  reverbRoomDb: -14
-  reverbDecay: 1.2
-  reverbDampHz: 5500
-  reverbSize: 1
+  ambienceLoop: {fileID: 8300000, guid: 21542a58cd624bc1b47a0cde534f2959, type: 3}
+  hasReverb: 1
+  reverbName: 海底观景舱
+  reverbRoomDb: -23
+  reverbDecay: 0.48
+  reverbDampHz: 3300
+  reverbSize: 1.12

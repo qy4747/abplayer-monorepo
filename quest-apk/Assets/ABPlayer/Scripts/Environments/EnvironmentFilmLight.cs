@@ -32,6 +32,7 @@ namespace ABPlayer
         bool valid, unavailable, sampledPhoto;
         float appliedDim;
         internal float AppliedPower { get; private set; }
+        internal RenderTexture UnfilteredVideo => valid && !sampledPhoto ? sourceGrid : null;
 
         static RenderTexture Target(int width, int height, RenderTextureFormat format)
         {

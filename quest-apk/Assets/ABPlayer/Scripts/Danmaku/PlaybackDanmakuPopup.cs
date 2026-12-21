@@ -16,6 +16,7 @@ namespace ABPlayer
     {
         static readonly Vector2 PanelSize = new(680f, 574f);
         static readonly string[] DualWingLaneLabels = { "3 行", "5 行", "8 行" };
+        static readonly string[] AudienceLabels = { "2 人", "3 人", "5 人" };
         static readonly string[] OverlayAreaLabels = { "1/4 屏", "半屏", "全屏" };
         static readonly string[] OpacityLabels = { "低", "中", "高" };
         static readonly string[] SpeedLabels = { "慢", "适中", "快" };
@@ -28,8 +29,8 @@ namespace ABPlayer
         FloatingOverlayHost host;
         RectTransform front;
 
-        Button toggleButton, dualWingModeButton, overlayModeButton;
-        TMP_Text toggleLabel, countReadout, statusHint, laneRowLabel, speedRowLabel;
+        Button toggleButton, venueStyleModeButton, dualWingModeButton, overlayModeButton;
+        TMP_Text toggleLabel, venueStyleModeLabel, countReadout, statusHint, laneRowLabel, speedRowLabel;
         readonly Button[] laneButtons = new Button[3];
         readonly TMP_Text[] laneButtonLabels = new TMP_Text[3];
         readonly Button[] opacityButtons = new Button[3];
@@ -38,6 +39,9 @@ namespace ABPlayer
         Button blockTopButton, blockBottomButton, blockColorButton;
         readonly Button[] shieldButtons = new Button[3];
         bool lastStereoHint;
+        bool lastAudienceVenue, lastInkVenue;
+        string lastVenueId = "";
+        SceneDanmakuStyle lastSceneStyle;
         bool lastPanoHint;
 
         public bool IsOpen => host != null && host.IsOpen;
@@ -97,14 +101,20 @@ namespace ABPlayer
             countReadout = PanelText(front, "Danmaku count", "", 15.5f, style.muted);
             Box(countReadout.rectTransform, controlX + 146f, y + 5f, w - padX - (controlX + 146f), 28f);
 
-            // Row 2: Display style (双翼弹幕 / 常规弹幕)
+            // Row 2: Display style (Venue special when available + 双翼弹幕 / 常规弹幕)
             y = 134f;
             RowLabel(front, "显示样式", padX, y + 4f);
-            dualWingModeButton = PillButton(front, "双翼弹幕", () => { Haptics.Click(); controller?.SetDisplayMode(DanmakuDisplayMode.DualWing); }, style, false, false, 16.5f);
+            venueStyleModeButton = PillButton(front, "观众席气泡", () => { Haptics.Click(); controller?.SetSceneStyle(SceneDanmakuStyle.VenueDefault); }, style, false, false, 16f);
+            venueStyleModeButton.name = "弹幕样式_场景特色";
+            venueStyleModeLabel = venueStyleModeButton.GetComponentInChildren<TMP_Text>(true);
+            Box((RectTransform)venueStyleModeButton.transform, controlX, y, 166f, 38f);
+            venueStyleModeButton.gameObject.SetActive(false);
+
+            dualWingModeButton = PillButton(front, "双翼弹幕", () => { Haptics.Click(); controller?.SetSceneStyle(SceneDanmakuStyle.DualWing); }, style, false, false, 16.5f);
             dualWingModeButton.name = "弹幕样式_双翼";
             Box((RectTransform)dualWingModeButton.transform, controlX, y, 255f, 38f);
 
-            overlayModeButton = PillButton(front, "常规弹幕", () => { Haptics.Click(); controller?.SetDisplayMode(DanmakuDisplayMode.Overlay); }, style, false, false, 16.5f);
+            overlayModeButton = PillButton(front, "常规弹幕", () => { Haptics.Click(); controller?.SetSceneStyle(SceneDanmakuStyle.Overlay); }, style, false, false, 16.5f);
             overlayModeButton.name = "弹幕样式_常规";
             Box((RectTransform)overlayModeButton.transform, controlX + 267f, y, 255f, 38f);
 
@@ -218,7 +228,13 @@ namespace ABPlayer
             {
                 bool stereoNow = controller.IsStereoVideoActive;
                 bool panoNow = player && player.IsPanoMode.Value;
-                if (stereoNow != lastStereoHint || panoNow != lastPanoHint)
+                bool audienceNow = controller.HasAudienceVenueStyle;
+                bool inkNow = controller.HasComicVenueStyle;
+                string venueNow = controller.ActiveSpecialVenueId;
+                var styleNow = controller.ActiveSceneStyle;
+                if (stereoNow != lastStereoHint || panoNow != lastPanoHint ||
+                    lastAudienceVenue != audienceNow || lastInkVenue != inkNow ||
+                    lastVenueId != venueNow || lastSceneStyle != styleNow)
                     RefreshVisuals();
             }
         }
@@ -226,15 +242,41 @@ namespace ABPlayer
         void RefreshVisuals()
         {
             if (!controller) return;
-            bool isOverlay = controller.IsOverlayMode;
+            const float controlX = 128f, styleRowY = 134f;
+            lastAudienceVenue = controller.HasAudienceVenueStyle;
+            lastInkVenue = controller.HasComicVenueStyle;
+            lastVenueId = controller.ActiveSpecialVenueId;
+            lastSceneStyle = controller.ActiveSceneStyle;
+            bool hasVenueSpecial = lastAudienceVenue || lastInkVenue;
+            bool effectiveAudience = controller.IsEffectiveAudienceMode;
+            bool effectiveComic = controller.IsEffectiveComicMode;
+            bool effectiveOverlay = controller.IsEffectiveOverlayMode;
+
+            venueStyleModeButton.gameObject.SetActive(hasVenueSpecial);
+            dualWingModeButton.gameObject.SetActive(true);
+            overlayModeButton.gameObject.SetActive(true);
+            if (hasVenueSpecial)
+            {
+                if (venueStyleModeLabel) venueStyleModeLabel.text = lastInkVenue ? "漫画对话框" : "观众席气泡";
+                Box((RectTransform)venueStyleModeButton.transform, controlX, styleRowY, 166f, 38f);
+                Box((RectTransform)dualWingModeButton.transform, controlX + 178f, styleRowY, 166f, 38f);
+                Box((RectTransform)overlayModeButton.transform, controlX + 356f, styleRowY, 166f, 38f);
+                SetPillSelected(venueStyleModeButton, lastSceneStyle == SceneDanmakuStyle.VenueDefault);
+                SetPillSelected(dualWingModeButton, lastSceneStyle == SceneDanmakuStyle.DualWing);
+                SetPillSelected(overlayModeButton, lastSceneStyle == SceneDanmakuStyle.Overlay);
+            }
+            else
+            {
+                Box((RectTransform)dualWingModeButton.transform, controlX, styleRowY, 255f, 38f);
+                Box((RectTransform)overlayModeButton.transform, controlX + 267f, styleRowY, 255f, 38f);
+                SetPillSelected(dualWingModeButton, !effectiveOverlay);
+                SetPillSelected(overlayModeButton, effectiveOverlay);
+            }
             SetPillSelected(toggleButton, controller.Enabled);
             if (toggleLabel) toggleLabel.text = controller.Enabled ? "弹幕已开" : "弹幕已关";
 
-            SetPillSelected(dualWingModeButton, !isOverlay);
-            SetPillSelected(overlayModeButton, isOverlay);
-
-            if (laneRowLabel) laneRowLabel.text = isOverlay ? "显示区域" : "每侧行数";
-            if (speedRowLabel) speedRowLabel.text = isOverlay ? "滚动速度" : "刷新节奏";
+            if (laneRowLabel) laneRowLabel.text = effectiveComic ? "每侧一条" : effectiveAudience ? "同时发言" : effectiveOverlay ? "显示区域" : "每侧行数";
+            if (speedRowLabel) speedRowLabel.text = effectiveOverlay ? "滚动速度" : "刷新节奏";
 
             if (countReadout)
             {
@@ -250,9 +292,10 @@ namespace ABPlayer
                     countReadout.text = controller.Enabled ? "暂无弹幕" : "已关闭";
             }
 
-            var activeLaneLabels = isOverlay ? OverlayAreaLabels : DualWingLaneLabels;
+            var activeLaneLabels = effectiveAudience ? AudienceLabels : effectiveOverlay ? OverlayAreaLabels : DualWingLaneLabels;
             for (int i = 0; i < laneButtons.Length; i++)
             {
+                laneButtons[i].gameObject.SetActive(!effectiveComic);
                 SetPillSelected(laneButtons[i], controller.LaneCount == DanmakuController.LaneChoices[i]);
                 if (laneButtonLabels[i]) laneButtonLabels[i].text = activeLaneLabels[i];
             }
@@ -277,19 +320,27 @@ namespace ABPlayer
             lastStereoHint = inStereo;
             if (statusHint)
             {
-                if (isOverlay)
+                if (effectiveComic)
+                    statusHint.text = "漫画对话框：弹幕在银幕下方分镜对白区出现，可随时切回双翼或常规（按场景记忆）";
+                else if (effectiveAudience)
+                    statusHint.text = "观众席气泡：弹幕从前排观众头顶冒出，可随时切回双翼或常规（按场景记忆）";
+                else if (effectiveOverlay)
                 {
                     statusHint.text = inPano
                         ? "全景常规弹幕：前方弧面横向滚动与顶底固定，懒惰跟随视野"
                         : (inStereo
                             ? "常规弹幕（3D前浮）：已前浮至立体画面前方并按视锥对齐屏宽"
-                            : "常规弹幕：横向滚动与顶底固定，微浮于画面前方不遮挡 UI");
+                            : hasVenueSpecial
+                                ? "常规弹幕（当前场景已记忆）：横滚与顶底固定，离开后恢复默认样式"
+                                : "常规弹幕：横向滚动与顶底固定，微浮于画面前方不遮挡 UI");
                 }
                 else
                 {
                     statusHint.text = inPano
                         ? "全景模式：弹幕列于视野两侧弧翼，空闲自动呼吸消隐"
-                        : "直播间式双翼弹幕：贴近屏幕左右外侧自下而上浮现，空闲自动消隐";
+                        : hasVenueSpecial
+                            ? "双翼弹幕（当前场景已记忆）：屏幕两侧自下而上浮现，离开后恢复默认样式"
+                            : "直播间式双翼弹幕：贴近屏幕左右外侧自下而上浮现，空闲自动消隐";
                 }
             }
         }

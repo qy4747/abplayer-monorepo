@@ -89,17 +89,65 @@ namespace ABPlayer
         readonly Dictionary<string, string> lastRefresh115Err = new(StringComparer.Ordinal);
         readonly Dictionary<string, CachedMediaMeta> itemMeta = new(StringComparer.Ordinal);
         readonly Dictionary<string, List<(string Name, string ItemId, string Sign)>> dirSubtitles = new(StringComparer.Ordinal);
+        readonly Dictionary<string, List<CatalogMedia>> dirLyrics = new(StringComparer.Ordinal);
+        readonly Dictionary<string, CatalogMedia> dirFolderCover = new(StringComparer.Ordinal);
 
-        public CloudDriveClient(CloudDriveStore store)
+        readonly bool lounge;
+        bool IncludeFile(string name) => lounge
+            ? LoungeRules.IsFile(name)
+            : (RemoteMediaRules.IsVideoFilename(name) || LoungeRules.IsArchive(name) || LoungeRules.IsMusic(name));
+
+        static bool IsCoverSidecarStem(string stem) =>
+            stem.Equals("poster", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("cover", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("folder", StringComparison.OrdinalIgnoreCase);
+
+        static bool IsLyricsFilename(string name) =>
+            !string.IsNullOrEmpty(name) && name.EndsWith(".lrc", StringComparison.OrdinalIgnoreCase);
+
+        internal CatalogMedia TryGetSidecarLyricsMedia(string driveId, string folderKey, string audioFilename)
+        {
+            if (string.IsNullOrEmpty(driveId) || string.IsNullOrEmpty(audioFilename)) return null;
+            string stem = Path.GetFileNameWithoutExtension(audioFilename);
+            if (string.IsNullOrEmpty(stem)) return null;
+            if (!TryLookupFolderDict(dirLyrics, driveId, folderKey, out var list) || list == null) return null;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (string.Equals(Path.GetFileNameWithoutExtension(list[i].Title ?? ""), stem, StringComparison.OrdinalIgnoreCase))
+                    return list[i];
+            }
+            return null;
+        }
+
+        internal CatalogMedia TryGetFolderCoverMedia(string driveId, string folderKey)
+        {
+            if (string.IsNullOrEmpty(driveId)) return null;
+            return TryLookupFolderDict(dirFolderCover, driveId, folderKey, out var cover) ? cover : null;
+        }
+
+        static bool TryLookupFolderDict<T>(Dictionary<string, T> dict, string driveId, string folderKey, out T value)
+        {
+            string raw = folderKey ?? "";
+            if (dict.TryGetValue(driveId + "|" + raw, out value)) return true;
+            string norm = CloudDriveRules.NormalizePath(raw);
+            if (norm != raw && dict.TryGetValue(driveId + "|" + norm, out value)) return true;
+            value = default;
+            return false;
+        }
+
+        public CloudDriveClient(CloudDriveStore store, bool lounge = false)
         {
             this.store = store;
-            this.store.Changed += ClearTransientCaches;
+            this.lounge = lounge;
+            if (!lounge) this.store.Changed += ClearTransientCaches;
         }
 
         public void ClearTransientCaches()
         {
             dirCache.Clear();
             openListJwt.Clear();
+            dirLyrics.Clear();
+            dirFolderCover.Clear();
         }
 
         public bool IsTokenAuthForUri(string uri)
@@ -268,9 +316,12 @@ namespace ABPlayer
 
             var folders = new List<CatalogMedia>();
             var videos = new List<CatalogMedia>();
+            var images = new List<CatalogMedia>();
+            var lyrics = new List<CatalogMedia>();
             var subs = new List<(string Name, string ItemId, string Sign)>();
             var imagesByStem = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string folderPosterPath = "";
+            CatalogMedia folderCoverMedia = null;
             for (int i = 0; i < parsed.Count; i++)
             {
                 var e = parsed[i];
@@ -285,10 +336,14 @@ namespace ABPlayer
                         Uri = RemoteMediaRules.BuildCloudItemUri(drive.Id, e.RelativePath)
                     });
                 }
-                else if (RemoteMediaRules.IsVideoFilename(e.Name))
+                else if (IncludeFile(e.Name))
                 {
                     var media = BuildVideoMedia(drive.Id, e.RelativePath, e.Name, e.ContentLength, "");
                     videos.Add(media);
+                }
+                else if (IsLyricsFilename(e.Name))
+                {
+                    lyrics.Add(BuildVideoMedia(drive.Id, e.RelativePath, e.Name, e.ContentLength, ""));
                 }
                 else if (RemoteMediaRules.IsSubtitleFilename(e.Name))
                 {
@@ -296,16 +351,24 @@ namespace ABPlayer
                 }
                 else if (RemoteMediaRules.IsImageFilename(e.Name))
                 {
+                    string imgUrl = WebDavXmlParser.BuildItemUrl(drive.BaseUrl, e.RelativePath);
+                    var imgMedia = BuildVideoMedia(drive.Id, e.RelativePath, e.Name, e.ContentLength, "", imgUrl);
                     string stem = Path.GetFileNameWithoutExtension(e.Name);
+                    bool isCoverSidecar = false;
                     if (!string.IsNullOrEmpty(stem))
                     {
                         if (!imagesByStem.ContainsKey(stem)) imagesByStem[stem] = e.RelativePath;
-                        if (string.IsNullOrEmpty(folderPosterPath) &&
-                            (stem.Equals("poster", StringComparison.OrdinalIgnoreCase) ||
-                             stem.Equals("cover", StringComparison.OrdinalIgnoreCase) ||
-                             stem.Equals("folder", StringComparison.OrdinalIgnoreCase)))
-                            folderPosterPath = e.RelativePath;
+                        if (IsCoverSidecarStem(stem))
+                        {
+                            isCoverSidecar = true;
+                            if (string.IsNullOrEmpty(folderPosterPath))
+                            {
+                                folderPosterPath = e.RelativePath;
+                                folderCoverMedia = imgMedia;
+                            }
+                        }
                     }
+                    if (!lounge && !isCoverSidecar) images.Add(imgMedia);
                 }
             }
             for (int i = 0; i < videos.Count; i++)
@@ -313,13 +376,25 @@ namespace ABPlayer
                 string stem = Path.GetFileNameWithoutExtension(videos[i].Title ?? "");
                 string imgRel = (!string.IsNullOrEmpty(stem) && imagesByStem.TryGetValue(stem, out var exact))
                     ? exact
-                    : (videos.Count == 1 ? folderPosterPath : "");
+                    : ((videos.Count == 1 || LoungeRules.IsMusic(videos[i].Title)) ? folderPosterPath : "");
                 if (!string.IsNullOrEmpty(imgRel))
                     videos[i].Cover = WebDavXmlParser.BuildItemUrl(drive.BaseUrl, imgRel);
             }
-            dirSubtitles[drive.Id + "|" + rel] = subs;
-            folders.Sort((a, b) => string.Compare(a.Title, b.Title, StringComparison.OrdinalIgnoreCase));
-            videos.Sort((a, b) => string.Compare(a.Title, b.Title, StringComparison.OrdinalIgnoreCase));
+            string dirKey = drive.Id + "|" + rel;
+            dirSubtitles[dirKey] = subs;
+            dirLyrics[dirKey] = lyrics;
+            if (folderCoverMedia != null) dirFolderCover[dirKey] = folderCoverMedia;
+            else dirFolderCover.Remove(dirKey);
+
+            // Surface images as comic pages when the folder has no video/audio or has >= 3 non-cover images.
+            if (!lounge && images.Count > 0 && (videos.Count == 0 || images.Count >= 3))
+            {
+                images.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
+                videos.AddRange(images);
+            }
+            folders.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
+            if (images.Count == 0 || videos.Count == images.Count)
+                videos.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
 
             var all = new List<CatalogMedia>(folders.Count + videos.Count);
             all.AddRange(folders);
@@ -492,9 +567,12 @@ namespace ABPlayer
             int total = (int?)data?["total"] ?? (content?.Count ?? 0);
             var folders = new List<CatalogMedia>();
             var videos = new List<CatalogMedia>();
+            var images = new List<CatalogMedia>();
+            var lyrics = new List<CatalogMedia>();
             var subs = new List<(string Name, string ItemId, string Sign)>();
             var imagesByStem = new Dictionary<string, (string Path, string Sign)>(StringComparer.OrdinalIgnoreCase);
             string folderPosterUrl = "";
+            CatalogMedia folderCoverMedia = null;
             if (content != null)
             {
                 for (int i = 0; i < content.Count; i++)
@@ -517,10 +595,14 @@ namespace ABPlayer
                             Uri = RemoteMediaRules.BuildCloudItemUri(drive.Id, childPath)
                         });
                     }
-                    else if (RemoteMediaRules.IsVideoFilename(name))
+                    else if (IncludeFile(name))
                     {
                         string thumb = ResolveOpenListThumbUrl(drive.BaseUrl, (string)row["thumb"] ?? "");
                         videos.Add(BuildVideoMedia(drive.Id, childPath, name, size, sign, thumb));
+                    }
+                    else if (IsLyricsFilename(name))
+                    {
+                        lyrics.Add(BuildVideoMedia(drive.Id, childPath, name, size, sign));
                     }
                     else if (RemoteMediaRules.IsSubtitleFilename(name))
                     {
@@ -528,16 +610,26 @@ namespace ABPlayer
                     }
                     else if (RemoteMediaRules.IsImageFilename(name))
                     {
+                        string thumb = ResolveOpenListThumbUrl(drive.BaseUrl, (string)row["thumb"] ?? "");
+                        if (string.IsNullOrEmpty(thumb))
+                            thumb = CloudDriveRules.BuildOpenListDownloadUrl(drive.BaseUrl, childPath, sign);
+                        var imgMedia = BuildVideoMedia(drive.Id, childPath, name, size, sign, thumb);
                         string stem = Path.GetFileNameWithoutExtension(name);
+                        bool isCoverSidecar = false;
                         if (!string.IsNullOrEmpty(stem))
                         {
                             if (!imagesByStem.ContainsKey(stem)) imagesByStem[stem] = (childPath, sign);
-                            if (string.IsNullOrEmpty(folderPosterUrl) &&
-                                (stem.Equals("poster", StringComparison.OrdinalIgnoreCase) ||
-                                 stem.Equals("cover", StringComparison.OrdinalIgnoreCase) ||
-                                 stem.Equals("folder", StringComparison.OrdinalIgnoreCase)))
-                                folderPosterUrl = CloudDriveRules.BuildOpenListDownloadUrl(drive.BaseUrl, childPath, sign);
+                            if (IsCoverSidecarStem(stem))
+                            {
+                                isCoverSidecar = true;
+                                if (string.IsNullOrEmpty(folderPosterUrl))
+                                {
+                                    folderPosterUrl = CloudDriveRules.BuildOpenListDownloadUrl(drive.BaseUrl, childPath, sign);
+                                    folderCoverMedia = imgMedia;
+                                }
+                            }
                         }
+                        if (!lounge && !isCoverSidecar) images.Add(imgMedia);
                     }
                 }
             }
@@ -547,10 +639,19 @@ namespace ABPlayer
                 string stem = Path.GetFileNameWithoutExtension(videos[i].Title ?? "");
                 if (!string.IsNullOrEmpty(stem) && imagesByStem.TryGetValue(stem, out var img))
                     videos[i].Cover = CloudDriveRules.BuildOpenListDownloadUrl(drive.BaseUrl, img.Path, img.Sign);
-                else if (videos.Count == 1 && !string.IsNullOrEmpty(folderPosterUrl))
+                else if ((videos.Count == 1 || LoungeRules.IsMusic(videos[i].Title)) && !string.IsNullOrEmpty(folderPosterUrl))
                     videos[i].Cover = folderPosterUrl;
             }
-            dirSubtitles[drive.Id + "|" + rel] = subs;
+            string dirKey = drive.Id + "|" + rel;
+            dirSubtitles[dirKey] = subs;
+            dirLyrics[dirKey] = lyrics;
+            if (folderCoverMedia != null) dirFolderCover[dirKey] = folderCoverMedia;
+            else dirFolderCover.Remove(dirKey);
+            if (!lounge && images.Count > 0 && (videos.Count == 0 || images.Count >= 3))
+            {
+                images.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
+                videos.AddRange(images);
+            }
             var res = new CloudBrowseResult
             {
                 Total = total,
@@ -878,6 +979,9 @@ namespace ABPlayer
             int total = (int?)resp["count"] ?? (data?.Count ?? 0);
             var folders = new List<CatalogMedia>();
             var videos = new List<CatalogMedia>();
+            var images = new List<CatalogMedia>();
+            var lyrics = new List<CatalogMedia>();
+            CatalogMedia folderCoverMedia = null;
             if (data != null)
             {
                 for (int i = 0; i < data.Count; i++)
@@ -900,7 +1004,7 @@ namespace ABPlayer
                             Uri = RemoteMediaRules.BuildCloudItemUri(drive.Id, id)
                         });
                     }
-                    else if (RemoteMediaRules.IsVideoFilename(name))
+                    else if (IncludeFile(name))
                     {
                         string pickCode = (string)row["pc"] ?? "";
                         if (string.IsNullOrEmpty(pickCode)) continue;
@@ -910,7 +1014,37 @@ namespace ABPlayer
                                         rawThumb.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) ? rawThumb : "";
                         videos.Add(BuildVideoMedia(drive.Id, pickCode, name, size, "", thumb));
                     }
+                    else if (IsLyricsFilename(name))
+                    {
+                        string pickCode = (string)row["pc"] ?? "";
+                        if (string.IsNullOrEmpty(pickCode)) continue;
+                        long size = (long?)row["fs"] ?? (long?)row["s"] ?? 0L;
+                        lyrics.Add(BuildVideoMedia(drive.Id, pickCode, name, size, ""));
+                    }
+                    else if (RemoteMediaRules.IsImageFilename(name))
+                    {
+                        string pickCode = (string)row["pc"] ?? "";
+                        if (string.IsNullOrEmpty(pickCode)) continue;
+                        long size = (long?)row["fs"] ?? (long?)row["s"] ?? 0L;
+                        string rawThumb = ((string)row["thumb"] ?? (string)row["u"] ?? "").Trim();
+                        string thumb = (rawThumb.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                                        rawThumb.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) ? rawThumb : "";
+                        var imgMedia = BuildVideoMedia(drive.Id, pickCode, name, size, "", thumb);
+                        string stem = Path.GetFileNameWithoutExtension(name);
+                        bool isCoverSidecar = !string.IsNullOrEmpty(stem) && IsCoverSidecarStem(stem);
+                        if (isCoverSidecar && folderCoverMedia == null) folderCoverMedia = imgMedia;
+                        if (!lounge && !isCoverSidecar) images.Add(imgMedia);
+                    }
                 }
+            }
+            string dirKey = drive.Id + "|" + folderCid;
+            dirLyrics[dirKey] = lyrics;
+            if (folderCoverMedia != null) dirFolderCover[dirKey] = folderCoverMedia;
+            else dirFolderCover.Remove(dirKey);
+            if (!lounge && images.Count > 0 && (videos.Count == 0 || images.Count >= 3))
+            {
+                images.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
+                videos.AddRange(images);
             }
             var res = new CloudBrowseResult
             {

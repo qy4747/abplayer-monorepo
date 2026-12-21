@@ -234,7 +234,7 @@ final class VideoOutput {
     private final int[] picoRequested = new int[2], picoRetiring = new int[2];
     private final int[] picoLayer = new int[2], picoPacking = new int[2];
     private final Surface[] picoSurfaces = new Surface[2];
-    private boolean picoMode, picoMeshOutput, picoSceneVideo;
+    private boolean picoMode, picoMeshOutput, picoSceneVideo, picoFlatFlipY;
     private int sceneRetries;
     // A paused film has no next decoder frame to recover a busy import slot.
     // Retry the held frame until it has actually reached the Vulkan queue.
@@ -268,7 +268,7 @@ final class VideoOutput {
         "uHeldFrame","uHeldY","uHeldUV","uSyncPulse","uSyncWave","uOutwardPad","uSharedMono","uPicoPanoWrap","uRoomTransmission",
         "uLightFootprint"};
     private final int[] uniform = new int[NAMES.length];
-    private int program, position, blurLocation;
+    private int program, position, blurLocation, targetYLocation;
     private Input active, candidate, pendingPicoSwitch;
     // eglSwapBuffers only queues an image. A dropped fence or a busy Vulkan
     // import must not lose the one switch acknowledgement for the spare slot.
@@ -472,7 +472,9 @@ final class VideoOutput {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(context.getAssets().open("abplayer/FlatVideo.frag"), "UTF-8"))) {
             for (String line; (line=reader.readLine())!=null;) source.append(line).append('\n');
         }
-        int vertex = shader(GL_VERTEX_SHADER,"attribute vec2 aPosition; varying vec2 vTexCoord; void main(){gl_Position=vec4(aPosition,0.,1.); vTexCoord=vec2(aPosition.x,-aPosition.y)*0.5+0.5;}");
+        int vertex = shader(GL_VERTEX_SHADER,
+            "attribute vec2 aPosition; varying vec2 vTexCoord; uniform float uTargetY;" +
+            "void main(){gl_Position=vec4(aPosition,0.,1.); vTexCoord=vec2(aPosition.x,-aPosition.y*uTargetY)*0.5+0.5;}");
         // Share one transfer function between the flat shader, held Y/UV copies and depth input.
         hdrSource = source.substring(source.indexOf("// BEGIN_HDR_TO_SDR"), source.indexOf("// END_HDR_TO_SDR"));
         int fragment = shader(GL_FRAGMENT_SHADER,source.toString());
@@ -484,6 +486,7 @@ final class VideoOutput {
         program = linked;
         for (int i=0;i<NAMES.length;i++) uniform[i]=glGetUniformLocation(program,NAMES[i]);
         position=glGetAttribLocation(program,"aPosition");
+        targetYLocation=glGetUniformLocation(program,"uTargetY");
         blurLocation=glGetUniformLocation(program,"uBlurStrength");
         hdrLocation=glGetUniformLocation(program,"uHdrTransfer");
         alphaALocation=glGetUniformLocation(program,"uAlphaA");
@@ -680,6 +683,15 @@ final class VideoOutput {
             picoMode = picoMeshOutput = true;
             outputGeneration++;
             drawActive();
+        });
+    }
+    void setPicoFlatFlipY(boolean enabled) {
+        gl.post(() -> {
+            if (picoFlatFlipY == enabled) return;
+            picoFlatFlipY = enabled;
+            // A paused surface has no next decoder callback. Refresh the held image.
+            if (!picoSceneVideo && !panoMode && picoPanoramaVersion == 0 && flat != EGL_NO_SURFACE)
+                scheduleGeometryDraw();
         });
     }
     void setPicoSceneVideo(boolean enabled) {
@@ -1411,6 +1423,9 @@ final class VideoOutput {
             && pulsePhase == 0 && !unfolding && foldingStart == 0 && transitionNs == 0;
     }
     private boolean draw(Input input,EGLSurface target,int w,int h,int output,boolean switched,HeldFrames.Slot heldSlot,boolean sharedMono) {
+        // Scene depth also uses output 0, but renders into the Unity buffer (light).
+        // Only the flat compositor window needs the headset's Y correction.
+        boolean flipFlat = picoMode && picoFlatFlipY && output == 0 && target == flat;
         if (output == 0 && pulsePhase != 0) {
             sampleSyncPulseValues(System.nanoTime());
         }
@@ -1422,7 +1437,7 @@ final class VideoOutput {
             if (picoMode) glBindFramebuffer(GL_FRAMEBUFFER, 0);
             float aspect = screenAspect > 0 ? screenAspect : input.aspect();
             depthPipeline.drawForwardMeshStereo(
-                w, h, hasDepthBuffer, sceneDepth,
+                w, h, hasDepthBuffer, sceneDepth || flipFlat,
                 heldSlot.yTex, heldSlot.uvTex,
                 1f / Math.max(1, input.width), 1f / Math.max(1, input.height),
                 aspect, sceneDepth ? 0f : corner, sceneDepth ? 0f : feather, crop,
@@ -1435,6 +1450,8 @@ final class VideoOutput {
         current(target);
         if (picoMode) glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0,0,drawW,h); glUseProgram(program);
+        // The same program also draws lighting and virtual scenes in this frame.
+        glUniform1f(targetYLocation, flipFlat ? -1f : 1f);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,input.texture);
         glVertexAttribPointer(position,2,GL_FLOAT,false,0,quad); glEnableVertexAttribArray(position);
         glUniform1i(uniform[0],0);

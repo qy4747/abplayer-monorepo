@@ -934,7 +934,7 @@ final class NativeDepthPipeline {
      * using the forward-displaced vertex grid + 16-bit hardware Z-buffer.
      */
     void drawForwardMeshStereo(
-        int surfaceW, int surfaceH, boolean hasDepthBuffer, boolean unityTarget,
+        int surfaceW, int surfaceH, boolean hasDepthBuffer, boolean invertTargetY,
         int heldYTex, int heldUvTex,
         float texelX, float texelY,
         float aspectRatio, float cornerRNorm, float featherWidth, float crop,
@@ -972,9 +972,9 @@ final class NativeDepthPipeline {
             }
 
             glUseProgram(meshProg);
-            // Unity samples AHardwareBuffer row 0 at the opposite end of V
-            // to an Android compositor window. Keep both depth eyes in phase.
-            glUniform1f(meshTargetY, unityTarget ? -1f : 1f);
+            // Reflect both eyes together for Unity's buffer origin or a corrected
+            // PICO window. Leave the held RGB, disparity and depth inputs intact.
+            glUniform1f(meshTargetY, invertTargetY ? -1f : 1f);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, entry.depthTex);
             glUniform1i(meshDepthTex, 0);

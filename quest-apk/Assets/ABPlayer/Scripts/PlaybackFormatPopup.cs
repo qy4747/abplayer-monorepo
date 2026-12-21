@@ -739,7 +739,8 @@ namespace ABPlayer
             Haptics.Click();
             if (manager.SwitchPart(index))
             {
-                feedbackSink?.Invoke($"切换至分段 {index + 1}/{manager.PartCount}");
+                feedbackSink?.Invoke(manager.ActiveSourceDescriptor?.IsPgc == true
+                    ? $"正在切换至 {manager.SelectedPartLabel}" : $"切换至分段 {index + 1}/{manager.PartCount}");
                 RefreshVisuals();
             }
         }

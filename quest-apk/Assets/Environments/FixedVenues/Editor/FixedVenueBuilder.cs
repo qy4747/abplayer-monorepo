@@ -215,6 +215,8 @@ namespace ABPlayer.Editor
                 d.resourcesPrefabPath = "Environments/"+name+"/"+name;
                 d.usesAmbientFilmTint = d.supportsFilmLink = true;
                 d.requiresFilmMirrorTexture = false;
+                d.ambienceLoop = id == "rain-crossing"
+                    ? AssetDatabase.LoadAssetAtPath<AudioClip>("Assets/Environments/Ambience/Drizzle.ogg") : null;
                 d.hasReverb = true;
                 d.reverbName = reverb;
                 d.reverbRoomDb = db;

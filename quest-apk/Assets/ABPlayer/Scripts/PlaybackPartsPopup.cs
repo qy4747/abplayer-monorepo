@@ -146,6 +146,14 @@ namespace ABPlayer
             int count = manager ? manager.PartCount : 0;
             int activeIndex = manager ? manager.SelectedPartIndex : -1;
             countText.text = count > 1 ? $"当前第 {Mathf.Clamp(activeIndex + 1, 1, count)} / {count} 集" : "单集视频";
+            if (manager && manager.ActiveSourceDescriptor?.IsPgc == true)
+            {
+                var parts = manager.OnlineParts;
+                int main = 0;
+                while (main < parts.Count && parts[main].PgcSection == "") main++;
+                countText.text = main == 0 ? $"共 {count} 条" : main == count ? $"正片 {main} 集" :
+                    $"正片 {main} 集 · 附加 {count - main} 条";
+            }
             emptyHint.gameObject.SetActive(count == 0);
 
             // Keep the full scroll range even though only a few buttons exist.
@@ -241,7 +249,7 @@ namespace ABPlayer
             Close();
             if (manager.SwitchPart(index))
             {
-                feedbackSink?.Invoke($"已切换至 {title}");
+                feedbackSink?.Invoke($"正在切换至 {title}");
             }
         }
 

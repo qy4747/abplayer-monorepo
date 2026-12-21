@@ -69,11 +69,7 @@ namespace ABPlayer
                 yield return FetchViewInfo(resolvedUri, (v, e) => { info = v; error = e; });
                 if (info != null && info.RedirectEpId > 0)
                 {
-                    ViewInfo pgcInfo = null;
-                    string pgcErr = null;
-                    yield return FetchPgcSeasonInfo(info.RedirectEpId, 0L, (v, e) => { pgcInfo = v; pgcErr = e; });
-                    if (pgcInfo != null) info = pgcInfo;
-                    else if (!string.IsNullOrEmpty(pgcErr)) error = pgcErr;
+                    yield return FetchPgcSeasonInfo(info.RedirectEpId, 0L, (v, e) => { info = v; error = e; });
                 }
             }
 
@@ -92,6 +88,7 @@ namespace ABPlayer
                     Page = p.Page,
                     Cid = p.Cid,
                     EpisodeId = p.EpisodeId,
+                    PgcSection = p.PgcSection,
                     AvmFileId = 0,
                     Label = p.Label,
                     DurationSeconds = p.DurationSeconds,
@@ -133,7 +130,22 @@ namespace ABPlayer
             string viewError = null;
             if (inputIsPgc)
             {
-                yield return FetchPgcSeasonInfo(requestedEpId, requestedSeasonId, (v, e) => { info = v; viewError = e; });
+                // Switching by ep ID can reuse the current season without fetching
+                // hundreds of episode records again. Never alias its active episode.
+                if (requestedEpId > 0)
+                {
+                    string prefix = $"{AuthVersion}|pgc|";
+                    foreach (var entry in viewCache)
+                        if (entry.Key.StartsWith(prefix, StringComparison.Ordinal) &&
+                            Time.unscaledTime - entry.Value.fetchedAt < ViewCacheTtlSeconds &&
+                            entry.Value.info.EpisodeMeta.ContainsKey(requestedEpId))
+                        {
+                            info = entry.Value.info;
+                            break;
+                        }
+                }
+                if (info == null)
+                    yield return FetchPgcSeasonInfo(requestedEpId, requestedSeasonId, (v, e) => { info = v; viewError = e; });
             }
             else
             {
@@ -141,11 +153,7 @@ namespace ABPlayer
                 if (info != null && info.RedirectEpId > 0)
                 {
                     requestedEpId = info.RedirectEpId;
-                    ViewInfo pgcInfo = null;
-                    string pgcErr = null;
-                    yield return FetchPgcSeasonInfo(info.RedirectEpId, 0L, (v, e) => { pgcInfo = v; pgcErr = e; });
-                    if (pgcInfo != null) info = pgcInfo;
-                    else if (!string.IsNullOrEmpty(pgcErr)) viewError = pgcErr;
+                    yield return FetchPgcSeasonInfo(requestedEpId, 0L, (v, e) => { info = v; viewError = e; });
                 }
             }
 
@@ -256,7 +264,7 @@ namespace ABPlayer
             // 1. Primary: WBI DASH PlayURL (fnval=4048, fourk=1, try_look only when guest, plus PiliPlus supplement fetch)
             JObject dashData = null;
             string dashErr = null;
-            yield return FetchDashPlayUrl(info.Bvid, cid, forceRefresh, (d, e) => { dashData = d; dashErr = e; });
+            yield return FetchDashPlayUrl(info.Bvid, cid, preferredQuality, forceRefresh, (d, e) => { dashData = d; dashErr = e; });
 
             if (dashData != null && TryPopulateDashDescriptor(dashData, preferredQuality, descriptor))
             {
@@ -291,10 +299,14 @@ namespace ABPlayer
             Action<PlaybackSourceDescriptor> done)
         {
             PlaybackPartInfo activePart = null;
-            if (explicitPartPage > 0 && info.Parts.Count > 0)
+            if (explicitPartPage > 0 && requestedEpId <= 0 && info.Parts.Count > 0)
             {
-                int idx = Mathf.Clamp(explicitPartPage - 1, 0, info.Parts.Count - 1);
-                activePart = info.Parts[idx];
+                if (explicitPartPage > info.Parts.Count)
+                {
+                    done?.Invoke(new PlaybackSourceDescriptor { Source = "bilibili", IsPgc = true, Error = "分集列表已变化，请重新选集" });
+                    yield break;
+                }
+                activePart = info.Parts[explicitPartPage - 1];
             }
             else if (requestedEpId > 0)
             {
@@ -315,6 +327,8 @@ namespace ABPlayer
             }
             if (activePart == null && media != null && media.BilibiliCid > 0)
                 activePart = info.Parts.FirstOrDefault(p => p.Cid == media.BilibiliCid);
+            if (activePart == null && media?.BilibiliCid > 0)
+                activePart = info.Parts.FirstOrDefault(p => p.Cid == media.BilibiliCid);
             if (activePart == null && info.ActiveEpId > 0)
                 activePart = info.Parts.FirstOrDefault(p => p.EpisodeId == info.ActiveEpId);
             if (activePart == null && info.Parts.Count > 0)
@@ -328,8 +342,8 @@ namespace ABPlayer
             string bvid = info.Bvid ?? "";
             if (epId > 0 && info.EpisodeMeta.TryGetValue(epId, out var meta))
             {
-                if (meta.aid > 0) aid = meta.aid;
-                if (!string.IsNullOrEmpty(meta.bvid)) bvid = meta.bvid;
+                aid = meta.aid;
+                bvid = meta.bvid;
             }
 
             if (epId <= 0 || cid <= 0)
@@ -385,6 +399,7 @@ namespace ABPlayer
                     Page = p.Page,
                     Cid = p.Cid,
                     EpisodeId = p.EpisodeId,
+                    PgcSection = p.PgcSection,
                     AvmFileId = 0,
                     Label = p.Label,
                     DurationSeconds = p.DurationSeconds,
@@ -394,15 +409,13 @@ namespace ABPlayer
 
             JObject pgcData = null;
             string pgcErr = null;
-            yield return FetchPgcPlayUrl(epId, cid, forceRefresh, (d, e) => { pgcData = d; pgcErr = e; });
+            yield return FetchPgcPlayUrl(descriptor, preferredQuality, forceRefresh, (d, e) => { pgcData = d; pgcErr = e; });
 
-            if (pgcData != null && TryPopulateDashDescriptor(pgcData, preferredQuality, descriptor))
+            if (pgcData != null && (TryPopulateDashDescriptor(pgcData, preferredQuality, descriptor) ||
+                                    TryPopulateDurlDescriptor(pgcData, descriptor)))
             {
-                done?.Invoke(descriptor);
-                yield break;
-            }
-            if (pgcData != null && TryPopulateDurlDescriptor(pgcData, descriptor))
-            {
+                if (IsPgcPreview(pgcData))
+                    foreach (var option in descriptor.Qualities) option.Label += " 试看";
                 done?.Invoke(descriptor);
                 yield break;
             }
@@ -676,12 +689,18 @@ namespace ABPlayer
                 Description = evaluate
             };
 
-            void AppendPgcEpisodes(JArray epArray, string sectionTitle)
+            void AppendPgcEpisodes(JArray epArray, string sectionTitle, bool inlineExtras = false)
             {
                 if (epArray == null) return;
                 for (int i = 0; i < epArray.Count; i++)
                 {
                     if (epArray[i] is not JObject epObj) continue;
+                    // /season mixes trailers into episodes, sometimes with exactly
+                    // the same number and long_title as the full-length episode.
+                    int sectionType = (int?)epObj["section_type"] ?? 0;
+                    bool trailer = sectionType == 1 || (string)epObj["badge"] == "预告";
+                    if (sectionTitle == null && (trailer || sectionType > 0) != inlineExtras) continue;
+                    string group = sectionTitle ?? (trailer ? "预告" : inlineExtras ? "花絮" : "");
                     long eId = (long?)epObj["id"] ?? (long?)epObj["ep_id"] ?? 0L;
                     long eCid = (long?)epObj["cid"] ?? 0L;
                     long eAid = (long?)epObj["aid"] ?? 0L;
@@ -690,8 +709,12 @@ namespace ABPlayer
 
                     string epNoTitle = StripHtmlTags((string)epObj["title"] ?? "");
                     string longTitle = StripHtmlTags((string)epObj["long_title"] ?? "");
+                    string showTitle = StripHtmlTags((string)epObj["show_title"] ?? "");
+                    if (int.TryParse(epNoTitle, out _)) epNoTitle = $"第{epNoTitle}集";
                     string label;
-                    if (!string.IsNullOrEmpty(epNoTitle) && !string.IsNullOrEmpty(longTitle))
+                    if (!string.IsNullOrWhiteSpace(showTitle))
+                        label = showTitle;
+                    else if (!string.IsNullOrEmpty(epNoTitle) && !string.IsNullOrEmpty(longTitle))
                         label = $"{epNoTitle} {longTitle}";
                     else if (!string.IsNullOrEmpty(longTitle))
                         label = longTitle;
@@ -700,10 +723,10 @@ namespace ABPlayer
                     else
                         label = $"第{info.Parts.Count + 1}话";
 
-                    if (!string.IsNullOrEmpty(sectionTitle) &&
-                        !label.StartsWith(sectionTitle, StringComparison.OrdinalIgnoreCase))
+                    if (!string.IsNullOrEmpty(group) &&
+                        !label.StartsWith(group, StringComparison.OrdinalIgnoreCase))
                     {
-                        label = $"{sectionTitle} · {label}";
+                        label = $"{group} · {label}";
                     }
 
                     double rawDur = ParseDuration(epObj["duration"]);
@@ -715,6 +738,7 @@ namespace ABPlayer
                         Page = info.Parts.Count + 1,
                         Cid = eCid,
                         EpisodeId = eId,
+                        PgcSection = group,
                         AvmFileId = 0,
                         Label = label,
                         DurationSeconds = epDurSec,
@@ -737,13 +761,14 @@ namespace ABPlayer
             }
 
             AppendPgcEpisodes(result["episodes"] as JArray, null);
+            AppendPgcEpisodes(result["episodes"] as JArray, null, inlineExtras: true);
             if (result["section"] is JArray sections)
             {
                 for (int s = 0; s < sections.Count; s++)
                 {
                     if (sections[s] is not JObject secObj) continue;
                     string secTitle = StripHtmlTags((string)secObj["title"] ?? "").Trim();
-                    AppendPgcEpisodes(secObj["episodes"] as JArray, secTitle);
+                    AppendPgcEpisodes(secObj["episodes"] as JArray, string.IsNullOrEmpty(secTitle) ? "花絮" : secTitle);
                 }
             }
 
@@ -753,6 +778,11 @@ namespace ABPlayer
                 yield break;
             }
 
+            if (epId > 0 && !info.EpisodeMeta.ContainsKey(epId))
+            {
+                done?.Invoke(null, $"未找到指定的番剧分集 (ep{epId})");
+                yield break;
+            }
             if (epId <= 0 && info.ActiveEpId <= 0)
             {
                 var first = info.Parts[0];
@@ -767,11 +797,8 @@ namespace ABPlayer
             }
 
             if (viewCache.Count > 128) viewCache.Clear();
-            if (resolvedSeasonId > 0)
-                viewCache[$"{AuthVersion}|pgc|ss{resolvedSeasonId}"] = (Time.unscaledTime, info);
-            if (epId <= 0 || info.EpisodeMeta.ContainsKey(epId))
-                viewCache[cacheKey] = (Time.unscaledTime, info);
-            if (info.ActiveEpId > 0)
+            viewCache[cacheKey] = (Time.unscaledTime, info);
+            if (epId <= 0 && info.ActiveEpId > 0)
                 viewCache[$"{AuthVersion}|pgc|ep{info.ActiveEpId}"] = (Time.unscaledTime, info);
             done?.Invoke(info, null);
         }
@@ -819,6 +846,8 @@ namespace ABPlayer
             {
                 int id = (int?)vObj["id"] ?? 0;
                 if (id > highestReturned) highestReturned = id;
+                if (id == 120 && BelowRequestedResolution("4k", (int?)vObj["width"] ?? 0, (int?)vObj["height"] ?? 0))
+                    continue;
                 if (id > 0 && IsPlayableDashVideoObj(vObj))
                     presentPlayableIds.Add(id);
             }
@@ -868,11 +897,16 @@ namespace ABPlayer
             var supVideos = supDash["video"] as JArray;
             if (targetVideos != null && supVideos != null)
             {
-                var indexByKey = new Dictionary<(int id, int codecid), int>();
+                // A CDN retry must stay on the same encode. Different representations
+                // can share a quality ID and codec, even within the same episode.
+                static (int, int, int, int, long) Representation(JObject track) =>
+                    ((int?)track["id"] ?? 0, (int?)track["codecid"] ?? 0, (int?)track["width"] ?? 0,
+                     (int?)track["height"] ?? 0, (long?)track["bandwidth"] ?? 0L);
+                var indexByKey = new Dictionary<(int, int, int, int, long), int>();
                 for (int idx = 0; idx < targetVideos.Count; idx++)
                 {
                     if (targetVideos[idx] is not JObject vObj) continue;
-                    var key = ((int?)vObj["id"] ?? 0, (int?)vObj["codecid"] ?? 0);
+                    var key = Representation(vObj);
                     if (!indexByKey.TryGetValue(key, out int prevIdx) ||
                         !IsPlayableDashVideoObj(targetVideos[prevIdx] as JObject))
                     {
@@ -881,7 +915,7 @@ namespace ABPlayer
                 }
                 foreach (var vObj in supVideos.OfType<JObject>())
                 {
-                    var key = ((int?)vObj["id"] ?? 0, (int?)vObj["codecid"] ?? 0);
+                    var key = Representation(vObj);
                     if (!indexByKey.TryGetValue(key, out int existingIdx))
                     {
                         indexByKey[key] = targetVideos.Count;
@@ -926,30 +960,18 @@ namespace ABPlayer
         static JObject UnwrapPgcPlayInfo(JObject json)
         {
             if (json == null) return null;
-            if (json["data"] is JObject dataObj)
-            {
-                if (dataObj["video_info"] is JObject dataInfo) return dataInfo;
-                if (json["result"] is not JObject) return dataObj;
-            }
-            if (json["result"] is JObject resObj)
-            {
-                if (resObj["video_info"] is JObject resInfo) return resInfo;
-                return resObj;
-            }
-            return json["data"] as JObject;
+            var wrapper = json["data"] as JObject;
+            if (wrapper?["video_info"] is not JObject && json["result"] is JObject result)
+                wrapper = result;
+            var info = wrapper?["video_info"] as JObject ?? wrapper;
+            if (info != null && (IsPgcPreview(wrapper) || (string)wrapper["play_video_type"] == "preview"))
+                info["is_preview"] = 1;
+            return info;
         }
 
-        bool HasPlayableDashTrack(JObject info)
-        {
-            if (info?["dash"] is not JObject dash || dash["video"] is not JArray videos || videos.Count == 0)
-                return false;
-            for (int i = 0; i < videos.Count; i++)
-            {
-                if (videos[i] is JObject vObj && IsPlayableDashVideoObj(vObj))
-                    return true;
-            }
-            return false;
-        }
+        static bool IsPgcPreview(JObject info) =>
+            info?["is_preview"]?.ToString() is "1" or "True" or "true" ||
+            (info?["accept_description"] as JArray)?.Values<string>().Contains("试看") == true;
 
         bool HasPlayableDurlTrack(JObject info)
         {
@@ -963,18 +985,31 @@ namespace ABPlayer
             return false;
         }
 
-        IEnumerator FetchDashPlayUrl(string bvid, long cid, bool forceRefresh, Action<JObject, string> done)
+        JObject CachedDash(string key, bool request4k)
         {
+            JObject Fresh(string k) => dashCache.TryGetValue(k, out var entry) &&
+                Time.unscaledTime - entry.fetchedAt < PlayUrlCacheTtlSeconds ? entry.data : null;
+
+            // A 120-only response must not replace the automatic selection. Keep
+            // the CID at the end of both keys for InvalidateDashCache.
+            if (!request4k) return Fresh(key);
+            var standard = Fresh("120|" + key);
+            if (IsStandard4k(BestDashTrack(standard, "4k"))) return standard;
+            var shared = Fresh(key);
+            return IsStandard4k(BestDashTrack(shared, "4k")) ? shared : null;
+        }
+
+        IEnumerator FetchDashPlayUrl(string bvid, long cid, string preferredQuality, bool forceRefresh, Action<JObject, string> done)
+        {
+            bool request4k = MyVulkanSurfacePlugin.NormalizeQualityKey(preferredQuality) is "4k" or "120";
             string cacheKey = $"{AuthVersion}|{bvid}|{cid}";
-            if (!forceRefresh &&
-                dashCache.TryGetValue(cacheKey, out var cached) &&
-                (Time.unscaledTime - cached.fetchedAt) < PlayUrlCacheTtlSeconds)
+            if (!forceRefresh && CachedDash(cacheKey, request4k) is JObject cached)
             {
-                done?.Invoke(cached.data, null);
+                done?.Invoke(cached, null);
                 yield break;
             }
 
-            var qParams = BuildDashPlayUrlParams(LoggedIn ? 127 : 120, includeTryLook: !LoggedIn);
+            var qParams = BuildDashPlayUrlParams(LoggedIn && !request4k ? 127 : 120, includeTryLook: !LoggedIn);
             qParams["bvid"] = bvid;
             qParams["cid"] = cid.ToString(CultureInfo.InvariantCulture);
 
@@ -999,6 +1034,7 @@ namespace ABPlayer
             // PiliPlus-style supplement fetch: if Bilibili returned DV/HDR/8K (or higher tier) while omitting 4K SDR (qn=120)
             // despite advertising it in support_formats / accept_quality, issue a targeted request with qn=120 and merge.
             var supplementQns = FindSupplementQualitiesToFetch(data);
+            if (request4k) supplementQns.Remove(120); // Already requested this representation.
             for (int i = 0; i < supplementQns.Count; i++)
             {
                 var supParams = BuildDashPlayUrlParams(supplementQns[i], includeTryLook: false);
@@ -1014,16 +1050,19 @@ namespace ABPlayer
             if (data["dash"] is JObject)
             {
                 if (dashCache.Count > 64) dashCache.Clear();
-                dashCache[cacheKey] = (Time.unscaledTime, data);
+                dashCache[request4k ? "120|" + cacheKey : cacheKey] = (Time.unscaledTime, data);
             }
             done?.Invoke(data, null);
         }
 
-        IEnumerator FetchPgcPlayUrlOnce(int route, long epId, long cid, int qn, bool includeTryLook, Action<JObject, int, string, long> done)
+        IEnumerator FetchPgcPlayUrlOnce(int route, PlaybackSourceDescriptor episode, int qn, bool includeTryLook, Action<JObject, int, string, long> done)
         {
             var qParams = BuildDashPlayUrlParams(qn, includeTryLook);
-            qParams["ep_id"] = epId.ToString(CultureInfo.InvariantCulture);
-            qParams["cid"] = cid.ToString(CultureInfo.InvariantCulture);
+            qParams["ep_id"] = episode.BilibiliEpisodeId.ToString(CultureInfo.InvariantCulture);
+            qParams["cid"] = episode.Cid.ToString(CultureInfo.InvariantCulture);
+            if (episode.BilibiliSeasonId > 0)
+                qParams["season_id"] = episode.BilibiliSeasonId.ToString(CultureInfo.InvariantCulture);
+            if (!string.IsNullOrEmpty(episode.Bvid)) qParams["bvid"] = episode.Bvid;
 
             JObject json = null;
             long httpCode = 0;
@@ -1057,21 +1096,25 @@ namespace ABPlayer
             done?.Invoke(info, apiCode, apiMsg, httpCode);
         }
 
-        IEnumerator FetchPgcPlayUrl(long epId, long cid, bool forceRefresh, Action<JObject, string> done)
+        IEnumerator FetchPgcPlayUrl(PlaybackSourceDescriptor episode, string preferredQuality, bool forceRefresh, Action<JObject, string> done)
         {
-            string cacheKey = $"{AuthVersion}|pgc|{epId}|{cid}";
-            if (!forceRefresh &&
-                dashCache.TryGetValue(cacheKey, out var cached) &&
-                (Time.unscaledTime - cached.fetchedAt) < PlayUrlCacheTtlSeconds)
+            string preference = MyVulkanSurfacePlugin.NormalizeQualityKey(preferredQuality);
+            bool request4k = preference == "4k" || preference == "120";
+            bool check4k = LoggedIn && (IsVip || !SessionVerified) && (request4k || preference == "auto");
+            string cacheKey = $"{AuthVersion}|pgc|{episode.BilibiliEpisodeId}|{episode.Cid}";
+            if (!forceRefresh && CachedDash(cacheKey, request4k) is JObject cached &&
+                (request4k || !check4k || !NeedsPgcUpgrade(cached, BestDashTrack(cached, preferredQuality), false)))
             {
-                done?.Invoke(cached.data, null);
+                done?.Invoke(cached, null);
                 yield break;
             }
 
-            int initialQn = LoggedIn ? 127 : 120;
+            int initialQn = LoggedIn && !request4k ? 129 : 120;
             bool includeTryLook = !LoggedIn;
             JObject resolved = null;
             JObject durlFallback = null;
+            JObject preview = null;
+            int bestRank = -1;
             int winningRoute = -1;
             int lastCode = -1;
             string lastApiMsg = "";
@@ -1083,16 +1126,40 @@ namespace ABPlayer
                 int apiCode = -1;
                 string apiMsg = "";
                 long httpCode = 0;
-                yield return FetchPgcPlayUrlOnce(route, epId, cid, initialQn, includeTryLook,
+                yield return FetchPgcPlayUrlOnce(route, episode, initialQn, includeTryLook,
                     (r, c, m, h) => { info = r; apiCode = c; apiMsg = m; httpCode = h; });
 
-                if (info != null && HasPlayableDashTrack(info))
+                if (apiCode == -10403)
                 {
-                    resolved = info;
-                    winningRoute = route;
+                    lastCode = apiCode;
                     break;
                 }
-                if (info != null && durlFallback == null && HasPlayableDurlTrack(info))
+                // Keep responses intact. A preview and a whole episode can have the
+                // same CID and quality IDs but different timelines and audio.
+                var best = BestDashTrack(info, preferredQuality);
+                bool durl = HasPlayableDurlTrack(info);
+                if (IsPgcPreview(info) && (best != null || durl))
+                {
+                    preview ??= info;
+                    if (!LoggedIn || (SessionVerified && !IsVip)) break;
+                    continue;
+                }
+                if (best != null)
+                {
+                    // A standard 30 fps track wins over even a 60 fps enhancement
+                    // from an earlier route when the user selected standard 4K.
+                    bool standard = request4k && IsStandard4k(best);
+                    if (standard || best.TierRank > bestRank)
+                    {
+                        resolved = info;
+                        winningRoute = route;
+                        bestRank = best.TierRank;
+                    }
+                    if (!check4k || !NeedsPgcUpgrade(info, best, request4k)) break;
+                    initialQn = 120;
+                    continue;
+                }
+                if (durl && durlFallback == null)
                     durlFallback = info;
                 if (apiCode != -1 || lastCode == -1)
                 {
@@ -1100,12 +1167,10 @@ namespace ABPlayer
                     lastApiMsg = apiMsg;
                 }
                 if (httpCode != 0) lastHttpCode = httpCode;
-                if (apiCode == -10403)
-                    break;
             }
 
             if (resolved == null)
-                resolved = durlFallback;
+                resolved = durlFallback ?? preview;
 
             if (resolved == null)
             {
@@ -1118,23 +1183,23 @@ namespace ABPlayer
                 yield break;
             }
 
-            if (winningRoute >= 0)
+            if (winningRoute >= 0 && !request4k)
             {
                 var supplementQns = FindSupplementQualitiesToFetch(resolved);
                 for (int i = 0; i < supplementQns.Count; i++)
                 {
                     JObject supInfo = null;
-                    yield return FetchPgcPlayUrlOnce(winningRoute, epId, cid, supplementQns[i], includeTryLook: false,
+                    yield return FetchPgcPlayUrlOnce(winningRoute, episode, supplementQns[i], includeTryLook: false,
                         (r, _, __, ___) => supInfo = r);
-                    if (supInfo != null)
+                    if (supInfo != null && !IsPgcPreview(supInfo))
                         MergeSupplementDashVideos(resolved, supInfo);
                 }
             }
 
-            if (resolved["dash"] is JObject)
+            if (resolved["dash"] is JObject && !IsPgcPreview(resolved))
             {
                 if (dashCache.Count > 64) dashCache.Clear();
-                dashCache[cacheKey] = (Time.unscaledTime, resolved);
+                dashCache[request4k ? "120|" + cacheKey : cacheKey] = (Time.unscaledTime, resolved);
             }
             done?.Invoke(resolved, null);
         }
@@ -1190,29 +1255,35 @@ namespace ABPlayer
             public List<string> Urls = new();
         }
 
-        bool TryPopulateDashDescriptor(JObject data, string preferredQuality, PlaybackSourceDescriptor descriptor)
+        static bool IsStandard4k(DashCandidate track) => track?.Qn == 120 && track.TierKey == "4k";
+
+        static bool NeedsPgcUpgrade(JObject info, DashCandidate best, bool request4k)
         {
-            var dash = data["dash"] as JObject;
-            if (dash == null) return false;
+            if (best == null || IsPgcPreview(info)) return true;
+            if (best.TierRank >= 800) return request4k && !IsStandard4k(best);
+            // Older responses can omit the VIP tiers entirely when only the
+            // guest rendition was supplied. Do not retry ordinary 1080p shows.
+            return best.TierRank <= 300 ||
+                   (info["accept_quality"] as JArray)?.Values<int>().Contains(120) == true ||
+                   (info["support_formats"] as JArray)?.OfType<JObject>().Any(f => (int?)f["quality"] == 120) == true;
+        }
 
-            var videoArr = dash["video"] as JArray;
-            var audioArr = dash["audio"] as JArray;
-            // Allow video-only DASH (silent videos) so we never downgrade to low-res durl.
-            if (videoArr == null || videoArr.Count == 0)
-                return false;
+        DashCandidate BestDashTrack(JObject data, string preference)
+        {
+            if (data?["dash"] is not JObject dash || dash["video"] is not JArray tracks) return null;
+            var tiers = OrderedDashTiers(tracks, preference, null);
+            return tiers.Count == 0 ? null : SelectPreferredTier(tiers, preference);
+        }
 
+        List<DashCandidate> OrderedDashTiers(JArray videoArr, string preference, HashSet<int> returnedQualities)
+        {
             var allVideos = new List<DashCandidate>();
-#if ABPLAYER_PICO
-            var returnedQualities = new HashSet<int>();
-#endif
             foreach (var vObj in videoArr.OfType<JObject>())
             {
                 var urls = CollectMediaUrls(vObj);
                 if (urls.Count == 0) continue;
                 int qn = (int?)vObj["id"] ?? 0;
-#if ABPLAYER_PICO
-                returnedQualities.Add(qn);
-#endif
+                returnedQualities?.Add(qn);
                 if (qn == 126) continue;
                 int w = (int?)vObj["width"] ?? 0;
                 int h = (int?)vObj["height"] ?? 0;
@@ -1248,48 +1319,56 @@ namespace ABPlayer
                 });
             }
 
-            if (allVideos.Count == 0) return false;
-
 #if ABPLAYER_PICO
             var videos = allVideos;
 #else
-            // Drop HDR (125) / HDR Vivid (129) whenever an SDR 4K track (qn=120) exists so Quest 3 picks clean SDR 4K;
+            // Drop HDR (125) / HDR Vivid (129) when ordinary or enhanced SDR 4K is present.
             // Dolby Vision (qn=126 and dvh1/dvhe/dav1) is unconditionally excluded above so DV-only streams fall back cleanly.
-            bool hasSdr4k = allVideos.Any(v => v.Qn == 120);
+            bool hasSdr4k = allVideos.Any(v => !v.IsHdr && v.TierKey == "4k");
             var videos = hasSdr4k
                 ? allVideos.Where(v => v.Qn != 125 && v.Qn != 129).ToList()
                 : allVideos;
 #endif
 
-            var bestAudio = (audioArr != null && audioArr.Count > 0) ? PickBestStereoAacAudio(audioArr) : null;
-
             // Group by distinct TierKey (preserving 8K, 4K, 1080p60, 1080p, 720p60, 720p, 480p, 360p separately).
+            // 120 is the explicit Bilibili 4K option. 122 is a separate SDR
+            // enhancement that can have the same dimensions and a higher ID.
+            bool hasStandard4k = videos.Any(IsStandard4k);
+            bool manual4k = MyVulkanSurfacePlugin.NormalizeQualityKey(preference) is "4k" or "120";
             var bestByTier = new Dictionary<string, DashCandidate>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < videos.Count; i++)
             {
                 var c = videos[i];
+                if (c.Qn == 122)
+                {
+                    if (manual4k && hasStandard4k && c.TierKey == "4k") continue;
+                    if (!hasStandard4k || c.TierKey != "4k") c.TierLabel += " 增强";
+                }
                 if (!bestByTier.TryGetValue(c.TierKey, out var cur) || IsBetterWithinTier(c, cur))
                     bestByTier[c.TierKey] = c;
             }
 
-            var orderedTiers = bestByTier.Values
+            return bestByTier.Values
                 .OrderByDescending(c => c.TierRank)
                 .ThenByDescending(c => c.Fps)
                 .ThenByDescending(c => c.Bandwidth)
                 .ToList();
+        }
+
+        bool TryPopulateDashDescriptor(JObject data, string preferredQuality, PlaybackSourceDescriptor descriptor)
+        {
+            if (data["dash"] is not JObject dash || dash["video"] is not JArray videoArr) return false;
+            var returnedQualities = new HashSet<int>();
+            var orderedTiers = OrderedDashTiers(videoArr, preferredQuality, returnedQualities);
+            if (orderedTiers.Count == 0) return false;
+            var bestAudio = dash["audio"] is JArray audioArr ? PickBestStereoAacAudio(audioArr) : null;
 
             var qualityEntries = new List<(int rank, PlaybackQualityOption opt)>(orderedTiers.Count + 4);
             var presentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var presentQns = new HashSet<int>();
-            for (int i = 0; i < allVideos.Count; i++)
-            {
-                if (allVideos[i].Qn > 0) presentQns.Add(allVideos[i].Qn);
-            }
             for (int i = 0; i < orderedTiers.Count; i++)
             {
                 var t = orderedTiers[i];
                 presentKeys.Add(t.TierKey);
-                presentQns.Add(t.Qn);
                 qualityEntries.Add((t.TierRank, new PlaybackQualityOption
                 {
                     Key = t.TierKey,
@@ -1328,17 +1407,11 @@ namespace ABPlayer
             }
             if (advertisedUnavailable.Count > 0)
             {
-                bool sfHasSdr4k = advertisedUnavailable.Contains(120);
                 for (int i = 0; i < advertisedUnavailable.Count; i++)
                 {
                     int sfQn = advertisedUnavailable[i];
-                    if (sfQn < 80 || sfQn == 126 || presentQns.Contains(sfQn)) continue;
-#if ABPLAYER_PICO
-                    // Sign-in cannot enable a decoder the device lacks or supply missing HDR dimensions.
-                    if (returnedQualities.Contains(sfQn) || sfQn == 125 || sfQn == 129) continue;
-#endif
-                    // Never infer a 4K HDR placeholder from 125/129 when size is unknown and 120/4K exists or HDR is ambiguous.
-                    if ((sfQn == 125 || sfQn == 129) && (sfHasSdr4k || presentKeys.Contains("4k"))) continue;
+                    // HDR tags carry no resolution. Do not invent a VIP-only 4K option.
+                    if (sfQn < 80 || sfQn == 122 || sfQn == 126 || sfQn == 125 || sfQn == 129 || returnedQualities.Contains(sfQn)) continue;
                     float estFps = (sfQn == 116 || sfQn == 74) ? 60f : 30f;
                     ClassifyQualityTier(sfQn, 0, 0, estFps, out string sfKey, out string sfLabel, out int sfRank);
                     if (!presentKeys.Add(sfKey)) continue;
@@ -1820,10 +1893,40 @@ namespace ABPlayer
 #endif
         }
 
+        // Keep widescreen encodes such as 3840x1600 and rotated video in their
+        // native tier. A quality ID alone is only useful when dimensions are absent.
+        static int ResolutionEdge(int width, int height)
+        {
+            if (width <= 0 || height <= 0) return 0;
+            int longEdge = Math.Max(width, height);
+            int cropped = longEdge >= 7680 ? 4320 : longEdge >= 3840 ? 2160 :
+                          longEdge >= 2560 ? 1440 : longEdge >= 1920 ? 1080 :
+                          longEdge >= 1280 ? 720 : longEdge >= 848 ? 480 : 0;
+            int shortEdge = Math.Min(width, height);
+            return longEdge <= shortEdge * 2.5f ? Math.Max(shortEdge, cropped) : shortEdge;
+        }
+
+        internal static bool BelowRequestedResolution(string preference, int width, int height)
+        {
+            int edge = ResolutionEdge(width, height);
+            int min = preference switch
+            {
+                "8k" => 4000, "4k" => 2000, "2k" => 1400,
+                "1080p60" or "1080p" => 1000, "720p60" or "720p" => 700,
+                "480p" => 450, _ => 0
+            };
+            return edge > 0 && edge < min;
+        }
+
         public static void ClassifyQualityTier(int qn, int width, int height, float fps, out string key, out string label, out int rank)
         {
             bool highFps = fps >= 48f;
-            int shortEdge = (width > 0 && height > 0) ? Math.Min(width, height) : Math.Max(width, height);
+            int shortEdge = width > 0 && height > 0 ? ResolutionEdge(width, height) : Math.Max(width, height);
+            if (width > 0 && height > 0 && ((qn == 127 && shortEdge < 4000) ||
+                (qn is 120 or 126 && shortEdge < 2000) ||
+                (qn is 116 or 112 or 100 or 80 && shortEdge < 1000) ||
+                (qn is 74 or 64 && shortEdge < 700) || (qn == 32 && shortEdge < 450)))
+                qn = 0;
 
 #if ABPLAYER_PICO
             if (qn == 125 || qn == 129)

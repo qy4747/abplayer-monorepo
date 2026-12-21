@@ -76,6 +76,8 @@ ABPlayer 主仓库保持纯中立，不内置、不分发、不托管任何第�
 
 ABPlayer 仅对已注册 `com.abplayer.action.MEDIA_PROVIDER` 服务的包显式拉起 `com.abplayer.action.MEDIA_PROVIDER_AUTH`，并通过 `com.abplayer.extra.MODE_ID` 传入当前模式 ID；登录完成后返回 ABPlayer 时自动刷新模式与登录状态。
 
+当头显通过 USB 连接桌面端时，桌面端会在已安装插件列表提供 **「打开登录」** 按钮：通过 `am start` 传入 `--ez com.abplayer.extra.AUTO_RELAY true` 与非敏感随机 `--es com.abplayer.extra.RELAY_NONCE <nonce>`，等待插件在 `logcat`（tag `ABPProviderRelay`）打印 `ready nonce=<nonce> port=<port>` 后建立 `adb forward tcp:0 tcp:<port>` 并自动打开 `http://127.0.0.1:<localPort>`（PIN、Cookie 与 Token 绝不经由 `logcat` 或命令行传递）。
+
 ### 2. `Messenger` 握手协议（无需 AIDL）
 
 ABPlayer 通过 `bindService(..., BIND_AUTO_CREATE)` 绑定服务，并在退出或切换源时自动 `unbindService`：
@@ -125,3 +127,4 @@ ABPlayer 通过 `bindService(..., BIND_AUTO_CREATE)` 绑定服务，并在退出
 - 本机插件的 `Bearer` 鉴权头仅发送给精确同源的 `origin` 及已校验为本机回环的 `mediaOrigin`，绝不携带至外域或跨源重定向目标。
 - 封面图片请求会附带 `Accept: image/jpeg, image/png` 以便服务端将 HEIC/WebP 转为 Unity 原生支持的格式。
 - 播放时直接复用 ABPlayer 现有 `PlaybackSourceDescriptor` 与 `Media3` 管线（支持双轨、Headers、选集、画质、外挂字幕、羽化、染光、空间音频与端侧实时 3D；不向 PC 3D 转换服务提交外部源 URL）。
+- **漫听空间（漫画 + 音乐）扩展协议**：面向独立漫画与音乐沉浸场景的 `comic-1` / `music-1` 增量契约（向后完全兼容 `tvcore-1`），见 [comic-music-provider-contract.md](./comic-music-provider-contract.md)。

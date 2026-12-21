@@ -1,0 +1,331 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using ABPlayer.SceneKit;
+using UnityEngine;
+
+namespace ABPlayer
+{
+    // Opt-in installation by .abscene. A private in-memory catalog keeps
+    // creator ids out of both the APK and the USB manager's official index.
+    public static class CreatorScenes
+    {
+        // Tolerate trailing commas before '}' or ']' in hand-edited or exported creator manifests.
+        internal static string StripTrailingCommas(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return json;
+            var sb = new StringBuilder(json.Length);
+            bool inString = false;
+            bool escaped = false;
+            for (int i = 0; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (inString)
+                {
+                    sb.Append(c);
+                    if (escaped) escaped = false;
+                    else if (c == '\\') escaped = true;
+                    else if (c == '"') inString = false;
+                    continue;
+                }
+                if (c == '"')
+                {
+                    inString = true;
+                    sb.Append(c);
+                    continue;
+                }
+                if (c == ',')
+                {
+                    int j = i + 1;
+                    while (j < json.Length && char.IsWhiteSpace(json[j])) j++;
+                    if (j < json.Length && (json[j] == '}' || json[j] == ']')) continue;
+                }
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        static void ApplySpec(VirtualEnvironmentDescriptor scene, SceneManifest spec, int freeOrder, int fixedOrder)
+        {
+            scene.id = spec.id;
+            scene.displayName = spec.title;
+            scene.subtitle = string.IsNullOrWhiteSpace(spec.subtitle) ? "创作者场景" : spec.subtitle;
+            scene.Creator = spec;
+            scene.accentColor = new Color(spec.accent.r, spec.accent.g, spec.accent.b);
+            scene.sortOrder = spec.fixedScreen ? fixedOrder + 1 : freeOrder;
+            scene.SetContent(SceneManifest.Address, EnvironmentContentSource.AssetBundle);
+            scene.supportsFilmLink = scene.usesAmbientFilmTint = spec.filmLink;
+            scene.requiresFilmMirrorTexture = spec.mirror;
+            scene.hasReverb = spec.reverbSeconds > 0;
+            scene.reverbName = spec.title;
+            scene.reverbRoomDb = -24;
+            scene.reverbDecay = Mathf.Max(.1f, spec.reverbSeconds);
+        }
+
+        static (int freeOrder, int fixedOrder) ComputeOrderBounds(VirtualEnvironmentCatalog catalog)
+        {
+            int freeOrder = 0, fixedOrder = 0;
+            foreach (var entry in catalog.environments)
+            {
+                if (!entry || entry.Creator != null) continue;
+                fixedOrder = Mathf.Max(fixedOrder, entry.sortOrder);
+                if (!VirtualEnvironmentManager.IsFixedVenueDescriptor(entry))
+                    freeOrder = Mathf.Max(freeOrder, entry.sortOrder);
+            }
+            return (freeOrder, fixedOrder);
+        }
+
+        static SceneManifest ReadSpec(string path)
+        {
+            string stem = Path.GetFileNameWithoutExtension(path);
+            bool canonical = SceneManifest.IsValidDynamicId(stem);
+            if (!canonical && !ScenePackage.HasChineseTitle(stem)) return null;
+            var spec = ScenePackage.ReadHeader(path, canonical ? stem : null);
+            if (spec != null) return spec;
+            // Only a raw UnityFS file can fall back to a sibling JSON.
+            if (!canonical) return null;
+            var json = new FileInfo(Path.ChangeExtension(path, ".json"));
+            if (!json.Exists || json.Length > ScenePackage.MaxManifestBytes) return null;
+            spec = JsonUtility.FromJson<SceneManifest>(StripTrailingCommas(File.ReadAllText(json.FullName)));
+            spec.Validate(stem);
+            spec.bundleFile = Path.GetFileName(path);
+            spec.manifestDigest = ScenePackage.Digest(json.FullName);
+            return spec;
+        }
+
+        static ScenePackCatalog.Scene Entry(SceneManifest spec) => new()
+        {
+            id = spec.id, title = spec.title, external = true, creator = true,
+            bytes = spec.bytes, sha256 = spec.sha256, bundleOffset = spec.bundleOffset, bundleFile = spec.bundleFile
+        };
+
+        public static VirtualEnvironmentCatalog Discover(string root, VirtualEnvironmentCatalog catalog,
+            ScenePackCatalog index)
+        {
+            var dir = Path.Combine(root, SceneManifest.Folder);
+            if (!Directory.Exists(dir)) return catalog;
+            var result = catalog;
+            var entries = new List<ScenePackCatalog.Scene>(index.scenes);
+            // The picker groups the trailing fixed venues under a separate heading.
+            var (freeOrder, fixedOrder) = ComputeOrderBounds(catalog);
+            try
+            {
+                int inspected = 0;
+                foreach (var path in Directory.EnumerateFiles(dir, "*.abscene"))
+                {
+                    if (++inspected > 32 || entries.Count - index.scenes.Length >= 32) break;
+                    try
+                    {
+                        var spec = ReadSpec(path);
+                        if (spec == null || result.FindById(spec.id) || entries.Exists(e => e.id == spec.id)) continue;
+                        if (result == catalog)
+                        {
+                            result = UnityEngine.Object.Instantiate(catalog);
+                            result.hideFlags = HideFlags.DontSave;
+                        }
+                        var scene = ScriptableObject.CreateInstance<VirtualEnvironmentDescriptor>();
+                        scene.hideFlags = HideFlags.DontSave;
+                        ApplySpec(scene, spec, freeOrder, fixedOrder);
+                        result.environments.Add(scene);
+                        entries.Add(Entry(spec));
+                    }
+                    catch (Exception e) { Debug.LogWarning("[Scene Kit] Ignored manifest: " + e.Message); }
+                }
+            }
+            catch (Exception e) { Debug.LogWarning("[Scene Kit] Unable to enumerate scenes: " + e.Message); }
+            index.scenes = entries.ToArray();
+            return result;
+        }
+
+        // Main-thread catalog update. Only headers are read here.
+        internal static bool Sync(string root, ref VirtualEnvironmentCatalog catalog, ScenePackCatalog index,
+            HashSet<string> replacedOut)
+        {
+            var officialIds = new HashSet<string>(StringComparer.Ordinal);
+            var existingScenes = new Dictionary<string, ScenePackCatalog.Scene>(StringComparer.Ordinal);
+            var nextEntries = new List<ScenePackCatalog.Scene>();
+            foreach (var e in index.scenes)
+            {
+                if (!e.creator)
+                {
+                    officialIds.Add(e.id);
+                    nextEntries.Add(e);
+                }
+                else existingScenes[e.id] = e;
+            }
+
+            var liveSpecs = new Dictionary<string, SceneManifest>(StringComparer.Ordinal);
+            var dir = Path.Combine(root, SceneManifest.Folder);
+            if (Directory.Exists(dir))
+            {
+                try
+                {
+                    int inspected = 0;
+                    foreach (var path in Directory.EnumerateFiles(dir, "*.abscene"))
+                    {
+                        if (++inspected > 32 || liveSpecs.Count >= 32) break;
+                        try
+                        {
+                            var spec = ReadSpec(path);
+                            if (spec == null || officialIds.Contains(spec.id) || liveSpecs.ContainsKey(spec.id)) continue;
+                            liveSpecs[spec.id] = spec;
+                        }
+                        catch (Exception e) { Debug.LogWarning("[Scene Kit] Ignored manifest: " + e.Message); }
+                    }
+                }
+                catch (Exception e) { Debug.LogWarning("[Scene Kit] Unable to enumerate scenes: " + e.Message); }
+            }
+
+            bool changed = false;
+            var (freeOrder, fixedOrder) = ComputeOrderBounds(catalog);
+            var existingDescriptors = new Dictionary<string, VirtualEnvironmentDescriptor>(StringComparer.Ordinal);
+            for (int i = catalog.environments.Count - 1; i >= 0; i--)
+            {
+                var d = catalog.environments[i];
+                if (!d || d.Creator == null) continue;
+                if (!liveSpecs.ContainsKey(d.id))
+                {
+                    if ((catalog.hideFlags & HideFlags.DontSave) == 0)
+                    {
+                        catalog = UnityEngine.Object.Instantiate(catalog);
+                        catalog.hideFlags = HideFlags.DontSave;
+                    }
+                    catalog.environments.RemoveAt(i);
+                    replacedOut?.Add(d.id);
+                    UnityEngine.Object.Destroy(d);
+                    changed = true;
+                }
+                else existingDescriptors[d.id] = d;
+            }
+
+            foreach (var kv in liveSpecs)
+            {
+                string id = kv.Key;
+                var spec = kv.Value;
+                if (existingDescriptors.TryGetValue(id, out var desc))
+                {
+                    bool specChanged = !existingScenes.TryGetValue(id, out var prev) ||
+                        prev.bundleFile != spec.bundleFile || prev.bundleOffset != spec.bundleOffset ||
+                        desc.Creator.manifestDigest != spec.manifestDigest ||
+                        prev.bytes != spec.bytes || !string.Equals(prev.sha256, spec.sha256, StringComparison.Ordinal) ||
+                        !string.Equals(prev.title, spec.title, StringComparison.Ordinal);
+                    if (specChanged)
+                    {
+                        ApplySpec(desc, spec, freeOrder, fixedOrder);
+                        replacedOut?.Add(id);
+                        changed = true;
+                    }
+                }
+                else
+                {
+                    if ((catalog.hideFlags & HideFlags.DontSave) == 0)
+                    {
+                        catalog = UnityEngine.Object.Instantiate(catalog);
+                        catalog.hideFlags = HideFlags.DontSave;
+                    }
+                    var scene = ScriptableObject.CreateInstance<VirtualEnvironmentDescriptor>();
+                    scene.hideFlags = HideFlags.DontSave;
+                    ApplySpec(scene, spec, freeOrder, fixedOrder);
+                    catalog.environments.Add(scene);
+                    changed = true;
+                }
+                nextEntries.Add(Entry(spec));
+            }
+
+            if (changed || nextEntries.Count != index.scenes.Length)
+            {
+                index.scenes = nextEntries.ToArray();
+                return true;
+            }
+            return false;
+        }
+
+        public static FixedVenueAdapter BindFixed(GameObject instance)
+        {
+            var adapter = instance.AddComponent<FixedVenueAdapter>();
+            adapter.panel = instance.transform.Find(SceneManifest.Screen).GetComponent<MeshRenderer>();
+            adapter.panel.enabled = false;
+            adapter.room = SceneManifest.FindRoom(instance,adapter.panel);
+            return adapter;
+        }
+
+        // Bind only parameters that the author actually used. Each Animator can
+        // use ordinary state machines or blend trees, without a player script.
+        public sealed class Motion
+        {
+            static readonly int Playing = Animator.StringToHash("ABPPlaying");
+            static readonly int Video = Animator.StringToHash("ABPVideo");
+            static readonly int Photo = Animator.StringToHash("ABPPhoto");
+            static readonly int Seconds = Animator.StringToHash("ABPSeconds");
+            static readonly int Reaction = Animator.StringToHash("ABPReaction");
+            static readonly int Comments = Animator.StringToHash("ABPComments");
+            static readonly int Chat = Shader.PropertyToID("_ABPSceneChat");
+            readonly List<(Animator target, int name)> links = new();
+
+            public Motion(GameObject root)
+            {
+                foreach (var a in root.GetComponentsInChildren<Animator>(true))
+                {
+                    if (!a.runtimeAnimatorController) continue;
+                    foreach (var p in a.parameters)
+                    {
+                        int id=p.nameHash;
+                        if ((p.type==AnimatorControllerParameterType.Bool && (id==Playing || id==Video || id==Photo)) ||
+                            (p.type==AnimatorControllerParameterType.Float && id==Seconds) ||
+                            (p.type==AnimatorControllerParameterType.Int && (id==Reaction || id==Comments)))
+                            links.Add((a,id));
+                    }
+                }
+            }
+
+            public void Tick(in EnvironmentFilmFrame frame, bool playing, float seconds)
+            {
+                if (links.Count==0) return;
+                var chat=Shader.GetGlobalVector(Chat);
+                foreach (var (target,id) in links)
+                {
+                    if (!target || !target.isActiveAndEnabled || !target.isInitialized) continue;
+                    if (id==Seconds) target.SetFloat(id,seconds);
+                    else if (id==Comments || id==Reaction) target.SetInteger(id,(int)(id==Comments ? chat.x : chat.y));
+                    else target.SetBool(id,id==Playing ? playing : id==Video ? frame.HasVideo : frame.PhotoSource);
+                }
+            }
+        }
+
+        // Public shader inputs are shared by all renderers in a creator scene.
+        static readonly int Media = Shader.PropertyToID("_ABPSceneMedia");
+        static readonly int Screen = Shader.PropertyToID("_ABPSceneScreen");
+        static readonly int Tint = Shader.PropertyToID("_ABPSceneTint");
+        static readonly int Playback = Shader.PropertyToID("_ABPScenePlayback");
+        static readonly int Mirror = Shader.PropertyToID("_ABPSceneMirror");
+        static readonly int MirrorInfo = Shader.PropertyToID("_ABPSceneMirrorInfo");
+        static readonly int Right = Shader.PropertyToID("_ABPSceneRight");
+        static readonly int Up = Shader.PropertyToID("_ABPSceneUp");
+
+        public static void ClearMirror()
+        {
+            Shader.SetGlobalTexture(Mirror,Texture2D.blackTexture);
+            Shader.SetGlobalVector(MirrorInfo,Vector4.zero);
+        }
+
+        public static void Publish(in EnvironmentFilmFrame frame, bool playing, float seconds, float duration)
+        {
+            Shader.SetGlobalVector(Media,new Vector4(frame.HasVideo?1:0,frame.PhotoSource?1:0,
+                frame.EnvironmentBrightness,frame.ArrivalProgress));
+            var p = frame.ScreenCenter;
+            Shader.SetGlobalVector(Screen,new Vector4(p.x,p.y,p.z,frame.ScreenRightHalf.magnitude));
+            Shader.SetGlobalVector(Right,frame.ScreenRightHalf);
+            Shader.SetGlobalVector(Up,frame.ScreenUpHalf);
+            if (frame.FilmMirrorTexture && frame.HasLinkedImage)
+            {
+                Shader.SetGlobalTexture(Mirror,frame.FilmMirrorTexture);
+                Shader.SetGlobalVector(MirrorInfo,new Vector4(frame.FilmMirrorWidth,frame.FilmMirrorAverageLod,0,1));
+            }
+            else ClearMirror();
+            var c = frame.HasLinkedImage ? frame.AmbientColor : Color.black;
+            Shader.SetGlobalVector(Tint,new Vector4(c.r,c.g,c.b,frame.HasLinkedImage?frame.Luminance:0));
+            Shader.SetGlobalVector(Playback,new Vector4(playing?1:0,seconds,duration,frame.ImmersiveRelightBlend));
+        }
+    }
+}

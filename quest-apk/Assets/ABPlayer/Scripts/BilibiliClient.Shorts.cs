@@ -164,7 +164,8 @@ namespace ABPlayer
         }
 
         internal CatalogMedia Pick(IReadOnlyList<CatalogMedia> items, CatalogMedia current = null,
-            CatalogMedia otherPreview = null, HashSet<string> session = null, Dictionary<int,int> counts = null)
+            CatalogMedia otherPreview = null, HashSet<string> session = null, Dictionary<int,int> counts = null,
+            Predicate<CatalogMedia> eligible = null)
         {
             CatalogMedia pick = null;
             (int repeat, int age, int uploader, int tag) best = default;
@@ -172,6 +173,7 @@ namespace ABPlayer
             foreach (var item in items)
             {
                 if (item == null || item == current || (item == otherPreview && items.Count > 2)) continue;
+                if (eligible != null && !eligible(item)) continue;
                 int age = AgeIndex(item);
                 int repeat = session?.Contains(item.Key) == true ? 2 : age >= 0 ? 1 : 0;
                 int used = 0;

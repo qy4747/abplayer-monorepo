@@ -204,6 +204,7 @@ namespace ABPlayer.Editor
                 d.requiresFilmMirrorTexture = false;
                 d.usesAmbientFilmTint = true;
                 d.glassExposure = 0.85f;
+                d.ambienceLoop = AssetDatabase.LoadAssetAtPath<AudioClip>("Assets/Environments/Ambience/Breeze.ogg");
                 d.hasReverb = true;
                 d.reverbName = "雾气麦浪草原";
                 d.reverbRoomDb = -19.5f;
@@ -227,6 +228,7 @@ namespace ABPlayer.Editor
                 d.requiresFilmMirrorTexture = false;
                 d.usesAmbientFilmTint = true;
                 d.glassExposure = 0.88f;
+                d.ambienceLoop = AssetDatabase.LoadAssetAtPath<AudioClip>("Assets/Environments/Ambience/Breeze.ogg");
                 d.hasReverb = true;
                 d.reverbName = "雾气草原";
                 d.reverbRoomDb = -19.0f;

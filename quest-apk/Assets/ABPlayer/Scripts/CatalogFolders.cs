@@ -272,8 +272,13 @@ namespace ABPlayer
                 row.Folder.gameObject.SetActive(folder);
                 row.File.gameObject.SetActive(!folder);
                 row.Name.text = item.Title;
-                int dot = item.Title.LastIndexOf('.');
-                row.Kind.text = folder ? "文件夹" : dot < 0 ? "视频" : item.Title.Substring(dot + 1).ToUpperInvariant();
+                int dot = (item.Title ?? "").LastIndexOf('.');
+                string ext = dot >= 0 && dot < item.Title.Length - 1 ? item.Title.Substring(dot + 1).ToUpperInvariant() : "视频";
+                bool isMusic = !folder && LoungeRules.IsMusic(item.Title);
+                bool isArchive = !folder && LoungeRules.IsArchive(item.Title);
+                bool isPic = !folder && LoungeRules.IsPicture(item.Title);
+                row.File.text = isMusic ? "♪" : isArchive ? "漫" : isPic ? "图" : "▶";
+                row.Kind.text = folder ? "文件夹" : isMusic ? $"音乐 · {ext}" : isArchive ? $"漫画 · {ext}" : isPic ? $"漫画页 · {ext}" : ext;
                 row.Size.text = folder ? (item.FolderOffline ? "磁盘离线" : "") : FormatSize(item.FileBytes);
             }
 
@@ -397,9 +402,14 @@ namespace ABPlayer
 
                 int dot = (item.Title ?? "").LastIndexOf('.');
                 string ext = dot >= 0 && dot < item.Title.Length - 1 ? item.Title.Substring(dot + 1).ToUpperInvariant() : "视频";
+                bool isMusic = LoungeRules.IsMusic(item.Title);
+                bool isArchive = LoungeRules.IsArchive(item.Title);
+                bool isPic = LoungeRules.IsPicture(item.Title);
+                string kindTag = isMusic ? $"音乐 · {ext}" : isArchive ? $"漫画 · {ext}" : isPic ? $"漫画页 · {ext}" : ext;
                 string sizeTxt = FormatFolderFileSize(item.FileBytes);
-                tile.Meta.text = string.IsNullOrEmpty(sizeTxt) ? ext : $"{ext}  ·  {sizeTxt}";
+                tile.Meta.text = string.IsNullOrEmpty(sizeTxt) ? kindTag : $"{kindTag}  ·  {sizeTxt}";
                 tile.Folder.gameObject.SetActive(false);
+                tile.PlayBadge.text = isMusic ? "♪" : isArchive ? "漫" : isPic ? "图" : "▶";
                 tile.PlayBadge.gameObject.SetActive(true);
 
                 string coverUrl = "";

@@ -69,6 +69,7 @@ public final class ExternalProviderBridge {
     private static long bindingStartedAt;
     private static int wakeRequestCode;
     private static boolean wakeForceRefresh;
+    private static long lastWakeActivityAt;
 
     private static String state = "idle";
     private static String activePackage = "";
@@ -374,45 +375,86 @@ public final class ExternalProviderBridge {
     }
 
     // PICO may reject a cold BIND_AUTO_CREATE. Only the selected provider can opt into
-    // a foreground wake. Never substitute the login activity or accept endpoint extras.
+    // a foreground wake. Launch as an isolated NEW_TASK window via ApplicationContext
+    // (matching launchAuth) instead of Activity.startActivityForResult so PICO Space OS
+    // never forces AbPlayerActivity into onStop / XR_SESSION_STATE_STOPPING (black frame).
+    public static boolean wasRecentlyWoken() {
+        synchronized (LOCK) {
+            return wakeRequestCode != 0 || (lastWakeActivityAt != 0L && SystemClock.elapsedRealtime() - lastWakeActivityAt < 2500L);
+        }
+    }
+
     public static boolean bindProviderWithWake(Context context, String packageName, String serviceName, boolean forceRefresh) {
         String pkg = safeTrim(packageName);
         String svc = safeTrim(serviceName);
         if (context == null || pkg.isEmpty() || svc.isEmpty()) return false;
+        final Context appCtx = context.getApplicationContext();
         synchronized (LOCK) {
             if (bindPicoLocked(context, pkg, svc, forceRefresh)) return true;
-            if (!(context instanceof Activity) || pkg.equals(context.getPackageName())) return false;
-            Activity activity = (Activity) context;
-            ActivityInfo info = findProviderActivity(activity.getPackageManager(), pkg, ACTION_MEDIA_PROVIDER_WAKE);
+            if (pkg.equals(appCtx.getPackageName())) return false;
+            ActivityInfo info = findProviderActivity(appCtx.getPackageManager(), pkg, ACTION_MEDIA_PROVIDER_WAKE);
             if (info == null) {
                 Log.w(TAG, "wake_unsupported pkg=" + pkg);
                 return false;
             }
             Intent intent = new Intent(ACTION_MEDIA_PROVIDER_WAKE)
                     .setComponent(new ComponentName(pkg, info.name))
-                    .addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-            final int code = 0x6000 | (int) (bindGeneration & 0x0fff);
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_NO_ANIMATION
+                            | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                            | Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            final int code = 0x6000 | (int) ((++bindGeneration) & 0x0fff);
             wakeRequestCode = code;
             wakeForceRefresh = forceRefresh;
+            lastWakeActivityAt = SystemClock.elapsedRealtime();
+            activePackage = pkg;
+            activeService = svc;
             state = "waking";
             activeError = "";
-            Handler ui = new Handler(Looper.getMainLooper());
+            final Handler ui = new Handler(Looper.getMainLooper());
             ui.post(() -> {
                 synchronized (LOCK) {
                     if (wakeRequestCode != code) return;
                     try {
-                        if (activity.isFinishing() || activity.isDestroyed()) {
-                            wakeRequestCode = 0;
-                            setErrorLocked("播放器已退出，取消唤醒插件");
-                            return;
-                        }
-                        activity.startActivityForResult(intent, code);
-                        Log.i(TAG, "wake_requested pkg=" + pkg);
+                        appCtx.startActivity(intent);
+                        lastWakeActivityAt = SystemClock.elapsedRealtime();
+                        Log.i(TAG, "wake_requested pkg=" + pkg + " mode=new_task");
                     } catch (RuntimeException ex) {
                         wakeRequestCode = 0;
                         setErrorLocked("无法打开插件启动页，请更新插件后重试");
                         Log.w(TAG, "wake_failed pkg=" + pkg + " err=" + ex.getClass().getSimpleName());
+                        return;
                     }
+                }
+                final String savedPkg = pkg;
+                final String savedSvc = svc;
+                final boolean savedForce = forceRefresh;
+                final long[] retryDelaysMs = new long[] {120L, 280L, 520L, 850L, 1300L, 1900L, 2700L, 3800L};
+                for (int i = 0; i < retryDelaysMs.length; i++) {
+                    final int attempt = i + 1;
+                    final boolean isLast = (i == retryDelaysMs.length - 1);
+                    ui.postDelayed(() -> {
+                        synchronized (LOCK) {
+                            if (wakeRequestCode != code) return;
+                            boolean bound = bindProvider(appCtx, savedPkg, savedSvc, savedForce);
+                            if (bound) {
+                                wakeRequestCode = 0;
+                                lastWakeActivityAt = SystemClock.elapsedRealtime();
+                                Log.i(TAG, "wake_rebind pkg=" + savedPkg + " accepted=true attempt=" + attempt);
+                            } else if (!isLast) {
+                                wakeRequestCode = code;
+                                wakeForceRefresh = savedForce;
+                                activePackage = savedPkg;
+                                activeService = savedSvc;
+                                state = "waking";
+                                activeError = "";
+                            } else {
+                                wakeRequestCode = 0;
+                                Log.w(TAG, "wake_rebind pkg=" + savedPkg + " accepted=false attempts=" + attempt);
+                                setErrorLocked("插件已唤醒，系统仍拒绝绑定服务");
+                            }
+                        }
+                    }, retryDelaysMs[i]);
                 }
             });
             ui.postDelayed(() -> {
@@ -430,6 +472,7 @@ public final class ExternalProviderBridge {
         synchronized (LOCK) {
             if (wakeRequestCode == 0 || requestCode != wakeRequestCode) return false;
             wakeRequestCode = 0;
+            lastWakeActivityAt = SystemClock.elapsedRealtime();
             if (resultCode != Activity.RESULT_OK) {
                 setErrorLocked("插件前台启动失败或已取消，请重试");
             } else {

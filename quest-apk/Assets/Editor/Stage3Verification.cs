@@ -584,10 +584,19 @@ namespace ABPlayer.Editor
                 var profOnline = PlaybackSourceDescriptor.ComputeLoadControlProfile("bilibili", "https://cdn.example.com/v.m4s", 4_000_000L);
                 var profLan = PlaybackSourceDescriptor.ComputeLoadControlProfile("local", "http://192.168.1.5:8770/api/quest/media/t1", 8_000_000L);
                 var profHigh = PlaybackSourceDescriptor.ComputeLoadControlProfile("local", "http://192.168.1.5:8770/api/quest/media/t1", 45_000_000L);
-                Require(profOnline.MinBufferMs == 2500 && profOnline.MaxBufferMs == 10000 && profOnline.PrioritizeTimeOverSize &&
-                    profLan.MinBufferMs == 5000 && profLan.MaxBufferMs == 18000 && profLan.TargetBufferBytes == 64 * 1024 * 1024 && !profLan.PrioritizeTimeOverSize &&
-                    profHigh.MinBufferMs == 8000 && profHigh.MaxBufferMs == 25000 && profHigh.TargetBufferBytes == 96 * 1024 * 1024 && !profHigh.PrioritizeTimeOverSize,
-                    "ComputeLoadControlProfile tiers did not match expected high-bitrate/LAN/online buffer bounds");
+                var profUnknown = PlaybackSourceDescriptor.ComputeLoadControlProfile("emby", "https://cdn.example.com/stream.mkv", 0);
+                Require(profOnline.MinBufferMs == 25000 && profOnline.MaxBufferMs == 45000 &&
+                    profOnline.PlaybackBufferMs == 1000 && profOnline.RebufferMs == 5000 && !profOnline.PrioritizeTimeOverSize &&
+                    profLan.MinBufferMs == 25000 && profLan.TargetBufferBytes == 50_625_000 &&
+                    profHigh.PlaybackBufferMs == 1200 && profHigh.TargetBufferBytes == 284_765_625 && !profHigh.PrioritizeTimeOverSize &&
+                    profUnknown.MaxBufferMs == 45000 && profUnknown.TargetBufferBytes == 96 * 1024 * 1024,
+                    "Network VOD must refill early, keep quick start and size the initial reserve by bitrate");
+                Require(PlaybackSourceDescriptor.ComputeLoadControlProfile("bilibili", "https://cdn.example.com/live.m3u8", 0, live: true).RebufferMs == 2000 &&
+                    PlaybackSourceDescriptor.ComputeLoadControlProfile("external", "https://cdn.example.com/play", 0, seekable: false).MaxBufferMs == 10000 &&
+                    PlaybackSourceDescriptor.ComputeLoadControlProfile("local", "file:///video.mp4", 0).MinBufferMs == 5000 &&
+                    PlaybackSourceDescriptor.ComputeLoadControlProfile("", "http://10.0.0.2/api/spatial/media/id/realtime/index.m3u8?rev=1", 0).RebufferMs == 2500 &&
+                    PlaybackSourceDescriptor.ComputeLoadControlProfile("local", "http://10.0.0.2/api/quest/media/id/compat/index.m3u8", 0).MaxBufferMs == 18000,
+                    "Live, on-device and growing PC streams must keep their original latency profiles");
                 Require(NetworkManager.BuildCompatSafePreviewUrl("http://192.168.1.5:8770/api/quest/media/abc/compat/index.m3u8") ==
                         "http://192.168.1.5:8770/api/quest/media/abc/preview.jpg" &&
                     NetworkManager.BuildCompatSafePreviewUrl("http://192.168.1.5:8770/api/quest/media/abc") ==
@@ -654,13 +663,16 @@ namespace ABPlayer.Editor
                 Require(items.Count == (type == 1 ? 2 : 1) && items[0].Uri == prefix + (48000 + type) &&
                     items[0].Author.StartsWith(label) && items[0].Cover.EndsWith("/media/a.jpg") &&
                     string.IsNullOrEmpty(home.State.Next), "Wrong season list or pagination for " + label);
-                if (type == 1)
+                if (type is 1 or 4)
                 {
-                    Require(items[1].Uri == prefix + "48011", "Missing second season page");
+                    if (type == 1) Require(items[1].Uri == prefix + "48011", "Missing second season page");
                     PlaybackSourceDescriptor source = null;
                     home.Network.StartCoroutine(bili.ResolveOnlineSource(items[0], 0, "auto", d => source = d));
                     yield return Until("season card to first episode", () => source != null);
-                    Require(source.IsPgc && source.HasVideo && source.BilibiliEpisodeId == 78001 && source.Parts.Count == 3,
+                    Require(source.IsPgc && source.HasVideo && source.BilibiliEpisodeId == 78001 && source.Parts.Count == 4 &&
+                        source.Parts[1].EpisodeId == 78002 && source.Parts[1].PgcSection == "" &&
+                        source.Parts[2].EpisodeId == 78012 && source.Parts[2].Label.Contains("预告") &&
+                        source.Parts[2].PgcSection == "预告" && source.Parts[3].EpisodeId == 78099,
                         "Season card did not resolve the episode list: " + source.Error);
                 }
                 if (type is 1 or 2)
@@ -720,6 +732,7 @@ namespace ABPlayer.Editor
                 home.Presentation.State == CatalogPlaybackTransition.Phase.Playing && manager.ActiveSourceDescriptor?.IsBilibiliLive == true;
             yield return Until("live HLS playback", Ready, 25);
             var source = manager.ActiveSourceDescriptor;
+            Require(!Named(home.Presentation.PlayControls, "播放结束后"), "live room offered VOD end modes");
             Require(!source.Seekable && !player.CanSeek && !source.AllowPcRtx3D && source.BypassCache &&
                 source.VideoTrack.Urls.Count == 1 && source.PrimaryVideoUrl.EndsWith("a.m3u8?qn=250") &&
                 !source.VideoTrack.Headers.ContainsKey("Cookie") && source.ActiveQuality == "live-250", "unsafe live descriptor");
@@ -789,6 +802,74 @@ namespace ABPlayer.Editor
             checks["externalQuality"] = true;
         }
 
+        static string EndPayload(MyVulkanSurfacePlugin player) =>
+            string.Join("\u001f", player.CurrentTrackId, player.currentTrackedContentId, player.currentTrackedPlaySessionId, "");
+
+        static void CycleEndMode(CatalogHomeView home, string expected)
+        {
+            var controls = home.Presentation.PlayControls;
+            Click(Named(controls, "播放结束后"));
+            var label = BarLabel(controls, "EndModeLabel");
+            label.ForceMeshUpdate();
+            Require(label.text == expected && !label.isTextOverflowing, "end control did not show " + expected);
+        }
+
+        static IEnumerator CheckBilibiliEndModes(CatalogHomeView home, VideoPlayerManager manager,
+            MyVulkanSurfacePlugin player, Func<IEnumerator> closed)
+        {
+            yield return Until("Bilibili end-mode fixtures", () => home.State.Loaded && home.State.Items.Count > 9);
+            home.Play(home.State.Items[8]);
+            bool Playing(int item, int page) => manager.ActivePlaylistIndex == item && manager.CurrentPartPage == page &&
+                player.HasFrame && player.IsPlaying.Value && !player.resumeTransitionActive &&
+                home.Presentation.State == CatalogPlaybackTransition.Phase.Playing;
+            yield return Until("Bilibili P1 with saved end mode", () => Playing(8, 1), 24);
+            var playlist = manager.ActivePlaylist.ToList();
+            var liveRoom = new CatalogMedia { Source = "bilibili", Uri = "https://live.bilibili.com/8866" };
+            playlist.Insert(9, liveRoom);
+            manager.SetActivePlaylist(playlist, playlist[8]);
+            Require(manager.TryPeekAdjacentTarget(1, out var manual, out _) && manual == liveRoom,
+                $"manual swipe must still see the live room: index={manager.ActivePlaylistIndex} target={manual?.Uri}");
+            Require(BarLabel(home.Presentation.PlayControls, "EndModeLabel").text == "自动连播",
+                "end mode did not survive leaving playback");
+            var planned = typeof(VideoPlayerManager).GetField("preloadedDescriptor", BindingFlags.NonPublic | BindingFlags.Instance);
+            yield return Until("prepare P2 without leaving P1", () => manager.HasPreloadedAdjacentDescriptor, 10);
+            var nextPart = (PlaybackSourceDescriptor)planned.GetValue(manager);
+            Require(Playing(8, 1) && nextPart.PartPage == 2, "prefetch skipped P2 or changed active playback");
+            string first = EndPayload(player);
+            player.OnPlaybackEnded(first);
+            yield return Until("advance part before playlist", () => Playing(8, 2), 24);
+            Require(ReferenceEquals(nextPart, manager.ActiveSourceDescriptor), "P2 was resolved twice");
+            yield return Until("prepare adjacent Bilibili item after final part", () =>
+                manager.HasPreloadedAdjacentDescriptor && manager.PreloadedAdjacentMediaKey == manager.ActivePlaylist[10].CanonicalKey, 10);
+            var nextItem = planned.GetValue(manager);
+            player.OnPlaybackEnded(first);
+            string second = EndPayload(player);
+            player.OnPlaybackEnded(second);
+            player.OnPlaybackEnded(second);
+            yield return Until("advance past the Bilibili live room once", () => Playing(10, 1), 24);
+            Require(ReferenceEquals(nextItem, manager.ActiveSourceDescriptor), "next item was resolved twice");
+            playlist.RemoveAt(9);
+            manager.SetActivePlaylist(playlist, playlist[9]);
+            var ui = UIController.GetInstance();
+            if (!ui.ChromeVisible) ui.ToggleImmersiveUIMode();
+            yield return Until("Bilibili end mode clickable", () => ui.ChromeAlpha > .99f);
+            CycleEndMode(home, "播完返回");
+            CycleEndMode(home, "单条循环");
+            yield return Until("Bilibili playback advanced", () => player.PositionMs > 1600);
+            manager.PreloadAdjacentMedia(-1);
+            yield return Until("reverse swipe prepares previous item", () => manager.HasPreloadedAdjacentDescriptor &&
+                manager.PreloadedAdjacentMediaKey == manager.ActivePlaylist[8].CanonicalKey, 10);
+            manager.CancelAdjacentSwipePreview();
+            Require(!manager.HasPreloadedAdjacentDescriptor && Playing(9, 1), "canceled preview changed playback or retained the target");
+            string loop = EndPayload(player);
+            player.OnPlaybackEnded(loop);
+            yield return Until("Bilibili replay stays on P1", () => Playing(9, 1) && player.PositionMs < 1200);
+            Require(EndPayload(player) == loop, "loop replaced the active decoder");
+            Find<ViewModel>().NavigateBack();
+            yield return closed();
+            checks["bilibiliEndModes"] = true;
+        }
+
         static IEnumerator CheckExternalPaging(CatalogHomeView home, VideoPlayerManager manager,
             MyVulkanSurfacePlugin player, Func<IEnumerator> closed)
         {
@@ -818,7 +899,24 @@ namespace ABPlayer.Editor
             Require(manager.ActivePlaylistIndex == 1 && manager.CurrentPlayingFeed.title == "Series · Episode 2" &&
                 player.currentTrackedContentId == manager.ActivePlaylist[1].Key && player.PositionMs < 3000,
                 "external switch lost episode identity or sought to the end");
-            string ended = string.Join("\u001f", player.CurrentTrackId, player.currentTrackedContentId, player.currentTrackedPlaySessionId, "");
+            var bar = home.Presentation.PlayControls;
+            Require(BarLabel(bar, "EndModeLabel").text == "单条循环", "initial mode must loop the current item");
+            CheckToolbarHit(Named(bar, "播放结束后"), Find<TopBarPanelView>().brightnessController.topbarBoxCollider);
+            string ended = EndPayload(player);
+            // Drive the real desktop decoder to EOF twice. Replaying must not advance
+            // the episode picker or re-apply the original resume position.
+            for (int pass = 0; pass < 2; pass++)
+            {
+                yield return Until("seekable clip", () => player.CanSeek && player.currentTrackedDurationMs > 4000);
+                long duration = player.currentTrackedDurationMs;
+                player.SeekToPositionMs(duration - 1250);
+                yield return Until("approach natural end", () => player.PositionMs > duration - 1600);
+                yield return Until("loop restarted episode 2", () => Episode(1) && player.IsPlaying.Value &&
+                    player.PositionMs > 0 && player.PositionMs < 1200);
+                Require(EndPayload(player) == ended, "loop changed the episode or decoder");
+            }
+            CycleEndMode(home, "自动连播");
+            CycleEndMode(home, "播完返回");
             player.OnPlaybackEnded(ended);
             yield return Until("external automatic episode 3", () => Episode(2), 24);
             player.OnPlaybackEnded(ended);
@@ -826,7 +924,7 @@ namespace ABPlayer.Editor
             yield return Until("external swipe back to episode 2", () => Episode(1), 24);
             Require(manager.SwitchPart(2), "last episode refused");
             yield return Until("last episode frame", () => Episode(2), 24);
-            string finalEnd = string.Join("\u001f", player.CurrentTrackId, player.currentTrackedContentId, player.currentTrackedPlaySessionId, "");
+            string finalEnd = EndPayload(player);
             player.OnPlaybackEnded(finalEnd);
             player.OnPlaybackEnded(finalEnd);
             yield return closed();
@@ -934,6 +1032,17 @@ namespace ABPlayer.Editor
             Find<ViewModel>().NavigateBack();
             yield return closed();
             checks["externalPaging"] = new { count = state.Items.Count, retry = true, halo = true };
+            home.Open(state.Items[35]);
+            yield return Until("external clip before live card", () => Playing(35), 24);
+            Require(manager.TryPeekAdjacentTarget(1, out var liveCard, out _) && liveCard == state.Items[36],
+                "manual swipe skipped an external live room");
+            CycleEndMode(home, "单条循环");
+            CycleEndMode(home, "自动连播");
+            player.OnPlaybackEnded(EndPayload(player));
+            yield return Until("external automatic continuation skips live", () => Playing(37), 24);
+            player.OnPlaybackEnded(EndPayload(player));
+            yield return closed();
+            Require(home.State == state, "last clip changed the originating list");
             Click(Named(home.ToolbarRoot, "Mine"));
             bool Single(string title) => state.Loaded && !state.Loading && state.Items.Count == 1 && state.Items[0].Title == title;
             yield return Until("provider personal filters", () => Single("Creator") && Named(home.ToolbarRoot, "喜欢") && Named(home.ToolbarRoot, "收藏"));
@@ -1013,6 +1122,11 @@ namespace ABPlayer.Editor
             yield return Until("immersive first short video", () => Playing(0) && !swipeUi.ChromeVisible, 24);
             Require(manager.ActivePlaylist.SequenceEqual(state.Items) && manager.SwitchAdjacentMedia(1), "waterfall changed playback order");
             yield return Until("immersive next short video", () => Playing(1) && !swipeUi.ChromeVisible, 24);
+            string shortEnd = EndPayload(player);
+            player.OnPlaybackEnded(shortEnd);
+            player.OnPlaybackEnded(shortEnd);
+            yield return Until("automatic short video advance", () => Playing(2) && !swipeUi.ChromeVisible, 24);
+            checks["externalEndModes"] = true;
             Find<ViewModel>().NavigateBack();
             yield return closed();
             Require(home.ActiveColumns == 2, "direct playback changed the browse layout");
@@ -1033,7 +1147,12 @@ namespace ABPlayer.Editor
             var controls=top.videoProgressController;
             var decoder=player.GetComponentsInChildren<VideoPlayer>().Single(p=>p.isPrepared);
             ABPlayer.Interaction.InputDetector.CheckPlaybackGestures();
+            ABPlayer.Interaction.InputDetector.CheckGlobalHandGestures();
             var detector=Find<ABPlayer.Interaction.InputDetector>();
+#if !ABPLAYER_PICO
+            detector.CheckQuestSingleHand();
+            detector.CheckQuestGlobalGestures();
+#endif
             var mode=BarLabel(root,"Mode");
             var elapsed=BarLabel(root,"Elapsed time");
             var duration=BarLabel(root,"Duration");
@@ -1044,6 +1163,13 @@ namespace ABPlayer.Editor
                 top.TopBarCreatorName.text==manager.CurrentPlayingFeed.author && duration.text=="00:28");
             Require(top.TopBarTittle.text==manager.CurrentPlayingFeed.title && mode.text=="2D" && elapsed.isActiveAndEnabled,"playback identity");
             CheckPlaybackDensity(home,"ordinary");
+            var endMode = Named(root, "播放结束后");
+            CheckToolbarHit(endMode, brightness.topbarBoxCollider);
+            var seekCorners = new Vector3[4];
+            ((RectTransform)controls.videoProgressSlider.transform).GetWorldCorners(seekCorners);
+            var endRect = (RectTransform)endMode.transform;
+            Require(endRect.InverseTransformPoint(seekCorners[2]).x < endRect.rect.xMin - 4f,
+                "end mode button overlaps the seek slider");
             Require(Named(root,"转 3D") != null && Named(root,"格式") != null,
                 "ordinary playback must expose both 3D and spatial format controls");
             foreach(var button in new[]{top.TopBarBackButton,controls.playButton,Named(root,"转 3D"),Named(root,"弹幕"),Named(root,"字幕"),Named(root,"色调"),brightness.brightnessButton,Named(root,"收藏")})
@@ -1289,6 +1415,9 @@ namespace ABPlayer.Editor
         {
             string suite=Environment.GetEnvironmentVariable("ABPLAYER_VERIFY_SUITE")??"all";
             CheckOptionalOrigins();
+            BilibiliClient.ClassifyQualityTier(120, 852, 480, 30, out var weak, out _, out _);
+            BilibiliClient.ClassifyQualityTier(122, 3840, 1600, 24, out var wide, out _, out _);
+            Require(weak == "480p" && wide == "4k", "DASH dimensions must win over advertised quality");
             if(suite!="catalog"){VerifyUiCaptureAlpha(); CheckStereoSeams();}
             var home = Find<CatalogHomeView>();
             var repo = home.Repository;
@@ -1405,6 +1534,7 @@ namespace ABPlayer.Editor
             yield return Until("Bilibili partition",()=>home.State.Loaded && home.State.Items.Count>0);
             yield return CheckBilibiliSeasons(home);
             home.SelectTab("recommend");
+            yield return CheckBilibiliEndModes(home, manager, player, Closed);
             Click(Card("plain").OpenButton);
             var cancelBtn=Named(home.Presentation.Shell,"正在打开 · 取消");
             Require(cancelBtn!=null,"missing 正在打开 · 取消 button");
@@ -2849,9 +2979,29 @@ namespace ABPlayer.Editor
                 CaptureHandoffFrame(home, "SettingsAudio");
                 Button SettingsBtn(string n) => settingsRoot.GetComponentsInChildren<Button>(true).First(b => b.name == n);
                 CheckBilibiliRangeSetting(SettingsBtn("ToggleBilibiliOverseasCompatibility"));
+                if (GlobalHandGestures.Available)
+                {
+                    var globalGestureBtn = SettingsBtn("ToggleGlobalGestures");
+                    var globalGestureLabel = globalGestureBtn.GetComponentInChildren<TMP_Text>(true);
+                    bool savedGlobal = GlobalHandGestures.Enabled;
+                    Require(globalGestureLabel.text == (savedGlobal ? "全局手势：开" : "全局手势：关"),
+                        "Global gestures toggle label must match current state");
+                    Click(globalGestureBtn);
+                    Require(GlobalHandGestures.Enabled == !savedGlobal &&
+                        globalGestureLabel.text == (!savedGlobal ? "全局手势：开" : "全局手势：关"),
+                        "Global gestures toggle must flip state and label");
+                    Click(globalGestureBtn);
+                    Require(GlobalHandGestures.Enabled == savedGlobal, "Global gestures toggle restore");
+                }
                 int savedMode = SpatialAudioBridge.Mode;
                 int savedPreset = SpatialAudioBridge.Preset;
                 bool savedFollow = SpatialAudioBridge.FollowSceneReverb;
+                bool savedAmbience = SpatialAudioBridge.AmbienceEnabled;
+                Click(SettingsBtn("AudioAmbience"));
+                Require(SpatialAudioBridge.AmbienceEnabled != savedAmbience &&
+                    SpatialAudioBridge.FollowSceneReverb == savedFollow, "independent environment ambience toggle");
+                Click(SettingsBtn("AudioAmbience"));
+                Require(SpatialAudioBridge.AmbienceEnabled == savedAmbience, "restore environment ambience");
                 Click(SettingsBtn("AudioModeSpatial"));
                 Require(SpatialAudioBridge.Mode == SpatialAudioBridge.ModeSpatial, "spatial audio mode switch");
                 Click(SettingsBtn("AudioModeOff"));
@@ -3202,7 +3352,7 @@ namespace ABPlayer.Editor
                     0, "auto", d => ovaDesc = d, forceRefresh: true));
                 yield return Until("Bangumi PGC OVA ep78099 resolve", () => ovaDesc != null, 12);
                 Require(ovaDesc != null && string.IsNullOrEmpty(ovaDesc.Error) && ovaDesc.IsPgc &&
-                    ovaDesc.BilibiliEpisodeId == 78099 && ovaDesc.Cid == 6000099 && ovaDesc.PartPage == 3 && ovaDesc.StartPositionMs == 9000,
+                    ovaDesc.BilibiliEpisodeId == 78099 && ovaDesc.Cid == 6000099 && ovaDesc.PartPage == 4 && ovaDesc.StartPositionMs == 9000,
                     $"Bangumi PGC OVA resolution failed: err={ovaDesc?.Error}, ep={ovaDesc?.BilibiliEpisodeId}, startMs={ovaDesc?.StartPositionMs}");
                 PlaybackSourceDescriptor missingPgc = null;
                 net.StartCoroutine(repo.Bilibili.ResolveOnlineSource(
@@ -3211,6 +3361,28 @@ namespace ABPlayer.Editor
                 yield return Until("Bangumi PGC missing ep99999 error", () => missingPgc != null, 12);
                 Require(missingPgc != null && !string.IsNullOrEmpty(missingPgc.Error) && !missingPgc.HasVideo,
                     $"Missing Bangumi ep99999 should return explicit error instead of episode 1: err={missingPgc?.Error}, ep={missingPgc?.BilibiliEpisodeId}");
+                home.Play(new CatalogMedia { Source = "bilibili", Uri = "https://www.bilibili.com/bangumi/play/ss48004",
+                    Title = "国创选集" }, force2D: true);
+                yield return Until("PGC main episode 1 frame", () =>
+                    manager.ActiveSourceDescriptor?.BilibiliEpisodeId == 78001 && player.HasFrame && !player.resumeTransitionActive, 24);
+                var pgcUi = UIController.GetInstance();
+                if (!pgcUi.ChromeVisible) pgcUi.ToggleImmersiveUIMode();
+                var pgcButton = Named(home.Presentation.PlayControls, "分段");
+                yield return Until("PGC episode button ready", () => pgcUi.ChromeAlpha > .99f &&
+                    pgcButton && pgcButton.isActiveAndEnabled && pgcButton.IsInteractable(), 8);
+                Click(pgcButton);
+                yield return null;
+                Require(manager.GetPartSummary(1, out string mainTitle, out _) && mainTitle.StartsWith("第2集") &&
+                    manager.GetPartSummary(2, out string trailerTitle, out _) && trailerTitle.Contains("预告"),
+                    "PGC picker must distinguish episode 2 from its trailer");
+                Click(Named(top.PartsPopup.Front, "PartRow_2"));
+                yield return Until("PGC button to episode 2, not its trailer", () =>
+                    !top.PartsPopup.IsOpen && manager.CurrentPartPage == 2 && manager.CurrentPartCid == 6000002 &&
+                    manager.ActiveSourceDescriptor?.BilibiliEpisodeId == 78002 && player.HasFrame && !player.resumeTransitionActive, 24);
+                Require(manager.CurrentPlayingFeed.catalogMedia.Uri.EndsWith("/ep78002") && manager.CurrentPartLabel == "第2集",
+                    "PGC switch did not bind player controls to the selected episode");
+                vm.NavigateBack();
+                yield return Until("return from PGC picker test", () => home.Grid.gameObject.activeInHierarchy, 12);
                 // Verify Bilibili ?p=2 & CID cloud resume resolution
                 PlaybackSourceDescriptor p2Desc = null;
                 net.StartCoroutine(repo.Bilibili.ResolveOnlineSource(
@@ -3361,10 +3533,20 @@ namespace ABPlayer.Editor
                 string preloadedNextKey = manager.PreloadedAdjacentMediaKey;
                 manager.PreloadAdjacentMedia(1);
                 Require(manager.PreloadedAdjacentMediaKey == preloadedNextKey, "swipe preview rerolled preloaded short");
+                var previewField = typeof(VideoPlayerManager).GetField("preloadedDescriptor", BindingFlags.NonPublic | BindingFlags.Instance);
+                var previewSource = previewField.GetValue(manager);
                 Require(manager.SwitchAdjacentMedia(1), "short random next switch failed");
                 yield return Until("short random next consumed preloaded descriptor", () =>
                     manager.CurrentPlayingFeed?.catalogMedia?.CanonicalKey == preloadedNextKey &&
                     !manager.HasPreloadedAdjacentDescriptor && player.HasFrame && !player.resumeTransitionActive, 24);
+                Require(ReferenceEquals(previewSource, manager.ActiveSourceDescriptor), "swipe discarded the resolved source");
+                manager.PreloadAdjacentMedia(-1);
+                yield return Until("preview previous short", () =>
+                    manager.HasPreloadedAdjacentDescriptor && manager.PreloadedAdjacentMediaKey == firstRandomKey, 10);
+                manager.CancelAdjacentSwipePreview();
+                Require(!manager.HasPreloadedAdjacentDescriptor && manager.RandomHistoryCursor == 1 &&
+                    manager.CurrentPlayingFeed.catalogMedia.CanonicalKey == preloadedNextKey, "canceled swipe changed short history");
+                manager.PreloadAdjacentMedia(-1);
                 Require(manager.SwitchAdjacentMedia(-1), "short random history step-back failed");
                 yield return Until("short random prev stepped back to exact history item", () =>
                     manager.CurrentPlayingFeed?.catalogMedia?.CanonicalKey == firstRandomKey &&
@@ -3444,6 +3626,37 @@ namespace ABPlayer.Editor
                     vip4kDesc.PrimaryVideoUrl?.EndsWith("/120-sup.mp4") == true &&
                     vip4kDesc.Qualities.Any(q => q.Key == "4k" && q.Available && q.Qn == 120),
                     $"VIP 4K supplement failed: err={vip4kDesc?.Error}, active={vip4kDesc?.ActiveQuality}, url={vip4kDesc?.PrimaryVideoUrl}");
+                var vipEpisode = new CatalogMedia { Source = "bilibili", Uri = "https://www.bilibili.com/bangumi/play/ep78001" };
+                PlaybackSourceDescriptor autoPgc = null, manualPgc = null;
+                net.StartCoroutine(repo.Bilibili.ResolveOnlineSource(vipEpisode, 0, "auto", d => autoPgc = d, forceRefresh: true));
+                yield return Until("PGC enhanced SDR", () => autoPgc != null, 12);
+                net.StartCoroutine(repo.Bilibili.ResolveOnlineSource(vipEpisode, 0, "4k", d => manualPgc = d));
+                yield return Until("PGC manual 4K", () => manualPgc != null, 12);
+                Require(autoPgc.PrimaryVideoUrl?.EndsWith("/122.mp4") == true &&
+                    manualPgc.PrimaryVideoUrl?.EndsWith("/120.mp4") == true && manualPgc.ActiveQuality == "4k",
+                    "Manual 4K must select ordinary 120 even after an automatic enhanced 122 selection");
+                var enhancedOnly = new CatalogMedia { Source = "bilibili", Uri = "https://www.bilibili.com/video/BV1cache4k01" };
+                PlaybackSourceDescriptor autoUgc = null, manualUgc = null;
+                net.StartCoroutine(repo.Bilibili.ResolveOnlineSource(enhancedOnly, 1, "auto", d => autoUgc = d, forceRefresh: true));
+                yield return Until("UGC enhanced-only cache", () => autoUgc != null, 12);
+                net.StartCoroutine(repo.Bilibili.ResolveOnlineSource(enhancedOnly, 1, "4k", d => manualUgc = d));
+                yield return Until("UGC standard 4K refetch", () => manualUgc != null, 12);
+                Require(autoUgc.PrimaryVideoUrl?.EndsWith("/122.mp4") == true && manualUgc.PrimaryVideoUrl?.EndsWith("/120.mp4") == true,
+                    "manual UGC 4K reused enhanced-only cache");
+                autoUgc = null;
+                net.StartCoroutine(repo.Bilibili.ResolveOnlineSource(enhancedOnly, 1, "auto", d => autoUgc = d));
+                yield return Until("UGC return to auto", () => autoUgc != null, 12);
+                Require(autoUgc.PrimaryVideoUrl?.EndsWith("/122.mp4") == true, "manual UGC response replaced automatic quality");
+                var secondEpisode = new CatalogMedia { Source = "bilibili", Uri = "https://www.bilibili.com/bangumi/play/ep78002" };
+                PlaybackSourceDescriptor vipPgc = null, enhancedPgc = null;
+                net.StartCoroutine(repo.Bilibili.ResolveOnlineSource(secondEpisode, 3, "auto", d => enhancedPgc = d, forceRefresh: true));
+                yield return Until("PGC enhanced-only cache", () => enhancedPgc != null, 12);
+                Require(enhancedPgc.PrimaryVideoUrl?.EndsWith("/122.mp4") == true, "missing automatic 122 fixture");
+                net.StartCoroutine(repo.Bilibili.ResolveOnlineSource(secondEpisode, 3, "4k", d => vipPgc = d));
+                yield return Until("VIP PGC 4K fallback", () => vipPgc != null, 12);
+                Require(vipPgc.IsPgc && vipPgc.PartPage == 2 && vipPgc.Cid == 6000002 && vipPgc.ActiveQuality == "4k" &&
+                    vipPgc.PrimaryVideoUrl?.EndsWith("/120-sup.mp4") == true,
+                    $"VIP PGC did not retry the same episode on v2: {vipPgc.Error}, {vipPgc.ActiveQuality}");
                 // Verify PiliPlus /x/v3/fav/folder/created/list multi-page pagination + /x/v3/fav/resource/list account favorites
                 CatalogPage favPage = null;
                 var favState = new CatalogBrowseState { Tab = "favorite" };
@@ -4331,6 +4544,39 @@ namespace ABPlayer.Editor
             }
         }
 
+        static IEnumerator CheckAmbiencePlayback(VirtualEnvironmentManager mgr, MyVulkanSurfacePlugin player,
+            VideoPlayerManager playback)
+        {
+            var clip = mgr.ActiveDescriptor.ambienceLoop;
+            float volume = player.PlaybackVolume;
+            var saved = SpatialAudioBridge.AmbienceEnabled;
+            SpatialAudioBridge.SetAmbienceEnabled(true);
+            var source = mgr.GetComponent<AudioSource>();
+            Require(!source || !source.isPlaying, "Ambience leaked into the playing film");
+            playback.Pause();
+            yield return Until("Rain fades in during pause", () =>
+            {
+                source = mgr.GetComponent<AudioSource>();
+                return source && source.clip == clip && source.isPlaying && source.volume > .06f * volume;
+            }, 6);
+            Require(source.loop && !source.playOnAwake && source.spatialBlend == 0f &&
+                source.volume < .07f && !player.IsPlaying.Value, "Rain level or routing");
+            player.SetPlaybackVolume(volume * .5f);
+            yield return Until("Ambience follows volume", () => source.volume <= .032f * volume, 2);
+            player.SetPlaybackVolume(volume);
+            playback.Play();
+            yield return Until("Ducked to silence on resume", () =>
+                !source.isPlaying && source.volume == 0f && player.IsPlaying.Value, 4);
+            // A decoder-only pause (e.g. buffering) must leave the film in control.
+            player.Pause();
+            yield return new WaitForSecondsRealtime(.5f);
+            Require(!source.isPlaying && source.volume == 0f, "Ambience rose during decoder interruption");
+            player.Play();
+            yield return Until("Playing after decoder interruption", () => player.IsPlaying.Value, 5);
+            SpatialAudioBridge.SetAmbienceEnabled(saved);
+            checks["ambiencePlayback"] = new { paused = true, ducked = true, decoderInterruption = true };
+        }
+
         static IEnumerator CheckFixedVenues(MyVulkanSurfacePlugin player, VideoPlayerManager playback)
         {
             CheckSquareAperture();
@@ -4364,6 +4610,10 @@ namespace ABPlayer.Editor
                 yield return Until("Fixed venue arrival " + id, () =>
                     !mgr.IsTransitioning && mgr.ActiveDescriptor.id == id && FixedVenueAdapter.IsSeated, 9);
                 Require(Restored(), "Screen presentation was not restored for " + id);
+                if (id == "rain-crossing") yield return CheckAmbiencePlayback(mgr, player, playback);
+                if (id == "emberlake")
+                    Require(SpatialAudioBridge.ActiveEnvironmentReverb is { Name: "湖畔营地", Decay: < .3f },
+                        "Campfire lost its short outdoor reflections");
                 var room = FixedVenueAdapter.Current;
                 var screen = Relighted.GetScreenTransform();
                 float sceneScale = id=="starsea" ? 5f : id=="rain-crossing" ? 2.65f : id=="emberlake" ? 1.5f : 1f;
@@ -4849,6 +5099,8 @@ namespace ABPlayer.Editor
 
             // 3c. Cycle through all remaining 4 migrated environments verifying transition, layer isolation,
             // render-queue safety, reverb linkage, and brightness/relight runtime atmosphere response.
+            bool savedAmbience = SpatialAudioBridge.AmbienceEnabled;
+            SpatialAudioBridge.SetAmbienceEnabled(true);
             var verifiedIds = new List<string> { "crystal-grotto" };
             string[] extraEnvIds = { "cloud-sea", "obsidian-lake", "mist-meadow-wheat", "mist-meadow" };
             bool capturedDissolve = false;
@@ -4897,6 +5149,13 @@ namespace ABPlayer.Editor
                 var envReverb = SpatialAudioBridge.ActiveEnvironmentReverb;
                 Require(envReverb.HasValue && envReverb.Value.Name == mgr.ActiveDescriptor.reverbName,
                     $"Wave 4 {envId} reverb mismatch: got '{(envReverb.HasValue ? envReverb.Value.Name : "none")}'");
+                if (envId == "mist-meadow")
+                {
+                    yield return Until("Meadow ambience while browsing", () =>
+                        mgr.GetComponent<AudioSource>() is { isPlaying: true, volume: > .04f } bed &&
+                        bed.clip == mgr.ActiveDescriptor.ambienceLoop, 5);
+                    Require(mgr.GetComponents<AudioSource>().Length == 1, "Overlapping ambience sources");
+                }
 
                 // Quick brightness/relight linkage probe per environment controller.
                 Relighted.SetImmersiveRelightMode(false, persist: false);
@@ -4951,9 +5210,12 @@ namespace ABPlayer.Editor
             player.IsPanoMode.Value = true;
             yield return Until("Wave 4 virtual environment hidden during pano", () =>
                 mgr.IsHiddenForPano && !VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible && !envInst.activeSelf, 4);
+            Require(!SpatialAudioBridge.ActiveEnvironmentReverb.HasValue, "Hidden room retained its reverb");
             player.IsPanoMode.Value = false;
             yield return Until("Wave 4 virtual environment restored after pano", () =>
                 !mgr.IsHiddenForPano && VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible && envInst.activeSelf, 4);
+            Require(SpatialAudioBridge.ActiveEnvironmentReverb?.Name == mgr.ActiveDescriptor.reverbName,
+                "Room reverb missing after leaving pano");
 
             // 5. Re-open bubble (it closed automatically upon entering pano) & switch back to passthrough.
             Require(!dock.IsPopupOpen, "Wave 4 picker bubble should auto-close when entering pano");
@@ -4987,6 +5249,16 @@ namespace ABPlayer.Editor
                     !mgr.IsTransitioning && mgr.ActiveDescriptor.id == id, 8);
                 yield return null;
                 bool windows = id == PelagicAdapter.WindowId;
+                if (windows)
+                    Require(!SpatialAudioBridge.ActiveEnvironmentReverb.HasValue &&
+                        !mgr.GetComponent<AudioSource>().clip, "Ocean sound leaked into room windows");
+                else
+                {
+                    Require(SpatialAudioBridge.ActiveEnvironmentReverb is { Name: "海底观景舱" },
+                        "Ocean dome lost its reverb");
+                    yield return Until("Dome plays deep sea loop", () => mgr.GetComponent<AudioSource>().isPlaying &&
+                        mgr.GetComponent<AudioSource>().clip == mgr.ActiveDescriptor.ambienceLoop, 4);
+                }
                 var sea = mgr.ActiveAdapter as PelagicAdapter;
                 Require(sea && sea.gallery.gameObject.activeSelf && !sea.WindowsVisible &&
                     !mgr.IsTargetFixedVenue && !FixedVenueAdapter.IsSeated, "Incorrect ocean room or screen binding");
@@ -5072,6 +5344,7 @@ namespace ABPlayer.Editor
                 mgr.ActiveDescriptor.id==PelagicAdapter.WindowId && mgr.ActiveAdapter is PelagicAdapter, 9);
             mgr.ReturnToPassthrough(immediate:true, persist:false);
             Require(!mgr.ActiveEnvironmentInstance && !mgr.ActiveAdapter, "Ocean did not release its windows");
+            SpatialAudioBridge.SetAmbienceEnabled(savedAmbience);
 
             checks["wave4VirtualEnvironments"] = new
             {

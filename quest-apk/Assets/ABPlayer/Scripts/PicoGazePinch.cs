@@ -54,6 +54,55 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         ring = space.TransformPoint(r.position);
         return true;
     }
+
+    internal bool TryFistPose(out Vector3 wrist, out Vector3 index1, out Vector3 middle1, out Vector3 ring1,
+        out Vector3 indexTip, out Vector3 middleTip, out Vector3 ringTip)
+    {
+        wrist = index1 = middle1 = ring1 = indexTip = middleTip = ringTip = default;
+        if (!isActiveAndEnabled || !handAllowed || hands == null || !hands.running || !rig || !rig.trackingSpace)
+            return false;
+        var side = left ? OVRInput.Controller.LTouch : OVRInput.Controller.RTouch;
+        if (OVRInput.GetControllerPositionTracked(side) && OVRInput.GetControllerOrientationTracked(side))
+            return false;
+        var hand = left ? hands.leftHand : hands.rightHand;
+        return hand.isTracked && ReadFistPose(hand, rig.trackingSpace,
+            out wrist, out index1, out middle1, out ring1, out indexTip, out middleTip, out ringTip);
+    }
+
+    bool ReadFistPose(XRHand hand, Transform space, out Vector3 wrist, out Vector3 index1, out Vector3 middle1,
+        out Vector3 ring1, out Vector3 indexTip, out Vector3 middleTip, out Vector3 ringTip)
+    {
+        wrist = index1 = middle1 = ring1 = indexTip = middleTip = ringTip = default;
+        if (hand.handedness != (left ? Handedness.Left : Handedness.Right) ||
+            !float.IsFinite(hand.rootPose.position.sqrMagnitude) ||
+            !hand.GetJoint(XRHandJointID.IndexProximal).TryGetPose(out var i1) ||
+            !hand.GetJoint(XRHandJointID.MiddleProximal).TryGetPose(out var m1) ||
+            !hand.GetJoint(XRHandJointID.RingProximal).TryGetPose(out var r1) ||
+            !hand.GetJoint(XRHandJointID.IndexTip).TryGetPose(out var iTip) ||
+            !hand.GetJoint(XRHandJointID.MiddleTip).TryGetPose(out var mTip) ||
+            !hand.GetJoint(XRHandJointID.RingTip).TryGetPose(out var rTip)) return false;
+        wrist = space.TransformPoint(hand.rootPose.position);
+        index1 = space.TransformPoint(i1.position);
+        middle1 = space.TransformPoint(m1.position);
+        ring1 = space.TransformPoint(r1.position);
+        indexTip = space.TransformPoint(iTip.position);
+        middleTip = space.TransformPoint(mTip.position);
+        ringTip = space.TransformPoint(rTip.position);
+        return true;
+    }
+
+    internal void SuppressPinchForFist()
+    {
+        fistSuppressUntil = Time.unscaledTime + .10f;
+        armed = false;
+        if (!Pressed) return;
+        Pressed = false;
+#if ABPLAYER_FIELD_DEBUG
+        ABPlayer.FieldDebug.PicoFieldTrace.Current?.Pinch(this, "fist_cancel");
+#endif
+        PicoControllerRay.CancelPointer(ray);
+        WhenUnselected?.Invoke();
+    }
     public event Action WhenSelected;
     public event Action WhenUnselected;
 
@@ -98,6 +147,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     private Pose filteredHand;
     private readonly PicoGazeAim gazeAim = new();
     private float lastEyeTime = float.NegativeInfinity;
+    private float fistSuppressUntil = float.NegativeInfinity;
     // PICO OS 6.3 spatial runtime publishes its current input mode separately
     // from Android permissions and OpenXR eye pose validity. Read only.
     // Observed: 3 = gaze+pinch, 4 = controller, 5 = hand ray. Unknown modes
@@ -379,6 +429,19 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         }
 #endif
         if (!TryContact(gestures, useGaze, gap, out var contact)) { ResetHand(); return; }
+        bool fistSuppress = Time.unscaledTime < fistSuppressUntil;
+        if (!fistSuppress && !Pressed && ABPlayer.GlobalHandGestures.Enabled &&
+            ReadFistPose(hand, space, out var fw, out var fi1, out var fm1, out var fr1,
+                out var fiTip, out var fmTip, out var frTip))
+        {
+            var fs = ABPlayer.Interaction.InputDetector.EvaluateFistPose(eye, fw, fi1, fm1, fr1, fiTip, fmTip, frTip);
+            if (fs.tracked && fs.inArmZone && fs.fistEnter) fistSuppress = true;
+        }
+        if (fistSuppress)
+        {
+            contact = Contact.Open;
+            armed = false;
+        }
         if (useGaze && gestures != null && gestures.TryGetPinchPose(out var pinch) &&
             (pinch.position - hand.rootPose.position).sqrMagnitude < .09f)
             midpoint = space.TransformPoint(pinch.position);
@@ -534,6 +597,30 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
                 Put(XRHandJointID.IndexTip, Vector3.up * .16f);
                 if (backs != 1 || ReadWavePose(hand, transform, out _, out _, out _, out _))
                     throw new InvalidOperationException("PICO single-hand wave or pinch failed: " + side);
+
+                // Verify PICO OpenXR joint extraction feeds the shared fist evaluator cleanly.
+                Put(XRHandJointID.IndexProximal, new Vector3(-.022f, .088f, 0f));
+                Put(XRHandJointID.MiddleProximal, new Vector3(0f, .092f, 0f));
+                Put(XRHandJointID.RingProximal, new Vector3(.022f, .088f, 0f));
+                Put(XRHandJointID.IndexTip, new Vector3(-.020f, .055f, -.032f));
+                Put(XRHandJointID.MiddleTip, new Vector3(0f, .052f, -.034f));
+                Put(XRHandJointID.RingTip, new Vector3(.020f, .056f, -.032f));
+                if (!ReadFistPose(hand, transform, out var fw, out var fi1, out var fm1, out var fr1,
+                        out var fiTip, out var fmTip, out var frTip))
+                    throw new InvalidOperationException("PICO fist joint extraction failed: " + side);
+                var fistSample = ABPlayer.Interaction.InputDetector.EvaluateFistPose(
+                    transform, fw, fi1, fm1, fr1, fiTip, fmTip, frTip);
+                if (!fistSample.tracked || !fistSample.inArmZone || !fistSample.fistEnter || !fistSample.fistHold)
+                    throw new InvalidOperationException("PICO fist evaluation failed: " + side);
+
+                // Verify SuppressPinchForFist cancels an active press cleanly.
+                Pressed = false;
+                armed = true;
+                ApplyPinch(Contact.Closed, Vector3.zero, Vector3.up, Quaternion.identity);
+                if (!Pressed) throw new InvalidOperationException("PICO fist suppress setup did not press: " + side);
+                SuppressPinchForFist();
+                if (Pressed || armed) throw new InvalidOperationException("PICO SuppressPinchForFist did not clear press: " + side);
+                fistSuppressUntil = float.NegativeInfinity;
             }
             finally { XRHandProviderUtility.DisposeHand(hand); }
         }

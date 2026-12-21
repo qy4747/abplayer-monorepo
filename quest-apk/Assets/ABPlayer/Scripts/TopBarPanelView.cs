@@ -50,7 +50,8 @@ namespace ABPlayer
         internal void TogglePartsPopup(Transform customAnchor = null, bool placeAbove = false) =>
             toolbar?.SetPartsMenu(!(toolbar?.AdjustingParts == true), customAnchor, placeAbove);
         internal void ClosePartsPopup() => toolbar?.SetPartsMenu(false);
-        internal void ShowFeedback(string message, float seconds = 2.4f)
+        internal void ShowFeedback(string message, float seconds = 2.4f, bool peekInImmersive = false,
+            float meter01 = -1f, float meterOrigin01 = -1f)
         {
             var home = CatalogHomeView.Instance;
             if (home && home.IsPhotoOpen)
@@ -60,12 +61,12 @@ namespace ABPlayer
             }
             if (toolbar != null)
             {
-                toolbar.ShowFeedback(message, seconds);
+                toolbar.ShowFeedback(message, seconds, peekInImmersive, meter01, meterOrigin01);
                 return;
             }
             var pano = PlayerApp.GetPanoModeController();
             if (pano && MyVulkanSurfacePlugin.Instance && MyVulkanSurfacePlugin.Instance.IsPanoMode.Value)
-                pano.ShowToast(message, seconds);
+                pano.ShowToast(message, seconds, meter01, meterOrigin01);
         }
 
         internal void RefreshToolbar()
@@ -124,12 +125,13 @@ namespace ABPlayer
         bool SliderBusy => videoProgressController &&
             (videoProgressController.hoveringOnVideoProgressSlider || videoProgressController.isDraggingSlider);
         bool PhotoFeedbackBusy => CatalogHomeView.Instance?.IsPhotoFeedbackPeeking == true;
+        bool PlaybackFeedbackBusy => toolbar != null && toolbar.IsFeedbackPeeking;
         void RefreshHover()
         {
             if (!isActiveAndEnabled) return;
             if (pendingHide != null) StopCoroutine(pendingHide);
             pendingHide = null;
-            if (barHovered || titleHovered || SliderBusy || PhotoFeedbackBusy || (toolbar != null && toolbar.IsPopupHoveredOrOpen))
+            if (barHovered || titleHovered || SliderBusy || PhotoFeedbackBusy || PlaybackFeedbackBusy || (toolbar != null && toolbar.IsPopupHoveredOrOpen))
                 PlayerApp.GetUIController()?.PeekTopbar(true);
             else pendingHide = StartCoroutine(HideAfterLeave());
         }
@@ -137,7 +139,7 @@ namespace ABPlayer
         {
             yield return new WaitForSecondsRealtime(.1f);
             pendingHide = null;
-            if (!barHovered && !titleHovered && !SliderBusy && !PhotoFeedbackBusy && !(toolbar != null && toolbar.IsPopupHoveredOrOpen))
+            if (!barHovered && !titleHovered && !SliderBusy && !PhotoFeedbackBusy && !PlaybackFeedbackBusy && !(toolbar != null && toolbar.IsPopupHoveredOrOpen))
                 PlayerApp.GetUIController()?.PeekTopbar(false);
         }
 
@@ -206,6 +208,7 @@ namespace ABPlayer
         internal bool CloseAdjustment()
         {
             if (EnvironmentDockButton.Instance?.ClosePopup() == true) return true;
+            if (LoungeMusicDockButton.Instance?.ClosePopup() == true) return true;
             if (toolbar?.AdjustingParts==true) { toolbar.SetPartsMenu(false); return true; }
             if (toolbar?.AdjustingDanmaku==true) { toolbar.SetDanmakuMenu(false); return true; }
             if (toolbar?.AdjustingSubtitle==true) { toolbar.SetSubtitleMenu(false); return true; }
@@ -218,6 +221,7 @@ namespace ABPlayer
         internal void CloseAllAdjustments()
         {
             EnvironmentDockButton.Instance?.ClosePopup();
+            LoungeMusicDockButton.Instance?.ClosePopup();
             if (toolbar?.AdjustingParts == true) toolbar.SetPartsMenu(false);
             if (toolbar?.AdjustingDanmaku == true) toolbar.SetDanmakuMenu(false);
             if (toolbar?.AdjustingSubtitle == true) toolbar.SetSubtitleMenu(false);

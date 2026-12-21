@@ -267,6 +267,16 @@ namespace ABPlayer.Editor
                 if (!envDesc || envDesc.isPassthrough) continue;
                 if (!envDesc.thumbnail)
                     throw new Exception($"Virtual environment '{envDesc.id}' is missing its thumbnail sprite");
+                if (envDesc.IsExternal)
+                {
+                    if (envDesc.id == InkFrame.Id)
+                    {
+                        if (!envDesc.supportsFilmLink || !envDesc.usesAmbientFilmTint || envDesc.requiresFilmMirrorTexture)
+                            throw new Exception("InkFrame external descriptor film-link metadata invalid");
+                        InkFrame.CheckSignals();
+                    }
+                    continue;
+                }
                 var envPrefab = Resources.Load<GameObject>(envDesc.resourcesPrefabPath);
                 if (!envPrefab)
                     throw new Exception($"Virtual environment '{envDesc.id}' missing Resources prefab '{envDesc.resourcesPrefabPath}'");

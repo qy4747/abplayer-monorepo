@@ -53,6 +53,16 @@ namespace ABPlayer.Editor
                 d.supportsFilmLink=true; d.usesAmbientFilmTint=true;
                 d.requiresFilmMirrorTexture=false;
                 d.glassExposure=1f;
+                d.ambienceLoop = room ? null : AssetDatabase.LoadAssetAtPath<AudioClip>("Assets/Environments/Ambience/Deep.ogg");
+                d.hasReverb = !room;
+                if (!room)
+                {
+                    d.reverbName = "海底观景舱";
+                    d.reverbRoomDb = -23f;
+                    d.reverbDecay = .48f;
+                    d.reverbDampHz = 3300f;
+                    d.reverbSize = 1.12f;
+                }
                 string png=Base+"Thumbnails/"+id+".png";
                 Review(prefab,d,png);
                 AssetDatabase.ImportAsset(png,ImportAssetOptions.ForceSynchronousImport);

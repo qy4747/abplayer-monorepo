@@ -4,8 +4,8 @@ using UnityEngine;
 
 namespace ABPlayer
 {
-    // Only the PICO compositor consumes the corrected pixels. Keep world canvases,
-    // controller rays, head poses and the independent video surface in their own coordinates.
+    // The UI quads and the flat Android window need the same compositor correction.
+    // Keep the original key so existing headset calibrations still apply.
     internal static class PicoUiOrientation
     {
         const string Preference = "abplayer.pico.ui.flipY.build.v1";
@@ -34,6 +34,8 @@ namespace ABPlayer
         internal static void Toggle()
         {
             FlipY = !FlipY;
+            var player = MyVulkanSurfacePlugin.Instance;
+            if (player) player.SyncPicoFlatOrientation();
             if (FlipY && Known(Build)) PlayerPrefs.SetString(Preference, Build);
             else PlayerPrefs.DeleteKey(Preference);
             PlayerPrefs.Save();

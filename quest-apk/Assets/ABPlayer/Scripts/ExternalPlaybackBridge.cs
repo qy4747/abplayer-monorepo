@@ -261,6 +261,7 @@ namespace ABPlayer
 
         void TryDispatchPending()
         {
+            if (LoungeHost.Busy) return;
             var req = pendingRequest;
             if (req == null) return;
             if (req.DeliveryId > 0 && req.DeliveryId <= lastHandledDeliveryId)
@@ -410,6 +411,7 @@ namespace ABPlayer
 
         void TryDispatchPendingConfig()
         {
+            if (LoungeHost.Busy) return;
             var req = pendingConfigRequest;
             if (req == null || configSyncInFlight) return;
             if (req.DeliveryId > 0 && req.DeliveryId <= lastHandledConfigDeliveryId)

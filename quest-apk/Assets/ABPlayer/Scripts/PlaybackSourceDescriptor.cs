@@ -51,6 +51,8 @@ namespace ABPlayer
         public int Page = 1;
         public long Cid;
         public long EpisodeId;
+        // Null for non-PGC sources, empty for the main run, named for extras.
+        public string PgcSection;
         public int AvmFileId;
         public string Label = "";
         public double DurationSeconds;
@@ -440,12 +442,22 @@ namespace ABPlayer
             return false;
         }
 
-        // Mirrors PlayerAPI.java buildLoadControl so dynamic high-bitrate buffer tiers stay verified cross-platform.
-        public static LoadControlProfile ComputeLoadControlProfile(string source, string primaryUrl, long bandwidthBps)
+        // Nominal 1x starting profile. Android also includes the audio rate, then adapts
+        // to actual queued bytes, speed, heap headroom and stalls per decoder.
+        public static LoadControlProfile ComputeLoadControlProfile(string source, string primaryUrl, long bandwidthBps,
+            bool live = false, bool seekable = true)
         {
             long bw = Math.Max(0L, bandwidthBps);
             bool isLocal = string.Equals(source, "local", StringComparison.OrdinalIgnoreCase) || IsLocalNetworkUrl(primaryUrl);
-            if (bw >= 25_000_000L || (isLocal && bw >= 18_000_000L))
+            bool high = bw >= 25_000_000L || (isLocal && bw >= 18_000_000L);
+            if (!live && seekable && Uri.TryCreate(primaryUrl, UriKind.Absolute, out var url) &&
+                (url.Scheme == Uri.UriSchemeHttp || url.Scheme == Uri.UriSchemeHttps) &&
+                !url.AbsolutePath.Contains("/api/spatial/media/") &&
+                !url.AbsolutePath.EndsWith("/compat/index.m3u8", StringComparison.Ordinal))
+                return new LoadControlProfile(25000, 45000, high ? 1200 : 1000, 5000,
+                    bw == 0 ? 96 * 1024 * 1024 :
+                    (int)Math.Max(16 * 1024 * 1024, Math.Min(320 * 1024 * 1024, bw * 45000d * 1.125 / 8000)), false);
+            if (high)
                 return new LoadControlProfile(8000, 25000, 1200, 3000, 96 * 1024 * 1024, false);
             if (isLocal || bw >= 10_000_000L)
                 return new LoadControlProfile(5000, 18000, 1000, 2500, 64 * 1024 * 1024, false);

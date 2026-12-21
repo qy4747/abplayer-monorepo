@@ -743,7 +743,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                                       "more": (19, 26, "retry"), "retry": (26, 32, "tail"),
                                       "tail": (32, 38, "")}[cursor]
                 cards = [dict(id=str(i), title=f"Clip {i}", author="Fixture", avatar="/media/a.jpg", totalEpisodes=3 if i == 0 else 0,
-                              cover="/api/cover/17") for i in range(start, stop)]
+                              isLive=i == 36, cover="/api/cover/17") for i in range(start, stop)]
                 return self.json(dict(items=cards, hasMore=bool(after), nextCursor=after))
             if re.match(r"/api/(movies|cover)/107374182[56]\b", parsed.path):
                 counts["pcFolderLeak"] += 1
@@ -1155,6 +1155,11 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 name = bvid_to_name.get(bvid, "plain")
                 dur = bili_duration(name)
                 origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                if bvid == "BV1cache4k01":
+                    q = 120 if qn_req == "120" else 122
+                    return self.json({"code": 0, "data": {"dash": {"video": [
+                        {"id": q, "width": 3840, "height": 2160, "codecid": 12,
+                         "baseUrl": f"{origin}/bili-media/plain/{q}.mp4"}]}}})
                 if bvid == "BV1v1p4k0001":
                     if (not is_logged_in or "try_look" in query or
                             query.get("fnval") != ["4048"] or query.get("fourk") != ["1"] or
@@ -1285,6 +1290,8 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     "cover": origin + "/media/a.jpg",
                     "episodes": [
                         {"id": 78001, "aid": 5000001, "cid": 6000001, "bvid": "BV1pgc000001", "title": "1", "long_title": "第一话 启程", "duration": 28000, "cover": origin + "/media/a.jpg"},
+                        {"id": 78012, "aid": 5000012, "cid": 6000012, "title": "2", "long_title": "第二话 空间",
+                         "section_type": 1, "badge": "预告", "show_title": "第2集预告", "duration": 31000},
                         {"id": 78002, "aid": 5000002, "cid": 6000002, "bvid": "BV1pgc000002", "title": "2", "long_title": "第二话 空间", "duration": 28000, "cover": origin + "/media/a.jpg"},
                     ],
                     "section": [
@@ -1318,6 +1325,22 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 counts["bili_ogv_playview"] += 1
                 counts["bili_pgc_playurl"] += 1
                 origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                if query.get("ep_id") == ["78001"] and "try_look" not in query:
+                    if (query.get("cid") != ["6000001"] or query.get("bvid") != ["BV1pgc000001"] or
+                            query.get("season_id") != ["48001"] or query.get("qn") != ["129"]):
+                        return self.send_error(400, "Wrong PGC episode or initial quality")
+                    return self.json({"code": 0, "data": {"video_info": {"dash": {"video": [
+                        {"id": q, "width": 3840, "height": 2160, "codecid": 12, "codecs": "hev1.1.6.L150.90",
+                         "baseUrl": f"{origin}/bili-media/plain/{q}.mp4"} for q in (122, 120)]}}}})
+                if query.get("ep_id") == ["78002"] and "try_look" not in query:
+                    # A cached enhancement and even a mislabeled low-res 120
+                    # must not hide the playable standard 4K response on v2.
+                    return self.json({"code": 0, "data": {"video_info": {
+                        "quality": 122,
+                        "dash": {"video": [{"id": 122, "width": 3840, "height": 2160, "frameRate": "60", "codecid": 12,
+                                            "baseUrl": f"{origin}/bili-media/plain/122.mp4"},
+                                           {"id": 120, "width": 852, "height": 480, "codecid": 7,
+                                            "baseUrl": f"{origin}/bili-media/plain/32.mp4"}]}}}})
                 return self.json({"code": 0, "data": {"video_info": {
                     **({"quality": 64, "durl": [{"order": 1, "length": 20000,
                          "url": origin + "/bili-media/plain/64.mp4"}]} if preset == "pico-bili" else {}),
@@ -1357,6 +1380,11 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                         "audio": [bili_audio(origin)],
                     },
                 }
+                if (parsed.path.endswith("/v2/playurl") and query.get("ep_id") == ["78002"] and
+                        query.get("cid") == ["6000002"] and query.get("qn") == ["120"] and "try_look" not in query):
+                    payload_info["dash"]["video"].append({
+                        "id": 120, "width": 3840, "height": 2160, "codecid": 12, "codecs": "hev1.1.6.L150.90",
+                        "baseUrl": f"{origin}/bili-media/plain/120-sup.mp4"})
                 return self.json({"code": 0, "result": {"video_info": payload_info} if parsed.path.endswith("/v2/playurl") else payload_info})
             if parsed.path == "/x/web-interface/card":
                 mid_str = (query.get("mid", ["0"])[0] or "0").strip()

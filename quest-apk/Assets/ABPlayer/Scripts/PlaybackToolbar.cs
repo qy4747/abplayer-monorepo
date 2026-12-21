@@ -24,11 +24,14 @@ namespace ABPlayer
         readonly PlaybackDanmakuPopup danmakuPopup;
         readonly PlaybackPartsPopup partsPopup;
         readonly Button depthButton, upgradePcButton, formatButton, toneButton, subtitleButton, danmakuButton, favorite, partButton;
+        readonly Button endModeButton;
+        readonly TMP_Text endModeLabel;
         readonly Button creatorAvatarButton, creatorNameButton;
         readonly Image creatorNameHitSurface;
         readonly ButtonHoverColorEffect depthHover, upgradePcHover, formatHover, toneHover, subtitleHover, danmakuHover, partHover;
         readonly RawImage depthIcon, toneIcon, subtitleIcon, formatChevron;
         readonly Image depthRing, upgradePcSurface, toneActiveDot, subtitleActiveDot, danmakuActiveDot, modeSurface, favoriteIcon, seekLock;
+        readonly RectTransform gestureMeterTrack, gestureMeterFill;
         readonly Material depthRingMat;
         readonly Toggle immersive;
         readonly TMP_Text mode, status, hoverTipText, upgradePcLabel, partLabel, danmakuIconLabel;
@@ -41,8 +44,11 @@ namespace ABPlayer
         string feedback = "";
         string hoveredTool = "";
         string lastModeText = "";
-        float feedbackUntil, hoverEnteredAt;
-        bool lastStereo, lastPano, lastCanChange = true, visualsInitialized;
+        float feedbackUntil, hoverEnteredAt, feedbackMeter = -1f;
+        bool lastStereo, lastPano, lastCanChange = true, visualsInitialized, feedbackPeeking;
+        const float GestureMeterWidth = 126f;
+        const float GestureMeterGap = 14f;
+        internal bool IsFeedbackPeeking => feedbackPeeking;
         int lastPartIndex = -2, lastPartCount = -1;
         Feed lastBoundFeed;
         long lastBoundCid = -1;
@@ -59,6 +65,7 @@ namespace ABPlayer
         internal static int ConversionRingWrites { get; private set; }
 #endif
         bool lastLayoutShowFavorite = true, lastLayoutShowDepth = true, lastLayoutShowUpgradePc, lastLayoutShowPart;
+        bool lastLayoutShowEndMode;
         bool layoutInitialized;
         float currentBaseTitleRight, currentTipRight;
         bool lastTipVisible;
@@ -401,6 +408,17 @@ namespace ABPlayer
 
             var timeline = Rect(root, "Playback time and status");
             Stretch(timeline);
+            endModeButton = PillButton(timeline, "单条循环", CycleEndMode, style, fontSize: 14f);
+            endModeButton.name = "播放结束后";
+            RightBox((RectTransform)endModeButton.transform, style.playerTimelineInset, style.playerBarHeight - 34f, 76f, 30f);
+            endModeLabel = endModeButton.GetComponentInChildren<TMP_Text>(true);
+            endModeLabel.name = "EndModeLabel";
+            endModeButton.gameObject.AddComponent<CatalogHover>().Change = over =>
+            {
+                if (over) { hoveredTool = "endMode"; hoverEnteredAt = Time.unscaledTime; }
+                else if (hoveredTool == "endMode") hoveredTool = "";
+            };
+            endModeButton.gameObject.SetActive(false);
             var elapsed = PanelText(timeline, "Elapsed time", "", style.playerCaptionSize, style.muted);
             var total = PanelText(timeline, "Duration", "", style.playerCaptionSize, style.muted);
             float clockInset = 26f;
@@ -418,6 +436,16 @@ namespace ABPlayer
             seekLock.preserveAspect = true;
             seekLock.rectTransform.sizeDelta = new Vector2(15, 16);
             seekLock.gameObject.SetActive(false);
+            gestureMeterTrack = Rect(statusArea, "GestureMeterTrack");
+            gestureMeterTrack.anchorMin = gestureMeterTrack.anchorMax = gestureMeterTrack.pivot = new Vector2(.5f, .5f);
+            gestureMeterTrack.sizeDelta = new Vector2(GestureMeterWidth, 6f);
+            RoundedSurface(gestureMeterTrack, new Color(1f, 1f, 1f, .24f), 3f, false);
+            gestureMeterFill = Rect(gestureMeterTrack, "Fill");
+            gestureMeterFill.anchorMin = Vector2.zero;
+            gestureMeterFill.anchorMax = new Vector2(1f, 1f);
+            gestureMeterFill.offsetMin = gestureMeterFill.offsetMax = Vector2.zero;
+            RoundedSurface(gestureMeterFill, new Color(.36f, .92f, 1f, .98f), 3f, false);
+            gestureMeterTrack.gameObject.SetActive(false);
             view.brightnessController.elementsToHide = new[]
             {
                 transport.gameObject, timeline.gameObject,
@@ -484,13 +512,39 @@ namespace ABPlayer
 
         bool ShouldShowUpgradePcControl() => manager != null && manager.ShouldShowUpgradePcButton;
 
+        void CycleEndMode()
+        {
+            if (!manager || !VideoPlayerManager.SupportsEndMode(feed)) return;
+            manager.CycleEndMode();
+            RefreshEndModeLabel();
+            Feedback(EndModeHint(), 2f);
+        }
+
+        string EndModeHint() => manager.EndMode switch
+        {
+            PlaybackEndMode.Next => "播完自动播放下一条",
+            PlaybackEndMode.Repeat => "循环播放当前一条",
+            _ => "播完返回列表"
+        };
+
+        void RefreshEndModeLabel()
+        {
+            endModeLabel.text = manager.EndMode switch
+            {
+                PlaybackEndMode.Next => "自动连播",
+                PlaybackEndMode.Repeat => "单条循环",
+                _ => "播完返回"
+            };
+            SetPillSelected(endModeButton, manager.EndMode != PlaybackEndMode.Return);
+        }
+
         void RefreshDepthVisibility()
         {
             if (!transport || !depthButton) return;
             bool showDepth = ShouldShowDepthControl();
             bool showFormat = ShouldShowFormatControl();
             bool showUpgradePc = ShouldShowUpgradePcControl();
-            bool changed = false;
+            bool changed = lastLayoutShowEndMode != VideoPlayerManager.SupportsEndMode(feed);
             if (depthButton.gameObject.activeSelf != showDepth)
             {
                 depthButton.gameObject.SetActive(showDepth);
@@ -809,7 +863,8 @@ namespace ABPlayer
 
         void ReflowRightControls(bool showFavorite, bool showFormat, bool showDepth, bool showUpgradePc, bool showPart)
         {
-            if (layoutInitialized && showFavorite == lastLayoutShowFavorite && showFormat == lastLayoutShowFormat &&
+            bool showEndMode = VideoPlayerManager.SupportsEndMode(feed);
+            if (layoutInitialized && showEndMode == lastLayoutShowEndMode && showFavorite == lastLayoutShowFavorite && showFormat == lastLayoutShowFormat &&
                 showDepth == lastLayoutShowDepth && showUpgradePc == lastLayoutShowUpgradePc && showPart == lastLayoutShowPart)
                 return;
             layoutInitialized = true;
@@ -818,6 +873,10 @@ namespace ABPlayer
             lastLayoutShowDepth = showDepth;
             lastLayoutShowUpgradePc = showUpgradePc;
             lastLayoutShowPart = showPart;
+            lastLayoutShowEndMode = showEndMode;
+            endModeButton.gameObject.SetActive(showEndMode);
+            home?.Presentation?.SetTimelineEndInset(showEndMode ? 90f : 0f);
+            if (showEndMode) RefreshEndModeLabel();
 
             float cursor = baseFavoriteAt;
             if (showFavorite)
@@ -840,13 +899,22 @@ namespace ABPlayer
             float danmakuCenter = subtitleCenter + iconStep;
             if (danmakuRect) danmakuRect.anchoredPosition = new Vector2(-danmakuCenter, 0f);
 
-            float pillGap = (showUpgradePc && showPart) ? 8f : 10f;
+            // The PC upgrade only appears on flat video. Tighten the pills when all
+            // actions are available so the episode picker stays clear of comments.
+            bool compact = showEndMode && showUpgradePc && showPart;
+            float pillGap = compact ? 4f : (showUpgradePc && showPart) ? 8f : 10f;
+            float formatSize = compact ? 80f : formatWidth;
+            float upgradeSize = compact ? 80f : upgradePcWidth;
+            float partSize = compact ? 74f : partWidth;
+            formatRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, formatSize);
+            upgradePcRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, upgradeSize);
+            partRect.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, partSize);
             float leftEdge = danmakuCenter + iconSize * .5f;
             if (showFormat)
             {
                 float formatRight = leftEdge + pillGap;
                 if (formatRect) formatRect.anchoredPosition = new Vector2(-formatRight, 0f);
-                leftEdge = formatRight + formatWidth;
+                leftEdge = formatRight + formatSize;
             }
             if (showDepth)
             {
@@ -858,13 +926,13 @@ namespace ABPlayer
             {
                 float upgradeRight = leftEdge + pillGap;
                 if (upgradePcRect) upgradePcRect.anchoredPosition = new Vector2(-upgradeRight, 0f);
-                leftEdge = upgradeRight + upgradePcWidth;
+                leftEdge = upgradeRight + upgradeSize;
             }
             if (showPart)
             {
                 float partRight = leftEdge + pillGap;
                 if (partRect) partRect.anchoredPosition = new Vector2(-partRight, 0f);
-                leftEdge = partRight + partWidth;
+                leftEdge = partRight + partSize;
             }
             float titleRight = leftEdge + 14f;
             float tipRight = leftEdge + 10f;
@@ -994,14 +1062,25 @@ namespace ABPlayer
             else repository.ToggleFavorite(media, done);
         }
 
-        void Feedback(string message, float seconds)
+        void Feedback(string message, float seconds, bool peekInImmersive = false, float meter01 = -1f, float meterOrigin01 = -1f)
         {
             feedback = message;
             feedbackUntil = Time.unscaledTime + seconds;
+            feedbackMeter = meter01;
             if (player && player.IsPanoMode.Value)
-                PlayerApp.GetPanoModeController()?.ShowToast(message, seconds);
+            {
+                PlayerApp.GetPanoModeController()?.ShowToast(message, seconds, meter01, meterOrigin01);
+                return;
+            }
+            if (!peekInImmersive) return;
+            var ui = UIController.GetInstance();
+            if (ui && ui.isImmersiveUIMode)
+            {
+                feedbackPeeking = true;
+                ui.PeekTopbar(true, allowWhenSwipeHidden: true);
+            }
         }
-        void OnVolume(float value) => Feedback($"音量 {Mathf.RoundToInt(value * 100)}%", 1.6f);
+        void OnVolume(float value) => Feedback($"音量 {Mathf.RoundToInt(value * 100)}%", 1.6f, meter01: value);
 
         void UpdateDepthVisuals(in VideoPlayerManager.DepthToolbarState state)
         {
@@ -1204,6 +1283,8 @@ namespace ABPlayer
             }
             if (hoveredTool == "format")
                 return AdjustingFormat ? "收起格式" : "空间格式";
+            if (hoveredTool == "endMode")
+                return EndModeHint();
             if (hoveredTool == "part")
                 return AdjustingParts ? "收起选集" : "选集 · 分段";
             if (hoveredTool == "tone")
@@ -1310,15 +1391,41 @@ namespace ABPlayer
                 ApplyTitleAndTooltipLayout(showTip, tip);
             }
 
+            bool hasFeedback = Time.unscaledTime < feedbackUntil && feedback.Length > 0;
+            if (!hasFeedback) feedbackMeter = -1f;
+            if (!hasFeedback && feedbackPeeking)
+            {
+                feedbackPeeking = false;
+                var ui = UIController.GetInstance();
+                if (ui && ui.isImmersiveUIMode && !(view && view.IsBarHovered))
+                    ui.PeekTopbar(false, allowWhenSwipeHidden: true);
+            }
             if (holdingHeart && player.PlaybackError == null) return;
             string convMsg = state.Message;
-            string message = player.PlaybackError ?? (Time.unscaledTime < feedbackUntil && feedback.Length > 0 ? feedback : convMsg);
+            string message = player.PlaybackError ?? (hasFeedback ? feedback : convMsg);
             bool locked = player.HasFrame && !player.CanSeek && message == convMsg;
-            if (status.text != message || locked != seekLock.gameObject.activeSelf)
+            bool showMeter = player.PlaybackError == null && hasFeedback && !locked && feedbackMeter >= 0f && gestureMeterTrack != null;
+            float textWidth = showMeter || locked ? status.GetPreferredValues(message).x : 0f;
+            if (showMeter && textWidth + GestureMeterWidth + GestureMeterGap + 16f > status.rectTransform.rect.width)
+                showMeter = false;
+            Vector4 targetMargin = showMeter ? new Vector4(0f, 0f, GestureMeterWidth + GestureMeterGap, 0f) : Vector4.zero;
+            if (status.text != message || locked != seekLock.gameObject.activeSelf || status.margin != targetMargin)
             {
+                status.margin = targetMargin;
                 status.text = message;
                 seekLock.gameObject.SetActive(locked);
-                if (locked) seekLock.rectTransform.anchoredPosition = new Vector2(-status.GetPreferredValues(message).x / 2 - 14, 0);
+                if (locked) seekLock.rectTransform.anchoredPosition = new Vector2(-textWidth / 2 - 14, 0);
+            }
+            if (gestureMeterTrack)
+            {
+                if (gestureMeterTrack.gameObject.activeSelf != showMeter)
+                    gestureMeterTrack.gameObject.SetActive(showMeter);
+                if (showMeter)
+                {
+                    gestureMeterTrack.anchoredPosition = new Vector2((textWidth + GestureMeterGap) * .5f, 0f);
+                    float fill = Mathf.Clamp01(feedbackMeter);
+                    gestureMeterFill.anchorMax = new Vector2(fill, 1f);
+                }
             }
             home?.Presentation?.ShowPlayerStatus(!string.IsNullOrEmpty(message));
         }
@@ -1330,6 +1437,7 @@ namespace ABPlayer
 
         public void Dispose()
         {
+            feedbackPeeking = false;
             ResetSocial();
             PlaybackSourceResolverRegistry.Changed -= OnResolverChanged;
             if (subscribedResolver != null)
@@ -1355,7 +1463,9 @@ namespace ABPlayer
             if (partsPopup) UnityEngine.Object.Destroy(partsPopup);
             if (depthRingMat) UnityEngine.Object.Destroy(depthRingMat);
         }
-        internal void ShowFeedback(string message, float seconds = 2.4f) => Feedback(message, seconds);
+        internal void ShowFeedback(string message, float seconds = 2.4f, bool peekInImmersive = false,
+            float meter01 = -1f, float meterOrigin01 = -1f) =>
+            Feedback(message, seconds, peekInImmersive, meter01, meterOrigin01);
 
         static Texture2D chevronTex, subtitleTex;
         static Texture2D SubtitleIconTexture()

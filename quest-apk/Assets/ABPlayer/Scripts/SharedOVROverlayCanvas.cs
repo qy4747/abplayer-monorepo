@@ -519,7 +519,7 @@ namespace ABPlayer
                 return;
             }
             if (!EnsureResources()) { HideLayer(); return; }
-            if (FixedVenueAdapter.ProtectUI && !checkedVenueShader && holeMaterial)
+            if (VirtualEnvironmentManager.ProtectUIFromScenery && !checkedVenueShader && holeMaterial)
                 CreateVenueMaterials();
             bool poseChanged = PositionLayer();
             ParkVisuals();
@@ -1010,7 +1010,7 @@ namespace ABPlayer
         private bool ActivateEyeSurface(bool submitted)
         {
             if (!hole || (submitted && overlay.currentOverlayType != OVROverlay.OverlayType.Underlay)) return false;
-            hole.sharedMaterial = FixedVenueAdapter.ProtectUI && venueHole
+            hole.sharedMaterial = VirtualEnvironmentManager.ProtectUIFromScenery && venueHole
                 ? (submitted ? venueHole : venueFallback)
                 : (submitted ? holeMaterial : fallbackMaterial);
             hole.enabled = true;

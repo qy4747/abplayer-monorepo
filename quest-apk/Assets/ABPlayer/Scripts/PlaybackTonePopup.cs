@@ -489,6 +489,14 @@ namespace ABPlayer
 
             int w = player.ActiveVideoWidth, h = player.ActiveVideoHeight;
             if (!player.HasFrame || w <= 0 || h <= 0) return prefix + "  ·  正在读取片源信息";
+            if (source?.Source == "bilibili" && !source.IsBilibiliLive)
+            {
+                var active = source.Qualities.Find(q => q.Key == source.ActiveQuality);
+                if (BilibiliClient.BelowRequestedResolution(preference, w, h))
+                    prefix += "（已回退）";
+                if (active?.Label?.Contains("试看") == true && !prefix.Contains("试看")) prefix += " · 试看";
+                else if (preference == "auto" && active?.Qn == 122) prefix += " · SDR 增强";
+            }
             float fps = player.ActiveVideoFrameRate;
             string rate = fps > 0f ? fps.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + " fps" : "帧率未知";
             string text = $"{prefix}  ·  实际 {w}×{h}  ·  {rate}";
@@ -512,11 +520,16 @@ namespace ABPlayer
                 string qualityKey = live ? (source.LivePreference == "auto" ? "auto" : source.ActiveQuality)
                                          : MyVulkanSurfacePlugin.NormalizeQualityKey(player.CurrentQualityKey);
                 string activePrefLabel = FormatQualityLabel(qualityKey, "");
+                string highlighted = qualityKey;
+                if (source?.Source == "bilibili" && !live && player.HasFrame &&
+                    BilibiliClient.BelowRequestedResolution(qualityKey, player.ActiveVideoWidth, player.ActiveVideoHeight))
+                    BilibiliClient.ClassifyQualityTier(0, player.ActiveVideoWidth, player.ActiveVideoHeight,
+                        player.ActiveVideoFrameRate, out highlighted, out _, out _);
                 for (int i = 0; i < qualityButtons.Count && i < qualityKeys.Count; i++)
                 {
                     bool available = i >= qualityAvailabilities.Count || qualityAvailabilities[i];
-                    bool selected = available && string.Equals(qualityKeys[i], qualityKey, StringComparison.OrdinalIgnoreCase);
-                    if (selected && i < qualityDisplayLabels.Count) activePrefLabel = qualityDisplayLabels[i];
+                    bool selected = available && string.Equals(qualityKeys[i], highlighted, StringComparison.OrdinalIgnoreCase);
+                    if (selected && highlighted == qualityKey && i < qualityDisplayLabels.Count) activePrefLabel = qualityDisplayLabels[i];
                     if (qualityButtons[i])
                     {
                         SetPillSelected(qualityButtons[i], selected);

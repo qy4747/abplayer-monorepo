@@ -230,6 +230,7 @@ def room_headers(home):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--home", type=Path, default=os.environ.get("PICO_ROOT"))
+    ap.add_argument("--work-dir", type=Path, help="Separate workspace for a branch's generated Unity project and logs")
     ap.add_argument("--output-dir", type=Path, help="Destination for a separate signed test APK")
     ap.add_argument("--unity", default=os.environ.get("UNITY_EDITOR"))
     modes = ap.add_mutually_exclusive_group()
@@ -243,7 +244,8 @@ def main():
     if not args.home:
         ap.error("Use --home or set PICO_ROOT")
     home = args.home.resolve()
-    project = home / "work/abplayer/pico-apk"
+    workspace = args.work_dir.resolve() if args.work_dir else home / "work/abplayer"
+    project = workspace / "pico-apk"
     prepare(home, project, args.unity if args.replay else None, field_debug=args.field_debug)
     if args.prepare:
         return
@@ -266,6 +268,10 @@ def main():
     if not args.check:
         apk = project / "Build" / ("ABPlayer-PICO-Debug.apk" if args.replay else "ABPlayer-PICO.apk")
         with ZipFile(apk) as package:
+            if not any(
+                    b"Lcom/abplayer/xr/LoungeMedia;" in package.read(name)
+                    for name in package.namelist() if re.fullmatch(r"classes\d*\.dex", name)):
+                raise RuntimeError("PICO APK is missing LoungeMedia audio/decode bridge")
             if ("lib/arm64-v8a/libabplayerframetrace.so" in package.namelist()) != args.replay:
                 raise RuntimeError("OpenXR frame observer must be present only in the PICO replay APK")
             if args.replay:

@@ -116,7 +116,7 @@ namespace ABPlayer
                 var manager = camera.gameObject.AddComponent<VirtualEnvironmentManager>();
                 foreach (var desc in catalog.environments)
                 {
-                    if (!desc || desc.isPassthrough) continue;
+                    if (!desc || desc.isPassthrough || desc.IsExternal) continue;
                     var prefab=Resources.Load<GameObject>(desc.resourcesPrefabPath);
                     CheckThat(prefab,desc.id+" prefab");
                     var root=(GameObject)PrefabUtility.InstantiatePrefab(prefab,scene);

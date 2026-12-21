@@ -16,7 +16,7 @@ namespace ABPlayer
     /// projections, renderQueue 2950 (strictly behind SharedOVROverlayCanvas holeMaterial at 3000+),
     /// and zero per-frame managed allocation during steady scrolling.
     /// </summary>
-    public sealed class DanmakuMeshRenderer : IDisposable
+    public sealed partial class DanmakuMeshRenderer : IDisposable
     {
         public const int DanmakuRenderQueue = 2950;
         const int BubbleRenderQueue = DanmakuRenderQueue - 1;
@@ -57,6 +57,7 @@ namespace ABPlayer
         Texture primaryAtlasRef;
         Texture fallbackAtlasRef;
         bool initialized;
+        bool solidTextBackdrop;
 
         readonly HashSet<uint> missingGlyphs = new();
         readonly char[] prewarmSingleChar = new char[1];
@@ -89,7 +90,7 @@ namespace ABPlayer
             }
         }
         public int ActiveQuadCount => vertices.Count / 4;
-        public int ActiveBubbleCount => bubbleVertices.Count / 16;
+        public int ActiveBubbleCount => audienceBubbles > 0 ? audienceBubbles : bubbleVertices.Count / (speech ? BalloonVertices : 16);
         public TMP_FontAsset PrimaryFont => primaryFont;
         public TMP_FontAsset DynamicFallbackFont => dynamicFallbackFont;
         public Material PrimaryMaterial => primaryMaterial;
@@ -304,15 +305,15 @@ namespace ABPlayer
             mat.SetFloat("_ScaleRatioA", 1f);
             mat.SetFloat("_ScaleRatioB", 1f);
             mat.SetFloat("_ScaleRatioC", 1f);
-            mat.SetFloat("_PerspectiveFilter", 0.875f);
-            mat.SetFloat("_Sharpness", 0.28f);
+            mat.SetFloat("_PerspectiveFilter", 0.65f);
+            mat.SetFloat("_Sharpness", 0.44f);
             mat.SetFloat("_WeightNormal", 0.03f);
             mat.SetFloat("_WeightBold", 0.20f);
             mat.SetColor("_FaceColor", Color.white);
-            mat.SetFloat("_FaceDilate", 0.02f);
+            mat.SetFloat("_FaceDilate", 0.06f);
             mat.EnableKeyword("OUTLINE_ON");
             mat.SetColor("_OutlineColor", new Color(0f, 0f, 0f, 0.90f));
-            mat.SetFloat("_OutlineWidth", 0.14f);
+            mat.SetFloat("_OutlineWidth", 0.11f);
             mat.SetFloat("_OutlineSoftness", 0.0f);
             mat.SetFloat("_CullMode", 0f);
             mat.renderQueue = DanmakuRenderQueue;
@@ -395,12 +396,33 @@ namespace ABPlayer
             {
                 primaryAtlasRef = primaryFont.atlasTexture;
                 SyncMaterialProperties(primaryMaterial, primaryFont);
+                ApplyTextSurfaceProfileToMaterial(primaryMaterial, solidTextBackdrop);
             }
             if (dynamicFallbackFont && fallbackMaterial && dynamicFallbackFont.atlasTexture != fallbackAtlasRef)
             {
                 fallbackAtlasRef = dynamicFallbackFont.atlasTexture;
                 SyncMaterialProperties(fallbackMaterial, dynamicFallbackFont);
+                ApplyTextSurfaceProfileToMaterial(fallbackMaterial, solidTextBackdrop);
             }
+        }
+
+        // Solid opaque comic/audience cards do not need a thick black SDF outline
+        // eating into thin CJK strokes; restore full outline on overlay/glass modes.
+        void ApplyTextSurfaceProfile(bool solidBackdrop)
+        {
+            if (solidTextBackdrop == solidBackdrop) return;
+            solidTextBackdrop = solidBackdrop;
+            ApplyTextSurfaceProfileToMaterial(primaryMaterial, solidBackdrop);
+            ApplyTextSurfaceProfileToMaterial(fallbackMaterial, solidBackdrop);
+        }
+
+        static void ApplyTextSurfaceProfileToMaterial(Material mat, bool solidBackdrop)
+        {
+            if (!mat) return;
+            mat.SetFloat("_OutlineWidth", solidBackdrop ? 0.0f : 0.11f);
+            mat.SetFloat("_FaceDilate", solidBackdrop ? 0.05f : 0.06f);
+            mat.SetFloat("_Sharpness", solidBackdrop ? 0.45f : 0.44f);
+            mat.SetFloat("_PerspectiveFilter", solidBackdrop ? 0.55f : 0.65f);
         }
 
         public float MeasureNormalizedWidth(string text, float fontSizeMult, float baseRowHeightMeters, float wingWidthMeters)
@@ -480,6 +502,7 @@ namespace ABPlayer
 
         public void ClearMesh()
         {
+            audienceBubbles = 0;
             if (mesh)
             {
                 mesh.Clear();
@@ -809,6 +832,27 @@ namespace ABPlayer
             triList.Add(baseVert + 3);
         }
 
+        void BeginBubbles(bool solid)
+        {
+            audienceBubbles = 0;
+            ApplyTextSurfaceProfile(solid);
+            if (speech != solid && bubbleMaterial)
+            {
+                speech = solid;
+                bubbleMaterial.mainTexture = speech ? Texture2D.whiteTexture : GetOrCreateBubbleTexture();
+            }
+            vertices.Clear();
+            normals.Clear();
+            uv0s.Clear();
+            colors.Clear();
+            indicesSub0.Clear();
+            indicesSub1.Clear();
+            bubbleVertices.Clear();
+            bubbleUvs.Clear();
+            bubbleColors.Clear();
+            bubbleIndices.Clear();
+        }
+
         /// <summary>
         /// Rebuilds the batched single-mesh geometry for dual-wing live-stream danmaku
         /// flanking the left and right edges of the screen (canted slightly toward the viewer)
@@ -824,7 +868,10 @@ namespace ABPlayer
             float fontSizeScale,
             bool curved,
             float panoMinElevDeg = -8f,
-            float panoMaxElevDeg = 14f)
+            float panoMaxElevDeg = 14f,
+            bool speechPanels = false,
+            VenueTuning.ComicTuning comicTuning = null,
+            float? cantDegOverride = null)
         {
             if (items == null || items.Count == 0 || laneCount <= 0 || wingWidthMeters <= 1e-4f || baseRowHeightMeters <= 1e-4f)
             {
@@ -840,22 +887,18 @@ namespace ABPlayer
             }
             SyncAtlasReferences();
 
-            vertices.Clear();
-            normals.Clear();
-            uv0s.Clear();
-            colors.Clear();
-            indicesSub0.Clear();
-            indicesSub1.Clear();
-            bubbleVertices.Clear();
-            bubbleUvs.Clear();
-            bubbleColors.Clear();
-            bubbleIndices.Clear();
+            BeginBubbles(speechPanels && !curved);
+            bool belowComic = speech && comicTuning != null && comicTuning.belowScreen && !curved;
+            float comicScale = belowComic ? baseRowHeightMeters / Mathf.Max(0.05f, comicTuning.row) : 1f;
 
             float scaleClamp = Mathf.Clamp(fontSizeScale, 0.35f, 2.0f);
             float baseBubblePitch = baseRowHeightMeters * 1.48f * scaleClamp;
             float maxWingStackMeters = Mathf.Max(baseBubblePitch * 1.5f, laneCount * baseBubblePitch * 1.25f);
             float wingHeightMeters = maxWingStackMeters;
-            float cantRad = WingInwardCantDeg * Mathf.Deg2Rad;
+            float cantDeg = speechPanels && comicTuning != null
+                ? (belowComic ? comicTuning.belowCantDeg : comicTuning.cantDeg)
+                : (cantDegOverride ?? WingInwardCantDeg);
+            float cantRad = cantDeg * Mathf.Deg2Rad;
             float cosCant = Mathf.Cos(cantRad);
             float sinCant = Mathf.Sin(cantRad);
 
@@ -898,10 +941,15 @@ namespace ABPlayer
                 for (int k = 0; k < wingItemsScratch.Count; k++)
                 {
                     var item = wingItemsScratch[k];
-                    float glyphH = ComputeGlyphHeightMeters(baseRowHeightMeters, item.FontSize);
-                    float padX = glyphH * 0.54f;
-                    float padY = glyphH * 0.36f;
-                    float lineStep = glyphH * 1.30f;
+                    float effectiveItemFontSize = speech && comicTuning != null
+                        ? item.FontSize * comicTuning.fontScale
+                        : item.FontSize;
+                    float glyphH = ComputeGlyphHeightMeters(baseRowHeightMeters, effectiveItemFontSize);
+                    if (belowComic)
+                        glyphH = Mathf.Min(glyphH, baseRowHeightMeters * 0.78f);
+                    float padX = glyphH * (belowComic ? 0.88f : speech ? 1.03f : 0.54f);
+                    float padY = glyphH * (belowComic ? 0.54f : speech ? .67f : 0.36f);
+                    float lineStep = glyphH * (belowComic ? 1.28f : 1.30f);
                     float bubbleGap = glyphH * 0.36f;
                     float maxInnerW = Mathf.Max(glyphH * 3.5f, wingWidthMeters - padX * 2f);
 
@@ -913,47 +961,138 @@ namespace ABPlayer
                     float innerTextH = glyphH + (lineCount - 1) * lineStep;
                     float bubbleH = innerTextH + padY * 2f;
 
-                    if (!baseSlideApplied)
+                    float bubbleY0, bubbleY1;
+                    if (belowComic)
                     {
-                        baseSlideApplied = true;
-                        float slideFrac = Mathf.Clamp(item.VisualSlot - item.LaneIndex, -1.1f, 0.5f);
-                        runningBottomY += slideFrac * (bubbleH + bubbleGap) * 0.72f;
+                        float enter = Mathf.SmoothStep(0f, 1f, item.AgeSec / .20f);
+                        float stagger = rightWing ? comicTuning.staggerY * comicScale : 0f;
+                        // Top-anchored so multi-line or large font bubbles grow downward and never clip the film.
+                        bubbleY1 = wingBottomOffsetMeters - stagger - 0.045f * comicScale * (1f - enter);
+                        bubbleY0 = bubbleY1 - bubbleH;
                     }
+                    else
+                    {
+                        if (speech)
+                        {
+                            // Enter from the gutter. Travel only outwards from the safe edge.
+                            float enter = Mathf.SmoothStep(0f,1f,item.AgeSec / .23f);
+                            float leftY = comicTuning != null ? comicTuning.leftY : .19f;
+                            float rightY = comicTuning != null ? comicTuning.rightY : -.42f;
+                            runningBottomY = (rightWing ? rightY : leftY) - bubbleH*.5f - .052f*(1-enter);
+                        }
+                        else if (!baseSlideApplied)
+                        {
+                            baseSlideApplied = true;
+                            float slideFrac = Mathf.Clamp(item.VisualSlot - item.LaneIndex, -1.1f, 0.5f);
+                            runningBottomY += slideFrac * (bubbleH + bubbleGap) * 0.72f;
+                        }
 
-                    float bubbleY0 = runningBottomY;
-                    float bubbleY1 = bubbleY0 + bubbleH;
-                    runningBottomY = bubbleY1 + bubbleGap;
+                        bubbleY0 = runningBottomY;
+                        bubbleY1 = bubbleY0 + bubbleH;
+                        runningBottomY = bubbleY1 + bubbleGap;
+                    }
 
                     float heightFromBase = bubbleY0 - wingBottomOffsetMeters;
                     float topFadeStart = maxWingStackMeters * 0.76f;
                     float stackFade = heightFromBase <= topFadeStart
                         ? 1f
                         : Mathf.Clamp01(1f - (heightFromBase - topFadeStart) / Mathf.Max(0.06f, maxWingStackMeters * 0.34f));
-                    float finalAlpha = Mathf.Clamp01(item.Alpha) * stackFade;
+                    float finalAlpha = Mathf.Clamp01(item.Alpha) * (speech ? 1f : stackFade);
                     if (finalAlpha <= 0.01f) continue;
 
-                    float bubbleX0 = rightWing ? 0f : -bubbleW;
-                    float bubbleX1 = rightWing ? bubbleW : 0f;
+                    byte alphaByte = (byte)Mathf.Clamp(Mathf.RoundToInt(finalAlpha * 255f), 0, 255);
+                    Color32 ink = speech ? new Color32(248, 250, 252, 255) : item.Color;
+                    float topLineBaselineY = bubbleY1 - padY - glyphH * (belowComic ? 0.87f : 0.80f);
 
-                    if (bubbleMaterial)
+                    if (belowComic)
+                    {
+                        float centerX = rightWing ? innerEdgeOffsetMeters : -innerEdgeOffsetMeters;
+                        float bubbleX0 = centerX - bubbleW * 0.5f;
+                        float bubbleX1 = centerX + bubbleW * 0.5f;
+                        float minGap = 0.12f * comicScale;
+                        if (rightWing && bubbleX0 < minGap)
+                        {
+                            bubbleX0 = minGap;
+                            bubbleX1 = bubbleX0 + bubbleW;
+                        }
+                        else if (!rightWing && bubbleX1 > -minGap)
+                        {
+                            bubbleX1 = -minGap;
+                            bubbleX0 = bubbleX1 - bubbleW;
+                        }
+
+                        var pivot = new Vector3((bubbleX0 + bubbleX1) * 0.5f, (bubbleY0 + bubbleY1) * 0.5f, 0f);
+                        float yawDeg = rightWing ? cantDeg : -cantDeg;
+                        var rot = Quaternion.Euler(0f, yawDeg, 0f) * Quaternion.Euler(comicTuning.pitchDeg, 0f, 0f);
+
+                        AppendBelowComicBalloon(item.Reaction, rightWing, bubbleX0, bubbleX1,
+                            bubbleY0, bubbleY1, finalAlpha, pivot, rot);
+
+                        int textStart = vertices.Count;
+                        for (int ln = 0; ln < lineCount; ln++)
+                        {
+                            var span = lineSpansScratch[ln];
+                            float cursorX = padX + 0.5f * (innerTextW - span.WidthMeters);
+                            float baselineY = topLineBaselineY - ln * lineStep;
+                            int end = span.Start + span.Length;
+                            for (int c = span.Start; c < end; c++)
+                            {
+                                EmitGlyphQuad(
+                                    item.Text[c], true, bubbleX0,
+                                    ref cursorX, baselineY, glyphH,
+                                    ink, alphaByte,
+                                    1f, 0f, false,
+                                    wingWidthMeters, wingBottomOffsetMeters, wingHeightMeters,
+                                    innerAzRad, wingAzSpanRad, minElevRad, elevSpanRad);
+                            }
+                            if (span.AppendEllipsis)
+                            {
+                                EmitGlyphQuad(
+                                    '…', true, bubbleX0,
+                                    ref cursorX, baselineY, glyphH,
+                                    ink, alphaByte,
+                                    1f, 0f, false,
+                                    wingWidthMeters, wingBottomOffsetMeters, wingHeightMeters,
+                                    innerAzRad, wingAzSpanRad, minElevRad, elevSpanRad);
+                            }
+                        }
+
+                        for (int v = textStart; v < vertices.Count; v++)
+                        {
+                            vertices[v] = pivot + rot * (vertices[v] - pivot);
+                            normals[v] = rot * normals[v];
+                        }
+                        continue;
+                    }
+
+                    float sideX0 = rightWing ? 0f : -bubbleW;
+                    float sideX1 = rightWing ? bubbleW : 0f;
+
+                    if (speech)
+                    {
+                        float outset = comicTuning != null ? comicTuning.enterOutset : .12f;
+                        float offset = (rightWing ? 1 : -1) * outset * Mathf.SmoothStep(0,1,item.AgeSec/.23f);
+                        sideX0 += offset;
+                        sideX1 += offset;
+                        AppendBalloon(item.Reaction, rightWing, innerEdgeOffsetMeters, sideX0, sideX1,
+                            bubbleY0, bubbleY1, finalAlpha, cosCant, sinCant);
+                    }
+                    else if (bubbleMaterial)
                     {
                         AppendBubbleNineSlice(
                             rightWing, innerEdgeOffsetMeters,
-                            bubbleX0, bubbleX1, bubbleY0, bubbleY1,
+                            sideX0, sideX1, bubbleY0, bubbleY1,
                             glyphH * 0.62f, finalAlpha,
                             cosCant, sinCant, curved,
                             wingWidthMeters, wingBottomOffsetMeters, wingHeightMeters,
                             innerAzRad, wingAzSpanRad, minElevRad, elevSpanRad);
                     }
 
-                    byte alphaByte = (byte)Mathf.Clamp(Mathf.RoundToInt(finalAlpha * 255f), 0, 255);
-                    float textStartX = bubbleX0 + padX;
-                    float topLineBaselineY = bubbleY1 - padY - glyphH * 0.80f;
-
+                    float textStartX = sideX0 + padX;
                     for (int ln = 0; ln < lineCount; ln++)
                     {
                         var span = lineSpansScratch[ln];
-                        float cursorX = textStartX;
+                        float cursorX = textStartX + (speech ? .5f * (innerTextW - span.WidthMeters) : 0);
                         float baselineY = topLineBaselineY - ln * lineStep;
                         int end = span.Start + span.Length;
                         for (int c = span.Start; c < end; c++)
@@ -961,7 +1100,7 @@ namespace ABPlayer
                             EmitGlyphQuad(
                                 item.Text[c], rightWing, innerEdgeOffsetMeters,
                                 ref cursorX, baselineY, glyphH,
-                                item.Color, alphaByte,
+                                ink, alphaByte,
                                 cosCant, sinCant, curved,
                                 wingWidthMeters, wingBottomOffsetMeters, wingHeightMeters,
                                 innerAzRad, wingAzSpanRad, minElevRad, elevSpanRad);
@@ -971,7 +1110,7 @@ namespace ABPlayer
                             EmitGlyphQuad(
                                 '…', rightWing, innerEdgeOffsetMeters,
                                 ref cursorX, baselineY, glyphH,
-                                item.Color, alphaByte,
+                                ink, alphaByte,
                                 cosCant, sinCant, curved,
                                 wingWidthMeters, wingBottomOffsetMeters, wingHeightMeters,
                                 innerAzRad, wingAzSpanRad, minElevRad, elevSpanRad);
@@ -987,11 +1126,18 @@ namespace ABPlayer
             }
 
             float totalSpanX = (innerEdgeOffsetMeters + wingWidthMeters) * 2f + 0.5f;
+            if (speech) wingHeightMeters = 1f;
             var meshBounds = curved
                 ? new Bounds(new Vector3(0f, 0.2f, PanoRadiusMeters), new Vector3(5.5f, 3.0f, 3.0f))
-                : new Bounds(Vector3.zero, new Vector3(totalSpanX, wingHeightMeters * 2f + 0.8f, 0.8f));
-            UploadTextMesh(meshBounds);
+                : belowComic
+                    ? new Bounds(new Vector3(0f, wingBottomOffsetMeters - 0.35f * comicScale, 0f), new Vector3(totalSpanX, 2.2f * comicScale, 1.6f * comicScale))
+                    : new Bounds(Vector3.zero, new Vector3(totalSpanX, wingHeightMeters * 2f + 0.8f, 0.8f));
+            UploadBubbles(meshBounds);
+        }
 
+        void UploadBubbles(Bounds meshBounds)
+        {
+            UploadTextMesh(meshBounds);
             if (bubbleMesh)
             {
                 bubbleMesh.Clear();
@@ -1053,12 +1199,14 @@ namespace ABPlayer
             indicesSub1.Clear();
 
             // Classic overlay mode renders outlined text only (zero bubble quads / draw calls).
+            audienceBubbles = 0;
             if (bubbleMesh && bubbleVertices.Count > 0)
                 bubbleMesh.Clear();
             bubbleVertices.Clear();
             bubbleUvs.Clear();
             bubbleColors.Clear();
             bubbleIndices.Clear();
+            ApplyTextSurfaceProfile(false);
             if (bubbleObject && bubbleObject.activeSelf)
                 bubbleObject.SetActive(false);
 
