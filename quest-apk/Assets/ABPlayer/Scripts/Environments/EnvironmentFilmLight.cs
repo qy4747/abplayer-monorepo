@@ -19,6 +19,7 @@ namespace ABPlayer
         static readonly int Gamma = Shader.PropertyToID("_SourceIsGamma");
         static readonly int Gain = Shader.PropertyToID("_VideoToneGain");
         static readonly int Offset = Shader.PropertyToID("_VideoToneOffset");
+        static readonly int Saturation = Shader.PropertyToID("_VideoSaturation");
 
         Material filter;
         RenderTexture sourceGrid, current, previous;
@@ -28,6 +29,7 @@ namespace ABPlayer
         int layout, buffers;
         uint updates;
         Vector4 gain, offset;
+        float saturation = 1f;
         float lastChange, lastStep;
         bool valid, unavailable, sampledPhoto;
         float appliedDim;
@@ -117,7 +119,8 @@ namespace ABPlayer
             bool reset = !valid || sampledPhoto || session != player.currentTrackedPlaySessionId ||
                 track != player.CurrentTrackId || layout != packing;
             bool dirty = reset || source != rgb || buffers != player.NativeBuffersThisSelection ||
-                updates != rgb.updateCount || gain != player.ToneGain || offset != player.ToneOffset;
+                updates != rgb.updateCount || gain != player.ToneGain || offset != player.ToneOffset ||
+                Mathf.Abs(saturation - player.ToneSaturation) > 1e-4f;
             float now = Time.unscaledTime;
             // Some Unity texture providers replace their contents in-place.
             dirty |= player.NativeBuffersThisSelection == 0 && player.IsPlaying != null &&
@@ -132,6 +135,7 @@ namespace ABPlayer
                 updates = rgb.updateCount;
                 gain = player.ToneGain;
                 offset = player.ToneOffset;
+                saturation = player.ToneSaturation;
                 lastChange = now;
             }
             // Let the tiny history settle between movie frames and on pause.
@@ -144,14 +148,14 @@ namespace ABPlayer
                 float fall = camp ? rise : 1f - Mathf.Exp(-dt * 15f);
                 bool snap = (reset && !camp) || now - lastChange >= settle;
                 Filter(rgb, dirty, packing, Application.platform == RuntimePlatform.Android,
-                    gain, offset, snap ? Vector2.one : new Vector2(rise, fall), camp, reset);
+                    gain, offset, snap ? Vector2.one : new Vector2(rise, fall), camp, reset, saturation);
                 lastStep = now;
                 valid = true;
             }
         }
 
         void Filter(Texture rgb, bool dirty, int packing, bool gamma, Vector4 tone, Vector4 bias,
-            Vector2 rates, bool camp = false, bool clear = false)
+            Vector2 rates, bool camp = false, bool clear = false, float sat = 1f)
         {
             var active = RenderTexture.active;
             try
@@ -162,6 +166,7 @@ namespace ABPlayer
                     filter.SetFloat(Gamma, gamma ? 1f : 0f);
                     filter.SetVector(Gain, tone);
                     filter.SetVector(Offset, bias);
+                    filter.SetFloat(Saturation, sat);
                     Graphics.Blit(rgb, sourceGrid, filter, 0);
                 }
                 // Never sample the render target being written. A new session

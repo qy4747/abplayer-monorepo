@@ -14,7 +14,7 @@ namespace ABPlayer
         public TMP_Text versionCode;
 
         TMP_InputField avm, spatial, accessToken, webLoginInput;
-        TMP_Text status, serviceSummary, audioHint;
+        TMP_Text status, serviceSummary, audioHint, depthCalibrationSummary;
         RawImage loginCode, webLoginImage;
         Texture2D webLoginTexture;
         RectTransform loginPanel, loginBackdrop, webLoginHost, qrLoginHost;
@@ -29,10 +29,13 @@ namespace ABPlayer
 #endif
         readonly Tween loginFade = new();
         IDisposable viewChanges, overlayChanges;
-        Button[] audioModeButtons, audioPresetButtons;
+        Button[] audioModeButtons, audioPresetButtons, depthPresetButtons;
         Button followSceneReverbButton, spatialEnvironmentButton, cameraPermissionButton, showAvmLibraryButton, showCloudDriveButton, showEmbyButton, loginBilibiliButton, logoutBilibiliButton;
         Button bilibiliOverseasButton;
         Button sceneAntialiasingButton, ambienceButton, globalGesturesButton;
+        Button pcAutoEnhanceButton, cinemaRefreshMatchButton;
+        Button openDepthCalibrationButton, resetDepthCalibrationButton;
+        OnDeviceDepthController subscribedDepth;
 
         public static SettingsPanelView Instance { get; private set; }
 
@@ -100,6 +103,7 @@ namespace ABPlayer
             }
             if (!avm) BuildConnectionForm();
             RefreshAudioControls();
+            RefreshDepthCalibrationControls();
             var store = Store;
             if (avm && store != null)
             {
@@ -115,6 +119,7 @@ namespace ABPlayer
             RefreshBilibiliOverseasToggle();
             RefreshSceneAntialiasing();
             RefreshGlobalGesturesToggle();
+            RefreshEnhanceToggles();
             RefreshPermissionControl();
         }
 
@@ -131,40 +136,40 @@ namespace ABPlayer
             root.anchorMax = Vector2.one;
             root.offsetMin = root.offsetMax = Vector2.zero;
 
-            avm = Field("AvmOrigin", "AVM 片匣地址（可选）", 265f, false, "可选，留空不启用，如 http://主机:8770");
-            spatial = Field("SpatialOrigin", "PC 3D 转换地址（可选）", 177f, false, "可选，留空不启用，如 http://主机:8790");
-            accessToken = Field("AvmToken", "AVM 片匣访问令牌", 89f, true, "输入访问令牌");
+            avm = Field("AvmOrigin", "AVM 片匣地址（可选）", 278f, false, "可选，留空不启用，如 http://主机:8770");
+            spatial = Field("SpatialOrigin", "PC 3D 转换地址（可选）", 216f, false, "可选，留空不启用，如 http://主机:8790");
+            accessToken = Field("AvmToken", "AVM 片匣访问令牌", 154f, true, "输入访问令牌");
             avm.onValueChanged.AddListener(_ => UpdateTokenHint());
 
             // Optional one-click passthrough blur permission trigger (Option A: hidden once granted or outside Quest).
             cameraPermissionButton = CatalogWidgets.PillButton(root, "开启实景毛玻璃权限",
                 PassthroughCameraCaptureManager.RequestCameraPermission, appearance, false, false, ControlFontSize);
             cameraPermissionButton.name = "EnablePassthroughGlassPermission";
-            Place((RectTransform)cameraPermissionButton.transform, -760f, -8f, 280f, 48f);
+            Place((RectTransform)cameraPermissionButton.transform, -760f, 88f, 280f, 44f);
 
-            // Dedicated "侧栏显示" row so the primary action row at y=-8 never overflows.
-            Label("SidebarVisibilityLabel", "侧栏显示", -650f, -74f, 500f);
+            // Dedicated "侧栏显示" row so the primary action row at y=88 never overflows.
+            Label("SidebarVisibilityLabel", "侧栏显示", -650f, 32f, 500f);
             showAvmLibraryButton = CatalogWidgets.PillButton(root, "显示 AVM 片匣：开",
                 ToggleAvmLibrary, appearance, Store == null || Store.AvmEnabled, false, ControlFontSize);
             showAvmLibraryButton.name = "ToggleAvmLibrary";
-            Place((RectTransform)showAvmLibraryButton.transform, -216f, -74f, 268f, 48f);
+            Place((RectTransform)showAvmLibraryButton.transform, -216f, 32f, 268f, 44f);
 
             showCloudDriveButton = CatalogWidgets.PillButton(root, "显示网盘：开",
                 ToggleCloudDrive, appearance, Store == null || Store.CloudDriveEnabled, false, ControlFontSize);
             showCloudDriveButton.name = "ToggleCloudDrive";
-            Place((RectTransform)showCloudDriveButton.transform, 58f, -74f, 240f, 48f);
+            Place((RectTransform)showCloudDriveButton.transform, 58f, 32f, 240f, 44f);
 
             showEmbyButton = CatalogWidgets.PillButton(root, "显示 Emby：开",
                 ToggleEmby, appearance, Store == null || Store.EmbyEnabled, false, ControlFontSize);
             showEmbyButton.name = "ToggleEmby";
-            Place((RectTransform)showEmbyButton.transform, 318f, -74f, 240f, 48f);
+            Place((RectTransform)showEmbyButton.transform, 318f, 32f, 240f, 44f);
 
             if (GlobalHandGestures.Available)
             {
                 globalGesturesButton = CatalogWidgets.PillButton(root, "全局手势：开",
                     ToggleGlobalGestures, appearance, GlobalHandGestures.Enabled, false, ControlFontSize);
                 globalGesturesButton.name = "ToggleGlobalGestures";
-                Place((RectTransform)globalGesturesButton.transform, 696f, -74f, 264f, 48f);
+                Place((RectTransform)globalGesturesButton.transform, 696f, 32f, 264f, 44f);
                 RefreshGlobalGesturesToggle();
             }
 
@@ -178,20 +183,20 @@ namespace ABPlayer
             logoutBilibiliButton = ActionButton("LogoutBilibili", "退出 B站", 752f, 150f, LogoutBilibili);
             logoutBilibiliButton.gameObject.SetActive(false);
 
-            serviceSummary = CatalogWidgets.PanelText(root, "ServiceAvailabilitySummary", "", 18f, new Color(1f, 1f, 1f, 0.80f));
-            Place(serviceSummary.rectTransform, 0f, -124f, 1780f, 34f);
+            serviceSummary = CatalogWidgets.PanelText(root, "ServiceAvailabilitySummary", "", 17.5f, new Color(1f, 1f, 1f, 0.80f));
+            Place(serviceSummary.rectTransform, 0f, -12f, 1780f, 28f);
 
-            status = CatalogWidgets.PanelText(root, "ConnectionStatus", "", ControlFontSize, new Color(1f, 1f, 1f, 0.94f));
-            Place(status.rectTransform, 0f, -160f, 1780f, 36f);
+            status = CatalogWidgets.PanelText(root, "ConnectionStatus", "", 19f, new Color(1f, 1f, 1f, 0.94f));
+            Place(status.rectTransform, 0f, -42f, 1780f, 28f);
 
             // Spatial Audio section
             var dividerRect = CatalogWidgets.Rect(root, "AudioDivider");
-            Place(dividerRect, 0f, -190f, 1800f, 2f);
+            Place(dividerRect, 0f, -66f, 1800f, 2f);
             var dividerImg = dividerRect.gameObject.AddComponent<Image>();
             dividerImg.color = new Color(1f, 1f, 1f, 0.16f);
             dividerImg.raycastTarget = false;
 
-            Label("AudioModeLabel", "空间音频模式", -650f, -254f, 500f);
+            Label("AudioModeLabel", "空间音频模式", -650f, -104f, 500f);
             audioModeButtons = new Button[AudioModes.Length];
             for (int i = 0; i < AudioModes.Length; i++)
             {
@@ -200,11 +205,11 @@ namespace ABPlayer
                     () => SpatialAudioBridge.SetMode(spec.mode), appearance,
                     SpatialAudioBridge.Mode == spec.mode, false, ControlFontSize);
                 btn.name = spec.id;
-                Place((RectTransform)btn.transform, 77f + i * 204f, -254f, 186f, 50f);
+                Place((RectTransform)btn.transform, 77f + i * 204f, -104f, 186f, 44f);
                 audioModeButtons[i] = btn;
             }
 
-            Label("AudioPresetLabel", "音效预设", -650f, -326f, 500f);
+            Label("AudioPresetLabel", "音效预设", -650f, -158f, 500f);
             int presetCount = Mathf.Min(5, SpatialAudioBridge.PresetCount);
             audioPresetButtons = new Button[presetCount];
             for (int i = 0; i < presetCount; i++)
@@ -215,28 +220,28 @@ namespace ABPlayer
                     () => SpatialAudioBridge.SetPreset(presetIndex), appearance,
                     SpatialAudioBridge.Preset == presetIndex, false, ControlFontSize);
                 btn.name = "AudioPreset" + SpatialAudioBridge.PresetName(presetIndex);
-                Place((RectTransform)btn.transform, 61f + i * 170f, -326f, 154f, 48f);
+                Place((RectTransform)btn.transform, 61f + i * 170f, -158f, 154f, 44f);
                 audioPresetButtons[i] = btn;
             }
 
-            Label("AudioReverbLabel", "空间环境与混响", -650f, -398f, 500f);
+            Label("AudioReverbLabel", "空间环境与混响", -650f, -212f, 500f);
             ambienceButton = CatalogWidgets.PillButton(root, "环境声：" + SpatialAudioBridge.AmbienceLevelDisplayName,
                 () => SpatialAudioBridge.CycleAmbienceLevel(),
                 appearance, SpatialAudioBridge.AmbienceEnabled, false, ControlFontSize);
             ambienceButton.name = "AudioAmbience";
-            Place((RectTransform)ambienceButton.transform, -124f, -398f, 184f, 48f);
+            Place((RectTransform)ambienceButton.transform, -124f, -212f, 184f, 44f);
 
             followSceneReverbButton = CatalogWidgets.PillButton(root, "跟随场景混响",
                 () => SpatialAudioBridge.SetFollowSceneReverb(!SpatialAudioBridge.FollowSceneReverb),
                 appearance, SpatialAudioBridge.FollowSceneReverb, false, ControlFontSize);
             followSceneReverbButton.name = "AudioFollowSceneReverb";
-            Place((RectTransform)followSceneReverbButton.transform, 94f, -398f, 220f, 48f);
+            Place((RectTransform)followSceneReverbButton.transform, 94f, -212f, 220f, 44f);
 
             spatialEnvironmentButton = CatalogWidgets.PillButton(root, "环境：透视空间",
                 () => EnvironmentDockButton.Instance?.OpenPopupFromExternal(),
                 appearance, false, false, ControlFontSize);
             spatialEnvironmentButton.name = "SettingsSpatialEnvironment";
-            Place((RectTransform)spatialEnvironmentButton.transform, 356f, -398f, 272f, 48f);
+            Place((RectTransform)spatialEnvironmentButton.transform, 356f, -212f, 272f, 44f);
 
             if (SceneAntialiasing.Available)
             {
@@ -244,12 +249,72 @@ namespace ABPlayer
                     ToggleSceneAntialiasing, appearance, SceneAntialiasing.Enabled, false, ControlFontSize);
                 sceneAntialiasingButton.name = "ToggleSceneAntialiasing";
                 var environmentRow = ((RectTransform)spatialEnvironmentButton.transform).anchoredPosition.y;
-                Place((RectTransform)sceneAntialiasingButton.transform, 668f, environmentRow, 320f, 48f);
+                Place((RectTransform)sceneAntialiasingButton.transform, 668f, environmentRow, 320f, 44f);
                 RefreshSceneAntialiasing();
             }
 
-            audioHint = CatalogWidgets.PanelText(root, "AudioHint", "", 18f, new Color(1f, 1f, 1f, 0.85f));
-            Place(audioHint.rectTransform, 0f, -450f, 1780f, 36f);
+            audioHint = CatalogWidgets.PanelText(root, "AudioHint", "", 17f, new Color(1f, 1f, 1f, 0.85f));
+            Place(audioHint.rectTransform, 0f, -254f, 1780f, 28f);
+
+            var enhanceDivider = CatalogWidgets.Rect(root, "VideoEnhanceDivider");
+            Place(enhanceDivider, 0f, -278f, 1800f, 2f);
+            var enhanceDividerImg = enhanceDivider.gameObject.AddComponent<Image>();
+            enhanceDividerImg.color = new Color(1f, 1f, 1f, 0.16f);
+            enhanceDividerImg.raycastTarget = false;
+
+            Label("VideoEnhanceLabel", "画质与帧率", -650f, -316f, 500f);
+            pcAutoEnhanceButton = CatalogWidgets.PillButton(root, "PC 自动画质增强：开",
+                TogglePcAutoEnhance, appearance,
+                VideoEnhanceController.Instance == null || VideoEnhanceController.Instance.AllowPcAutoEnhance,
+                false, ControlFontSize);
+            pcAutoEnhanceButton.name = "TogglePcAutoEnhance";
+            Place((RectTransform)pcAutoEnhanceButton.transform, -74f, -316f, 336f, 44f);
+
+            cinemaRefreshMatchButton = CatalogWidgets.PillButton(root, "影院刷新率匹配：关",
+                ToggleCinemaRefreshMatch, appearance,
+                VideoEnhanceController.Instance != null && VideoEnhanceController.Instance.CinemaRefreshMatchEnabled,
+                false, ControlFontSize);
+            cinemaRefreshMatchButton.name = "ToggleCinemaRefreshMatch";
+            Place((RectTransform)cinemaRefreshMatchButton.transform, 294f, -316f, 356f, 44f);
+            RefreshEnhanceToggles();
+
+            // On-Device 2D->3D visual calibration section (presets + live big-screen demo entry)
+            var depthDivider = CatalogWidgets.Rect(root, "DepthCalibrationDivider");
+            Place(depthDivider, 0f, -352f, 1800f, 2f);
+            var depthDividerImg = depthDivider.gameObject.AddComponent<Image>();
+            depthDividerImg.color = new Color(1f, 1f, 1f, 0.16f);
+            depthDividerImg.raycastTarget = false;
+
+            Label("DepthCalibrationLabel", "端侧 2D→3D 视觉调校", -650f, -392f, 500f);
+            OnDeviceDepthPreset[] depthPresets =
+            {
+                OnDeviceDepthPreset.Comfort,
+                OnDeviceDepthPreset.Standard,
+                OnDeviceDepthPreset.Strong
+            };
+            depthPresetButtons = new Button[depthPresets.Length];
+            for (int i = 0; i < depthPresets.Length; i++)
+            {
+                var preset = depthPresets[i];
+                var btn = CatalogWidgets.PillButton(root, OnDeviceDepthController.PresetLabel(preset),
+                    () => SelectDepthPreset(preset), appearance, false, false, ControlFontSize);
+                btn.name = "SettingsDepthPreset_" + preset;
+                Place((RectTransform)btn.transform, 46f + i * 140f, -392f, 128f, 44f);
+                depthPresetButtons[i] = btn;
+            }
+
+            openDepthCalibrationButton = CatalogWidgets.PillButton(root, "进入示例调校 ›",
+                OpenDepthCalibrationDemo, appearance, false, false, ControlFontSize);
+            openDepthCalibrationButton.name = "OpenDepthCalibrationDemo";
+            Place((RectTransform)openDepthCalibrationButton.transform, 548f, -392f, 236f, 44f);
+
+            resetDepthCalibrationButton = CatalogWidgets.PillButton(root, "恢复默认",
+                ResetDepthCalibrationDefaults, appearance, false, false, 18f);
+            resetDepthCalibrationButton.name = "ResetDepthCalibration";
+            Place((RectTransform)resetDepthCalibrationButton.transform, 754f, -392f, 140f, 44f);
+
+            depthCalibrationSummary = CatalogWidgets.PanelText(root, "DepthCalibrationSummary", "", 17f, new Color(1f, 1f, 1f, 0.85f));
+            Place(depthCalibrationSummary.rectTransform, 0f, -436f, 1780f, 30f);
 
             loginBackdrop = CatalogWidgets.Rect(root, "扫码遮罩");
             CatalogWidgets.Stretch(loginBackdrop);
@@ -328,7 +393,7 @@ namespace ABPlayer
             TMP_Text Label(string id, string caption, float x, float y, float width)
             {
                 var label = CatalogWidgets.PanelText(root, id, caption, LabelFontSize, Color.white);
-                Place(label.rectTransform, x, y, width, 50f);
+                Place(label.rectTransform, x, y, width, 44f);
                 return label;
             }
 
@@ -338,7 +403,7 @@ namespace ABPlayer
                 var field = CatalogWidgets.Input(root, "", caption, appearance, null);
                 field.name = id;
                 foreach (var icon in field.GetComponentsInChildren<Button>(true)) icon.gameObject.SetActive(false);
-                Place((RectTransform)field.transform, 404f, y, 840f, appearance.searchSize.y);
+                Place((RectTransform)field.transform, 404f, y, 840f, Mathf.Min(52f, appearance.searchSize.y));
                 field.contentType = secret ? TMP_InputField.ContentType.Password : TMP_InputField.ContentType.Standard;
                 field.lineType = TMP_InputField.LineType.SingleLine;
                 field.keyboardType = TouchScreenKeyboardType.Default;
@@ -355,7 +420,7 @@ namespace ABPlayer
             {
                 var button = CatalogWidgets.PillButton(root, caption, () => action(), appearance, false, false, ControlFontSize);
                 button.name = id;
-                Place((RectTransform)button.transform, x, -8f, width, 48f);
+                Place((RectTransform)button.transform, x, 88f, width, 44f);
                 return button;
             }
         }
@@ -540,6 +605,51 @@ namespace ABPlayer
             CatalogWidgets.SetPillSelected(globalGesturesButton, enabled);
             var label = globalGesturesButton.GetComponentInChildren<TMP_Text>(true);
             if (label) label.text = enabled ? "全局手势：开" : "全局手势：关";
+        }
+
+        void TogglePcAutoEnhance()
+        {
+            Haptics.Click();
+            var enh = VideoEnhanceController.Instance;
+            if (enh == null) return;
+            bool next = !enh.AllowPcAutoEnhance;
+            enh.SetAllowPcAutoEnhance(next, persist: true);
+            RefreshEnhanceToggles();
+            if (status) status.text = next
+                ? "已开启 PC 自动画质增强：播放电脑本地/AVM 视频时将原片秒开并在后台无感热切 AI 增强流。"
+                : "已关闭 PC 自动画质增强：仅使用头显端侧超分与刷新率匹配，不走 PC 实时流。";
+        }
+
+        void ToggleCinemaRefreshMatch()
+        {
+            Haptics.Click();
+            var enh = VideoEnhanceController.Instance;
+            if (enh == null) return;
+            bool next = !enh.CinemaRefreshMatchEnabled;
+            enh.SetCinemaRefreshMatch(next, persist: true);
+            RefreshEnhanceToggles();
+            if (status) status.text = next
+                ? "已开启影院刷新率匹配（实验）：长片 24fps 播放时优先切 96Hz（回退 72Hz），切频瞬间可能有短暂微闪。"
+                : "已关闭影院刷新率匹配，屏幕保持 90Hz 稳定输出。";
+        }
+
+        void RefreshEnhanceToggles()
+        {
+            var enh = VideoEnhanceController.Instance;
+            if (pcAutoEnhanceButton)
+            {
+                bool on = enh == null || enh.AllowPcAutoEnhance;
+                CatalogWidgets.SetPillSelected(pcAutoEnhanceButton, on);
+                var label = pcAutoEnhanceButton.GetComponentInChildren<TMP_Text>(true);
+                if (label) label.text = on ? "PC 自动画质增强：开" : "PC 自动画质增强：关";
+            }
+            if (cinemaRefreshMatchButton)
+            {
+                bool on = enh != null && enh.CinemaRefreshMatchEnabled;
+                CatalogWidgets.SetPillSelected(cinemaRefreshMatchButton, on);
+                var label = cinemaRefreshMatchButton.GetComponentInChildren<TMP_Text>(true);
+                if (label) label.text = on ? "影院刷新率匹配：开" : "影院刷新率匹配：关";
+            }
         }
 
         void OnCapabilitiesChanged(ServiceCapabilitySnapshot _) => RefreshServiceAndAccountStatus();
@@ -1066,12 +1176,83 @@ namespace ABPlayer
             }
         }
 
+        OnDeviceDepthController ResolveDepthController()
+        {
+            var player = MyVulkanSurfacePlugin.Instance;
+            if (!player) return null;
+            var ctrl = player.OnDeviceDepth ?? player.GetComponent<OnDeviceDepthController>();
+            if (!ctrl) ctrl = player.gameObject.AddComponent<OnDeviceDepthController>();
+            return ctrl;
+        }
+
+        void EnsureDepthSubscription()
+        {
+            var ctrl = ResolveDepthController();
+            if (ReferenceEquals(subscribedDepth, ctrl)) return;
+            if (subscribedDepth) subscribedDepth.StateChanged -= RefreshDepthCalibrationControls;
+            subscribedDepth = ctrl;
+            if (subscribedDepth) subscribedDepth.StateChanged += RefreshDepthCalibrationControls;
+        }
+
+        void SelectDepthPreset(OnDeviceDepthPreset preset)
+        {
+            EnsureDepthSubscription();
+            if (!subscribedDepth) return;
+            Haptics.Click();
+            subscribedDepth.ApplyPreset(preset, persist: true);
+            RefreshDepthCalibrationControls();
+        }
+
+        void ResetDepthCalibrationDefaults()
+        {
+            EnsureDepthSubscription();
+            if (!subscribedDepth) return;
+            Haptics.Click();
+            subscribedDepth.ResetAllSettings(persist: true);
+            RefreshDepthCalibrationControls();
+        }
+
+        void OpenDepthCalibrationDemo()
+        {
+            CloseLogin();
+            Haptics.Click();
+            var mgr = PlayerApp.GetVideoPlayerManager();
+            if (mgr == null || !mgr.PlayDepthCalibrationDemo())
+            {
+                if (status) status.text = "未找到内置 3D 调校示例视频";
+            }
+        }
+
+        void RefreshDepthCalibrationControls()
+        {
+            EnsureDepthSubscription();
+            var ctrl = subscribedDepth;
+            if (depthPresetButtons != null && ctrl)
+            {
+                for (int i = 0; i < depthPresetButtons.Length; i++)
+                {
+                    if (depthPresetButtons[i])
+                        CatalogWidgets.SetPillSelected(depthPresetButtons[i], ctrl.MatchesPreset((OnDeviceDepthPreset)i));
+                }
+            }
+            if (resetDepthCalibrationButton && ctrl)
+                resetDepthCalibrationButton.interactable = !ctrl.IsAllDefaults;
+            if (depthCalibrationSummary && ctrl)
+            {
+                string switches =
+                    $"滤镜 {(ctrl.DepthFilterEnabled ? "开" : "关")} · 平滑 {(ctrl.SmoothingEnabled ? "开" : "关")} · 边缘融合 {(ctrl.EdgeBlendEnabled ? "开" : "关")}";
+                depthCalibrationSummary.text =
+                    $"当前：{ctrl.ActivePresetSummaryLabel()}  ·  强度 {ctrl.StereoStrength * 100f:0.00}%  ·  会聚 {Mathf.RoundToInt(ctrl.Convergence * 100f)}%  ·  对比度 {ctrl.DepthContrast:0.00}x  ·  自适应 {Mathf.RoundToInt(ctrl.AdaptiveContrast * 100f)}%  ·  {switches}";
+            }
+        }
+
         void OnDestroy()
         {
             if (Instance == this) Instance = null;
             CloseLogin();
             viewChanges?.Dispose();
             overlayChanges?.Dispose();
+            if (subscribedDepth) subscribedDepth.StateChanged -= RefreshDepthCalibrationControls;
             SpatialAudioBridge.Changed -= RefreshAudioControls;
             VirtualEnvironmentManager.EnvironmentChanged -= OnVirtualEnvironmentChanged;
             PassthroughCameraCaptureManager.PermissionChanged -= RefreshPermissionControl;

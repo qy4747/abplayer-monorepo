@@ -28,8 +28,10 @@ namespace ABPlayer
             }
         }
 
-        internal LoungeTextures(MonoBehaviour owner, Action changed = null, Func<int, bool> shouldDeferUpload = null)
+        readonly bool album;
+        internal LoungeTextures(MonoBehaviour owner, Action changed = null, Func<int, bool> shouldDeferUpload = null, bool album = false)
         {
+            this.album = album;
             this.owner = owner;
             this.changed = changed;
             this.shouldDeferUpload = shouldDeferUpload;
@@ -67,23 +69,23 @@ namespace ABPlayer
         }
 
 #if UNITY_ANDROID && !UNITY_EDITOR
-        static sbyte[] DecodeRgbaOnWorker(LoungeFile file, int limit, CancellationToken token)
+        static sbyte[] DecodeRgbaOnWorker(LoungeFile file, int limit, IntPtr cls, IntPtr mid, CancellationToken token)
         {
+            if (cls == IntPtr.Zero || mid == IntPtr.Zero) return null;
             var bytes = LoungeIO.Bytes(file, true, token);
             token.ThrowIfCancellationRequested();
+            return DecodeRgbaOnWorker(bytes, limit, cls, mid);
+        }
+
+        internal static sbyte[] DecodeRgbaOnWorker(byte[] bytes, int limit, IntPtr cls, IntPtr mid)
+        {
             if (bytes == null || bytes.Length == 0) return null;
 
-            AndroidJNI.AttachCurrentThread();
-            IntPtr cls = IntPtr.Zero;
+            if (AndroidJNI.AttachCurrentThread() != 0) return null;
             IntPtr jSrc = IntPtr.Zero;
             IntPtr jRes = IntPtr.Zero;
             try
             {
-                cls = AndroidJNI.FindClass("com/abplayer/xr/LoungeMedia");
-                if (cls == IntPtr.Zero) return null;
-                IntPtr mid = AndroidJNI.GetStaticMethodID(cls, "decodeRgba", "([BI)[B");
-                if (mid == IntPtr.Zero) return null;
-
                 var srcSBytes = new sbyte[bytes.Length];
                 Buffer.BlockCopy(bytes, 0, srcSBytes, 0, bytes.Length);
                 jSrc = AndroidJNI.ToSByteArray(srcSBytes);
@@ -107,7 +109,6 @@ namespace ABPlayer
             {
                 if (jRes != IntPtr.Zero) AndroidJNI.DeleteLocalRef(jRes);
                 if (jSrc != IntPtr.Zero) AndroidJNI.DeleteLocalRef(jSrc);
-                if (cls != IntPtr.Zero) AndroidJNI.DeleteLocalRef(cls);
                 AndroidJNI.DetachCurrentThread();
             }
         }
@@ -122,8 +123,8 @@ namespace ABPlayer
 
 #if UNITY_ANDROID && !UNITY_EDITOR
             sbyte[] rgbaPacket = null;
-            if (resolved != null)
-                yield return LoungeIO.Run(() => DecodeRgbaOnWorker(resolved, limit, token),
+            if (resolved != null && CoverTextureCache.TryGetLoungeMediaDecodeRgba(out IntPtr cls, out IntPtr mid))
+                yield return LoungeIO.Run(() => DecodeRgbaOnWorker(resolved, limit, cls, mid, token),
                     (packet, e) => { rgbaPacket = packet; slot.Error = e; }, token);
 
             // Never interrupt an active 90Hz slide animation with background prefetch uploads,
@@ -136,7 +137,7 @@ namespace ABPlayer
             if (LoungeRules.TryParseRawRgbaHeader(rgbaPacket, limit, out int w, out int h))
             {
                 lastUploadFrame = Time.frameCount;
-                var texture = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false, linear: false)
+                var texture = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: album, linear: false)
                 {
                     wrapMode = TextureWrapMode.Clamp,
                     filterMode = FilterMode.Bilinear,
@@ -146,7 +147,7 @@ namespace ABPlayer
                 try
                 {
                     texture.SetPixelData(rgbaPacket, 0, 8);
-                    texture.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+                    texture.Apply(updateMipmaps: album, makeNoLongerReadable: !album);
                     valid = true;
                 }
                 catch (Exception) { }
@@ -167,14 +168,14 @@ namespace ABPlayer
             if (data != null)
             {
                 lastUploadFrame = Time.frameCount;
-                var texture = new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: false, linear: false)
+                var texture = new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: album, linear: false)
                 {
                     wrapMode = TextureWrapMode.Clamp,
                     filterMode = FilterMode.Bilinear,
                     name = "Lounge page"
                 };
                 bool valid = false;
-                try { valid = texture.LoadImage(data, true) && texture.width <= LoungeRules.MaxEdge && texture.height <= LoungeRules.MaxEdge; }
+                try { valid = texture.LoadImage(data, !album) && texture.width <= LoungeRules.MaxEdge && texture.height <= LoungeRules.MaxEdge; }
                 catch (Exception) { }
                 if (valid) slot.Image = texture;
                 else UnityEngine.Object.Destroy(texture);

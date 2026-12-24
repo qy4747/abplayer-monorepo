@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import threading
+import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -52,6 +53,14 @@ class HlsPlaylistReader:
 
     def read(self, *, strict: bool = False) -> HlsPlaylistProgress:
         try:
+            # Windows may briefly deny open while FFmpeg atomically replaces
+            # the playlist. Never retry malformed data or an arbitrary I/O error.
+            if strict and os.name == "nt":
+                for delay in (0.005, 0.015, 0.035):
+                    try:
+                        return self._read(strict)
+                    except PermissionError:
+                        time.sleep(delay)
             return self._read(strict)
         except (OSError, ValueError) as exc:
             self._identity = None
@@ -547,6 +556,7 @@ class ProgressiveHlsEncoder:
         video_bitrate: str | None = None,
         video_maxrate: str | None = None,
         video_bufsize: str | None = None,
+        output_profile: str = "quest",
     ) -> None:
         if (output_dir is None) != (on_segment is not None):
             raise ValueError("Choose a directory or an in-memory HLS consumer")
@@ -567,7 +577,7 @@ class ProgressiveHlsEncoder:
         self.start_seconds = start_seconds
         self.audio_resume_delta_ticks = audio_resume_delta_ticks
         self.audio_duration = audio_duration
-        auto_br, auto_max, auto_buf = config.effective_video_bitrates(width, height, fps)
+        auto_br, auto_max, auto_buf = config.effective_video_bitrates(width, height, fps, output_profile)
         self.video_bitrate = video_bitrate or auto_br
         self.video_maxrate = video_maxrate or auto_max
         self.video_bufsize = video_bufsize or auto_buf

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .gpu_profile import (
@@ -268,6 +268,11 @@ class ServerConfig:
             env_val = _env_int("SPATIAL_BATCH_SIZE")
             self.stereo_batch_size = env_val if env_val is not None else profile.stereo_batch_size
 
+        for name in ("max_eye_height", "fast_max_eye_height", "realtime_max_sbs_width",
+                     "offline_max_eye_height", "offline_fast_max_eye_height", "offline_max_sbs_width"):
+            if getattr(self, name) is not None or _env_int("SPATIAL_" + name.upper()) is not None:
+                explicit.add(name)
+
         if self.max_eye_height is None:
             env_val = _env_int("SPATIAL_MAX_EYE_HEIGHT")
             self.max_eye_height = _positive_dim(env_val, profile.max_eye_height, minimum=128)
@@ -373,7 +378,28 @@ class ServerConfig:
     def offline_gpu_profile(self) -> GpuProfile:
         return self._offline_gpu_profile
 
-    def resolve_render_defaults(self, quality_preset: str, render_profile: str = "realtime") -> EffectiveRenderDefaults:
+    def resolve_render_defaults(self, quality_preset: str, render_profile: str = "realtime",
+                                output_profile: str = "quest", realtime_eye_height: int = 0) -> EffectiveRenderDefaults:
+        base = self._render_defaults(quality_preset, render_profile)
+        if output_profile != "pico_space_pro":
+            return base
+        # Full-SBS limits, never upscale smaller sources. Keep explicit operator limits.
+        height, width = base.max_eye_height, base.max_sbs_width
+        if base.video_codec == "hevc_nvenc":
+            height, width = {"ultra": (2160, 7680), "balanced": (1440, 5120)}.get(
+                base.profile.tier, (height, width))
+        if realtime_eye_height > 0 and render_profile == "realtime":
+            height = min(height, realtime_eye_height)
+            width = min(width, realtime_eye_height * 32 // 9)
+        eye_key = ("offline_" if render_profile == "offline" else "") + (
+            "fast_max_eye_height" if quality_preset == "fast" else "max_eye_height")
+        if eye_key in self._explicit_fields:
+            height = min(height, base.max_eye_height)
+        if render_profile + "_max_sbs_width" in self._explicit_fields:
+            width = min(width, base.max_sbs_width)
+        return replace(base, max_eye_height=height, max_sbs_width=width)
+
+    def _render_defaults(self, quality_preset: str, render_profile: str) -> EffectiveRenderDefaults:
         """Single source of truth for realtime vs offline render parameters."""
         is_fast = quality_preset == "fast"
         is_offline = render_profile == "offline"
@@ -410,7 +436,8 @@ class ServerConfig:
             explicit_batch_size="stereo_batch_size" in self._explicit_fields,
         )
 
-    def effective_video_bitrates(self, width: int, height: int, fps: float) -> tuple[str, str, str]:
+    def effective_video_bitrates(self, width: int, height: int, fps: float,
+                                  output_profile: str = "quest") -> tuple[str, str, str]:
         return resolve_video_bitrates(
             width,
             height,
@@ -419,6 +446,7 @@ class ServerConfig:
             base_maxrate=self.video_maxrate or "42M",
             base_bufsize=self.video_bufsize or "56M",
             auto_scale=not self._explicit_video_bitrate,
+            **({"max_auto_mbps": 160} if output_profile == "pico_space_pro" else {}),
         )
 
     def ensure_dirs(self) -> None:

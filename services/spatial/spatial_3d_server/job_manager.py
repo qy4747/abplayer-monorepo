@@ -40,6 +40,7 @@ from .models import (
     MetricStage,
     QualityPreset,
     RenderProfile,
+    OutputProfile,
     SourceKind,
     SpatialItem,
     StereoMode,
@@ -215,6 +216,8 @@ class JobRecord:
     prefix: tuple[tuple[str, int], ...] = ()
     cached_ends: tuple[float, ...] = ()
     recent_rate: float = 0.0
+    # Pin the probed level for the lifetime of this HLS generation, including seeks and resumes.
+    pico_eye_height: int = 0
     linear: SequentialRead | None = None
     hls_source_path: Path | None = None
     hls_plan_sig: tuple[Any, ...] | None = None
@@ -489,6 +492,11 @@ class SpatialJobManager:
         rec.published = item.model_copy(update={"metrics": metric, "effective_stereo_method": m.stereo_method,
                                                 "realtime_hls_url": realtime, "scrub_preview": preview,
                                                 "download_done": bool(rec.download_done or item.status == "ready_full")})
+        if (item.output_profile == "pico_space_pro" and item.render_profile == "realtime"
+                and item.stereo_mode == "sbs" and not item.is_native_3d and not rec.pico_eye_height
+                and item.status in {"queued", "buffering"}):
+            # Until GPU calibration finishes, the hardware ceiling is not a measured output size.
+            rec.published.width = rec.published.height = 0
 
     def shutdown(self, timeout: float = 10.0) -> None:
         self._stop_worker.set()
@@ -513,6 +521,8 @@ class SpatialJobManager:
         quality_preset: QualityPreset,
         is_native_3d: bool,
         render_profile: RenderProfile = "realtime",
+        output_profile: OutputProfile = "quest",
+        realtime_eye_height: int = 0,
     ) -> tuple[int, int, int, int]:
         fn = self.engine.resolve_output_dimensions
         sig = inspect.signature(fn)
@@ -523,6 +533,10 @@ class SpatialJobManager:
             kwargs["is_native_3d"] = is_native_3d
         if "render_profile" in sig.parameters:
             kwargs["render_profile"] = render_profile
+        if "output_profile" in sig.parameters:
+            kwargs["output_profile"] = output_profile
+        if "realtime_eye_height" in sig.parameters:
+            kwargs["realtime_eye_height"] = realtime_eye_height
         return fn(src_w, src_h, stereo_mode, **kwargs)
 
     def _invoke_engine_convert(
@@ -543,6 +557,8 @@ class SpatialJobManager:
         audio_resume_delta_ticks: int | None = None,
         audio_duration: float | None = None,
         render_profile: RenderProfile = "realtime",
+        output_profile: OutputProfile = "quest",
+        realtime_eye_height: int = 0,
     ) -> ProgressSnapshot:
         fn = self.engine.convert_to_hls
         sig = inspect.signature(fn)
@@ -573,6 +589,10 @@ class SpatialJobManager:
             kwargs["audio_duration"] = audio_duration
         if "render_profile" in sig.parameters:
             kwargs["render_profile"] = render_profile
+        if "output_profile" in sig.parameters:
+            kwargs["output_profile"] = output_profile
+        if "realtime_eye_height" in sig.parameters:
+            kwargs["realtime_eye_height"] = realtime_eye_height
         return fn(**kwargs)
 
     def _initial_render_labels(
@@ -800,13 +820,14 @@ class SpatialJobManager:
                 on_after_evict=_on_after_evict,
             )
 
-    def clear_unretained(self) -> dict[str, Any]:
-        """Recycle all finished or failed unretained jobs (including cached 2D sources and HLS segments)."""
+    def clear_unretained(self, output_profile: OutputProfile | None = None) -> dict[str, Any]:
+        """Recycle finished or failed jobs in the requested scope. None is for desktop management."""
         with self._lock:
             candidates = [
                 rec
                 for rec in self._jobs.values()
                 if not rec.deleted
+                and (output_profile is None or rec.item.output_profile == output_profile)
                 and not rec.evicting
                 and not rec.cleaning_active
                 and rec.item.status in {"ready_full", "error"}
@@ -1027,7 +1048,7 @@ class SpatialJobManager:
         return bound or requested or avm_identity()[1]
 
     def find_job_by_uri(self, raw_uri: str, *, auto_convergence: bool | None = None,
-                        library_id: str = "") -> SpatialItem | None:
+                        library_id: str = "", output_profile: OutputProfile = "quest") -> SpatialItem | None:
         """Look up an active or completed 3D job matching any input URI (AVM 8770 ticket, stream2d, B站/YT, or local path)."""
         cleaned = (raw_uri or "").strip()
         if not cleaned:
@@ -1041,19 +1062,28 @@ class SpatialJobManager:
                 if file is None:
                     return None
                 key = file.key
-            return self._find_job({key.uri}, auto_convergence, library)
+            return self._find_job({key.uri}, auto_convergence, library, output_profile)
         _kind, canonical_uri, _page = extract_uri_with_online_feeds(unwrapped)
         candidates = {cleaned, unwrapped}
         if canonical_uri:
             candidates.add(canonical_uri)
-        return self._find_job(candidates, auto_convergence, library)
+        return self._find_job(candidates, auto_convergence, library, output_profile)
 
-    def _find_job(self, candidates: set[str], auto_convergence: bool | None, library_id: str) -> SpatialItem | None:
+    def _find_job(self, candidates: set[str], auto_convergence: bool | None, library_id: str,
+                  output_profile: OutputProfile) -> SpatialItem | None:
         with self._lock:
             best: JobRecord | None = None
             best_rank = (-1, -1, -1.0)
             for rec in self._jobs.values():
                 if rec.deleted or rec.evicting or rec.item.status == "error" or rec.item.library_id != library_id:
+                    continue
+                if rec.item.output_profile != output_profile:
+                    continue
+                # A partial offline Space Pro job can lag playback. Leave it in
+                # the queue, but never offer it as the realtime URI lookup.
+                if (output_profile == "pico_space_pro" and rec.item.render_profile == "offline"
+                        and rec.item.status != "ready_full" and rec.item.stereo_mode != "2d"
+                        and not rec.item.is_native_3d):
                     continue
                 if auto_convergence is not None and rec.item.auto_convergence != auto_convergence:
                     continue
@@ -1081,6 +1111,7 @@ class SpatialJobManager:
         return (
             settings.library_id, source, uri, settings.quality_preset, settings.stereo_mode,
             settings.auto_convergence, settings.divergence, settings.convergence, settings.is_native_3d,
+            settings.output_profile,
         )
 
     def _reuse(
@@ -1111,9 +1142,13 @@ class SpatialJobManager:
                     if req_profile == "offline" and item.render_profile != "offline":
                         # Preserve implicit prewarm -> full upgrades without discarding prewarmed segments,
                         # but allow an explicit offline submission to create a dedicated higher-res cache.
-                        if not (explicit_render_profile is None and item.mode == "prewarm"):
+                        if not (req.output_profile == "quest" and explicit_render_profile is None and item.mode == "prewarm"):
                             continue
                     elif explicit_render_profile == "realtime" and item.render_profile != "realtime":
+                        continue
+                    elif (req.output_profile == "pico_space_pro" and req_profile == "realtime"
+                          and item.render_profile == "offline" and item.status != "ready_full"):
+                        # A partly encoded 4K offline cache cannot guarantee realtime playback.
                         continue
                 status_rank = 3 if item.status == "ready_full" else (2 if item.status == "ready_partial" else 1)
                 profile_rank = 1 if item.render_profile == "offline" else 0
@@ -1259,6 +1294,7 @@ class SpatialJobManager:
             quality_preset=quality_preset,
             is_native_3d=is_native_3d,
             render_profile=render_profile,
+            output_profile=req.output_profile,
         )
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1290,6 +1326,7 @@ class SpatialJobManager:
             convergence=req.convergence,
             mode=req.mode,
             render_profile=render_profile,
+            output_profile=req.output_profile,
             creator=(req.creator or "").strip(),
             source_uri=(source_uri_override or media.uri),
             focused=False,
@@ -1353,6 +1390,7 @@ class SpatialJobManager:
             quality_preset=quality_preset,
             is_native_3d=is_native_3d,
             render_profile=render_profile,
+            output_profile=req.output_profile,
         )
 
         fallback_title = (req.title or "").strip()
@@ -1388,6 +1426,7 @@ class SpatialJobManager:
             convergence=req.convergence,
             mode=req.mode,
             render_profile=render_profile,
+            output_profile=req.output_profile,
             creator=(req.creator or "").strip(),
             source_uri=canonical_uri,
             focused=False,
@@ -1836,6 +1875,7 @@ class SpatialJobManager:
                         quality_preset=rec.item.quality_preset,
                         is_native_3d=rec.item.is_native_3d,
                         render_profile=rec.item.render_profile,
+                        output_profile=rec.item.output_profile,
                     )
                     rec.item.width = out_w
                     rec.item.height = out_h
@@ -1960,6 +2000,7 @@ class SpatialJobManager:
                     quality_preset=rec.item.quality_preset,
                     is_native_3d=rec.item.is_native_3d,
                     render_profile=rec.item.render_profile,
+                    output_profile=rec.item.output_profile,
                 )
                 rec.item.width = out_w
                 rec.item.height = out_h
@@ -2147,6 +2188,10 @@ class SpatialJobManager:
             }
             if "render_profile" in inspect.signature(self.engine.convert_to_hls).parameters:
                 seek_kwargs["render_profile"] = item.render_profile
+            if "output_profile" in inspect.signature(self.engine.convert_to_hls).parameters:
+                seek_kwargs["output_profile"] = item.output_profile
+            if "realtime_eye_height" in inspect.signature(self.engine.convert_to_hls).parameters:
+                seek_kwargs["realtime_eye_height"] = rec.pico_eye_height
             self.engine.convert_to_hls(**seek_kwargs)
         except InterruptedError:
             pass
@@ -2338,6 +2383,10 @@ class SpatialJobManager:
             bp_kwargs: dict[str, Any] = {}
             if "render_profile" in inspect.signature(build_plan).parameters:
                 bp_kwargs["render_profile"] = rec.item.render_profile
+            if "output_profile" in inspect.signature(build_plan).parameters:
+                bp_kwargs["output_profile"] = rec.item.output_profile
+            if "realtime_eye_height" in inspect.signature(build_plan).parameters:
+                bp_kwargs["realtime_eye_height"] = rec.pico_eye_height
             plan = build_plan(media, rec.item.quality_preset, effective_stereo, **bp_kwargs)
             _, _, out_w, out_h = self._resolve_dims(
                 media.width,
@@ -2346,6 +2395,8 @@ class SpatialJobManager:
                 rec.item.quality_preset,
                 rec.item.is_native_3d,
                 render_profile=rec.item.render_profile,
+                output_profile=rec.item.output_profile,
+                realtime_eye_height=rec.pico_eye_height,
             )
             sig = (
                 plan.output_fps_rational,
@@ -2356,6 +2407,7 @@ class SpatialJobManager:
                 rec.item.quality_preset,
                 self.config.segment_seconds,
                 rec.item.render_profile,
+                rec.item.output_profile,
             )
             return sig, plan.output_fps, plan.output_fps_rational
         except Exception:
@@ -2534,6 +2586,23 @@ class SpatialJobManager:
         else:
             max_seconds = None
 
+        probe = getattr(self.engine, "select_pico_realtime_height", None)
+        if (rec.item.output_profile == "pico_space_pro" and rec.item.render_profile == "realtime"
+                and rec.item.stereo_mode == "sbs" and not rec.item.is_native_3d
+                and not rec.pico_eye_height and probe is not None):
+            level = probe(media, rec.item.quality_preset, divergence=rec.item.divergence,
+                          convergence=rec.item.convergence, auto_convergence=rec.item.auto_convergence,
+                          cancel_event=rec.cancel_event, preempt_event=rec.preempt_event)
+            if not level or rec.preempt_event.is_set() or rec.cancel_event.is_set():
+                return
+            _, _, width, height = self._resolve_dims(
+                media.width, media.height, rec.item.stereo_mode, rec.item.quality_preset, False,
+                render_profile="realtime", output_profile=rec.item.output_profile, realtime_eye_height=level)
+            with self._lock:
+                rec.pico_eye_height = level
+                rec.item.width, rec.item.height = width, height
+                self._publish(rec)
+
         plan_info = self._render_plan_signature(rec, media)
         resume_plan: _ResumePlan | None = None
         if phase == "full" and (job_dir / "index.m3u8").exists():
@@ -2677,6 +2746,8 @@ class SpatialJobManager:
                 if getattr(snap, "out_width", 0) > 0 and getattr(snap, "out_height", 0) > 0:
                     rec.item.width = snap.out_width
                     rec.item.height = snap.out_height
+                    if rec.pico_eye_height and getattr(snap, "pico_eye_height", 0):
+                        rec.pico_eye_height = snap.pico_eye_height
                 self._publish(rec)
 
         try:
@@ -2698,6 +2769,8 @@ class SpatialJobManager:
                     audio_resume_delta_ticks=resume_plan.audio_resume_delta_ticks if resume_plan is not None else None,
                     audio_duration=resume_plan.audio_duration if resume_plan is not None else None,
                     render_profile=rec.item.render_profile,
+                    output_profile=rec.item.output_profile,
+                    realtime_eye_height=rec.pico_eye_height,
                 )
             except InterruptedError:
                 if disk_exhausted and not rec.deleted:

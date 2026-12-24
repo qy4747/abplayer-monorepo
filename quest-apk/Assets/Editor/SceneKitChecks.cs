@@ -242,7 +242,7 @@ namespace ABPlayer.Editor
                     if (placement == CommentPlacement.Comic)
                     {
                         string tPath = assetFolder + "/comic-tuning.json";
-                        File.WriteAllText(tPath, "{\"roomOffset\":{\"z\":1.1},\"comic\":{\"cantDeg\":22}}");
+                        File.WriteAllText(tPath, "{\"roomOffset\":{\"z\":1.1},\"screenCurveRadius\":12.5,\"freeScreenMaxDistance\":2.8,\"comic\":{\"cantDeg\":22}}");
                         AssetDatabase.ImportAsset(tPath, ImportAssetOptions.ForceSynchronousImport);
                         sampleTuning = AssetDatabase.LoadAssetAtPath<TextAsset>(tPath);
                     }
@@ -262,8 +262,19 @@ namespace ABPlayer.Editor
                             var packed = bundle.LoadAsset<TextAsset>(SceneManifest.TuningAsset);
                             if (!packed) throw new InvalidDataException("Missing packed tuning asset in " + id);
                             var resolved = VenueTuning.Resolve(packed.text, null);
-                            if (Mathf.Abs(resolved.roomOffset.z - 1.1f) > .001f || Mathf.Abs(resolved.comic.cantDeg - 22f) > .001f)
+                            if (Mathf.Abs(resolved.roomOffset.z - 1.1f) > .001f ||
+                                !resolved.screenCurveRadius.HasValue || Mathf.Abs(resolved.screenCurveRadius.Value - 12.5f) > .001f ||
+                                !resolved.freeScreenMaxDistance.HasValue || Mathf.Abs(resolved.freeScreenMaxDistance.Value - 2.8f) > .001f ||
+                                Mathf.Abs(resolved.comic.cantDeg - 22f) > .001f)
                                 throw new InvalidDataException("Packed tuning parse mismatch in " + id);
+                            var curvedSpec = new SceneManifest { id=id, title=title, fixedScreen=true, comments=placement,
+                                filmLink=true, accent=Color.cyan, screenCurveRadius=12.5f, freeScreenMaxDistance=2.8f };
+                            curvedSpec.CheckPrefab(p);
+                            var badCurve = new SceneManifest { id=id, title=title, fixedScreen=true, comments=placement,
+                                filmLink=true, accent=Color.cyan, screenCurveRadius=1.0f };
+                            bool rejected = false;
+                            try { badCurve.CheckPrefab(p); } catch (InvalidDataException) { rejected = true; }
+                            if (!rejected) throw new InvalidDataException("Expected invalid curve radius rejection in " + id);
                         }
                         if (seated)
                         {

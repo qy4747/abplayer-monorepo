@@ -251,12 +251,20 @@ namespace ABPlayer
         protected virtual void LateUpdate()
         {
             if (!Application.isPlaying || m_Content == null) return;
-            if (!m_Dragging && m_Inertia && m_Velocity.sqrMagnitude > 0.01f)
+            if (!m_Dragging && m_Inertia && m_Velocity.sqrMagnitude > 0f)
             {
-                float dt = Time.unscaledDeltaTime;
-                Vector2 pos = m_Content.anchoredPosition + m_Velocity * dt;
-                m_Velocity *= Mathf.Pow(m_DecelerationRate, dt);
-                ClampAndSetContentAnchoredPosition(pos);
+                if (m_Velocity.sqrMagnitude < 100f)
+                {
+                    m_Velocity = Vector2.zero;
+                }
+                else
+                {
+                    float dt = Time.unscaledDeltaTime;
+                    Vector2 pos = m_Content.anchoredPosition + m_Velocity * dt;
+                    m_Velocity *= Mathf.Pow(m_DecelerationRate, dt);
+                    if (m_Velocity.sqrMagnitude < 100f) m_Velocity = Vector2.zero;
+                    ClampAndSetContentAnchoredPosition(pos);
+                }
             }
         }
     }

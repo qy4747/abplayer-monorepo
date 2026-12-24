@@ -117,7 +117,7 @@ namespace ABPlayer
             if (PlaybackError != null || !IsCurrentEvent(payload) || !isFlatOverlayModeActive || panoRequested) return;
             flatFrameReady = nativeSessionConfirmed = true;
             if (nativeTexture && NativeBuffersThisSelection > 0) PresentFrame(nativeTexture, true);
-            else { HasFrame = true; SetPlaybackState(wantsPlay && _isPlyaingByAndroid, false); }
+            else { HasFrame = true; RefreshNativePlaybackState(); }
         }
 
         [UnityEngine.Scripting.Preserve]
@@ -126,7 +126,7 @@ namespace ABPlayer
             if (PlaybackError != null || !IsCurrentEvent(payload) || panoRequested) return;
             unityRgbFrameReady = nativeSessionConfirmed = true;
             if (nativeTexture && NativeBuffersThisSelection > 0) PresentFrame(nativeTexture, true);
-            else { HasFrame = true; SetPlaybackState(wantsPlay && _isPlyaingByAndroid, false); }
+            else { HasFrame = true; RefreshNativePlaybackState(); }
         }
 
         [UnityEngine.Scripting.Preserve]
@@ -182,7 +182,7 @@ namespace ABPlayer
                 NativeSubtitleCuesChanged?.Invoke("");
             }
         }
-        bool wantsPlay, nativeSessionConfirmed;
+        bool nativeBuffering, nativeSessionConfirmed;
         double resumeDeadline;
         float resumeGoal = -1f;
         public string LastResumeOutcome { get; private set; }
@@ -264,11 +264,11 @@ namespace ABPlayer
             lastNativeFrameFullRgb = false;
             desktopGeneration++;
             SetFlatOverlayVisible(false);
-            wantsPlay = false;
+            PlayIntent.Value = false;
             SetPlaybackState(false, false);
             ReleaseDesktopPlayback();
             currentTrackedPlaySessionId = currentTrackedContentId = TargetVideoId = "";
-            HasFrame = nativeSessionConfirmed = _isPlyaingByAndroid = false;
+            HasFrame = nativeSessionConfirmed = nativeBuffering = _isPlyaingByAndroid = false;
             SetResumeTransitionActive(false);
             pendingSeekTargetMs = -1;
             NativeBuffersThisSelection = 0;
@@ -301,7 +301,7 @@ namespace ABPlayer
             if (string.IsNullOrWhiteSpace(url) || string.IsNullOrEmpty(contentId) || contentId.Contains((char)31) || currentTrackedPlaySessionId.Contains((char)31))
             { Fail("此视频没有可用的播放地址或标识"); return; }
 
-            wantsPlay = true;
+            PlayIntent.Value = true;
             deadline = Time.realtimeSinceStartupAsDouble + 25;
             SetPlaybackState(false, true);
             SyncStereoLayoutToMaterials();
@@ -355,7 +355,7 @@ namespace ABPlayer
                 resolvedContent.Contains((char)31) || currentTrackedPlaySessionId.Contains((char)31))
             { Fail("此视频没有可用的播放地址或标识"); return; }
 
-            wantsPlay = true;
+            PlayIntent.Value = true;
             deadline = Time.realtimeSinceStartupAsDouble + 25;
             SetPlaybackState(false, true);
             SyncStereoLayoutToMaterials();
@@ -433,7 +433,7 @@ namespace ABPlayer
                 ClearStereoUpgradeFeatherHandoff();
                 return false;
             }
-            if (secondaryDesktop != null) secondaryDesktop.Align(primaryDesktop.Position, wantsPlay);
+            if (secondaryDesktop != null) secondaryDesktop.Align(primaryDesktop.Position, PlayIntent.Value);
             return true;
         }
 
@@ -505,6 +505,7 @@ namespace ABPlayer
                 !float.TryParse(fields[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float aspect) ||
                 !float.IsFinite(aspect) || aspect <= 0 || !long.TryParse(fields[2], out long position)) return;
             CurrentTrackId = secondaryTrack;
+            nativeBuffering = false;
             ActiveDescriptor = secondaryDescriptor;
             ActiveVideoWidth = ActiveVideoHeight = 0;
             ActiveVideoFrameRate = 0f;
@@ -568,7 +569,7 @@ namespace ABPlayer
                 if (DesktopHls.Handles(url))
                 {
                     Hls = new DesktopHls(url, owner.transform, Received, () => {
-                        if (owner.primaryDesktop == this) owner.SetPlaybackState(false, owner.wantsPlay);
+                        if (owner.primaryDesktop == this) owner.SetPlaybackState(false, owner.PlayIntent.Value);
                     }, Ended, media);
                     Hls.SetPlaying(playing);
                     ApplyVolume();
@@ -748,7 +749,7 @@ namespace ABPlayer
             }
             else if (switchPending && next != null && primaryDesktop != null && next.FramePosition >= 0 && now >= nextDesktopAlignment)
             {
-                next.Align(primaryDesktop.Position + (wantsPlay ? .08 : 0), wantsPlay);
+                next.Align(primaryDesktop.Position + (PlayIntent.Value ? .08 : 0), PlayIntent.Value);
                 nextDesktopAlignment = now + .65;
             }
             if (retiringDesktop == null) return;
@@ -795,7 +796,7 @@ namespace ABPlayer
 
         void PresentFrame(Texture texture, bool allowPaused = false)
         {
-            if ((!wantsPlay && !allowPaused) || !texture || PlaybackError != null) return;
+            if ((!PlayIntent.Value && !allowPaused) || !texture || PlaybackError != null) return;
             if (!HasFrame || VideoTexture != texture)
             {
                 VideoTexture = texture;
@@ -827,7 +828,15 @@ namespace ABPlayer
                 if (Math.Abs(actual - resumeGoal * currentTrackedDurationMs / 1000d) < .55)
                     FinishResume("rendered");
             }
-            SetPlaybackState(wantsPlay && (!IsAndroidPlayer || _isPlyaingByAndroid), false);
+            if (IsAndroidPlayer) RefreshNativePlaybackState();
+            else SetPlaybackState(PlayIntent.Value, false);
+        }
+
+        void RefreshNativePlaybackState()
+        {
+            // Media3 reports buffering and playback separately. A retained frame can outlive both callbacks.
+            bool loading = nativeBuffering || !HasFrame;
+            SetPlaybackState(PlayIntent.Value && !loading && _isPlyaingByAndroid, PlayIntent.Value && loading);
         }
 
         void SetPlaybackState(bool playing, bool loading)
@@ -862,12 +871,12 @@ namespace ABPlayer
                 if (!wasCancelling) SecondaryError = "等待副轨对齐超时";
             }
             if (!IsAndroidPlayer) TickDesktopSwitch(now);
-            if (wantsPlay && resumeTransitionActive && now >= resumeDeadline)
+            if (PlayIntent.Value && resumeTransitionActive && now >= resumeDeadline)
             {
                 FailResume("timeout");
                 return;
             }
-            if (wantsPlay && !HasFrame && now >= deadline) { Fail("等待视频首帧超时"); return; }
+            if (PlayIntent.Value && !HasFrame && now >= deadline) { Fail("等待视频首帧超时"); return; }
 #if UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN
             if (desktopHls != null)
             {

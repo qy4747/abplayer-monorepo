@@ -1,6 +1,10 @@
 Shader "Hidden/ABPlayer/EnvironmentFilmLight"
 {
-    Properties { _MainTex ("Film", 2D) = "black" {} }
+    Properties
+    {
+        _MainTex ("Film", 2D) = "black" {}
+        _VideoSaturation ("Video Saturation", Float) = 1.0
+    }
     SubShader
     {
         Cull Off ZWrite Off ZTest Always Blend One Zero
@@ -8,12 +12,17 @@ Shader "Hidden/ABPlayer/EnvironmentFilmLight"
         #include "UnityCG.cginc"
         sampler2D _MainTex, _History;
         float4 _MainTex_TexelSize, _VideoToneGain, _VideoToneOffset;
-        float _StereoLayout, _SourceIsGamma;
+        float _StereoLayout, _SourceIsGamma, _VideoSaturation;
         float3 _Adaptation;
 
         half3 linearLight(float2 uv)
         {
             half3 c = tex2Dlod(_MainTex, float4(uv,0,0)).rgb;
+            if (abs(_VideoSaturation - 1.0) > 0.001)
+            {
+                half y = dot(c, half3(.2126, .7152, .0722));
+                c = saturate(lerp(y.xxx, c, (half)_VideoSaturation));
+            }
             if (_SourceIsGamma > .5) c = GammaToLinearSpace(c);
             return saturate(c * _VideoToneGain.rgb + _VideoToneOffset.rgb);
         }

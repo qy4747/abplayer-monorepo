@@ -7,6 +7,7 @@ Shader "Hidden/ABPlayer/EnvironmentFilmCopy"
         _SourceIsGamma ("Source Is Gamma", Float) = 0
         _VideoToneGain ("Video Tone Gain", Vector) = (1, 1, 1, 1)
         _VideoToneOffset ("Video Tone Offset", Vector) = (0, 0, 0, 0)
+        _VideoSaturation ("Video Saturation", Float) = 1.0
     }
     SubShader
     {
@@ -25,6 +26,7 @@ Shader "Hidden/ABPlayer/EnvironmentFilmCopy"
             float _SourceIsGamma;
             float4 _VideoToneGain;
             float4 _VideoToneOffset;
+            float _VideoSaturation;
 
             fixed4 frag(v2f_img i) : SV_Target
             {
@@ -36,6 +38,11 @@ Shader "Hidden/ABPlayer/EnvironmentFilmCopy"
                     uv.y = 0.5 + clamp(uv.y * 0.5, inset.y, 0.5 - inset.y);
 
                 fixed4 c = tex2D(_MainTex, uv);
+                if (abs(_VideoSaturation - 1.0) > 0.001)
+                {
+                    fixed y = dot(c.rgb, fixed3(0.2126, 0.7152, 0.0722));
+                    c.rgb = saturate(lerp(y.xxx, c.rgb, _VideoSaturation));
+                }
                 if (_SourceIsGamma > 0.5)
                     c.rgb = GammaToLinearSpace(c.rgb);
                 c.rgb = saturate(c.rgb * _VideoToneGain.rgb + _VideoToneOffset.rgb);

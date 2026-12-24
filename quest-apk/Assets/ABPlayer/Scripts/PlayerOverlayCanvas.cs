@@ -31,7 +31,7 @@ namespace ABPlayer
         public bool expensive;
         public int layer;
         public int captureLayerOverride = -1;
-        public PlayerOverlayCanvas.DrawMode opacity;
+        public PlayerOverlayCanvas.DrawMode opacity = DrawMode.TransparentCorrectAlpha;
         public PlayerOverlayCanvas.CanvasShape shape;
         public float size;
         public float curveRadius;
@@ -83,12 +83,26 @@ namespace ABPlayer
             }
         }
 
-        private void Update()
+        private void Update() => SyncState();
+
+        // Follow SubtitleController (100) and precede SharedOVROverlayCanvas (110) so curvature
+        // and activation changes written in LateUpdate apply on the exact same frame.
+        private void LateUpdate() => SyncState();
+
+        internal void SyncState()
         {
             bool draw = SharedOVROverlayCanvas.XrActive && _overlayEnabled && canvas != null &&
                 canvas.isActiveAndEnabled && shared == null && placement != OVROverlay.OverlayType.None;
             if (!draw) { DisableOwned(); return; }
-            if (shape == CanvasShape.Flat)
+
+            // Use a pre-attached OVROverlayCanvas only if explicitly authored on this object;
+            // otherwise route both Flat and Curved shapes through SharedOVROverlayCanvas so
+            // capture-layer parking, transparent alpha hole-punch, VenueUI depth protection,
+            // MSAA, and single-swapchain transitions work identically for both shapes.
+            if (shape == CanvasShape.Curved && curved == null)
+                curved = GetComponent<OVROverlayCanvas>();
+
+            if (shape == CanvasShape.Flat || curved == null)
             {
                 if (ownsCurved) SetCurvedVisible(false);
                 else if (curved) curved.enabled = false;
@@ -114,28 +128,24 @@ namespace ABPlayer
                 flat.drawOffset = renderIntervalFrameOffset;
                 flat.placement = placement;
                 flat.compositionDepth = depth;
+                flat.curveRadius = shape == CanvasShape.Curved ? Mathf.Max(0f, curveRadius) : 0f;
                 flat.releaseResourcesOnDisable = releaseOnDisable;
                 flat.enabled = true;
             }
             else
             {
                 if (flat != null) flat.enabled = false;
-                if (curved == null)
-                {
-                    curved = GetComponent<OVROverlayCanvas>();
-                    if (curved == null) { curved = gameObject.AddComponent<CurvedOverlayCanvas>(); ownsCurved = true; }
-                    curved.rectTransform = (RectTransform)canvas.transform;
-                    curved.shape = OVROverlayCanvas.CanvasShape.Curved;
-                    curved.curveRadius = Mathf.Max(0.001f, curveRadius);
-                    curved.maxTextureSize = Mathf.Max(16, maxTextureSize);
-                    curved.renderInterval = Mathf.Max(1, renderInterval);
-                    curved.renderIntervalFrameOffset = renderIntervalFrameOffset;
-                    curved.superSample = expensive;
-                    curved.layer = layer;
-                    curved.opacity = opacity == DrawMode.TransparentCorrectAlpha ? OVROverlayCanvas.DrawMode.Transparent : (OVROverlayCanvas.DrawMode)opacity;
-                    curved.overlapMask = overlapMask;
-                    curved.compositionMode = (OVROverlayCanvas.CompositionMode)placement;
-                }
+                curved.rectTransform = (RectTransform)canvas.transform;
+                curved.shape = OVROverlayCanvas.CanvasShape.Curved;
+                curved.curveRadius = Mathf.Max(0.001f, curveRadius);
+                curved.maxTextureSize = Mathf.Max(16, maxTextureSize);
+                curved.renderInterval = Mathf.Max(1, renderInterval);
+                curved.renderIntervalFrameOffset = renderIntervalFrameOffset;
+                curved.superSample = expensive;
+                curved.layer = layer;
+                curved.opacity = opacity == DrawMode.TransparentCorrectAlpha ? OVROverlayCanvas.DrawMode.Transparent : (OVROverlayCanvas.DrawMode)opacity;
+                curved.overlapMask = overlapMask;
+                curved.compositionMode = (OVROverlayCanvas.CompositionMode)placement;
                 if (ownsCurved) SetCurvedVisible(true);
                 else curved.enabled = true;
                 // The SDK queries ShouldRender more than once per Update. Its one-shot dirty

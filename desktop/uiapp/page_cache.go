@@ -81,7 +81,7 @@ func (a *App) renderJobMode(c *ui.Context, mode spatial.JobMode) {
 		labels[i] = jobModeLabel(m)
 	}
 	selected := jobModeLabel(mode)
-	if ui.Select(c.Key("spatial-job-mode"), &selected, labels).Width(172).Tooltip("完整/优先转换走全片离线缓存（高端卡精细 3D 最高每眼 1440P 并保留 60fps）；仅预热/自动走实时边转边看策略（1080P 保流畅）").Changed() {
+	if ui.Select(c.Key("spatial-job-mode"), &selected, labels).Width(172).Tooltip("完整或优先转换会离线缓存全片，预热或自动模式使用实时转换设置").Changed() {
 		for i, label := range labels {
 			if label == selected {
 				a.mu.Lock()
@@ -383,7 +383,12 @@ func (a *App) renderCacheItemRow(c *ui.Context, pal Palette, it spatial.Item) {
 				case "realtime":
 					prefix = "实时 " + prefix
 				}
+				if it.OutputProfile == "pico_space_pro" {
+					prefix = "PICO " + prefix
+				}
 				bufText = prefix + " · " + bufText
+			} else if it.OutputProfile == "pico_space_pro" && it.RenderProfile == "realtime" && it.Status == "buffering" {
+				bufText = "PICO 正在测算实时分辨率 · " + bufText
 			}
 			if it.Seekable {
 				bufText += " · 可拖进度"

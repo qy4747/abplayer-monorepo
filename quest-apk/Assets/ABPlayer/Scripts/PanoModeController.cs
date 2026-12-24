@@ -47,6 +47,7 @@ namespace ABPlayer
         RayInteractable surface;
         ABPlayer.Interaction.InputDetector detector;
         bool inPano, shown, pressedOnUI, savedLeft, savedRight, gestureSeekPreview;
+        bool sliderReleasePending;
         float flatDistance, progressTarget, velocity, nativeProgress;
         long nativePosMs;
         Vector3 flatScale;
@@ -115,6 +116,16 @@ namespace ABPlayer
             UpdatePanoToast();
         }
 
+        void LateUpdate()
+        {
+            if (!isDraggingSlider) return;
+            // ISDK may unselect after EventSystem.Update. Give the queued Up/EndDrag
+            // one more dispatch before cancelling a lost release without seeking.
+            bool released = !surface || surface.State != InteractableState.Select;
+            if (released && sliderReleasePending) CancelSliderInteraction();
+            sliderReleasePending = released;
+        }
+
         void OnDisable()
         {
             EndGestureSeekPreview(false);
@@ -170,10 +181,7 @@ namespace ABPlayer
             }
             if (_vulkanPlugin)
             {
-                playing = _vulkanPlugin.IsPlaying.Subscribe(active =>
-                {
-                    if (playButtonImage) playButtonImage.sprite = active ? pause_fill : play_fill;
-                });
+                playing = _vulkanPlugin.PlayIntent.Subscribe(_ => SyncPlayButtonIcon());
                 _vulkanPlugin.FormatChanged += RefreshPanoFormatLabel;
                 _vulkanPlugin.PanoramaOrientationChanged += OnPanoramaOrientationChanged;
             }
@@ -1035,23 +1043,27 @@ namespace ABPlayer
             }
         }
 
+        bool GestureOverUI()
+        {
+            // A second hand hovering on the seek bar does not own this click.
+            var ray = detector ? detector.ActiveGestureRay : null;
+            return ray ? ray.HasInteractable || ray.HasCandidate : PointingAtPanel;
+        }
+
         void RememberTarget()
         {
-            pressedOnUI = inPano && PointingAtPanel;
+            pressedOnUI = inPano && GestureOverUI();
         }
 
         void OnClickOutside()
         {
-            if (!inPano || pressedOnUI || PointingAtPanel) return;
-            var top = ResolveTopBar();
-            if (top && top.CloseAdjustment())
-                return;
+            if (!inPano || pressedOnUI || GestureOverUI()) return;
             TogglePanoControls();
         }
 
         void TogglePanoControls()
         {
-            if (!inPano || isDraggingSlider || PointingAtPanel) return;
+            if (!inPano || isDraggingSlider || grabBarDragging || (detector && detector.IsSelectingUI)) return;
             var top = ResolveTopBar();
             if (top && top.CloseAdjustment()) return;
             SetPanelVisible(!shown, .3f);
@@ -1060,7 +1072,7 @@ namespace ABPlayer
         void SyncPlayButtonIcon()
         {
             if (!playButtonImage || !_vulkanPlugin) return;
-            Sprite sp = _vulkanPlugin.IsPlaying.Value ? pause_fill : play_fill;
+            Sprite sp = _vulkanPlugin.PlayIntent.Value ? pause_fill : play_fill;
             if (sp) playButtonImage.sprite = sp;
         }
 
@@ -1176,6 +1188,7 @@ namespace ABPlayer
         {
             if (isDraggingSlider || _vulkanPlugin?.CanSeek != true) return;
             EndGestureSeekPreview(false);
+            sliderReleasePending = false;
             isDraggingSlider = true;
             velocity = 0f;
             _vulkanPlugin?.StopSendingProgress(); _vulkanPlugin?.StopSendingTimeUpdate();
@@ -1203,6 +1216,7 @@ namespace ABPlayer
         {
             if (!isDraggingSlider) return;
             isDraggingSlider = false;
+            RestoreNativeProgress();
             _vulkanPlugin?.StartSendingProgress();
             _vulkanPlugin?.StartSendingTimeUpdate();
         }
@@ -1244,14 +1258,16 @@ namespace ABPlayer
         {
             if (!gestureSeekPreview) return;
             gestureSeekPreview = false;
-            if (!committed && !isDraggingSlider)
-            {
-                progressTarget = nativeProgress;
-                velocity = 0f;
-                if (videoProgressSlider) videoProgressSlider.SetValueWithoutNotify(nativeProgress);
-                if (currentTimeText != null)
-                    currentTimeText.text = VideoProgressController.FormatTimeMs(nativePosMs);
-            }
+            if (!committed && !isDraggingSlider) RestoreNativeProgress();
+        }
+
+        void RestoreNativeProgress()
+        {
+            progressTarget = nativeProgress;
+            velocity = 0f;
+            if (videoProgressSlider) videoProgressSlider.SetValueWithoutNotify(nativeProgress);
+            if (currentTimeText != null)
+                currentTimeText.text = VideoProgressController.FormatTimeMs(nativePosMs);
         }
 
         public void UpdateProgressFromNative(float normalizedProgress)

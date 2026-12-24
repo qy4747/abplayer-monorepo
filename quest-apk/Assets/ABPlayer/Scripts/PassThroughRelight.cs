@@ -90,8 +90,11 @@ namespace ABPlayer
             if (!ovrManager) ovrManager = OVRManager.instance;
             if (!player) return;
             bool inPano = player.IsPanoMode.Value;
-            bool inVirtualEnv = VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible;
-            bool roomVisible = !inPano && (!inVirtualEnv || VirtualEnvironmentManager.KeepPassthroughVisible);
+            bool musicStageActive = LoungeMusicStage.OwnsEnvironment;
+            bool inVirtualEnv = musicStageActive
+                ? LoungeMusicStage.SuppressesPassthrough
+                : VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible;
+            bool roomVisible = !inPano && (!inVirtualEnv || (!musicStageActive && VirtualEnvironmentManager.KeepPassthroughVisible));
             bool showingRoom = roomVisible && layer && layer.hidden;
             bool suppressBoundary = !inPano && !inVirtualEnv;
             if (ovrManager && ovrManager.shouldBoundaryVisibilityBeSuppressed != suppressBoundary)

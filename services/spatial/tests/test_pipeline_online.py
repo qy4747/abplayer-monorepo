@@ -685,7 +685,9 @@ def test_same_second_order_survives_restart_and_retry_retires_only_old_errors(tm
     monkeypatch.setattr(SpatialJobManager, "_download_worker_loop", lambda self: None)
     fixed = datetime(2026, 1, 1, tzinfo=timezone.utc)
     monkeypatch.setattr("spatial_3d_server.job_manager.datetime", SimpleNamespace(now=lambda tz: fixed))
-    ids = iter(["ffff00000001", "aaaa00000002", "cccc00000003"])
+    # Atomic metadata saves also request UUIDs. Keep IDs descending across
+    # restarts so a lexical tie-break would still fail the ordering check.
+    ids = (f"{value:08x}0000" for value in range(0xffffffff, 0, -1))
     monkeypatch.setattr("spatial_3d_server.job_manager.uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=next(ids))))
     req = CreateJobRequest(uri="BV1GJ411x7h7")
     manager = SpatialJobManager(cfg, RecordingPrewarmTestEngine(cfg))

@@ -857,12 +857,22 @@ namespace ABPlayer.Editor
                 if (!Hash(modelEntry).SequenceEqual(sha.ComputeHash(ms)))
                     throw new InvalidDataException("APK depth model differs from StreamingAssets source: " + modelFile);
             }
+            {
+                string demoFile = OnDeviceDepthController.CalibrationDemoFile;
+                var demoEntry = apk.GetEntry("assets/Depth/" + demoFile);
+                string demoSource = Path.Combine(Application.streamingAssetsPath, "Depth", demoFile);
+                if (demoEntry == null || !File.Exists(demoSource))
+                    throw new InvalidDataException("APK missing 3D calibration demo clip: " + demoFile);
+                using var ds = File.OpenRead(demoSource);
+                if (!Hash(demoEntry).SequenceEqual(sha.ComputeHash(ds)))
+                    throw new InvalidDataException("APK 3D calibration demo clip differs from StreamingAssets source: " + demoFile);
+            }
             if (apk.Entries.Any(e => e.FullName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
                 e.FullName.IndexOf("x86_64", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 e.FullName.IndexOf("midas_v21_small_256", StringComparison.OrdinalIgnoreCase) >= 0))
                 throw new InvalidDataException("Unexpected Windows DLL, x86_64 plugin, or retired MiDaS asset leaked into Android APK");
             var requiredPlayer = new HashSet<string> { "Lcom/abplayer/xr/PlayerAPI;", "Lcom/abplayer/xr/VideoOutput;",
-                "Lcom/abplayer/xr/LoungeMedia;",
+                "Lcom/abplayer/xr/LoungeMedia;", "Lcom/abplayer/xr/DeviceMediaBridge;",
                 "Lcom/abplayer/xr/HardwareFrames;", "Lcom/abplayer/xr/NativeDepthPipeline;",
                 "Lcom/abplayer/xr/AbPlayerActivity;", "Lcom/abplayer/xr/ExternalLaunchParser;", "Lcom/abplayer/xr/BiliAccountBridge;",
                 "Lcom/abplayer/xr/BiliWebLoginBridge;",

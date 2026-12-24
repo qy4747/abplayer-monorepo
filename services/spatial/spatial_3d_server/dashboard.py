@@ -346,7 +346,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function loadItems() {
-      const r = await fetch("/api/spatial/items");
+      const r = await fetch("/api/spatial/items?output_profile=all");
       const data = await r.json();
       const grid = document.getElementById("itemsGrid");
       if (!data.items.length) {

@@ -102,6 +102,11 @@ public final class SpatialAudio {
 
     /** Pass to ExoPlayer.Builder.setRenderersFactory. Each player gets its own processor. */
     static RenderersFactory renderersFactory(Context context, FilmDynamics dynamics) {
-        return new SpatialAudioProcessor.Renderers(context, dynamics);
+        return new SpatialAudioProcessor.Renderers(context, dynamics, null);
+    }
+
+    /** Pass to ExoPlayer.Builder.setRenderersFactory with an optional music spectrum tap. */
+    static RenderersFactory renderersFactory(Context context, FilmDynamics dynamics, MusicSpectrumTap spectrum) {
+        return new SpatialAudioProcessor.Renderers(context, dynamics, spectrum);
     }
 }

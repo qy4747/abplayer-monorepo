@@ -39,7 +39,7 @@ namespace ABPlayer
             {
                 long roomId = LiveRoomId(q, allowNumber: true);
                 if (roomId > 0) yield return BrowseLiveRoom(roomId, page);
-                else yield return BrowseLive(state, q, page);
+                else yield return BrowseLive(state, q, rawCursor, page);
                 done?.Invoke(page);
                 yield break;
             }
@@ -320,24 +320,27 @@ namespace ABPlayer
 
         IEnumerator BrowseRecommend(int pageNum, CatalogPage page)
         {
+            int freshIdx = ++recommendFreshIdx;
+            string freshIdxStr = freshIdx.ToString(CultureInfo.InvariantCulture);
             var qParams = new Dictionary<string, string>
             {
                 ["fresh_type"] = "3",
                 ["version"] = "1",
                 ["ps"] = "16",
-                ["fresh_idx"] = pageNum.ToString(CultureInfo.InvariantCulture)
+                ["fresh_idx"] = freshIdxStr,
+                ["fresh_idx_1h"] = freshIdxStr
             };
             JObject json = null;
             long httpCode = 0;
             yield return GetWbiJson("/x/web-interface/wbi/index/top/feed/rcmd", "/x/web-interface/index/top/rcmd", qParams,
                 (j, c) => { json = j; httpCode = c; });
 
-            var itemsArr = json?["data"]?["item"] as JArray;
+            var itemsArr = (json?["data"] as JObject)?["item"] as JArray;
             if (itemsArr != null)
             {
                 foreach (var row in itemsArr.OfType<JObject>())
                 {
-                    string gotoKind = ((string)row["goto"] ?? "av").Trim();
+                    string gotoKind = TryReadString(row["goto"], "av").Trim();
                     if (gotoKind.Length > 0 && gotoKind != "av") continue;
                     var media = ParseArchiveMedia(row);
                     if (media != null) page.Items.Add(media);
@@ -380,25 +383,30 @@ namespace ABPlayer
             page.Next = (!noMore && page.Items.Count > 0) ? (pageNum + 1).ToString(CultureInfo.InvariantCulture) : "";
         }
 
-        IEnumerator FetchRanking(int ridNum, Action<List<JObject>, long> done)
+        IEnumerator FetchRanking(int ridNum, Action<List<JObject>, long> done) =>
+            FetchRanking(ridNum, (rows, code, _) => done(rows, code));
+
+        IEnumerator FetchRanking(int ridNum, Action<List<JObject>, long, int> done)
         {
             if (regionRankCache.TryGetValue(ridNum, out var cached) &&
                 (Time.unscaledTime - cached.fetchedAt) < RegionRankCacheTtlSeconds)
             {
-                done(cached.rows, 200);
+                done(cached.rows, 200, 0);
                 yield break;
             }
+            int authSnap = AuthVersion;
             JObject rankJson = null;
             long code = 0;
             yield return SendJsonGet($"{ApiOrigin}/x/web-interface/ranking/v2?rid={ridNum}&type=all",
                 (j, c, _, __) => { rankJson = j; code = c; }, timeoutSec: 6);
-            var rows = ((rankJson?["data"] as JObject)?["list"] as JArray)?.OfType<JObject>().ToList();
-            if (rows != null && rows.Count > 0)
+            int apiCode = TryReadInt(rankJson?["code"], out int parsedApiCode) ? parsedApiCode : -1;
+            var rows = apiCode == 0 ? ((rankJson?["data"] as JObject)?["list"] as JArray)?.OfType<JObject>().ToList() : null;
+            if (authSnap == AuthVersion && rows != null && rows.Count > 0)
             {
                 if (regionRankCache.Count > 32) regionRankCache.Clear();
                 regionRankCache[ridNum] = (Time.unscaledTime, rows);
             }
-            done(rows, code);
+            done(rows, code, apiCode);
         }
 
         IEnumerator FetchRegionArchiveRows(int ridNum, int pageNum, int pageSize, List<JObject> output, Action<long> lastCode)
@@ -421,7 +429,39 @@ namespace ABPlayer
                 }
             }
 
-            // 2. dynamic/region fallback (starts cleanly at pn=1 right after full ranking/v2 pages are exhausted)
+            // 2. Bilibili new region feed (/x/web-interface/region/feed/rcmd) with mapped channel IDs.
+            // Replaces deprecated dynamic/region (-404) and non-paginating newlist (pn>=2 repeats pn=1).
+            int feedRid = CatalogPaginationRules.MapBilibiliRegionFeedId(ridNum);
+            if (output.Count < pageSize && feedRid > 0)
+            {
+                int displayId = ++regionFeedDisplayId;
+                var feedParams = new Dictionary<string, string>
+                {
+                    ["display_id"] = displayId.ToString(CultureInfo.InvariantCulture),
+                    ["request_cnt"] = Math.Max(16, pageSize).ToString(CultureInfo.InvariantCulture),
+                    ["from_region"] = feedRid.ToString(CultureInfo.InvariantCulture)
+                };
+                JObject feedJson = null;
+                yield return GetWbiJson("/x/web-interface/region/feed/rcmd", "/x/web-interface/region/feed/rcmd", feedParams,
+                    (j, c) => { feedJson = j; if (c != 0) code = c; }, timeoutSec: 6);
+                var feedArchives = (feedJson?["data"] as JObject)?["archives"] as JArray;
+                if (feedArchives != null)
+                {
+                    foreach (var row in feedArchives.OfType<JObject>())
+                    {
+                        string gotoKind = TryReadString(row["goto"]);
+                        if (gotoKind.Length > 0 && gotoKind != "av") continue;
+                        string bv = TryReadString(row["bvid"]).Trim();
+                        if (!string.IsNullOrEmpty(bv) && seen.Add(bv))
+                        {
+                            output.Add(row);
+                            if (output.Count >= pageSize) break;
+                        }
+                    }
+                }
+            }
+
+            // 3. Legacy dynamic/region fallback (only when region/feed/rcmd is unavailable)
             if (output.Count < pageSize)
             {
                 int dynPage = Math.Max(1, pageNum - fullRankPages);
@@ -443,12 +483,12 @@ namespace ABPlayer
                 }
             }
 
-            // 3. newlist fallback
-            if (output.Count < pageSize)
+            // 4. Legacy newlist fallback (pn>=2 repeats pn=1 on live Bilibili, so only query once after ranking)
+            int nlPage = Math.Max(1, pageNum - fullRankPages);
+            if (output.Count < pageSize && nlPage == 1)
             {
-                int nlPage = Math.Max(1, pageNum - fullRankPages);
                 JObject nlJson = null;
-                yield return SendJsonGet($"{ApiOrigin}/x/web-interface/newlist?rid={ridNum}&ps={Math.Max(20, pageSize)}&pn={nlPage}",
+                yield return SendJsonGet($"{ApiOrigin}/x/web-interface/newlist?rid={ridNum}&ps={Math.Max(20, pageSize)}&pn=1",
                     (j, c, _, __) => { nlJson = j; if (c != 0) code = c; }, timeoutSec: 6);
                 var nlArchives = (nlJson?["data"] as JObject)?["archives"] as JArray;
                 if (nlArchives != null)
@@ -465,8 +505,8 @@ namespace ABPlayer
                 }
             }
 
-            // 4. classic ranking/region fallback
-            if (output.Count == 0)
+            // 5. Classic ranking/region fallback (first page only so later pages never loop on static ranking rows)
+            if (output.Count == 0 && pageNum == 1)
             {
                 JObject regJson = null;
                 yield return SendJsonGet($"{ApiOrigin}/x/web-interface/ranking/region?rid={ridNum}&day=3",

@@ -46,9 +46,11 @@ final class VodLoadControl extends DefaultLoadControl {
         if (live || !seekable || rawUrl == null) return false;
         HttpUrl url = HttpUrl.parse(rawUrl);
         if (url == null) return false;
-        // Both the legacy URL and descriptor paths can point at an unfinished PC job.
+        // Both the legacy URL and descriptor paths can point at an unfinished PC job or realtime enhance stream.
         String path = url.encodedPath();
-        return !path.contains("/api/spatial/media/") && !path.endsWith("/compat/index.m3u8");
+        return !path.contains("/api/spatial/media/")
+            && !path.contains("/api/spatial/enhance/")
+            && !path.endsWith("/compat/index.m3u8");
     }
 
     VodLoadControl(boolean highBitrate, long declaredBps, boolean standby) {

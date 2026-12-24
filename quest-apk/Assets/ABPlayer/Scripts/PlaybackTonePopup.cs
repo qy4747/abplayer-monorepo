@@ -13,17 +13,19 @@ namespace ABPlayer
 {
     /// <summary>
     /// Unified frosted-glass Quality, Playback Speed &amp; Picture Tone popup
-    /// (清晰度: Auto / 4K / 1080P60 / 1080P / 720P + 倍速: 0.5x..2.0x + 色调预设 &amp; 四通道微调)
+    /// (清晰度: Auto / 4K / 1080P60 / 1080P / 720P + 倍速: 0.5x..2.0x + 色调预设 &amp; 五通道微调)
     /// using ABPlayer's 3-node Quest-safe raycast &amp; Underlay -5 overlay architecture.
     /// </summary>
     public sealed class PlaybackTonePopup : MonoBehaviour
     {
-        static readonly Vector2 PanelSize = new(680f, 498f);
+        static readonly Vector2 PanelSize = new(680f, 654f);
         const float PadX = 28f;
         const float ControlX = 116f;
         const float ControlWidth = 680f - ControlX - PadX;
-        static readonly string[] ChannelLabels = { "亮度", "对比度", "色温", "色调" };
+        static readonly string[] ChannelLabels = { "亮度", "对比度", "色温", "色调", "饱和度" };
         static readonly string[] PresetLabels = { "原色", "暖色", "冷色" };
+        static readonly string[] SrLabels = { "关", "自动", "动漫" };
+        static readonly string[] VfiLabels = { "关", "PC AI 补帧" };
         static readonly float[] SpeedChoices = { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };
         static readonly string[] SpeedLabels = { "0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x" };
         static readonly (string key, string label)[] DefaultQualities =
@@ -50,9 +52,13 @@ namespace ABPlayer
         TMP_Text qualityHint;
         (PlaybackSourceDescriptor source, bool ready, int width, int height, float fps) displayedStream;
         readonly Button[] speedButtons = new Button[6];
+        readonly Button[] srButtons = new Button[3];
+        readonly Button[] vfiButtons = new Button[2];
+        TMP_Text enhanceBadge;
+        TMP_Text enhanceHint;
         readonly Button[] presetButtons = new Button[3];
-        readonly Slider[] sliders = new Slider[4];
-        readonly TMP_Text[] valueLabels = new TMP_Text[4];
+        readonly Slider[] sliders = new Slider[MyVulkanSurfacePlugin.PictureChannelCount];
+        readonly TMP_Text[] valueLabels = new TMP_Text[MyVulkanSurfacePlugin.PictureChannelCount];
         Button resetButton;
         Action<string> feedbackSink;
         bool syncing, dirty;
@@ -95,6 +101,7 @@ namespace ABPlayer
                 player.QualityChanged += OnQualityChanged;
                 player.SpeedChanged += RefreshVisuals;
             }
+            VideoEnhanceController.StateChanged += RefreshVisuals;
             RefreshVisuals();
         }
 
@@ -159,15 +166,52 @@ namespace ABPlayer
                 speedButtons[i] = btn;
             }
 
-            // Hairline divider separating Stream Quality/Speed from Picture Tone
+            // Row 2b: On-device / PC Super-Resolution (<1080p)
+            var srLbl = PanelText(front, "SR label", "低清超分", 17.5f, new Color(1f, 1f, 1f, .92f));
+            srLbl.fontStyle = FontStyles.Bold;
+            Box(srLbl.rectTransform, PadX, 188f, 84f, 32f);
+            for (int i = 0; i < SrLabels.Length; i++)
+            {
+                var mode = (VideoSuperResMode)i;
+                string cap = SrLabels[i];
+                var btn = PillButton(front, cap, () => SelectSrMode(mode, cap), style, false, false, 15.5f);
+                btn.name = "超分_" + cap;
+                Box((RectTransform)btn.transform, ControlX + i * 102f, 184f, 94f, 36f);
+                srButtons[i] = btn;
+            }
+            enhanceBadge = PanelText(front, "Enhance badge", "原画直出", 15f, new Color(0.72f, 0.93f, 1f, .95f));
+            enhanceBadge.alignment = TextAlignmentOptions.MidlineRight;
+            enhanceBadge.fontStyle = FontStyles.Bold;
+            Box(enhanceBadge.rectTransform, ControlX + 312f, 186f, ControlWidth - 312f, 32f);
+
+            // Row 2c: Frame Interpolation (PC realtime AI stream only)
+            var vfiLbl = PanelText(front, "VFI label", "流畅补帧", 17.5f, new Color(1f, 1f, 1f, .92f));
+            vfiLbl.fontStyle = FontStyles.Bold;
+            Box(vfiLbl.rectTransform, PadX, 232f, 84f, 32f);
+            float[] vfiWidths = { 94f, 156f };
+            float vfiX = ControlX;
+            for (int i = 0; i < VfiLabels.Length; i++)
+            {
+                var mode = (VideoFrameInterpMode)i;
+                string cap = VfiLabels[i];
+                var btn = PillButton(front, cap, () => SelectVfiMode(mode, cap), style, false, false, 15.5f);
+                btn.name = "补帧_" + cap;
+                Box((RectTransform)btn.transform, vfiX, 228f, vfiWidths[i], 36f);
+                vfiX += vfiWidths[i] + 10f;
+                vfiButtons[i] = btn;
+            }
+            enhanceHint = PanelText(front, "Enhance hint", "", 14.5f, new Color(1f, 1f, 1f, .78f));
+            Box(enhanceHint.rectTransform, ControlX, 268f, ControlWidth, 24f);
+
+            // Hairline divider separating Stream Quality/Enhance from Picture Tone
             var divider = Rect(front, "Header divider");
-            Box(divider, PadX, 188f, w - PadX * 2f, 1.5f);
+            Box(divider, PadX, 304f, w - PadX * 2f, 1.5f);
             Surface(divider, new Color(1f, 1f, 1f, .22f), false, null);
 
             // Row 3: Tone Preset pills row
             var presetLbl = PanelText(front, "Preset label", "色调预设", 17.5f, new Color(1f, 1f, 1f, .92f));
             presetLbl.fontStyle = FontStyles.Bold;
-            Box(presetLbl.rectTransform, PadX, 204f, 84f, 32f);
+            Box(presetLbl.rectTransform, PadX, 320f, 84f, 32f);
 
             for (int i = 0; i < PresetLabels.Length; i++)
             {
@@ -179,15 +223,15 @@ namespace ABPlayer
                     player?.SetPictureTone(preset);
                 }, style, false, false, 16.5f);
                 btn.name = PresetLabels[i];
-                Box((RectTransform)btn.transform, ControlX + i * 134f, 200f, 122f, 36f);
+                Box((RectTransform)btn.transform, ControlX + i * 134f, 316f, 122f, 36f);
                 presetButtons[i] = btn;
             }
 
-            // 4 channel sliders (Brightness, Contrast, Temp, Tint)
-            for (int ch = 0; ch < 4; ch++)
+            // 5 channel sliders (Brightness, Contrast, Temp, Tint, Saturation)
+            for (int ch = 0; ch < MyVulkanSurfacePlugin.PictureChannelCount; ch++)
             {
                 int channel = ch;
-                float rowY = 252f + ch * 56f;
+                float rowY = 366f + ch * 52f;
                 string label = ChannelLabels[ch];
 
                 var nameTxt = PanelText(front, label + " label", label, 18f, Color.white);
@@ -225,6 +269,29 @@ namespace ABPlayer
             Haptics.Click();
             player?.SetPlaybackSpeed(speed, persist: false);
             feedbackSink?.Invoke($"播放倍速：{label}");
+            RefreshVisuals();
+        }
+
+        void SelectSrMode(VideoSuperResMode mode, string label)
+        {
+            Haptics.Click();
+            var enh = VideoEnhanceController.Instance;
+            if (enh == null) return;
+            enh.SetSrPreference(mode, persist: true);
+            feedbackSink?.Invoke($"低清超分：{label}");
+            RefreshVisuals();
+        }
+
+        void SelectVfiMode(VideoFrameInterpMode mode, string label)
+        {
+            Haptics.Click();
+            var enh = VideoEnhanceController.Instance;
+            if (enh == null) return;
+            enh.SetVfiPreference(mode, persist: true);
+            string tip = enh.CurrentDecision != null && !string.IsNullOrEmpty(enh.CurrentDecision.StatusReason)
+                ? $"流畅补帧：{label}（{enh.CurrentDecision.StatusReason}）"
+                : $"流畅补帧：{label}";
+            feedbackSink?.Invoke(tip);
             RefreshVisuals();
         }
 
@@ -553,11 +620,38 @@ namespace ABPlayer
                     SetPillSelected(speedButtons[i], Mathf.Abs(curSpeed - SpeedChoices[i]) < 0.03f);
                 }
 
+                var enh = VideoEnhanceController.Instance;
+                var dec = enh?.CurrentDecision;
+                var srPref = enh != null ? enh.SrPreference : VideoSuperResMode.Auto;
+                var vfiPref = enh != null ? enh.VfiPreference : VideoFrameInterpMode.Off;
+                for (int i = 0; i < srButtons.Length; i++)
+                {
+                    if (srButtons[i]) SetPillSelected(srButtons[i], srPref == (VideoSuperResMode)i);
+                }
+                for (int i = 0; i < vfiButtons.Length; i++)
+                {
+                    if (!vfiButtons[i]) continue;
+                    SetPillSelected(vfiButtons[i], vfiPref == (VideoFrameInterpMode)i);
+                }
+                if (enhanceBadge)
+                    enhanceBadge.text = dec != null && !string.IsNullOrEmpty(dec.ActiveBadge) ? dec.ActiveBadge : "原画直出";
+                if (enhanceHint)
+                {
+                    string reason = dec?.StatusReason ?? "";
+                    if (string.IsNullOrEmpty(reason) && enh != null)
+                    {
+                        reason = enh.IsPcEnhanceStreamActive
+                            ? $"PC 无感增强流运行中（目标 {dec.PcRequestTargetHeight}p / {Mathf.RoundToInt(dec.PcRequestTargetFps)}fps）"
+                            : $"平台档位：{enh.PlatformProfile?.DisplayName ?? "默认"} · 端侧 ≤1080p 超分 · PC 本地支持 AI 补帧";
+                    }
+                    enhanceHint.text = reason;
+                }
+
                 for (int i = 0; i < presetButtons.Length; i++)
                 {
                     if (presetButtons[i]) SetPillSelected(presetButtons[i], player.MatchesTonePreset((Tone)i));
                 }
-                for (int ch = 0; ch < 4; ch++)
+                for (int ch = 0; ch < MyVulkanSurfacePlugin.PictureChannelCount; ch++)
                 {
                     int v = player.GetPictureValue(ch);
                     if (sliders[ch]) sliders[ch].SetValueWithoutNotify(v);
@@ -572,16 +666,7 @@ namespace ABPlayer
             finally { syncing = false; }
         }
 
-        static string FormatChannelValue(int channel, int v)
-        {
-            if (v == 0) return "0";
-            return channel switch
-            {
-                2 => v > 0 ? $"暖 +{v}" : $"冷 {v}",
-                3 => v > 0 ? $"紫 +{v}" : $"绿 {v}",
-                _ => v > 0 ? $"+{v}" : v.ToString()
-            };
-        }
+        static string FormatChannelValue(int channel, int v) => PictureToneRules.FormatChannelValue(channel, v);
 
         void OnDestroy()
         {
@@ -592,6 +677,7 @@ namespace ABPlayer
                 player.QualityChanged -= OnQualityChanged;
                 player.SpeedChanged -= RefreshVisuals;
             }
+            VideoEnhanceController.StateChanged -= RefreshVisuals;
             host?.Dispose();
         }
     }

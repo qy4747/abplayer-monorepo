@@ -275,6 +275,9 @@ func TestSpatialClientCacheAndProgress(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/spatial/health":
 			_ = json.NewEncoder(w).Encode(HealthResponse{OK: true, GPU: "Test GPU", Version: "0.1.0"})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/spatial/items":
+			if r.URL.Query().Get("output_profile") != "all" {
+				t.Error("desktop queue must display both platforms")
+			}
 			_, _ = w.Write([]byte(`{"items":[{"id":"id1","status":"buffering","metrics":{"realtime_factor":1.05,"source_fps":30,"output_fps":30,"encode_fps":31.5,"disk_bytes":1024,"stage":"rendering","updated_at":1765500000}}],"cache":{"used_bytes":1024,"limit_bytes":4096}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/spatial/items/id1/retain":
 			retainedCalled.Store(true)
@@ -283,6 +286,9 @@ func TestSpatialClientCacheAndProgress(t *testing.T) {
 			focusedCalled.Store(true)
 			_ = json.NewEncoder(w).Encode(Item{ID: "id1", Focused: true})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/spatial/cache/clear-unretained":
+			if r.URL.Query().Get("output_profile") != "all" {
+				t.Error("clear scope must match the desktop queue")
+			}
 			clearedCalled.Store(true)
 			_, _ = w.Write([]byte(`{"ok":true,"removed":["id1","id2"],"removed_count":2,"failed":[],"freed_bytes":5368709120,"removed_preview2d":["preview"]}`))
 		default:

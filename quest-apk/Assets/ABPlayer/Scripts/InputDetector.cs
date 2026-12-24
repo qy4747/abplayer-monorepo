@@ -34,7 +34,25 @@ namespace ABPlayer.Interaction
             public Vector2 last;
             public Vector3 startForward;
             public Vector3 lastForward;
+
+            // Confirm during the press so the screen can still respond on release.
+            int pinchSamples;
+            bool? tipsClose;
+            public bool ConfirmedPinch => pinchSamples >= 2 && tipsClose != false;
+
+            public void SamplePinch(float gap)
+            {
+                pinchSamples++;
+                if (float.IsFinite(gap)) tipsClose = tipsClose == true || gap < .036f;
+            }
         }
+        internal bool ConfirmedScreenClick => owner switch
+        {
+            Source.LeftHand => leftGesture.ConfirmedPinch,
+            Source.RightHand => rightGesture.ConfirmedPinch,
+            _ => true
+        };
+
         private struct ControllerTrackingState
         {
             public bool initialized;
@@ -92,6 +110,7 @@ namespace ABPlayer.Interaction
         }
 
         public bool IsSuspended => suspended;
+        internal bool IsSelectingUI => AnyRaySelectingUI(CommonData.Instance, requireTarget: true);
 
         private void HandleBackPress(ABPlayer.ViewModel vm, bool isFeed)
         {
@@ -101,6 +120,11 @@ namespace ABPlayer.Interaction
         private bool TryHandleBackPress(ABPlayer.ViewModel vm, bool isFeed, bool alwaysNotifyEvent)
         {
             if (CommonData.IsPanelGrabActive) return false;
+            if (ABPlayer.LoungeMusicStage.HandleBackAction())
+            {
+                if (alwaysNotifyEvent) OnControllerBButtonPressed?.Invoke();
+                return true;
+            }
             if (vm?.SettingsOverlayOpen.Value == true)
             {
                 if (ABPlayer.SettingsPanelView.Instance?.DismissModal() != true) vm.NavigateBack();
@@ -321,11 +345,14 @@ namespace ABPlayer.Interaction
             return false;
         }
 
-        private static bool AnyRaySelectingUI(CommonData common)
+        private static bool AnyRaySelectingUI(CommonData common, bool requireTarget = false)
         {
             if (common == null) return false;
-            static bool Selecting(Oculus.Interaction.RayInteractor ray) =>
-                ray && ray.isActiveAndEnabled && ray.State == Oculus.Interaction.InteractorState.Select;
+            // ISDK also enters Select for an empty trigger press. Only an actual
+            // UI target should block pano dismissal; gesture guards still need both.
+            bool Selecting(Oculus.Interaction.RayInteractor ray) =>
+                ray && ray.isActiveAndEnabled && ray.State == Oculus.Interaction.InteractorState.Select &&
+                (!requireTarget || ray.HasSelectedInteractable);
             return Selecting(common.rightControllerRayInteractor) || Selecting(common.leftControllerRayInteractor) ||
                    Selecting(common.rightHandRayInteractor) || Selecting(common.leftHandRayInteractor);
         }
@@ -674,6 +701,15 @@ namespace ABPlayer.Interaction
                 ActiveGestureWorldPosition = Vector3.zero;
                 HasActiveGestureWorldPosition = false;
             }
+
+            if (usingHand && pressed && !gesture.dragged)
+            {
+                float gap = float.NaN;
+                if (hand.GetJointPose(Oculus.Interaction.Input.HandJointId.HandThumbTip, out var thumb) &&
+                    hand.GetJointPose(Oculus.Interaction.Input.HandJointId.HandIndexTip, out var index))
+                    gap = Vector3.Distance(thumb.position, index.position);
+                gesture.SamplePinch(gap);
+            }
         }
 
         private void CancelOwner(ref Gesture gesture)
@@ -728,7 +764,8 @@ namespace ABPlayer.Interaction
             var player = MyVulkanSurfacePlugin.Instance;
             var common = CommonData.Instance;
             var home = ABPlayer.CatalogHomeView.Instance;
-            bool isPhoto = !isFeed && home != null && home.IsPhotoOpen;
+            bool isMusicStage = !isFeed && ABPlayer.LoungeMusicStage.IsActive;
+            bool isPhoto = !isFeed && !isMusicStage && home != null && home.IsPhotoOpen;
             if (isFeed && home && home.Drawer && home.Drawer.CommentsOpen)
             {
                 if (y > ScrollViewJoystickController.Deadzone && !CommonData.IsPanelGrabActive && !suspended)
@@ -739,11 +776,11 @@ namespace ABPlayer.Interaction
             }
             bool sliderActive = CommonData.GetVideoProgressController()?.isDraggingSlider == true ||
                                 CommonData.GetPanoModeController()?.isDraggingSlider == true;
-            bool blockedByUi = (!isFeed && !isPhoto) || suspended || CommonData.IsPanelGrabActive || sliderActive ||
+            bool blockedByUi = (!isFeed && !isPhoto && !isMusicStage) || suspended || CommonData.IsPanelGrabActive || sliderActive ||
                 (playbackBar && playbackBar.Adjusting) ||
                 home?.Drawer?.IsOpen == true ||
                 ABPlayer.EnvironmentDockButton.Instance?.IsPopupOpen == true;
-            if (blockedByUi || (!isPhoto && !switchModifierHeld && (!player || !player.HasFrame)))
+            if (blockedByUi || (!isPhoto && !isMusicStage && !switchModifierHeld && (!player || !player.HasFrame)))
             {
                 waitForStickRelease = true;
                 heldDirection = Vector2Int.zero;
@@ -757,6 +794,34 @@ namespace ABPlayer.Interaction
                 new Vector2Int(0, stick.y > 0 ? 1 : -1);
             if ((horizontal ? x : y) < scrollThreshold) return;
             bool first = direction != heldDirection;
+            if (isMusicStage)
+            {
+                if (switchModifierHeld)
+                {
+                    if (leftModHeld)
+                    {
+                        leftTriggerUsedChord = true;
+                        if (leftGesture.pressed) CancelOwner(ref leftGesture);
+                    }
+                    if (rightModHeld)
+                    {
+                        rightTriggerUsedChord = true;
+                        if (rightGesture.pressed) CancelOwner(ref rightGesture);
+                    }
+                    if (!first) return;
+                    heldDirection = direction;
+                    waitForStickRelease = true;
+                    if (horizontal) (direction.x > 0 ? OnControllerScrollRight : OnControllerScrollLeft)?.Invoke();
+                    ABPlayer.LoungeMusicStage.HandleThumbstickAction(horizontal, horizontal ? direction.x : direction.y, true, horizontal ? x : y, true);
+                    return;
+                }
+                if (!first && Time.unscaledTime < nextScrollRepeatTime) return;
+                heldDirection = direction;
+                nextScrollRepeatTime = Time.unscaledTime + (first ? initialRepeatDelay : holdRepeatInterval);
+                if (horizontal && first) (direction.x > 0 ? OnControllerScrollRight : OnControllerScrollLeft)?.Invoke();
+                ABPlayer.LoungeMusicStage.HandleThumbstickAction(horizontal, horizontal ? direction.x : direction.y, first, horizontal ? x : y, false);
+                return;
+            }
             if (isPhoto)
             {
                 if (leftModHeld)

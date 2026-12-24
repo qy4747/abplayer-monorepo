@@ -58,6 +58,10 @@ final class NativeDepthPipeline {
     static final float MIN_STRENGTH = 0.006f;
     static final float MAX_STRENGTH = 0.030f;
     static final float DEFAULT_CONVERGENCE = 0.50f;
+    static final float DEFAULT_DEPTH_CONTRAST = 1.00f;
+    static final float MIN_DEPTH_CONTRAST = 0.50f;
+    static final float MAX_DEPTH_CONTRAST = 1.60f;
+    static final float DEFAULT_ADAPTIVE_CONTRAST = 0.50f;
     private static final float DEFAULT_FG_DILATION = 0.45f;
     private static final float DEFAULT_BORDER_TAPER_X = 0.04f;
     // Top/bottom edges have zero vertical parallax (no stereo window violation); tapering Y pulls
@@ -119,6 +123,8 @@ final class NativeDepthPipeline {
 
     private static native void nativeResetTemporal(long handle, int newGeneration);
 
+    private static native void nativeSetAdaptiveContrast(long handle, float adaptiveContrast);
+
     private static native int nativeTryAcquireDepth(
         long handle, ByteBuffer outDirect, int formatMode,
         long[] outLongs, int[] outInts, float[] outFloats);
@@ -162,6 +168,11 @@ final class NativeDepthPipeline {
     private int modelH = LANDSCAPE_H;
     private float strength = DEFAULT_STRENGTH;
     private float convergence = DEFAULT_CONVERGENCE;
+    private float depthContrast = DEFAULT_DEPTH_CONTRAST;
+    private float adaptiveContrast = DEFAULT_ADAPTIVE_CONTRAST;
+    private boolean depthFilterEnabled = true;
+    private boolean smoothingEnabled = true;
+    private boolean edgeBlendEnabled = true;
     private float depthMix = 0f;
     private float targetDepthMix = 0f;
     private long lastMixNs;
@@ -269,17 +280,17 @@ final class NativeDepthPipeline {
     private boolean allocPortrait;
     private final String hdrSource;
     private int boxProg, boxPos, boxOes, boxTransform, boxOutTexel, boxHdr;
-    private int emaProg, emaPos, emaCurr, emaPrev, emaRgb, emaPrevRgb, emaTexel, emaReset;
+    private int emaProg, emaPos, emaCurr, emaPrev, emaRgb, emaPrevRgb, emaTexel, emaReset, emaFilterEnabled;
     private int dilateProg, dilatePos, dilateDepth, dilateTexel, dilateFgDil;
-    private int blurXProg, blurXPos, blurXDepth, blurXTexel, blurXInvTwoSig2;
-    private int blurYProg, blurYPos, blurYDepth, blurYTexel, blurYInvTwoSig2, blurYConv, blurYTaperX, blurYTaperY;
+    private int blurXProg, blurXPos, blurXDepth, blurXTexel, blurXInvTwoSig2, blurXSmoothEnabled;
+    private int blurYProg, blurYPos, blurYDepth, blurYTexel, blurYInvTwoSig2, blurYConv, blurYTaperX, blurYTaperY, blurYSmoothEnabled;
     private int cutProg, cutPos, cutHeldY, cutRefRgb, cutModelTexel, cutSameFrame;
     private int alphaMaskProg, maskPos, maskAspect, maskCorner, maskFeather, maskCrop;
     private int maskImmersive, maskSlider, maskRelight, maskOutwardPad;
     private int meshProg, meshUvAttr;
-    private int meshDepthTex, meshDepthTexNext, meshDepthLerp, meshCutGuardTex, meshEyeSign, meshHalfStrength, meshConv, meshDepthMix;
+    private int meshDepthTex, meshDepthTexNext, meshDepthLerp, meshCutGuardTex, meshEyeSign, meshHalfStrength, meshConv, meshDepthContrast, meshDepthMix;
     private int meshHeldY, meshHeldUV, meshAlphaMaskTex, meshTexel, meshAspect;
-    private int meshBlur, meshSyncPulse, meshSyncWave;
+    private int meshBlur, meshSyncPulse, meshSyncWave, meshSaturation;
 
     private static final String QUAD_VS =
         "attribute vec2 aPosition;\n" +
@@ -323,10 +334,11 @@ final class NativeDepthPipeline {
         "uniform sampler2D uPrevRgbTex;\n" +
         "uniform vec2 uTexel;\n" +
         "uniform float uResetTemporal;\n" +
+        "uniform float uFilterEnabled;\n" +
         "varying vec2 vUv;\n" +
         "void main() {\n" +
         "    float dCurr = clamp(texture2D(uCurrDepth, vUv).r, 0.0, 1.0);\n" +
-        "    if (uResetTemporal > 0.5) {\n" +
+        "    if (uResetTemporal > 0.5 || uFilterEnabled < 0.5) {\n" +
         "        gl_FragColor = vec4(dCurr, dCurr, dCurr, 1.0);\n" +
         "        return;\n" +
         "    }\n" +
@@ -362,6 +374,10 @@ final class NativeDepthPipeline {
         "varying vec2 vUv;\n" +
         "void main() {\n" +
         "    float d = clamp(texture2D(uDepthTex, vUv).r, 0.0, 1.0);\n" +
+        "    if (uFgDilation <= 0.0001) {\n" +
+        "        gl_FragColor = vec4(d, d, d, 1.0);\n" +
+        "        return;\n" +
+        "    }\n" +
         "    float maxD = d;\n" +
         "    for (int dy = -1; dy <= 1; dy++) {\n" +
         "        for (int dx = -1; dx <= 1; dx++) {\n" +
@@ -379,8 +395,14 @@ final class NativeDepthPipeline {
         "uniform sampler2D uDepthTex;\n" +
         "uniform vec2 uTexel;\n" +
         "uniform float uInvTwoSigma2;\n" +
+        "uniform float uSmoothEnabled;\n" +
         "varying vec2 vUv;\n" +
         "void main() {\n" +
+        "    if (uSmoothEnabled < 0.5) {\n" +
+        "        float d0 = clamp(texture2D(uDepthTex, vUv).r, 0.0, 1.0);\n" +
+        "        gl_FragColor = vec4(d0, d0, d0, 1.0);\n" +
+        "        return;\n" +
+        "    }\n" +
         "    float sum = 0.0;\n" +
         "    float wsum = 0.0;\n" +
         "    for (int i = -7; i <= 7; i++) {\n" +
@@ -403,18 +425,24 @@ final class NativeDepthPipeline {
         "uniform float uConvergence;\n" +
         "uniform float uBorderTaperX;\n" +
         "uniform float uBorderTaperY;\n" +
+        "uniform float uSmoothEnabled;\n" +
         "varying vec2 vUv;\n" +
         "void main() {\n" +
-        "    float sum = 0.0;\n" +
-        "    float wsum = 0.0;\n" +
-        "    for (int i = -11; i <= 11; i++) {\n" +
-        "        float fi = float(i);\n" +
-        "        float w = exp(-(fi * fi) * uInvTwoSigma2);\n" +
-        "        vec2 p = clamp(vUv + vec2(0.0, fi * uTexel.y), vec2(0.0), vec2(1.0));\n" +
-        "        sum += texture2D(uDepthTex, p).r * w;\n" +
-        "        wsum += w;\n" +
+        "    float d;\n" +
+        "    if (uSmoothEnabled < 0.5) {\n" +
+        "        d = clamp(texture2D(uDepthTex, vUv).r, 0.0, 1.0);\n" +
+        "    } else {\n" +
+        "        float sum = 0.0;\n" +
+        "        float wsum = 0.0;\n" +
+        "        for (int i = -11; i <= 11; i++) {\n" +
+        "            float fi = float(i);\n" +
+        "            float w = exp(-(fi * fi) * uInvTwoSigma2);\n" +
+        "            vec2 p = clamp(vUv + vec2(0.0, fi * uTexel.y), vec2(0.0), vec2(1.0));\n" +
+        "            sum += texture2D(uDepthTex, p).r * w;\n" +
+        "            wsum += w;\n" +
+        "        }\n" +
+        "        d = clamp(sum / max(wsum, 1e-6), 0.0, 1.0);\n" +
         "    }\n" +
-        "    float d = clamp(sum / max(wsum, 1e-6), 0.0, 1.0);\n" +
         "    float edgeX = min(vUv.x, 1.0 - vUv.x);\n" +
         "    float edgeY = min(vUv.y, 1.0 - vUv.y);\n" +
         "    float wx = uBorderTaperX > 0.0001 ? smoothstep(0.012, 0.012 + uBorderTaperX, edgeX) : 1.0;\n" +
@@ -474,6 +502,7 @@ final class NativeDepthPipeline {
         "uniform float uEyeSign;\n" +
         "uniform float uHalfStrength;\n" +
         "uniform float uConvergence;\n" +
+        "uniform float uDepthContrast;\n" +
         "uniform float uDepthMix;\n" +
         "out vec2 vVideoUv;\n" +
         "out vec2 vScreenUv;\n" +
@@ -483,13 +512,14 @@ final class NativeDepthPipeline {
         "        float d1 = clamp(textureLod(uDepthTexNext, aUv, 0.0).r, 0.0, 1.0);\n" +
         "        d = mix(d, d1, uDepthLerp);\n" +
         "    }\n" +
+        "    float dAdj = clamp(uConvergence + (d - uConvergence) * uDepthContrast, 0.0, 1.0);\n" +
         "    float guard = textureLod(uCutGuardTex, vec2(0.5), 0.0).r;\n" +
         "    float eff = uHalfStrength * clamp(uDepthMix * guard, 0.0, 1.0);\n" +
         "    float edgePin = smoothstep(0.0, 0.015, min(aUv.x, 1.0 - aUv.x));\n" +
-        "    float outX = clamp(aUv.x + uEyeSign * eff * (d - uConvergence) * edgePin, 0.0, 1.0);\n" +
+        "    float outX = clamp(aUv.x + uEyeSign * eff * (dAdj - uConvergence) * edgePin, 0.0, 1.0);\n" +
         "    float ndcX = outX * 2.0 - 1.0;\n" +
         "    float ndcY = (1.0 - aUv.y) * 2.0 - 1.0;\n" +
-        "    float ndcZ = 0.9 - 1.8 * d;\n" +
+        "    float ndcZ = 0.9 - 1.8 * dAdj;\n" +
         "    gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);\n" +
         "    vVideoUv = aUv;\n" +
         "    vScreenUv = vec2(outX, aUv.y);\n" +
@@ -599,6 +629,7 @@ final class NativeDepthPipeline {
         "uniform float uBlurStrength;\n" +
         "uniform float uSyncPulse;\n" +
         "uniform float uSyncWave;\n" +
+        "uniform float uSaturation;\n" +
         "out vec4 fragColor;\n" +
         "vec3 heldRgb(vec2 p) {\n" +
         "    float y = texture(uHeldY, p).r;\n" +
@@ -628,6 +659,10 @@ final class NativeDepthPipeline {
         "    vec3 rgb = tap(vVideoUv, cMin, cMax);\n" +
         "    if (radius > 0.0001) {\n" +
         "        rgb = blurred(rgb, vVideoUv, cMin, cMax, vec2(radius / max(uAspectRatio, 0.5), radius));\n" +
+        "    }\n" +
+        "    if (abs(uSaturation - 1.0) > 0.001) {\n" +
+        "        float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n" +
+        "        rgb = clamp(mix(vec3(y), rgb, uSaturation), 0.0, 1.0);\n" +
         "    }\n" +
         "    if (pulse > 0.001) {\n" +
         "        rgb *= (1.0 - 0.06 * pulse);\n" +
@@ -746,11 +781,70 @@ final class NativeDepthPipeline {
     }
 
     void setParams(float newStrength, float newConvergence) {
+        boolean convChanged = false;
         if (Float.isFinite(newStrength)) {
             strength = Math.max(MIN_STRENGTH, Math.min(MAX_STRENGTH, newStrength));
         }
         if (Float.isFinite(newConvergence)) {
-            convergence = Math.max(0.1f, Math.min(0.9f, newConvergence));
+            float clampedConv = Math.max(0.1f, Math.min(0.9f, newConvergence));
+            convChanged = Math.abs(clampedConv - convergence) > 1e-4f;
+            convergence = clampedConv;
+        }
+        if (convChanged) {
+            reconditionDisplayedDepth();
+        }
+    }
+
+    void setAdvancedParams(
+        float newStrength,
+        float newConvergence,
+        float newDepthContrast,
+        float newAdaptiveContrast,
+        boolean newDepthFilter,
+        boolean newSmoothing,
+        boolean newEdgeBlend
+    ) {
+        boolean condChanged = false;
+        boolean adaptiveChanged = false;
+        if (Float.isFinite(newStrength)) {
+            strength = Math.max(MIN_STRENGTH, Math.min(MAX_STRENGTH, newStrength));
+        }
+        if (Float.isFinite(newConvergence)) {
+            float clampedConv = Math.max(0.1f, Math.min(0.9f, newConvergence));
+            if (Math.abs(clampedConv - convergence) > 1e-4f) condChanged = true;
+            convergence = clampedConv;
+        }
+        if (Float.isFinite(newDepthContrast)) {
+            depthContrast = Math.max(MIN_DEPTH_CONTRAST, Math.min(MAX_DEPTH_CONTRAST, newDepthContrast));
+        }
+        if (Float.isFinite(newAdaptiveContrast)) {
+            float clampedAc = Math.max(0.0f, Math.min(1.0f, newAdaptiveContrast));
+            if (Math.abs(clampedAc - adaptiveContrast) > 1e-4f) adaptiveChanged = true;
+            adaptiveContrast = clampedAc;
+            if (engineHandle != 0L) {
+                try {
+                    nativeSetAdaptiveContrast(engineHandle, adaptiveContrast);
+                } catch (UnsatisfiedLinkError ignored) {}
+            }
+        }
+        if (depthFilterEnabled != newDepthFilter) {
+            depthFilterEnabled = newDepthFilter;
+            if (!depthFilterEnabled) needsTemporalReset = true;
+            condChanged = true;
+        }
+        if (smoothingEnabled != newSmoothing) {
+            smoothingEnabled = newSmoothing;
+            condChanged = true;
+        }
+        if (edgeBlendEnabled != newEdgeBlend) {
+            edgeBlendEnabled = newEdgeBlend;
+            condChanged = true;
+        }
+        if (adaptiveChanged) {
+            lastSubmittedSeq = -1L;
+        }
+        if (condChanged) {
+            reconditionDisplayedDepth();
         }
     }
 
@@ -897,7 +991,8 @@ final class NativeDepthPipeline {
         float texelX, float texelY,
         float aspectRatio, float cornerRNorm, float featherWidth, float crop,
         float immersive, float sliderValue, float relightBlend, float outwardPad,
-        float blurStrength, float syncPulse, float syncWave
+        float blurStrength, float syncPulse, float syncWave,
+        float saturation
     ) {
         DepthEntry entry = (currentDisplayIdx >= 0 && currentDisplayIdx < DEPTH_RING) ? depthRing[currentDisplayIdx] : null;
         if (entry == null || !entry.valid || entry.depthTex == 0 || meshProg == 0 || meshVbo == 0 || meshIbo == 0) {
@@ -957,12 +1052,14 @@ final class NativeDepthPipeline {
             glUniform1f(meshDepthLerp, depthLerpVal);
             glUniform1f(meshHalfStrength, 0.5f * strength);
             glUniform1f(meshConv, convergence);
+            if (meshDepthContrast >= 0) glUniform1f(meshDepthContrast, depthContrast);
             glUniform1f(meshDepthMix, depthMix);
             glUniform2f(meshTexel, texelX, texelY);
             glUniform1f(meshAspect, aspectRatio);
             glUniform1f(meshBlur, blurStrength);
             glUniform1f(meshSyncPulse, syncPulse);
             glUniform1f(meshSyncWave, syncWave);
+            if (meshSaturation >= 0) glUniform1f(meshSaturation, saturation);
 
             glBindBuffer(GL_ARRAY_BUFFER, meshVbo);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, meshIbo);
@@ -1244,6 +1341,9 @@ final class NativeDepthPipeline {
         }
 
         engineHandle = h;
+        try {
+            nativeSetAdaptiveContrast(engineHandle, adaptiveContrast);
+        } catch (UnsatisfiedLinkError ignored) {}
         engineState = STATE_INITIALIZING;
         backendName = "Initializing";
         nativeGeneration++;
@@ -1551,6 +1651,7 @@ final class NativeDepthPipeline {
         glUniform1i(emaPrevRgb, 3);
         glUniform2f(emaTexel, 1f / w, 1f / h);
         glUniform1f(emaReset, resetEma ? 1f : 0f);
+        glUniform1f(emaFilterEnabled, depthFilterEnabled ? 1f : 0f);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
         emaPingPong = !emaPingPong;
@@ -1558,51 +1659,9 @@ final class NativeDepthPipeline {
         depthRefSlot = matchedSlot;
         needsTemporalReset = false;
 
-        // 3. Pass 1: Mild 3x3 foreground edge dilation
-        glBindFramebuffer(GL_FRAMEBUFFER, dilatedDepthFbo);
-        glViewport(0, 0, w, h);
-        glUseProgram(dilateProg);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, emaOutTex);
-        glVertexAttribPointer(dilatePos, 2, GL_FLOAT, false, 0, quad);
-        glEnableVertexAttribArray(dilatePos);
-        glUniform1i(dilateDepth, 0);
-        glUniform2f(dilateTexel, 1f / w, 1f / h);
-        glUniform1f(dilateFgDil, DEFAULT_FG_DILATION);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-        // 4. Pass 2: Zhang & Tam separable asymmetric Gaussian X
-        float sigmaX = activePortrait ? 2.2f : 3.0f;
-        float sigmaY = activePortrait ? 6.5f : 4.5f;
-        glBindFramebuffer(GL_FRAMEBUFFER, blurTmpFbo);
-        glViewport(0, 0, w, h);
-        glUseProgram(blurXProg);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, dilatedDepthTex);
-        glVertexAttribPointer(blurXPos, 2, GL_FLOAT, false, 0, quad);
-        glEnableVertexAttribArray(blurXPos);
-        glUniform1i(blurXDepth, 0);
-        glUniform2f(blurXTexel, 1f / w, 1f / h);
-        glUniform1f(blurXInvTwoSig2, 0.5f / (sigmaX * sigmaX));
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-        // 5. Pass 3: Separable Gaussian Y + screen-border convergence taper directly into oldest ring entry
         int writeIdx = pickDepthWriteSlot();
         DepthEntry entry = depthRing[writeIdx];
-        glBindFramebuffer(GL_FRAMEBUFFER, entry.depthFbo);
-        glViewport(0, 0, w, h);
-        glUseProgram(blurYProg);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, blurTmpTex);
-        glVertexAttribPointer(blurYPos, 2, GL_FLOAT, false, 0, quad);
-        glEnableVertexAttribArray(blurYPos);
-        glUniform1i(blurYDepth, 0);
-        glUniform2f(blurYTexel, 1f / w, 1f / h);
-        glUniform1f(blurYInvTwoSig2, 0.5f / (sigmaY * sigmaY));
-        glUniform1f(blurYConv, convergence);
-        glUniform1f(blurYTaperX, DEFAULT_BORDER_TAPER_X);
-        glUniform1f(blurYTaperY, DEFAULT_BORDER_TAPER_Y);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        applyDepthConditioningPasses(emaOutTex, entry.depthFbo, w, h);
 
         // Copy exact-frame reference RGB into entry.refTex for the 1x1 scene-cut guard
         if (entry.refTex != 0 && rgbSmallFbo[matchedSlot] != 0) {
@@ -1632,7 +1691,74 @@ final class NativeDepthPipeline {
             notifiedReady = true;
             notifyState("ready", backendName, modelProfile, "");
         }
+        glActiveTexture(GL_TEXTURE0);
         return true;
+    }
+
+    private void applyDepthConditioningPasses(int srcTex, int dstFbo, int w, int h) {
+        // Pass 1: Mild 3x3 foreground edge dilation
+        glBindFramebuffer(GL_FRAMEBUFFER, dilatedDepthFbo);
+        glViewport(0, 0, w, h);
+        glUseProgram(dilateProg);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, srcTex);
+        glVertexAttribPointer(dilatePos, 2, GL_FLOAT, false, 0, quad);
+        glEnableVertexAttribArray(dilatePos);
+        glUniform1i(dilateDepth, 0);
+        glUniform2f(dilateTexel, 1f / w, 1f / h);
+        glUniform1f(dilateFgDil, edgeBlendEnabled ? DEFAULT_FG_DILATION : 0f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        // Pass 2: Zhang & Tam separable asymmetric Gaussian X
+        float sigmaX = activePortrait ? 2.2f : 3.0f;
+        float sigmaY = activePortrait ? 6.5f : 4.5f;
+        glBindFramebuffer(GL_FRAMEBUFFER, blurTmpFbo);
+        glViewport(0, 0, w, h);
+        glUseProgram(blurXProg);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, dilatedDepthTex);
+        glVertexAttribPointer(blurXPos, 2, GL_FLOAT, false, 0, quad);
+        glEnableVertexAttribArray(blurXPos);
+        glUniform1i(blurXDepth, 0);
+        glUniform2f(blurXTexel, 1f / w, 1f / h);
+        glUniform1f(blurXInvTwoSig2, 0.5f / (sigmaX * sigmaX));
+        glUniform1f(blurXSmoothEnabled, smoothingEnabled ? 1f : 0f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        // Pass 3: Separable Gaussian Y + screen-border convergence taper
+        glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
+        glViewport(0, 0, w, h);
+        glUseProgram(blurYProg);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, blurTmpTex);
+        glVertexAttribPointer(blurYPos, 2, GL_FLOAT, false, 0, quad);
+        glEnableVertexAttribArray(blurYPos);
+        glUniform1i(blurYDepth, 0);
+        glUniform2f(blurYTexel, 1f / w, 1f / h);
+        glUniform1f(blurYInvTwoSig2, 0.5f / (sigmaY * sigmaY));
+        glUniform1f(blurYConv, convergence);
+        glUniform1f(blurYTaperX, edgeBlendEnabled ? DEFAULT_BORDER_TAPER_X : 0f);
+        glUniform1f(blurYTaperY, DEFAULT_BORDER_TAPER_Y);
+        glUniform1f(blurYSmoothEnabled, smoothingEnabled ? 1f : 0f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    private void reconditionDisplayedDepth() {
+        if (!hasValidDepth || !shadersReady || !sizeResourcesReady || currentDisplayIdx < 0) return;
+        DepthEntry entry = depthRing[currentDisplayIdx];
+        if (!entry.valid || entry.depthFbo == 0) return;
+        int latestEmaTex = emaDepthTex[emaPingPong ? 1 : 0];
+        int srcTex = depthFilterEnabled && latestEmaTex != 0 ? latestEmaTex : rawDepthTex;
+        if (srcTex == 0) return;
+        applyDepthConditioningPasses(srcTex, entry.depthFbo, modelW, modelH);
+        if (currentDisplayNextIdx >= 0 && currentDisplayNextIdx != currentDisplayIdx) {
+            DepthEntry nextEntry = depthRing[currentDisplayNextIdx];
+            if (nextEntry.valid && nextEntry.depthFbo != 0) {
+                applyDepthConditioningPasses(srcTex, nextEntry.depthFbo, modelW, modelH);
+            }
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glActiveTexture(GL_TEXTURE0);
     }
 
     private int pickDepthWriteSlot() {
@@ -2010,6 +2136,7 @@ final class NativeDepthPipeline {
         emaPrevRgb = glGetUniformLocation(emaProg, "uPrevRgbTex");
         emaTexel = glGetUniformLocation(emaProg, "uTexel");
         emaReset = glGetUniformLocation(emaProg, "uResetTemporal");
+        emaFilterEnabled = glGetUniformLocation(emaProg, "uFilterEnabled");
 
         dilateProg = linkProgram(QUAD_VS, DILATE_FS);
         dilatePos = glGetAttribLocation(dilateProg, "aPosition");
@@ -2022,6 +2149,7 @@ final class NativeDepthPipeline {
         blurXDepth = glGetUniformLocation(blurXProg, "uDepthTex");
         blurXTexel = glGetUniformLocation(blurXProg, "uTexel");
         blurXInvTwoSig2 = glGetUniformLocation(blurXProg, "uInvTwoSigma2");
+        blurXSmoothEnabled = glGetUniformLocation(blurXProg, "uSmoothEnabled");
 
         blurYProg = linkProgram(QUAD_VS, BLUR_Y_FS);
         blurYPos = glGetAttribLocation(blurYProg, "aPosition");
@@ -2031,6 +2159,7 @@ final class NativeDepthPipeline {
         blurYConv = glGetUniformLocation(blurYProg, "uConvergence");
         blurYTaperX = glGetUniformLocation(blurYProg, "uBorderTaperX");
         blurYTaperY = glGetUniformLocation(blurYProg, "uBorderTaperY");
+        blurYSmoothEnabled = glGetUniformLocation(blurYProg, "uSmoothEnabled");
 
         cutProg = linkProgram(QUAD_VS, CUT_HELD_FS);
         cutPos = glGetAttribLocation(cutProg, "aPosition");
@@ -2060,6 +2189,7 @@ final class NativeDepthPipeline {
             meshEyeSign = glGetUniformLocation(meshProg, "uEyeSign");
             meshHalfStrength = glGetUniformLocation(meshProg, "uHalfStrength");
             meshConv = glGetUniformLocation(meshProg, "uConvergence");
+            meshDepthContrast = glGetUniformLocation(meshProg, "uDepthContrast");
             meshDepthMix = glGetUniformLocation(meshProg, "uDepthMix");
             meshHeldY = glGetUniformLocation(meshProg, "uHeldY");
             meshHeldUV = glGetUniformLocation(meshProg, "uHeldUV");
@@ -2069,6 +2199,7 @@ final class NativeDepthPipeline {
             meshBlur = glGetUniformLocation(meshProg, "uBlurStrength");
             meshSyncPulse = glGetUniformLocation(meshProg, "uSyncPulse");
             meshSyncWave = glGetUniformLocation(meshProg, "uSyncWave");
+            meshSaturation = glGetUniformLocation(meshProg, "uSaturation");
         }
 
         shadersReady = true;

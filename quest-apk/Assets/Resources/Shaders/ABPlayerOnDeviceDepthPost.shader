@@ -12,6 +12,8 @@ Shader "Hidden/ABPlayer/OnDeviceDepthPost"
         _BorderTaperX ("Border Taper X", Float) = 0.04
         _BorderTaperY ("Border Taper Y", Float) = 0.0
         _ResetTemporal ("Reset Temporal", Float) = 0
+        _FilterEnabled ("Depth Filter Enabled", Float) = 1
+        _SmoothEnabled ("Smoothing Enabled", Float) = 1
     }
     SubShader
     {
@@ -36,6 +38,8 @@ Shader "Hidden/ABPlayer/OnDeviceDepthPost"
                 float2 uv = i.uv;
                 float2 texel = _MainTex_TexelSize.xy;
                 float d = saturate(tex2D(_MainTex, uv).r);
+                if (_FgDilation <= 0.0001)
+                    return float4(d, d, d, 1.0);
                 float maxD = d;
                 [unroll]
                 for (int dy = -1; dy <= 1; dy++)
@@ -66,10 +70,16 @@ Shader "Hidden/ABPlayer/OnDeviceDepthPost"
             sampler2D _MainTex;
             float4 _MainTex_TexelSize;
             float _InvTwoSigma2;
+            float _SmoothEnabled;
 
             float4 frag(v2f_img i) : SV_Target
             {
                 float2 uv = i.uv;
+                if (_SmoothEnabled < 0.5)
+                {
+                    float d0 = saturate(tex2D(_MainTex, uv).r);
+                    return float4(d0, d0, d0, 1.0);
+                }
                 float texelX = _MainTex_TexelSize.x;
                 float sum = 0.0;
                 float wsum = 0.0;
@@ -104,23 +114,32 @@ Shader "Hidden/ABPlayer/OnDeviceDepthPost"
             float _Convergence;
             float _BorderTaperX;
             float _BorderTaperY;
+            float _SmoothEnabled;
 
             float4 frag(v2f_img i) : SV_Target
             {
                 float2 uv = i.uv;
-                float texelY = _MainTex_TexelSize.y;
-                float sum = 0.0;
-                float wsum = 0.0;
-                [unroll]
-                for (int idx = -11; idx <= 11; idx++)
+                float d;
+                if (_SmoothEnabled < 0.5)
                 {
-                    float fi = (float)idx;
-                    float w = exp(-(fi * fi) * _InvTwoSigma2);
-                    float2 p = saturate(uv + float2(0.0, fi * texelY));
-                    sum += tex2D(_MainTex, p).r * w;
-                    wsum += w;
+                    d = saturate(tex2D(_MainTex, uv).r);
                 }
-                float d = saturate(sum / max(wsum, 1e-6));
+                else
+                {
+                    float texelY = _MainTex_TexelSize.y;
+                    float sum = 0.0;
+                    float wsum = 0.0;
+                    [unroll]
+                    for (int idx = -11; idx <= 11; idx++)
+                    {
+                        float fi = (float)idx;
+                        float w = exp(-(fi * fi) * _InvTwoSigma2);
+                        float2 p = saturate(uv + float2(0.0, fi * texelY));
+                        sum += tex2D(_MainTex, p).r * w;
+                        wsum += w;
+                    }
+                    d = saturate(sum / max(wsum, 1e-6));
+                }
                 float edgeX = min(uv.x, 1.0 - uv.x);
                 float edgeY = min(uv.y, 1.0 - uv.y);
                 float wx = _BorderTaperX > 0.0001 ? smoothstep(0.012, 0.012 + _BorderTaperX, edgeX) : 1.0;
@@ -147,12 +166,13 @@ Shader "Hidden/ABPlayer/OnDeviceDepthPost"
             sampler2D _RgbTex;
             sampler2D _PrevRgbTex;
             float _ResetTemporal;
+            float _FilterEnabled;
 
             float4 frag(v2f_img i) : SV_Target
             {
                 float2 uv = i.uv;
                 float dCurr = saturate(tex2D(_MainTex, uv).r);
-                if (_ResetTemporal > 0.5)
+                if (_ResetTemporal > 0.5 || _FilterEnabled < 0.5)
                     return float4(dCurr, dCurr, dCurr, 1.0);
 
                 float dPrev = saturate(tex2D(_PrevDepthTex, uv).r);

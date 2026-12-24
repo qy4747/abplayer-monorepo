@@ -516,7 +516,8 @@ def test_proxy_image_transcodes_webp_and_never_caches_fallback(tmp_path: Path, m
     assert len(list(svc.img_cache_dir.glob("*.jpg"))) == 1
 
 
-def test_stream2d_uses_local_source_full_when_quality_satisfied(tmp_path: Path) -> None:
+@pytest.mark.parametrize("profile", ["quest", "pico_space_pro"])
+def test_stream2d_uses_local_source_full_when_quality_satisfied(tmp_path: Path, profile: str) -> None:
     from local_client import local_client
     from spatial_3d_server.app import create_app
     from spatial_3d_server.config import ServerConfig
@@ -542,6 +543,8 @@ def test_stream2d_uses_local_source_full_when_quality_satisfied(tmp_path: Path) 
         item = SpatialItem(
             id="bili0001",
             title="Cached Bilibili 3D",
+            library_id=mgr._library_id(),
+            output_profile=profile,
             source="bilibili",
             source_uri="https://www.bilibili.com/video/BV1GJ411x7h7",
             status="ready_full",
@@ -560,10 +563,11 @@ def test_stream2d_uses_local_source_full_when_quality_satisfied(tmp_path: Path) 
         )
         mgr._jobs["bili0001"] = JobRecord(item=item, metrics=JobMetrics(id="bili0001"))
 
-        resp = client.get(
-            "/api/spatial/stream2d",
-            params={"source": "bilibili", "uri": "https://www.bilibili.com/video/BV1GJ411x7h7?spm=1", "quality": "1080p"},
-        )
+        params = {"source": "bilibili", "uri": "https://www.bilibili.com/video/BV1GJ411x7h7?spm=1", "quality": "1080p"}
+        if profile != "quest":
+            assert client.get("/api/spatial/stream2d", params=params).status_code == 404
+            params["output_profile"] = profile
+        resp = client.get("/api/spatial/stream2d", params=params)
         assert resp.status_code == 200
         assert resp.content.startswith(b"ftypmp42")
         assert resp.headers.get("x-spatial-quality-height") == "1080"

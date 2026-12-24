@@ -112,6 +112,9 @@ def test_photo_grants_and_orientation(clients, tmp_path):
         r = remote.get(url, params=dict(params, thumb=thumb)).raise_for_status()
         with Image.open(io.BytesIO(r.content)) as result:
             assert result.size == size and not result.getexif()
+    r = remote.get(url, params=dict(params, max_edge=450)).raise_for_status()
+    assert Image.open(io.BytesIO(r.content)).size == (300, 450)
+    assert remote.get(url, params=dict(params, max_edge=8193)).status_code == 422
     assert remote.get("/api/quest/photos/" + str(bad["photo_id"]), params=params).status_code == 422
     image.write_bytes(b"changed")
     assert remote.get(url, params=params).status_code == 404

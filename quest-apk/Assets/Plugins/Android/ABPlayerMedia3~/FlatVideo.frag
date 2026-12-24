@@ -52,6 +52,14 @@ uniform vec4 uAlphaA;
 uniform vec4 uAlphaB;
 // > 0.5 when pure 2D flat overlay renders only the left half (w/2 x h) of the SBS surface.
 uniform float uMonoHalf;
+// Decoupling Hook #2: Resolution-agnostic SR (SGSR v1 + RCAS / Anime Luma restore).
+// Operates strictly in eyeUV + uTexel coordinates with zero hardcoded layer dimensions, compatible
+// with Quest uMonoHalf and future PICO Space Pro uSharedMono / 4K layers.
+uniform float uSrMode;
+uniform float uSrStrength;
+uniform sampler2D uSrLumaTex;
+// BT.709 display-domain saturation multiplier (1.0 = exact neutral pass-through).
+uniform float uSaturation;
 
 #ifdef ABPLAYER_FX_TUNING
 uniform float uFxBand;
@@ -228,6 +236,12 @@ vec3 toSdr(vec3 code) {
 }
 // END_HDR_TO_SDR
 
+vec3 applySaturation(vec3 rgb, float sat) {
+    if (abs(sat - 1.0) <= 0.001) return rgb;
+    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    return clamp(mix(vec3(y), rgb, sat), 0.0, 1.0);
+}
+
 vec3 heldRgb(vec2 p) {
     float y = texture2D(uHeldY, p).r;
     vec2 cbcr = texture2D(uHeldUV, p).rg - vec2(0.5);
@@ -242,6 +256,128 @@ vec3 tap(vec2 uv, vec2 eyeMin, vec2 eyeMax) {
     if (uHeldFrame > 0.5) return heldRgb(p);
     return texture2D(uTexture, (uTransform * vec4(p.x, 1.0-p.y, 0.0, 1.0)).xy).rgb;
 }
+
+#ifdef ABPLAYER_ENABLE_SGSR
+float tapLuma(vec2 uv, vec2 eyeMin, vec2 eyeMax) {
+    vec2 p = clamp(uv, eyeMin, eyeMax);
+    if (uSrMode > 1.5 && uHeldFrame < 0.5) {
+        return texture2D(uSrLumaTex, p).r;
+    }
+    vec3 c = tap(p, eyeMin, eyeMax);
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// True negative-lobe Lanczos2-like polynomial (Snapdragon GSR v1 / FSR1 EASU style):
+// positive peak at d=0 (+1.0), negative reconstruction lobe for 1.0 < d < 2.0, zero at d >= 2.0.
+float sgsrWeight(vec2 d, float lobe) {
+    float d2 = d.x * d.x + d.y * d.y;
+    if (d2 >= 4.0) return 0.0;
+    float win = 1.0 - 0.25 * d2;
+    return (1.0 - lobe * d2) * win * win;
+}
+
+// Resolution-independent SGSR v1 negative-lobe directional upscaling + 5-tap RCAS detail boost (Hook #2).
+vec3 sampleSgsr(vec2 baseUV, vec2 eyeMin, vec2 eyeMax) {
+    vec2 texel = max(uTexel, vec2(1e-5));
+    vec2 imgCoord = baseUV / texel - 0.5;
+    vec2 baseCoord = floor(imgCoord);
+    vec2 f = clamp(imgCoord - baseCoord, 0.0, 1.0);
+    vec2 c00 = (baseCoord + vec2(0.5, 0.5)) * texel;
+
+    // 4-tap bilinear core for chroma and local anti-ringing envelope
+    vec3 rgb00 = tap(c00, eyeMin, eyeMax);
+    vec3 rgb10 = tap(c00 + vec2(texel.x, 0.0), eyeMin, eyeMax);
+    vec3 rgb01 = tap(c00 + vec2(0.0, texel.y), eyeMin, eyeMax);
+    vec3 rgb11 = tap(c00 + vec2(texel.x, texel.y), eyeMin, eyeMax);
+
+    bool useAnimeLuma = uSrMode > 1.5 && uHeldFrame < 0.5;
+    float y00 = useAnimeLuma ? tapLuma(c00, eyeMin, eyeMax) : dot(rgb00, vec3(0.2126, 0.7152, 0.0722));
+    float y10 = useAnimeLuma ? tapLuma(c00 + vec2(texel.x, 0.0), eyeMin, eyeMax) : dot(rgb10, vec3(0.2126, 0.7152, 0.0722));
+    float y01 = useAnimeLuma ? tapLuma(c00 + vec2(0.0, texel.y), eyeMin, eyeMax) : dot(rgb01, vec3(0.2126, 0.7152, 0.0722));
+    float y11 = useAnimeLuma ? tapLuma(c00 + vec2(texel.x, texel.y), eyeMin, eyeMax) : dot(rgb11, vec3(0.2126, 0.7152, 0.0722));
+
+    // Outer 8-tap ring for directional Lanczos2 negative-lobe reconstruction + zero-extra-fetch RCAS cross
+    float yT0 = tapLuma(c00 + vec2(0.0, -texel.y), eyeMin, eyeMax);
+    float yT1 = tapLuma(c00 + vec2(texel.x, -texel.y), eyeMin, eyeMax);
+    float yB0 = tapLuma(c00 + vec2(0.0, 2.0 * texel.y), eyeMin, eyeMax);
+    float yB1 = tapLuma(c00 + vec2(texel.x, 2.0 * texel.y), eyeMin, eyeMax);
+    float yL0 = tapLuma(c00 + vec2(-texel.x, 0.0), eyeMin, eyeMax);
+    float yL1 = tapLuma(c00 + vec2(-texel.x, texel.y), eyeMin, eyeMax);
+    float yR0 = tapLuma(c00 + vec2(2.0 * texel.x, 0.0), eyeMin, eyeMax);
+    float yR1 = tapLuma(c00 + vec2(2.0 * texel.x, texel.y), eyeMin, eyeMax);
+
+    float gx = (y10 - y00) + (y11 - y01) + 0.5 * ((yR0 - yL0) + (yR1 - yL1));
+    float gy = (y01 - y00) + (y11 - y10) + 0.5 * ((yB0 - yT0) + (yB1 - yT1));
+    float gLen = sqrt(gx * gx + gy * gy);
+    vec2 dir = gLen > 0.002 ? vec2(-gy, gx) / gLen : vec2(1.0, 0.0);
+    float edgeStrength = smoothstep(0.012, 0.16, gLen);
+
+    // Anisotropic directional scaling: smoother along diagonal tangent, tighter across edge normal
+    float aniso = mix(1.0, 0.58, edgeStrength);
+    float normTight = mix(1.0, clamp(1.05 + 0.14 * uSrStrength, 1.05, 1.38), edgeStrength);
+    float lobe = mix(0.82, 0.94, edgeStrength);
+    vec2 nrm = vec2(-dir.y, dir.x);
+
+    float wSum = 0.0;
+    float ySum = 0.0;
+    vec2 p; float w;
+
+    p = vec2(0.0, 0.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += y00 * w; wSum += w;
+    p = vec2(1.0, 0.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += y10 * w; wSum += w;
+    p = vec2(0.0, 1.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += y01 * w; wSum += w;
+    p = vec2(1.0, 1.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += y11 * w; wSum += w;
+
+    p = vec2(0.0, -1.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += yT0 * w; wSum += w;
+    p = vec2(1.0, -1.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += yT1 * w; wSum += w;
+    p = vec2(0.0, 2.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += yB0 * w; wSum += w;
+    p = vec2(1.0, 2.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += yB1 * w; wSum += w;
+    p = vec2(-1.0, 0.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += yL0 * w; wSum += w;
+    p = vec2(-1.0, 1.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += yL1 * w; wSum += w;
+    p = vec2(2.0, 0.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += yR0 * w; wSum += w;
+    p = vec2(2.0, 1.0) - f;
+    w = sgsrWeight(vec2(dot(p, dir) * aniso, dot(p, nrm) * normTight), lobe); ySum += yR1 * w; wSum += w;
+
+    float yMin4 = min(min(y00, y10), min(y01, y11));
+    float yMax4 = max(max(y00, y10), max(y01, y11));
+    float span4 = yMax4 - yMin4;
+    float yRecon = clamp(ySum / max(wSum, 0.25), max(0.0, yMin4 - 0.06 * span4), min(1.0, yMax4 + 0.06 * span4));
+
+    // Exact continuous 1-texel cross built from the already-fetched 12 taps (zero extra fetches)
+    float yN = mix(mix(yT0, yT1, f.x), mix(y00, y10, f.x), f.y);
+    float yS = mix(mix(y01, y11, f.x), mix(yB0, yB1, f.x), f.y);
+    float yW = mix(mix(yL0, y00, f.x), mix(yL1, y01, f.x), f.y);
+    float yE = mix(mix(y10, yR0, f.x), mix(y11, yR1, f.x), f.y);
+
+    // Robust Contrast-Adaptive Sharpening (FSR1 RCAS style) with compressed-video noise floor gate
+    float mn5 = min(yRecon, min(min(yN, yS), min(yW, yE)));
+    float mx5 = max(yRecon, max(max(yN, yS), max(yW, yE)));
+    float localRange = mx5 - mn5;
+    float noiseGate = smoothstep(0.014, 0.055, localRange);
+    float limMin = -mn5 / max(4.0 * mx5, 1e-4);
+    float limMax = -(1.0 - mx5) / max(4.0 * (1.0 - mn5), 1e-4);
+    float rcasLobe = max(-0.155, min(0.0, max(limMin, limMax)));
+    float sharpGain = clamp(uSrStrength * 0.45, 0.0, 1.0);
+    float wRcas = rcasLobe * sharpGain * noiseGate;
+    float ySharp = (yRecon + wRcas * (yN + yS + yW + yE)) / max(1.0 + 4.0 * wRcas, 0.25);
+    float yFinal = clamp(ySharp, max(0.0, mn5 - 0.045), min(1.0, mx5 + 0.045));
+
+    vec3 bilinearRgb = mix(mix(rgb00, rgb10, f.x), mix(rgb01, rgb11, f.x), f.y);
+    float yBil = dot(bilinearRgb, vec3(0.2126, 0.7152, 0.0722));
+    // Apply reconstructed & sharpened luma delta cleanly without clamping back to the blurry 2x2 OES box
+    return clamp(bilinearRgb + vec3(yFinal - yBil), 0.0, 1.0);
+}
+#endif
 
 vec3 blurred(vec3 centre, vec2 baseUV, vec2 eyeMin, vec2 eyeMax, vec2 scale) {
     vec2 d0 = vec2(0.95, 0.0) * scale;
@@ -416,10 +552,22 @@ void main() {
     vec2 eyeMax = eyeMin + eyeSize;
     eyeMin += 0.5 * uTexel;
     eyeMax -= 0.5 * uTexel;
-    vec3 rgb = hasEdgeSafeRgb ? edgeSafeRgb : tap(baseUV, eyeMin, eyeMax);
+    bool usePrepassRgb = uSrMode > 2.5 && uHeldFrame < 0.5;
+    bool useSrPass = uOutput < 0.5 && uSrMode > 0.5 && radius <= 0.0001 && !wave && !hasEdgeSafeRgb;
+#ifdef ABPLAYER_ENABLE_SGSR
+    vec3 rgb = hasEdgeSafeRgb ? edgeSafeRgb :
+               (useSrPass && usePrepassRgb) ? texture2D(uSrLumaTex, clamp(baseUV, eyeMin, eyeMax)).rgb :
+               useSrPass ? sampleSgsr(baseUV, eyeMin, eyeMax) :
+               tap(baseUV, eyeMin, eyeMax);
+#else
+    vec3 rgb = hasEdgeSafeRgb ? edgeSafeRgb :
+               (useSrPass && usePrepassRgb) ? texture2D(uSrLumaTex, clamp(baseUV, eyeMin, eyeMax)).rgb :
+               tap(baseUV, eyeMin, eyeMax);
+#endif
     if (uOutput > 0.5) {
         rgb = toSdr(rgb);
         if (lighting) { gl_FragColor = vec4(rgb, 1.0); return; }
+        rgb = applySaturation(rgb, uSaturation);
         gl_FragColor = vec4(panoEdgeAlpha > 0.001 ? rgb : vec3(0.0), panoEdgeAlpha);
         return;
     }
@@ -453,6 +601,7 @@ void main() {
     // Map once after the blur/eye taps and before adding display-space effects.
     // Held Y/UV frames were already mapped when captured.
     rgb = toSdr(rgb);
+    rgb = applySaturation(rgb, uSaturation);
     if (wave) {
         // Translucent screen-blended optical caustic: delicate glass filament + cool prism aura, never chalky white.
         vec3 auraCol = mix(FX_TINT, vec3(0.40, 0.56, 1.00), 0.38);

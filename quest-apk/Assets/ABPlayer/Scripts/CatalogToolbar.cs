@@ -126,6 +126,7 @@ namespace ABPlayer
 
         void BuildToolbar()
         {
+            pendingToolbarRebuild = false;
             bool local=Source=="local";
             bool canShowTasks=Repository.Capabilities.CanShowTasks;
             lastToolbarCanShowTasks=canShowTasks;
@@ -180,9 +181,16 @@ namespace ABPlayer
                 BuildUploaderToolbar(y, height, debugReserve);
                 return;
             }
-            float searchW=local ? Style.searchSize.x*2/3 : Style.searchSize.x;
-            float localActions=local ? 2*(Style.tabSize.x+Style.tabGap) : 0;
-            float searchX=Style.panel.x-Style.inset-debugReserve-searchW-localActions;
+            const float refreshW = 92f;
+            const float refreshGap = 14f;
+            float rightEdge = Style.panel.x - Style.inset - debugReserve;
+            bool showTopRefresh = local || State.Tab != "live";
+            float refreshReserve = showTopRefresh ? (refreshW + refreshGap) : 0f;
+            float searchW = local
+                ? Style.searchSize.x * 2f / 3f
+                : (showTopRefresh ? Mathf.Min(Style.searchSize.x, 520f) : Style.searchSize.x);
+            float localActions = local ? 2f * (Style.tabSize.x + Style.tabGap) : 0f;
+            float searchX = rightEdge - refreshReserve - localActions - searchW;
             float tabGap = Style.tabGap;
             float tabFontSize = Style.labelSize;
             float minTabW = Style.tabSize.x;
@@ -266,16 +274,23 @@ namespace ABPlayer
                 search.onEndEdit.AddListener(OnBiliSearchEndEdit);
             }
             Box((RectTransform)search.transform,searchX,Style.toolbarCenterY-Style.searchSize.y/2,searchW,Style.searchSize.y);
+            if (search.targetGraphic) search.targetGraphic.raycastPadding = new Vector4(0f, -6f, 0f, -6f);
             if (!string.IsNullOrEmpty(State.Search))
             {
                 var clearBtn = PillButton(search.transform, "×", () => { ClearSearchSuggestions(clearSuppressed: true); State.Search = ""; Reload(); }, Style, false, true, 20f);
                 clearBtn.name = "清除搜索";
                 var cr = (RectTransform)clearBtn.transform;
                 cr.anchorMin = cr.anchorMax = cr.pivot = new Vector2(1f, 0.5f);
-                cr.anchoredPosition = new Vector2(-64f, 0f);
+                cr.anchoredPosition = new Vector2(-72f, 0f);
                 cr.sizeDelta = new Vector2(40f, 40f);
+                if (search.textViewport) search.textViewport.offsetMax = new Vector2(-118f, search.textViewport.offsetMax.y);
             }
             Presentation.SetCancelPosition((RectTransform)search.transform);
+            if (showTopRefresh)
+            {
+                var refreshBtn = At(header, "刷新", RefreshCurrentCatalog, rightEdge - refreshW, y, refreshW, height);
+                refreshBtn.name = "刷新";
+            }
             if(local)
             {
                 float sortX=searchX+searchW+Style.tabGap;
@@ -339,7 +354,7 @@ namespace ABPlayer
                 }, Style.inset + 316f, 105, 254f, height, sectionSelected);
                 areas.name = "直播分区";
                 if (Style.dropdownChevron) AddDropdownChevron(areas, 254f);
-                At(header, "刷新直播", Reload, Style.panel.x - Style.inset - 144f, 105, 144f, height);
+                At(header, "刷新直播", RefreshCurrentCatalog, Style.panel.x - Style.inset - 144f, 105, 144f, height);
             }
             else if (State.Tab == "short")
             {
@@ -430,8 +445,9 @@ namespace ABPlayer
             left += avatarSize + 14f;
 
             const float sortGap = 12f;
+            const float refreshW = 92f;
             float[] sortWidths = { 94f, 126f, 126f };
-            float sortTotalW = sortWidths[0] + sortWidths[1] + sortWidths[2] + sortGap * 2f;
+            float sortTotalW = sortWidths[0] + sortWidths[1] + sortWidths[2] + sortGap * 3f + refreshW;
             float sortX = right - sortTotalW;
 
             uploaderHeaderTitle = PanelText(header, "Uploader header", FormatUploaderHeaderText(State), Style.headingSize, Style.ink);
@@ -457,6 +473,8 @@ namespace ABPlayer
                 btn.name = "排序_" + ord.label;
                 sx += w + sortGap;
             }
+            var upRefreshBtn = At(header, "刷新", RefreshCurrentCatalog, sx, y, refreshW, height);
+            upRefreshBtn.name = "刷新";
 #if ABPLAYER_FIELD_DEBUG
             FieldDebug.FieldDebugTopBarWidget.AttachBrowse(header, Style, y, height);
 #endif
@@ -471,7 +489,7 @@ namespace ABPlayer
             loadingTags=false;
             if(response==null) { nextTagsRetry=Time.unscaledTime+15f; yield break; }
             pinnedTags=(response["items"] as JArray ?? new JArray()).Select(v=>v.Type==JTokenType.String?(string)v:(string)v["name"]).Where(v=>!string.IsNullOrEmpty(v)).Take(8).ToArray();
-            if(visible && Source=="local" && !InTasks && !popover && (!Drawer || !Drawer.IsOpen) && (!search || (!search.isFocused && search.text == (State.Search ?? "")))){Clear(header);BuildToolbar();}
+            if(visible && Source=="local" && !InTasks && !popover && (!Drawer || !Drawer.IsOpen)) RebuildToolbarOrDefer();
         }
         void ChooseAccountFolder()
         {

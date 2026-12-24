@@ -153,6 +153,7 @@ namespace ABPlayer.Models
         [NonSerialized] public int avmFileId;
         [NonSerialized] public int externalDeliveryId;
         [NonSerialized] public bool isExternalLaunch;
+        [NonSerialized] public bool isCalibrationDemo;
         [NonSerialized] public bool startStereo;
         [NonSerialized] public int requestedPart = -1;
         public bool seekable = true;

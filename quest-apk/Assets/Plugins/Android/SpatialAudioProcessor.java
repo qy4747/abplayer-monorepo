@@ -98,7 +98,11 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
     /** Delays PCM audio in lockstep with held video frames before spatial DSP sees head pose. */
     static final class SyncDelayProcessor extends BaseAudioProcessor {
         private final FilmDynamics dynamics;
-        SyncDelayProcessor(FilmDynamics dynamics) { this.dynamics = dynamics; }
+        private final MusicSpectrumTap spectrum;
+        SyncDelayProcessor(FilmDynamics dynamics, MusicSpectrumTap spectrum) {
+            this.dynamics = dynamics;
+            this.spectrum = spectrum;
+        }
         private static final int MAX_RING_MS = 300;
         private static final int XFADE_MS = 4;
 
@@ -172,6 +176,7 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
                 input.limit(limit);
                 output.flip();
                 if (dynamics != null) dynamics.observe(output, channels, rate, isFloat);
+                if (spectrum != null) spectrum.observe(output, channels, rate, isFloat);
                 return;
             }
 
@@ -272,10 +277,12 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
             output.position(output.position() + frames * bytesPerFrame);
             output.flip();
             if (dynamics != null) dynamics.observe(output, channels, rate, isFloat);
+            if (spectrum != null) spectrum.observe(output, channels, rate, isFloat);
         }
 
         @Override protected void onFlush() {
             if (dynamics != null) dynamics.flush();
+            if (spectrum != null) spectrum.flush();
             rate = inputAudioFormat.sampleRate;
             channels = inputAudioFormat.channelCount;
             isFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT;
@@ -306,6 +313,7 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
 
         @Override protected void onReset() {
             if (dynamics != null) dynamics.flush();
+            if (spectrum != null) spectrum.flush();
             setCounted(false);
             ring16 = new short[0];
             ringF = new float[0];
@@ -320,7 +328,12 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
     /** Media3's default renderers with this processor and a shorter AudioTrack buffer on the audio sink. */
     static final class Renderers extends DefaultRenderersFactory {
         private final FilmDynamics dynamics;
-        Renderers(Context context, FilmDynamics dynamics) { super(context); this.dynamics = dynamics; }
+        private final MusicSpectrumTap spectrum;
+        Renderers(Context context, FilmDynamics dynamics, MusicSpectrumTap spectrum) {
+            super(context);
+            this.dynamics = dynamics;
+            this.spectrum = spectrum;
+        }
 
         @Override protected androidx.media3.exoplayer.mediacodec.MediaCodecAdapter.Factory getCodecAdapterFactory() {
             var factory = super.getCodecAdapterFactory();
@@ -350,7 +363,7 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessors(new AudioProcessor[] {
-                    new SyncDelayProcessor(dynamics),
+                    new SyncDelayProcessor(dynamics, spectrum),
                     new SpatialAudioProcessor(SpatialAudio.CONTROL)
                 })
                 .setAudioTrackBufferSizeProvider(new Buffers())

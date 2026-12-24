@@ -15,6 +15,9 @@ Copyright 2011 The Roboto Project Authors (https://github.com/googlefonts/roboto
 Noto Sans CJK SC, TC, KR and JP Regular. Copyright 2014-2021 Adobe (http://www.adobe.com/). The Simplified Chinese face is bundled as CatalogChinese.otf.
 Source: https://github.com/notofonts/noto-cjk/tree/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF
 
+Noto Serif SC SemiBold 2.003. Copyright 2017-2024 Adobe (http://www.adobe.com/). A subset is bundled as MusicWorldSerif.otf.
+Source: https://fonts.google.com/noto/specimen/Noto+Serif+SC
+
 Liberation Sans (TextMesh Pro)
 Digitized data copyright (c) 2010 Google Corporation
 	with Reserved Font Arimo, Tinos and Cousine.
@@ -814,3 +817,12 @@ Assets used:
 - Grass Ground: https://polyhaven.com/a/grass_ground
 License: CC0 1.0 Universal (Public Domain Dedication) — https://polyhaven.com/license
 https://creativecommons.org/publicdomain/zero/1.0/
+
+---
+
+Blender 3.0 Features Reel Showcase (excerpt used in Depth/depth_calibration_demo.mp4)
+Copyright (c) Blender Foundation — https://studio.blender.org/
+Source: https://video.blender.org/w/d4d8cb28-21d7-4ddc-87bb-cc69ab10f16f
+Modifications: Cropped to 16:9, scaled to 1280x720 (24 fps), excerpted to 12.25s with silent audio track for on-device 3D calibration.
+License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+https://creativecommons.org/licenses/by/4.0/

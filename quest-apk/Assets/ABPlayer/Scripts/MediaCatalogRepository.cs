@@ -14,6 +14,9 @@ namespace ABPlayer
     {
         public string Source, Uri, Title, Author, Cover, Avatar, Layout, Projection, Group, Value;
         internal string ExternalAuthorChannel;
+        internal string ExternalAuthorId;
+        internal string ExternalModeId;
+        internal string ExternalRawAuthor;
         internal float ExternalCoverAspect;
         public int MovieId;
         public string LibraryId;
@@ -24,6 +27,11 @@ namespace ABPlayer
         [JsonIgnore] public long FileBytes;
         internal int PhotoId;
         internal bool FolderOffline;
+        [JsonIgnore] internal DeviceMediaKind DeviceKind;
+        [JsonIgnore] internal string DeviceFilePath;
+        [JsonIgnore] internal string DeviceContentUri;
+        [JsonIgnore] internal string DeviceLrcPath;
+        [JsonIgnore] internal long RecentPlayedAtUtcMs;
         public float Duration;
         public bool Native;
         [JsonIgnore] public bool? LibraryFavorite;
@@ -346,6 +354,7 @@ namespace ABPlayer
         bool bilingualTranslate;
         string translatorReason = "";
         string conversionError = "";
+        PcEnhanceCapabilities pcEnhance = PcEnhanceCapabilities.Unavailable();
         float nextHealthAt;
         ServiceCapabilitySnapshot capabilities;
         string lastCapabilitySig = "";
@@ -361,6 +370,23 @@ namespace ABPlayer
         public void RecordPcFolderRecent(CatalogMedia media) { if (PcRecent.Record(media)) Changed?.Invoke(); }
         public bool RemovePcFolderRecent(int fileId, string libraryId = null) { bool removed = PcRecent.Remove(fileId, libraryId); if (removed) Changed?.Invoke(); return removed; }
         public void ClearPcFolderRecent() { if (PcRecent.Clear()) Changed?.Invoke(); }
+
+        DeviceFolderRecentHistory deviceFolderRecent;
+        DeviceFolderRecentHistory DeviceRecent => deviceFolderRecent ??= new DeviceFolderRecentHistory(network.Connections.IsPreview);
+        public IReadOnlyList<CatalogMedia> DeviceFolderRecentItems => DeviceRecent.ToMediaList();
+        public void RecordDeviceFolderRecent(CatalogMedia media) { if (DeviceRecent.Record(media)) Changed?.Invoke(); }
+        public bool RemoveDeviceFolderRecent(string uri) { bool removed = DeviceRecent.Remove(uri); if (removed) Changed?.Invoke(); return removed; }
+        public void ClearDeviceFolderRecent() { if (DeviceRecent.Clear()) Changed?.Invoke(); }
+
+        public List<CatalogMedia> CombinedFolderRecentItems(bool includePc)
+        {
+            var merged = new List<CatalogMedia>();
+            if (includePc) merged.AddRange(PcRecent.ToMediaList());
+            merged.AddRange(DeviceRecent.ToMediaList());
+            if (includePc && DeviceRecent.Count > 0 && PcRecent.Count > 0)
+                merged.Sort((a, b) => b.RecentPlayedAtUtcMs.CompareTo(a.RecentPlayedAtUtcMs));
+            return merged;
+        }
 
         public ServiceCapabilitySnapshot Capabilities => capabilities ??= BuildCapabilitySnapshot();
         public event Action<ServiceCapabilitySnapshot> CapabilitiesChanged;
@@ -382,6 +408,11 @@ namespace ABPlayer
                 yield return network.EmbyClient.ResolvePlayback(media, partPage, forceRefresh, done);
                 yield break;
             }
+            if (media?.Source == DeviceFolderRules.SourceId)
+            {
+                done(BuildDeviceLocalDescriptor(media));
+                yield break;
+            }
             if (media?.Source == "local")
             {
                 string url = media.MovieId == 0 ? Spatial.Stream2DUrl("local", media.Uri) : "";
@@ -395,6 +426,92 @@ namespace ABPlayer
         public IEnumerator ResolveBilibiliParts(CatalogMedia media, Action<List<PlaybackPartInfo>, string> done) =>
             Bilibili.ResolveBilibiliParts(media, done);
 
+        static PlaybackSourceDescriptor BuildDeviceLocalDescriptor(CatalogMedia media)
+        {
+            if (media == null || string.IsNullOrWhiteSpace(media.Uri))
+                return new PlaybackSourceDescriptor { Source = DeviceFolderRules.SourceId, Error = "头显本地视频地址无效" };
+
+            string playUri = media.Uri.Trim();
+            string localPath = !string.IsNullOrWhiteSpace(media.DeviceFilePath)
+                ? media.DeviceFilePath
+                : DeviceFolderRules.ExtractLocalFilePath(playUri);
+
+            if (!string.IsNullOrEmpty(localPath) && !System.IO.File.Exists(localPath))
+            {
+                if (!string.IsNullOrWhiteSpace(media.DeviceContentUri))
+                {
+                    playUri = media.DeviceContentUri;
+                    localPath = "";
+                }
+                else
+                {
+                    return new PlaybackSourceDescriptor
+                    {
+                        Source = DeviceFolderRules.SourceId,
+                        Error = "该头显本地视频已移动或删除，请刷新目录"
+                    };
+                }
+            }
+
+            var desc = PlaybackSourceDescriptor.FromSingleUrl(
+                media.CanonicalKey,
+                DeviceFolderRules.SourceId,
+                playUri,
+                seekable: true,
+                bypassCache: true);
+            desc.Title = media.Title ?? "";
+            desc.AllowPcRtx3D = false;
+            desc.DurationSeconds = media.Duration;
+            desc.ViewType = string.IsNullOrWhiteSpace(media.Projection) ? "flat" : media.Projection;
+            desc.StereoMode = string.IsNullOrWhiteSpace(media.Layout) ? "mono" : media.Layout;
+
+            if (!string.IsNullOrEmpty(localPath))
+                AttachSidecarSubtitles(localPath, desc.ExternalSubtitles);
+
+            return desc;
+        }
+
+        static void AttachSidecarSubtitles(string videoFilePath, List<ExternalSubtitleSpec> target)
+        {
+            if (string.IsNullOrEmpty(videoFilePath) || target == null) return;
+            try
+            {
+                string dir = System.IO.Path.GetDirectoryName(videoFilePath);
+                string stem = System.IO.Path.GetFileNameWithoutExtension(videoFilePath);
+                if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(stem) || !System.IO.Directory.Exists(dir)) return;
+
+                string dotPrefix = stem + ".";
+                foreach (string subPath in System.IO.Directory.EnumerateFiles(dir))
+                {
+                    string fileName = System.IO.Path.GetFileName(subPath);
+                    if (!DeviceFolderRules.IsSubtitleFilename(fileName)) continue;
+                    string subStem = System.IO.Path.GetFileNameWithoutExtension(fileName);
+                    bool exact = string.Equals(subStem, stem, StringComparison.OrdinalIgnoreCase);
+                    bool prefixed = !exact && subStem.StartsWith(dotPrefix, StringComparison.OrdinalIgnoreCase);
+                    if (!exact && !prefixed) continue;
+
+                    string ext = System.IO.Path.GetExtension(fileName).ToLowerInvariant();
+                    string mime = ext switch
+                    {
+                        ".vtt" => "text/vtt",
+                        ".ass" or ".ssa" => "text/x-ssa",
+                        _ => "application/x-subrip"
+                    };
+                    string label = prefixed ? subStem.Substring(dotPrefix.Length).Trim() : "本地字幕";
+                    if (string.IsNullOrEmpty(label)) label = "本地字幕";
+                    target.Add(new ExternalSubtitleSpec
+                    {
+                        Uri = DeviceFolderRules.BuildFileUri(subPath),
+                        Label = label,
+                        Language = "",
+                        MimeType = mime
+                    });
+                    if (target.Count >= 8) break;
+                }
+            }
+            catch { }
+        }
+
         ServiceCapabilitySnapshot BuildCapabilitySnapshot() => new()
         {
             AvmStatus = avmStatus,
@@ -406,6 +523,7 @@ namespace ABPlayer
             IsSpatialConfigured = !string.IsNullOrWhiteSpace(network.spatialOrigin),
             BilingualTranslate = bilingualTranslate,
             TranslatorReason = translatorReason,
+            Enhance = pcEnhance ?? PcEnhanceCapabilities.Unavailable(),
             ConversionError = conversionError,
             BilibiliLoggedIn = Bilibili.LoggedIn,
             BilibiliUserName = Bilibili.UserName ?? "",
@@ -415,7 +533,9 @@ namespace ABPlayer
         void PublishCapabilitiesIfChanged(bool alsoNotifyCatalogChanged = false)
         {
             var snap = BuildCapabilitySnapshot();
-            string sig = $"{(int)snap.AvmStatus}|{(int)snap.SpatialStatus}|{snap.IsAvmConfigured}|{snap.AvmEnabled}|{snap.CloudDriveEnabled}|{snap.EmbyEnabled}|{snap.IsSpatialConfigured}|{snap.BilibiliLoggedIn}|{snap.BilibiliMid}|{snap.BilibiliUserName}|{bilingualTranslate}|{translatorReason}|{conversionError}";
+            string enhSig = pcEnhance == null ? "0"
+                : $"{pcEnhance.Available}:{pcEnhance.GpuTier}:{pcEnhance.MaxTargetHeight}:{pcEnhance.MaxTargetFps:0.#}:{pcEnhance.SupportsSr}:{pcEnhance.SupportsVfi}";
+            string sig = $"{(int)snap.AvmStatus}|{(int)snap.SpatialStatus}|{snap.IsAvmConfigured}|{snap.AvmEnabled}|{snap.CloudDriveEnabled}|{snap.EmbyEnabled}|{snap.IsSpatialConfigured}|{snap.BilibiliLoggedIn}|{snap.BilibiliMid}|{snap.BilibiliUserName}|{bilingualTranslate}|{translatorReason}|{conversionError}|{enhSig}";
             if (sig == lastCapabilitySig) return;
             lastCapabilitySig = sig;
             capabilities = snap;
@@ -852,6 +972,26 @@ namespace ABPlayer
                 var translation = caps?["bilingual_translate"];
                 bilingualTranslate = translation?.Type == JTokenType.Boolean && (bool)translation;
                 translatorReason = caps?["translator_reason"]?.ToString() ?? "";
+                var enh = (health?["enhance"] ?? caps?["enhance"]) as JObject;
+                if (enh != null)
+                {
+                    pcEnhance = new PcEnhanceCapabilities
+                    {
+                        Available = enh["available"]?.Value<bool>() == true,
+                        GpuTier = enh["gpu_tier"]?.ToString() ?? "",
+                        MaxTargetHeight = enh["max_target_height"]?.Value<int>() ?? 0,
+                        MaxTargetFps = enh["max_target_fps"]?.Value<float>() ?? 0f,
+                        SupportsSr = enh["supports_sr"]?.Value<bool>() == true,
+                        SupportsVfi = enh["supports_vfi"]?.Value<bool>() == true,
+                        SrBackend = enh["sr_backend"]?.ToString() ?? "",
+                        VfiBackend = enh["vfi_backend"]?.ToString() ?? "",
+                        Reason = enh["reason"]?.ToString() ?? ""
+                    };
+                }
+                else
+                {
+                    pcEnhance = PcEnhanceCapabilities.Unavailable(string.IsNullOrEmpty(conversionError) ? "PC 服务端未启用增强接口" : conversionError);
+                }
                 nextHealthAt = Time.unscaledTime + (caps == null ? 5f : 30f);
                 PublishCapabilitiesIfChanged();
             });
@@ -1013,9 +1153,11 @@ namespace ABPlayer
         public void ToggleFavorite(CatalogMedia media, Action<string> done)
         {
             if (media == null || Busy(media)) return;
-            if (media.IsPcLocalSource)
+            if (media.IsPcLocalSource || media.Source == DeviceFolderRules.SourceId)
             {
-                done?.Invoke(media.IsDesktopLocalFile ? "电脑本地视频不支持收藏" : "PC 文件夹不支持收藏");
+                done?.Invoke(media.Source == DeviceFolderRules.SourceId
+                    ? "头显本地视频不支持收藏"
+                    : (media.IsDesktopLocalFile ? "电脑本地视频不支持收藏" : "PC 文件夹不支持收藏"));
                 return;
             }
             bool value = !IsFavorite(media);
@@ -1049,9 +1191,11 @@ namespace ABPlayer
         public void Favorite(CatalogMedia media, bool value, Action<string> done)
         {
             if (media == null || Busy(media)) return;
-            if (media.IsPcLocalSource)
+            if (media.IsPcLocalSource || media.Source == DeviceFolderRules.SourceId)
             {
-                done?.Invoke(media.IsDesktopLocalFile ? "电脑本地视频不支持收藏" : "PC 文件夹不支持收藏");
+                done?.Invoke(media.Source == DeviceFolderRules.SourceId
+                    ? "头显本地视频不支持收藏"
+                    : (media.IsDesktopLocalFile ? "电脑本地视频不支持收藏" : "PC 文件夹不支持收藏"));
                 return;
             }
             Bookmarks.Set(media, value);

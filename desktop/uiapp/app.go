@@ -1047,7 +1047,7 @@ func (a *App) ClearUnretainedCache() {
 		result, err := mygo.Dialog.Message(mygo.MessageOptions{
 			Parent: win, Type: mygo.MessageWarning, Title: "清理未固定缓存",
 			Message: clearPrompt(resp.Items),
-			Detail:  "仅回收未固定且已完成或失败的任务，同时清理 2D 预览。固定缓存和正在转换的任务会保留。实际数量以清理时为准。",
+			Detail:  "同时清理 Quest 和 PICO 的未固定缓存及共享 2D 预览。只回收已完成或失败的任务。固定缓存和正在转换的任务会保留。实际数量以清理时为准。",
 			Buttons: []string{"取消", "清理缓存"}, DefaultButton: 0, CancelButton: 0, DestructiveButtons: []int{1},
 		})
 		if err != nil || result.Button != 1 {

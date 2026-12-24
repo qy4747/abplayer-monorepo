@@ -213,6 +213,13 @@ namespace ABPlayer
             Push();
         }
 
+        /// <summary>Estimated AudioTrack + hardware output latency in milliseconds (0 in Editor).</summary>
+        public static int GetLatencyMs()
+        {
+            EnsureLoaded();
+            return android && EnsureApi() ? Math.Max(0, CallInt("getLatencyMs", 0)) : 0;
+        }
+
         /// <summary>Directions of the screen centre and edges in the head frame, plus how fast they turn.</summary>
         public static void PushPose(float cx, float cy, float cz, float lx, float ly, float lz,
             float rx, float ry, float rz, float sx, float sy, float sz)

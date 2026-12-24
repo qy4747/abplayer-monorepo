@@ -10,12 +10,23 @@
     <Compile Include="../../Assets/ABPlayer/Scripts/TaskPlaylistRules.cs" Link="TaskPlaylistRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/PhotoViewerRules.cs" Link="PhotoViewerRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/BilibiliSearchSuggestRules.cs" Link="BilibiliSearchSuggestRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/BilibiliMediaUrlRules.cs" Link="BilibiliMediaUrlRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/CatalogPaginationRules.cs" Link="CatalogPaginationRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/ExternalSourceRules.cs" Link="ExternalSourceRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/LoungeRules.cs" Link="LoungeRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/LoungeStageRules.cs" Link="LoungeStageRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/MusicWorlds/MusicDirector.cs" Link="MusicDirector.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/MusicWorlds/MusicScore.cs" Link="MusicScore.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/MusicWorlds/BloomScore.cs" Link="BloomScore.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/LoungeLoginRelay.cs" Link="LoungeLoginRelay.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/RemoteMediaRules.cs" Link="RemoteMediaRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/WebDavXmlParser.cs" Link="WebDavXmlParser.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/CloudDriveRules.cs" Link="CloudDriveRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/EmbyRules.cs" Link="EmbyRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/DeviceFolderRules.cs" Link="DeviceFolderRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/ScreenCurvatureRules.cs" Link="ScreenCurvatureRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/VideoEnhanceRules.cs" Link="VideoEnhanceRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/PictureToneRules.cs" Link="PictureToneRules.cs" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />

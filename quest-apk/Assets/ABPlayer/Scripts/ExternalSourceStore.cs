@@ -32,6 +32,8 @@ namespace ABPlayer
         public bool HasAuthUi;
         public string[] AuthModes = Array.Empty<string>();
         public bool IsBound;
+        internal int BindingRevision;
+        internal bool NeedsForceRefresh;
         public string LastError = "";
     }
 
@@ -380,6 +382,8 @@ namespace ABPlayer
                         AuthMode = existing?.AuthMode ?? ExternalSourceRules.AuthBearer,
                         Secret = existing?.Secret ?? "",
                         IsBound = existing?.IsBound == true,
+                        BindingRevision = existing?.BindingRevision ?? 0,
+                        NeedsForceRefresh = existing?.NeedsForceRefresh == true,
                         LastError = existing?.LastError ?? ""
                     });
                 }
@@ -404,9 +408,57 @@ namespace ABPlayer
                     }
                 }
             }
+            // Keep existing endpoint object instances intact when discovery output is unchanged.
+            if (!changed) return;
             localEndpoints.Clear();
             localEndpoints.AddRange(next);
-            if (changed) RebuildEndpointList(notify);
+            RebuildEndpointList(notify);
+        }
+
+        internal void MarkLocalBindingStale(ExternalSourceEndpoint ep, int seenRevision, bool forceRefresh = true)
+        {
+            if (ep == null || ep.Kind != ExternalEndpointKind.LocalBoundService) return;
+            if (seenRevision >= 0 && ep.BindingRevision != seenRevision) return;
+            ep.IsBound = false;
+            if (forceRefresh) ep.NeedsForceRefresh = true;
+        }
+
+        internal bool SyncLocalBindingState(ExternalSourceEndpoint ep)
+        {
+            if (ep == null || ep.Kind != ExternalEndpointKind.LocalBoundService) return true;
+            if (!ep.IsBound || ep.NeedsForceRefresh || string.IsNullOrEmpty(ep.Origin)) return false;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            try
+            {
+                using var bridge = new AndroidJavaClass("com.abplayer.xr.ExternalProviderBridge");
+                string raw = bridge.CallStatic<string>("getBoundStateJson") ?? "{}";
+                var obj = JObject.Parse(raw);
+                string pkg = (string)obj["packageName"] ?? "";
+                string svc = (string)obj["serviceName"] ?? "";
+                string st = (string)obj["state"] ?? "";
+                string origin = (string)obj["origin"] ?? "";
+                if (pkg != ep.PackageName || svc != ep.ServiceName || st != "ready" || !ExternalSourceRules.IsLoopbackOrigin(origin))
+                {
+                    ep.IsBound = false;
+                    return false;
+                }
+                ep.Origin = origin;
+                ep.MediaOrigin = (string)obj["mediaOrigin"] ?? "";
+                ep.Dialect = ExternalSourceRules.NormalizeDialect((string)obj["dialect"]);
+                ep.AuthMode = ExternalSourceRules.NormalizeAuthMode((string)obj["authMode"]);
+                ep.Secret = (string)obj["token"] ?? "";
+                string lbl = ((string)obj["label"] ?? "").Trim();
+                if (lbl.Length > 0) ep.Name = lbl;
+                return true;
+            }
+            catch (Exception)
+            {
+                ep.IsBound = false;
+                return false;
+            }
+#else
+            return true;
+#endif
         }
 
         public IEnumerator EnsureLocalBound(ExternalSourceEndpoint ep, Action<bool, string> done, bool forceRefresh = false)
@@ -417,6 +469,20 @@ namespace ABPlayer
                 yield break;
             }
 #if UNITY_ANDROID && !UNITY_EDITOR
+            int revision = ep.BindingRevision;
+            if (ActiveEndpoint != ep)
+            {
+                done?.Invoke(false, "已切换外部源");
+                yield break;
+            }
+            // A concurrent request may already have started a fresh bind; avoid tearing it down.
+            forceRefresh = ep.NeedsForceRefresh || (forceRefresh && revision == ep.BindingRevision);
+            ep.NeedsForceRefresh = false;
+            if (forceRefresh)
+            {
+                ep.IsBound = false;
+                ep.BindingRevision++;
+            }
             try
             {
                 using var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
@@ -441,6 +507,11 @@ namespace ABPlayer
             float deadline = Time.realtimeSinceStartup + 8f;
             while (Time.realtimeSinceStartup < deadline)
             {
+                if (ActiveEndpoint != ep)
+                {
+                    done?.Invoke(false, "已切换外部源");
+                    yield break;
+                }
                 string raw = "{}";
                 try
                 {
@@ -453,7 +524,8 @@ namespace ABPlayer
                     var obj = JObject.Parse(raw);
                     string pkg = (string)obj["packageName"] ?? "";
                     string st = (string)obj["state"] ?? "";
-                    if (pkg == ep.PackageName && st == "ready")
+                    bool sameService = pkg == ep.PackageName && (string)obj["serviceName"] == ep.ServiceName;
+                    if (sameService && st == "ready")
                     {
                         string origin = (string)obj["origin"] ?? "";
                         if (!ExternalSourceRules.IsLoopbackOrigin(origin))
@@ -471,11 +543,12 @@ namespace ABPlayer
                         string lbl = ((string)obj["label"] ?? "").Trim();
                         if (lbl.Length > 0) ep.Name = lbl;
                         ep.IsBound = true;
+                        ep.NeedsForceRefresh = false;
                         ep.LastError = "";
                         done?.Invoke(true, "");
                         yield break;
                     }
-                    if (pkg == ep.PackageName && st == "error")
+                    if (sameService && st == "error")
                     {
                         ep.IsBound = false;
                         ep.LastError = ((string)obj["error"] ?? "").Trim();
@@ -488,6 +561,7 @@ namespace ABPlayer
                 yield return new WaitForSecondsRealtime(0.12f);
             }
             ep.IsBound = false;
+            ep.NeedsForceRefresh = true;
             ep.LastError = "等待插件服务就绪超时";
             done?.Invoke(false, ep.LastError);
 #else
@@ -545,6 +619,8 @@ namespace ABPlayer
             for (int i = 0; i < localEndpoints.Count; i++)
             {
                 localEndpoints[i].IsBound = false;
+                localEndpoints[i].NeedsForceRefresh = false;
+                localEndpoints[i].BindingRevision++;
                 localEndpoints[i].Origin = "";
                 localEndpoints[i].MediaOrigin = "";
                 localEndpoints[i].Secret = "";

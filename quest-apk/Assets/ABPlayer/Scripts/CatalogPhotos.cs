@@ -217,9 +217,18 @@ namespace ABPlayer
 
         void RefreshPhotoPageIndex(CatalogMedia activeItem)
         {
-            var state = State;
-            cachedPhotoItems = state?.Items;
-            cachedPhotoFolders = state?.Folders;
+            if (activeItem != null && activeItem.Source == DeviceFolderRules.SourceId)
+            {
+                cachedPhotoItems = deviceBrowser.GetAllCurrentFolderMediaByKind(DeviceMediaKind.Photo);
+                if (cachedPhotoItems.Count == 0) cachedPhotoItems = new List<CatalogMedia> { activeItem };
+                cachedPhotoFolders = null;
+            }
+            else
+            {
+                var state = State;
+                cachedPhotoItems = state?.Items;
+                cachedPhotoFolders = state?.Folders;
+            }
             cachedPhotoIds.Clear();
             cachedPhotoIndex = -1;
             if (cachedPhotoItems == null) return;
@@ -228,7 +237,10 @@ namespace ABPlayer
                 var entry = cachedPhotoItems[i];
                 int id = entry != null && entry.PhotoId > 0 ? entry.PhotoId : 0;
                 cachedPhotoIds.Add(id);
-                if (ReferenceEquals(entry, activeItem) || (cachedPhotoIndex < 0 && activeItem != null && id == activeItem.PhotoId && id > 0))
+                if (ReferenceEquals(entry, activeItem) ||
+                    (cachedPhotoIndex < 0 && activeItem != null &&
+                     ((id == activeItem.PhotoId && id > 0) ||
+                      (activeItem.Source == DeviceFolderRules.SourceId && entry != null && entry.Key == activeItem.Key))))
                     cachedPhotoIndex = i;
             }
         }
@@ -359,7 +371,8 @@ namespace ABPlayer
                     BorderSampleTex = borderTex, BorderSampleMaterial = borderMat,
                     Mesh = mesh, Material = material,
                     UsesVideoSpace = usesVideoSpace,
-                    UseDevice = PlayerPrefs.GetInt(PhotoDeviceKey, Repository.Capabilities.CanUseRtx3D ? 0 : 1) == 1
+                    UseDevice = item.Source == DeviceFolderRules.SourceId ||
+                        PlayerPrefs.GetInt(PhotoDeviceKey, Repository.Capabilities.CanUseRtx3D ? 0 : 1) == 1
                 };
                 UIController.GetInstance()?.SetPhotoViewing(true, photo.Aspect);
             }
@@ -373,6 +386,7 @@ namespace ABPlayer
             photo.Mono = null;
             photo.Cancel(changingImage: true);
             photo.Item = item;
+            if (item.Source == DeviceFolderRules.SourceId) photo.UseDevice = true;
             photo.NoEarlierPhotos = false;
             photo.NoLaterPhotos = false;
             photo.BorderSampleSource = null;
@@ -764,22 +778,37 @@ namespace ABPlayer
         IEnumerator PreloadPhotoMono(CatalogMedia item, PhotoPreloadJob job, int session)
         {
             int photoId = item.PhotoId;
-            string url = CatalogTransport.Url(Network.avmOrigin, AvmFolderBrowser.PhotoPath(item, false));
-            var options = DownloadedTextureParams.Default;
-            options.readable = false;
-            options.mipmapChain = false;
-            using var request = UnityWebRequestTexture.GetTexture(url, options);
-            job.Request = request;
-            request.timeout = 20;
-            request.redirectLimit = 0;
-            string token = Network.Connections.TokenForRequest(Network.avmOrigin, url);
-            if (token.Length > 0) request.SetRequestHeader("X-Access-Token", token);
-            yield return request.SendWebRequest();
-            job.Request = null;
-            job.ResponseCode = request.responseCode;
+            Texture2D tex = null;
+            if (item.Source == DeviceFolderRules.SourceId)
+            {
+                yield return DeviceFolderScanner.LoadLocalTexture(
+                    item.DeviceContentUri, item.DeviceFilePath, DeviceMediaKind.Photo, 4096, thumbnail: false,
+                    t => tex = t);
+                if (job.Aborted && tex)
+                {
+                    Destroy(tex);
+                    tex = null;
+                }
+            }
+            else
+            {
+                string url = CatalogTransport.Url(Network.avmOrigin, AvmFolderBrowser.PhotoPath(item, false));
+                var options = DownloadedTextureParams.Default;
+                options.readable = false;
+                options.mipmapChain = false;
+                using var request = UnityWebRequestTexture.GetTexture(url, options);
+                job.Request = request;
+                request.timeout = 20;
+                request.redirectLimit = 0;
+                string token = Network.Connections.TokenForRequest(Network.avmOrigin, url);
+                if (token.Length > 0) request.SetRequestHeader("X-Access-Token", token);
+                yield return request.SendWebRequest();
+                job.Request = null;
+                job.ResponseCode = request.responseCode;
 
-            Texture2D tex = !job.Aborted && request.result == UnityWebRequest.Result.Success
-                ? DownloadHandlerTexture.GetContent(request) : null;
+                tex = !job.Aborted && request.result == UnityWebRequest.Result.Success
+                    ? DownloadHandlerTexture.GetContent(request) : null;
+            }
 
             if (photoPreloadJobs.TryGetValue(photoId, out var current) && ReferenceEquals(current, job))
                 photoPreloadJobs.Remove(photoId);
@@ -968,6 +997,11 @@ namespace ABPlayer
         void SelectPhotoSource(bool useDevice)
         {
             if (photo == null || photo.Paging || photo.UseDevice == useDevice) return;
+            if (!useDevice && photo.Item?.Source == DeviceFolderRules.SourceId)
+            {
+                ShowPhotoFeedback("头显本地图片仅支持端侧 3D", 2.2f);
+                return;
+            }
             photo.UseDevice = useDevice;
             PlayerPrefs.SetInt(PhotoDeviceKey, useDevice ? 1 : 0);
             PlayerPrefs.Save();
@@ -1062,6 +1096,39 @@ namespace ABPlayer
         IEnumerator FetchPhoto(PhotoView view, bool stereo)
         {
             int version = view.Generation;
+            if (view.Item?.Source == DeviceFolderRules.SourceId)
+            {
+                if (stereo)
+                {
+                    view.UseDevice = true;
+                    StartCoroutine(InferPhoto(view));
+                    yield break;
+                }
+                Texture2D localTex = null;
+                yield return DeviceFolderScanner.LoadLocalTexture(
+                    view.Item.DeviceContentUri, view.Item.DeviceFilePath, DeviceMediaKind.Photo, 4096, thumbnail: false,
+                    t => localTex = t);
+                if (photo != view || version != view.Generation)
+                {
+                    if (localTex) Destroy(localTex);
+                    yield break;
+                }
+                if (!localTex)
+                {
+                    view.WantStereo = false;
+                    view.LoadFailed = true;
+                    UIController.GetInstance()?.ExitImmersiveUIMode();
+                    PhotoStatus("本地图片读取失败");
+                    ShowPhotoFeedback("本地图片读取失败", 2.6f);
+                    yield break;
+                }
+                localTex.wrapMode = TextureWrapMode.Clamp;
+                view.Mono = localTex;
+                PresentPhotoSelection();
+                var desiredLocal = PhotoViewerRules.ResolvePreloadOrder(cachedPhotoIds, cachedPhotoIndex, lastPhotoStepDir);
+                ScheduleAdjacentPhotoPreloads(desiredLocal);
+                yield break;
+            }
             if (stereo)
             {
                 if (!Repository.Capabilities.CanUseRtx3D)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -81,6 +82,31 @@ def test_video_eof_decides_frame_count_and_random_access_keeps_cadence(tmp_path,
                 assert all(abs(b - a - 1500 * period) <= 1 for a, b in zip(pts, pts[1:]))
             else:
                 assert pts == full_pts[first:first + count]
+
+
+def test_file_decoder_leaves_loopback_control_pipe_untouched(tmp_path, monkeypatch):
+    cfg = config(tmp_path)
+    src = numbered(cfg, tmp_path / "markers.mp4", frames=60, audio=1)
+    engine = Spatial3DEngine(cfg)
+    popen = subprocess.Popen
+
+    def launch(cmd, *args, **kwargs):
+        if cmd[-1] == "pipe:1" and "rgb24" in cmd:
+            kwargs.setdefault("stdin", commands)
+            cmd = list(cmd)
+            cmd.insert(cmd.index("-i"), "-re")  # Allow time for FFmpeg's keyboard poll.
+        return popen(cmd, *args, **kwargs)
+
+    # The parent can block on this pipe in pico_loopback --pipe. Queue a
+    # command instead so a regression quits the decoder rather than hanging.
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as commands:
+        with os.fdopen(writer, "wb", buffering=0) as sender:
+            sender.write(b"q")
+            monkeypatch.setattr(subprocess, "Popen", launch)
+            result = engine.convert_to_hls(src, tmp_path / "out", "2d")
+        assert commands.read() == b"q"
+    assert result.frames_processed == 60
 
 
 def test_vod_grid_and_seek_cache_bounds():

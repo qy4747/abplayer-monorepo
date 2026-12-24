@@ -356,6 +356,7 @@ def resolve_video_bitrates(
     base_maxrate: str,
     base_bufsize: str,
     auto_scale: bool = True,
+    max_auto_mbps: int = _MAX_AUTO_VIDEO_BITRATE_MBPS,
 ) -> tuple[str, str, str]:
     """Scale NVENC VBR target/peak bitrates above 3840x1080 (1080p Full-SBS) when not explicitly pinned."""
     if not auto_scale:
@@ -370,7 +371,7 @@ def resolve_video_bitrates(
     fps_eff = min(max(float(fps or 30.0), 24.0), 60.0)
     fps_scale = 1.0 + max(0.0, (fps_eff - 30.0) / 30.0) * 0.36
     target_mbps = min(
-        _MAX_AUTO_VIDEO_BITRATE_MBPS,
+        max_auto_mbps,
         max(int(round(base_mbps)), int(round(base_mbps * pixel_scale * fps_scale))),
     )
     max_mbps = int(round(target_mbps * 1.5))

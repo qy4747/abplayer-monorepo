@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -203,6 +205,53 @@ def test_high_fps_adaptive_policy_including_120fps_cap():
     assert off120_ultra.output_fps == 60.0
 
 
+def test_pico_measures_after_warmup_pins_best_level_and_bounds_retries(tmp_path, monkeypatch):
+    caps = _caps("RTX 5090", 24, (12, 0))
+    monkeypatch.setattr("spatial_3d_server.config.detect_gpu_capabilities", lambda _: caps)
+    eng = Spatial3DEngine(ServerConfig(cache_dir=tmp_path / "cache", gpu_profile="auto"))
+    media = ResolvedMedia(source="local", uri="movie.mp4", local_path=tmp_path / "movie.mp4",
+                          title="Probe", duration_seconds=120, width=3840, height=2160, fps=24,
+                          fps_rational="24/1", has_audio=False)
+    monkeypatch.setattr(eng, "_ensure_runtime_ready", lambda: None)
+    tested = []
+    args = dict(divergence=None, convergence=None, auto_convergence=False,
+                cancel_event=threading.Event(), preempt_event=threading.Event())
+
+    def measure(**kw):
+        level = kw["plan"].max_eye_height
+        tested.append(level)
+        assert kw["job_dir"] is None and kw["start_seconds"] == 0
+        assert kw["max_seconds"] == 4 and callable(kw["on_segment"])
+        # Ignore the initial 30s model setup. 4K looks fast until the encoder drains.
+        for count, elapsed in [(16, 30), (96, 31), (96, 32.5 if level == 1440 else 35)]:
+            kw["on_progress"](SimpleNamespace(frames_processed=count, elapsed_seconds=elapsed))
+
+    monkeypatch.setattr(eng, "_convert_to_hls_once", measure)
+    for _ in range(2):
+        selected = eng.select_pico_realtime_height(media, "fast", **args)
+        assert selected == 1440
+    assert tested == [2160, 1440]
+    for render, size in [("realtime", (5120, 1440)), ("offline", (7680, 2160))]:
+        kw = dict(render_profile=render, output_profile="pico_space_pro", realtime_eye_height=selected)
+        assert eng.resolve_output_dimensions(3840, 2160, "sbs", "fast", **kw)[2:] == size
+        assert eng.build_render_plan(media, "fast", "sbs", **kw).max_eye_height == size[1]
+    tested.clear()
+    args["preempt_event"].set()
+    assert eng.select_pico_realtime_height(media, "quality", **args) == 0
+    assert not tested
+    args["preempt_event"].clear()
+    media.fps, media.fps_rational = 60, "60/1"
+
+    def slow(**kw):
+        tested.append(kw["plan"].max_eye_height)
+        for count in (16, 96):
+            kw["on_progress"](SimpleNamespace(frames_processed=count, elapsed_seconds=count / 10))
+
+    monkeypatch.setattr(eng, "_convert_to_hls_once", slow)
+    assert eng.select_pico_realtime_height(media, "quality", **args) == 540
+    assert tested == [2160, 1440, 1080, 900, 720, 540]
+
+
 def test_offline_render_profile_decoupled_from_realtime_throttle_and_bitrates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -250,6 +299,25 @@ def test_offline_render_profile_decoupled_from_realtime_throttle_and_bitrates(
     assert off_plan.fps_decimation == 1
     assert off_plan.batch_size == 4  # bounded for >1080p per-eye footprint
     assert off_plan.video_codec == "hevc_nvenc"
+
+    # Space Pro output and realtime/offline compute policy are independent.
+    pico_cfg = ServerConfig(cache_dir=tmp_path / "cache", gpu_profile="auto")
+    pico = Spatial3DEngine(pico_cfg)
+    for render in ("realtime", "offline"):
+        for quality in ("fast", "quality"):
+            kw = dict(render_profile=render, output_profile="pico_space_pro")
+            plan = pico.build_render_plan(media_4k60, quality, "sbs", **kw)
+            assert plan.output_profile == "pico_space_pro" and plan.video_codec == "hevc_nvenc"
+            assert plan.output_fps == 60 and plan.batch_size == 2
+            assert (plan.max_eye_height, plan.max_sbs_width) == (2160, 7680)
+            assert pico.resolve_output_dimensions(3840, 2160, "sbs", quality, **kw)[2:] == (7680, 2160)
+            assert pico.resolve_output_dimensions(1280, 720, "sbs", quality, **kw)[2:] == (2560, 720)
+            assert pico.resolve_output_dimensions(7680, 2160, "sbs", quality, True, **kw)[2:] == (7680, 2160)
+            assert plan.degrade_for_oom().max_eye_height == 1440
+            assert plan.degrade_for_oom(preserve_dimensions=True).max_eye_height == 2160
+    assert pico_cfg.effective_video_bitrates(7680, 2160, 60, "pico_space_pro")[0] == "115M"
+    assert pico_cfg.effective_video_bitrates(7680, 2160, 60)[0] == "90M"
+    assert eng.resolve_output_dimensions(3840, 2160, "sbs", output_profile="pico_space_pro")[2] <= 4096
 
     # OOM on fresh 1440p steps eye height straight back to 1080p in Stage 1;
     # resumed/seek OOM preserves output dimensions while stepping down batch/depth/stereo.
@@ -446,6 +514,29 @@ def test_job_manager_render_profile_immutability_and_reuse(tmp_path: Path, monke
 
         found_b = mgr.find_job_by_uri(str(clip_b))
         assert found_b is not None and found_b.id == off_b.id
+        pico_req = CreateJobRequest(source="local", uri=str(clip_b), mode="full", output_profile="pico_space_pro")
+        assert mgr.find_job_by_uri(str(clip_b), output_profile="pico_space_pro") is None
+        pico = mgr.create_job(pico_req)
+        assert pico.id not in {rt_b.id, off_b.id} and pico.output_profile == "pico_space_pro"
+        assert mgr._jobs[pico.id].done_event.wait(timeout=10.0)
+        assert mgr.create_job(pico_req).id == pico.id
+        assert mgr.find_job_by_uri(str(clip_b)).id == off_b.id
+        assert mgr.find_job_by_uri(str(clip_b), output_profile="pico_space_pro").id == pico.id
+        live_req = pico_req.model_copy(update={"render_profile": "realtime", "focus": True})
+        pico_live = mgr.create_job(live_req)
+        assert pico_live.id not in {rt_b.id, off_b.id, pico.id}
+        assert mgr._jobs[pico_live.id].done_event.wait(timeout=10.0)
+        assert mgr.create_job(live_req).id == pico_live.id
+        assert mgr.create_job(pico_req).id == pico.id
+        assert mgr.find_job_by_uri(str(clip_b), output_profile="pico_space_pro").id == pico.id
+        with mgr._lock:
+            mgr._jobs[pico.id].item.status = "ready_partial"
+            mgr._jobs[pico_live.id].item.status = "ready_partial"
+        assert mgr.find_job_by_uri(str(clip_b), output_profile="pico_space_pro").id == pico_live.id
+        assert mgr.find_job_by_uri(str(clip_b)).id == off_b.id
+        with mgr._lock:
+            mgr._jobs[pico.id].item.status = "ready_full"
+            mgr._jobs[pico_live.id].item.status = "ready_full"
         assert ("movie_a.mp4", "offline") in seen_profiles
         assert ("movie_a.mp4", "realtime") in seen_profiles
         assert ("movie_b.mp4", "realtime") in seen_profiles

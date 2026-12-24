@@ -124,7 +124,17 @@ namespace ABPlayer
         public bool IsVertical;
         public int Episode;
         public int TotalEpisodes;
+        public string AuthorId = "";
         public string MediaKind, Album, Entitlement, Artist;
+    }
+
+    internal sealed class ExternalAuthorProfile
+    {
+        public string AuthorId = "";
+        public string Name = "";
+        public string Avatar = "";
+        public string Subtitle = "";
+        public string Signature = "";
     }
 
     internal sealed class ExternalQrStartResult
@@ -166,6 +176,7 @@ namespace ABPlayer
         readonly Dictionary<string, string> qualityIds = new(StringComparer.Ordinal);
         string qualityMode;
         int cachedStoreVersion = -1;
+        int playRequestSeq;
 
         readonly bool lounge;
 
@@ -184,6 +195,7 @@ namespace ABPlayer
             cachedEpisodes.Clear();
             itemMeta.Clear();
             itemMetaOrder.Clear();
+            playRequestSeq++;
             cachedStoreVersion = store.StateVersion;
         }
 
@@ -225,11 +237,11 @@ namespace ABPlayer
                 done?.Invoke(null, "未配置或未发现外部媒体源");
                 yield break;
             }
-            if (ep.Kind == ExternalEndpointKind.LocalBoundService && !ep.IsBound)
+            if (ep.Kind == ExternalEndpointKind.LocalBoundService && !store.SyncLocalBindingState(ep))
             {
                 bool ok = false;
                 string err = "";
-                yield return store.EnsureLocalBound(ep, (s, m) => { ok = s; err = m; });
+                yield return store.EnsureLocalBound(ep, (s, m) => { ok = s; err = m; }, forceRefresh: ep.NeedsForceRefresh);
                 if (!ok)
                 {
                     done?.Invoke(null, string.IsNullOrEmpty(err) ? "插件服务启动失败" : err);
@@ -287,6 +299,19 @@ namespace ABPlayer
 
         IEnumerator SendJson(string method, string pathAndQuery, string jsonBody, int timeoutSec, Action<JObject, long, string> done)
         {
+            SyncVersion();
+            var selected = store.ActiveEndpoint;
+            int version = store.StateVersion;
+            bool playing = string.Equals(method, UnityWebRequest.kHttpVerbPOST, StringComparison.OrdinalIgnoreCase) &&
+                           pathAndQuery == "/api/v1/play";
+            int playRequest = playing ? ++playRequestSeq : 0;
+            bool Superseded(ExternalSourceEndpoint current)
+            {
+                bool endpointChanged = current != store.ActiveEndpoint || store.StateVersion != version;
+                bool trackEndpoint = playing || current?.Kind == ExternalEndpointKind.LocalBoundService;
+                return ExternalSourceRules.IsRequestSuperseded(trackEndpoint && endpointChanged, playing, playRequest, playRequestSeq);
+            }
+
             ExternalSourceEndpoint ep = null;
             string readyErr = "";
             yield return EnsureReady((e, err) => { ep = e; readyErr = err; });
@@ -295,9 +320,25 @@ namespace ABPlayer
                 done?.Invoke(null, 0, readyErr);
                 yield break;
             }
+            if (selected != null && ep != selected && (playing || ep.Kind == ExternalEndpointKind.LocalBoundService))
+            {
+                done?.Invoke(null, 0, lounge ? "媒体源已变更，请重新选择" : "外部源请求已更新");
+                yield break;
+            }
 
             for (int attempt = 0; attempt < 2; attempt++)
             {
+                if (lounge && ep != store.ActiveEndpoint)
+                {
+                    done?.Invoke(null, 0, "媒体源已变更，请重新选择");
+                    yield break;
+                }
+                if (Superseded(ep))
+                {
+                    done?.Invoke(null, 0, "外部源请求已更新");
+                    yield break;
+                }
+                int bindingRevision = ep.BindingRevision;
                 string url = ep.Origin + pathAndQuery;
                 using var req = new UnityWebRequest(url, method);
                 if (jsonBody != null)
@@ -314,73 +355,93 @@ namespace ABPlayer
 
                 if (lounge && ep != store.ActiveEndpoint)
                 {
-                    done(null, 0, "媒体源已变更，请重新选择");
+                    done?.Invoke(null, 0, "媒体源已变更，请重新选择");
                     yield break;
                 }
-                if (lounge && (req.responseCode == 401 || req.responseCode == 403))
+                if (Superseded(ep))
                 {
-                    JObject auth = null;
-                    try { auth = JObject.Parse(req.downloadHandler.text); } catch (JsonException) { }
-                    if ((string)auth?["code"] == "need_login" || (string)auth?["action"] == "login")
-                    {
-                        done(auth, req.responseCode, LoungeError(auth, "请进入插件登录"));
-                        yield break;
-                    }
+                    done?.Invoke(null, 0, "外部源请求已更新");
+                    yield break;
                 }
 
-                if ((req.responseCode == 401 || req.responseCode == 403) && attempt == 0)
-                {
-                    if (ep.Kind == ExternalEndpointKind.LocalBoundService)
-                    {
-                        ep.IsBound = false;
-                        bool rebound = false;
-                        yield return store.EnsureLocalBound(ep, (s, _) => rebound = s, forceRefresh: true);
-                        if (rebound && !string.IsNullOrEmpty(ep.Origin)) continue;
-                    }
-                    else if (ep.AuthMode == ExternalSourceRules.AuthPassword && !string.IsNullOrEmpty(ep.Secret))
-                    {
-                        store.ClearSessionCookie();
-                        bool loginOk = false;
-                        string loginErr = "";
-                        yield return LoginGateway(ep, (s, m) => { loginOk = s; loginErr = m; });
-                        if (loginOk) continue;
-                        done?.Invoke(null, req.responseCode, loginErr);
-                        yield break;
-                    }
-                }
-
+                bool connectionError = req.result == UnityWebRequest.Result.ConnectionError || req.responseCode == 0;
+                bool authError = req.responseCode == 401 || req.responseCode == 403;
                 string text = req.downloadHandler?.text ?? "";
-                if (req.result == UnityWebRequest.Result.ConnectionError || req.responseCode == 0)
-                {
-                    if (ep.Kind == ExternalEndpointKind.LocalBoundService && attempt == 0)
-                    {
-                        ep.IsBound = false;
-                        bool rebound = false;
-                        yield return store.EnsureLocalBound(ep, (s, _) => rebound = s, forceRefresh: true);
-                        if (rebound && !string.IsNullOrEmpty(ep.Origin)) continue;
-                    }
-                    done?.Invoke(null, 0, ep.Kind == ExternalEndpointKind.LocalBoundService
-                        ? "无法连接本机插件服务，请重试"
-                        : "无法连接外部媒体源，请确认服务已启动且处于同一网络");
-                    yield break;
-                }
-
-                if (req.responseCode == 401 || req.responseCode == 403)
-                {
-                    done?.Invoke(null, req.responseCode, "外部源鉴权失败，请检查口令或令牌");
-                    yield break;
-                }
-
                 JObject parsed = null;
                 if (!string.IsNullOrWhiteSpace(text))
                 {
                     try { parsed = JObject.Parse(text); }
                     catch (JsonException) { }
                 }
+                if (lounge && authError && ((string)parsed?["code"] == "need_login" || (string)parsed?["action"] == "login"))
+                {
+                    done?.Invoke(parsed, req.responseCode, LoungeError(parsed, "请进入插件登录"));
+                    yield break;
+                }
+
+                bool local = ep.Kind == ExternalEndpointKind.LocalBoundService;
+                bool retryLocal = connectionError || authError;
+                bool forceRefresh = true;
+                if (local)
+                {
+                    var failure = parsed?["error"] as JObject;
+                    retryLocal = ExternalSourceRules.CanRetryLocalRequest(method, pathAndQuery,
+                        connectionError ? 0 : req.responseCode, (string)failure?["code"], (string)failure?["action"]);
+                    forceRefresh = bindingRevision == ep.BindingRevision;
+                    if (authError && !retryLocal)
+                    {
+                        done?.Invoke(parsed, req.responseCode, ExtractServerError(parsed, "请检查外部源登录状态"));
+                        yield break;
+                    }
+                    if (ExternalSourceRules.ShouldInvalidateLocalBinding(local, connectionError, authError, retryLocal, attempt))
+                        store.MarkLocalBindingStale(ep, bindingRevision, forceRefresh: true);
+                }
+                if (attempt == 0 && local && retryLocal)
+                {
+                    bool rebound = false;
+                    string bindError = "";
+                    yield return store.EnsureLocalBound(ep, (s, e) => { rebound = s; bindError = e; }, forceRefresh);
+                    if (Superseded(ep))
+                    {
+                        done?.Invoke(null, 0, "外部源请求已更新");
+                        yield break;
+                    }
+                    if (rebound && !string.IsNullOrEmpty(ep.Origin)) continue;
+                    done?.Invoke(null, req.responseCode, string.IsNullOrEmpty(bindError) ? "无法连接本机插件服务，请重试" : bindError);
+                    yield break;
+                }
+                if (authError && attempt == 0 && ep.Kind == ExternalEndpointKind.RemoteHttp &&
+                    ep.AuthMode == ExternalSourceRules.AuthPassword && !string.IsNullOrEmpty(ep.Secret))
+                {
+                    store.ClearSessionCookie();
+                    bool loginOk = false;
+                    string loginErr = "";
+                    yield return LoginGateway(ep, (s, m) => { loginOk = s; loginErr = m; });
+                    if (loginOk) continue;
+                    done?.Invoke(null, req.responseCode, loginErr);
+                    yield break;
+                }
+
+                if (connectionError)
+                {
+                    done?.Invoke(null, 0, local
+                        ? "无法连接本机插件服务，请重试"
+                        : "无法连接外部媒体源，请确认服务已启动且处于同一网络");
+                    yield break;
+                }
+
+                if (authError)
+                {
+                    done?.Invoke(null, req.responseCode, "外部源鉴权失败，请检查口令或令牌");
+                    yield break;
+                }
 
                 if (req.responseCode < 200 || req.responseCode >= 300)
                 {
                     string serverMsg = ExtractServerError(parsed, $"请求失败（HTTP {req.responseCode}）");
+                    // Go transport errors may include a full signed origin URL.
+                    if (local && serverMsg.IndexOf("://", StringComparison.Ordinal) >= 0)
+                        serverMsg = $"插件访问上游服务失败，请稍后刷新（HTTP {req.responseCode}）";
                     done?.Invoke(parsed, req.responseCode, lounge ? LoungeError(parsed, serverMsg) : serverMsg);
                     yield break;
                 }
@@ -513,18 +574,74 @@ namespace ABPlayer
             done?.Invoke(new List<ExternalChannelTab>(list), "");
         }
 
+        static bool? ReadOptionalBool(JToken token)
+        {
+            if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Undefined) return null;
+            if (token.Type == JTokenType.Boolean) return (bool)token;
+            if (token.Type == JTokenType.Integer)
+                return ExternalSourceRules.TryParseIntegerBool(ReadStringToken(token));
+            if (token.Type == JTokenType.String)
+            {
+                string s = ((string)token ?? "").Trim();
+                if (string.Equals(s, "true", StringComparison.OrdinalIgnoreCase) || s == "1") return true;
+                if (string.Equals(s, "false", StringComparison.OrdinalIgnoreCase) || s == "0") return false;
+            }
+            return null;
+        }
+
+        static string ReadStringToken(JToken token)
+        {
+            if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Undefined) return "";
+            if (token.Type == JTokenType.String) return (string)token ?? "";
+            if (token.Type == JTokenType.Integer)
+            {
+                if (token is JValue jv)
+                    return ExternalSourceRules.FormatIntegerTokenValue(jv.Value);
+                return token.ToString(Newtonsoft.Json.Formatting.None);
+            }
+            return "";
+        }
+
+        static int ReadIntToken(JToken token, int fallback = 0)
+        {
+            if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Undefined) return fallback;
+            if (token.Type == JTokenType.Integer)
+                return ExternalSourceRules.TryParseBoundedInt(ReadStringToken(token), fallback);
+            if (token.Type == JTokenType.Float)
+            {
+                try
+                {
+                    double d = token.Value<double>();
+                    return double.IsFinite(d) && d >= int.MinValue && d <= int.MaxValue ? (int)d : fallback;
+                }
+                catch
+                {
+                    return fallback;
+                }
+            }
+            if (token.Type == JTokenType.String)
+                return ExternalSourceRules.TryParseBoundedInt((string)token, fallback);
+            return fallback;
+        }
+
+        // Personal feeds, detail lookups, and playback resolution may fall back to on-device
+        // WebView signing (20s default budget after an initial direct probe); keep a 25s ceiling
+        // so cold-start WebView signing finishes without stalling unrelated sources indefinitely.
+        const int WebSignedRequestTimeoutSec = 25;
+
         public IEnumerator FetchFeed(string modeId, string channelId, string cursor,
-            IReadOnlyDictionary<string, string> selections, Action<CatalogPage, List<ExternalFilterGroup>> done)
+            IReadOnlyDictionary<string, string> selections, Action<CatalogPage, List<ExternalFilterGroup>> done,
+            Action<ExternalAuthorProfile> onAuthor = null)
         {
             SyncVersion();
             string path = ExternalSourceRules.FeedPath(modeId, channelId, cursor, selections);
             int version = store.StateVersion;
             JObject json = null;
             string err = "";
-            yield return SendJson(UnityWebRequest.kHttpVerbGET, path, null, 14, (j, _, e) => { json = j; err = e; });
+            yield return SendJson(UnityWebRequest.kHttpVerbGET, path, null, WebSignedRequestTimeoutSec, (j, _, e) => { json = j; err = e; });
             if (version != store.StateVersion)
             {
-                if (lounge) done(new CatalogPage { Message = "媒体源已变更，请重新选择" }, null);
+                if (lounge) done?.Invoke(new CatalogPage { Message = "媒体源已变更，请重新选择" }, null);
                 yield break;
             }
             if (!string.IsNullOrEmpty(err))
@@ -542,7 +659,33 @@ namespace ABPlayer
                 RegisterMeta(m, meta);
                 page.Items.Add(m);
             }
-            if (json?["hero"] is JObject hero) Collect(hero);
+            if (json?["hero"] is JObject hero)
+            {
+                string heroId = ReadStringToken(hero["id"]).Trim();
+                string heroAuthorId = ReadStringToken(hero["authorId"]).Trim();
+                if (ExternalSourceRules.IsAuthorHeroCard(heroId, heroAuthorId, channelId))
+                {
+                    var heroExtra = hero["extra"] as JObject;
+                    string heroAvatarRaw = ReadStringToken(hero["cover"]).Trim();
+                    if (heroAvatarRaw.Length == 0) heroAvatarRaw = ReadStringToken(hero["avatar"]).Trim();
+                    if (heroAvatarRaw.Length == 0) heroAvatarRaw = ReadStringToken(hero["authorAvatar"]).Trim();
+                    if (heroAvatarRaw.Length == 0 && heroExtra != null) heroAvatarRaw = ReadStringToken(heroExtra["authorAvatar"]).Trim();
+                    string heroName = ReadStringToken(hero["title"]).Trim();
+                    if (heroName.Length == 0) heroName = ReadStringToken(hero["author"]).Trim();
+                    onAuthor?.Invoke(new ExternalAuthorProfile
+                    {
+                        AuthorId = heroAuthorId,
+                        Name = heroName,
+                        Avatar = ExternalSourceRules.ResolveUrl(origin, heroAvatarRaw),
+                        Subtitle = ReadStringToken(hero["subtitle"]).Trim(),
+                        Signature = heroExtra != null ? ReadStringToken(heroExtra["signature"]).Trim() : ""
+                    });
+                }
+                else
+                {
+                    Collect(hero);
+                }
+            }
             if (json?["items"] is JArray items)
                 for (int i = 0; i < items.Count; i++)
                     if (items[i] is JObject c) Collect(c);
@@ -555,9 +698,7 @@ namespace ABPlayer
                             if (sItems[i] is JObject c) Collect(c);
                 }
             }
-            bool hasMore = (bool?)json?["hasMore"] == true;
-            string nextCursor = (string)json?["nextCursor"] ?? "";
-            page.Next = hasMore && !string.IsNullOrEmpty(nextCursor) ? nextCursor : "";
+            page.Next = ExternalSourceRules.ResolveNextCursor(ReadOptionalBool(json?["hasMore"]), ReadStringToken(json?["nextCursor"]));
             done?.Invoke(page, string.IsNullOrEmpty(cursor) && json?["filters"] is JArray filterRows
                 ? ExternalFilterGroup.Parse(filterRows)
                 : null);
@@ -572,9 +713,16 @@ namespace ABPlayer
             if (!string.IsNullOrEmpty(cursor))
                 sb.Append("&cursor=").Append(Uri.EscapeDataString(cursor));
 
+            int version = store.StateVersion;
             JObject json = null;
             string err = "";
+            // Core search bounds itself to 12s internally; keep 15s here rather than stretching all sources.
             yield return SendJson(UnityWebRequest.kHttpVerbGET, sb.ToString(), null, 15, (j, _, e) => { json = j; err = e; });
+            if (version != store.StateVersion)
+            {
+                if (lounge) done?.Invoke(new CatalogPage { Message = "媒体源已变更，请重新选择" });
+                yield break;
+            }
             if (!string.IsNullOrEmpty(err))
             {
                 done?.Invoke(new CatalogPage { Message = err });
@@ -584,21 +732,17 @@ namespace ABPlayer
             var page = new CatalogPage();
             var seen = new HashSet<string>(StringComparer.Ordinal);
             string firstSectionErr = "";
-            string nextCursor = "";
+            var sectionCursors = new List<(string modeId, bool? hasMore, string nextCursor)>();
             if (json?["sections"] is JArray sections)
             {
                 for (int s = 0; s < sections.Count; s++)
                 {
                     if (sections[s] is not JObject sec) continue;
-                    string secMode = ((string)sec["source"] ?? modeId ?? "").Trim();
+                    string secMode = (ReadStringToken(sec["source"]).Length > 0 ? ReadStringToken(sec["source"]) : (modeId ?? "")).Trim();
                     if (lounge && secMode != modeId) continue;
-                    string secErr = ((string)sec["error"] ?? "").Trim();
+                    string secErr = ReadStringToken(sec["error"]).Trim();
                     if (secErr.Length > 0 && firstSectionErr.Length == 0) firstSectionErr = secErr;
-                    if (nextCursor.Length == 0)
-                    {
-                        string nc = (string)sec["nextCursor"] ?? "";
-                        if (nc.Length > 0) nextCursor = nc;
-                    }
+                    sectionCursors.Add((secMode, ReadOptionalBool(sec["hasMore"]), ReadStringToken(sec["nextCursor"])));
                     if (sec["items"] is JArray items)
                     {
                         for (int i = 0; i < items.Count; i++)
@@ -614,7 +758,8 @@ namespace ABPlayer
             }
             if (page.Items.Count == 0 && firstSectionErr.Length > 0)
                 page.Message = firstSectionErr;
-            page.Next = nextCursor;
+            page.Next = ExternalSourceRules.ResolveSearchNextCursor(
+                modeId, sectionCursors, ReadOptionalBool(json?["hasMore"]), ReadStringToken(json?["nextCursor"]));
             done?.Invoke(page);
         }
 
@@ -629,7 +774,7 @@ namespace ABPlayer
 
             JObject json = null;
             string err = "";
-            yield return SendJson(UnityWebRequest.kHttpVerbGET, sb.ToString(), null, 14, (j, _, e) => { json = j; err = e; });
+            yield return SendJson(UnityWebRequest.kHttpVerbGET, sb.ToString(), null, WebSignedRequestTimeoutSec, (j, _, e) => { json = j; err = e; });
             if (!string.IsNullOrEmpty(err))
             {
                 done?.Invoke(null, err);
@@ -720,7 +865,7 @@ namespace ABPlayer
 
             JObject json = null;
             string err = "";
-            yield return SendJson(UnityWebRequest.kHttpVerbPOST, "/api/v1/play", body.ToString(Formatting.None), 18, (j, _, e) => { json = j; err = e; });
+            yield return SendJson(UnityWebRequest.kHttpVerbPOST, "/api/v1/play", body.ToString(Formatting.None), WebSignedRequestTimeoutSec, (j, _, e) => { json = j; err = e; });
             if (!string.IsNullOrEmpty(err))
             {
                 done?.Invoke(new PlaybackSourceDescriptor { Error = err });
@@ -755,6 +900,8 @@ namespace ABPlayer
                 Source = ExternalSourceRules.SourceId,
                 Title = ((string)json?["title"] ?? media.Title ?? "").Trim(),
                 Author = ((string)json?["author"] ?? media.Author ?? "").Trim(),
+                ExternalAuthorId = ((string)json?["authorId"] ?? media.ExternalAuthorId ?? "").Trim(),
+                ExternalModeId = modeId,
                 AuthorAvatarUrl = ExternalSourceRules.ResolveUrl(ep.Origin, (string)json?["authorAvatar"] ?? media.Avatar ?? ""),
                 CoverUrl = ExternalSourceRules.ResolveUrl(ep.Origin, (string)json?["cover"] ?? media.Cover ?? ""),
                 ViewType = "flat",
@@ -955,19 +1102,20 @@ namespace ABPlayer
         {
             meta = null;
             if (row == null) return null;
-            string id = ((string)row["id"] ?? "").Trim();
+            string id = ReadStringToken(row["id"]).Trim();
             if (id.Length == 0) return null;
-            string mode = ((string)row["source"] ?? fallbackMode ?? "").Trim();
+            string rawSource = ReadStringToken(row["source"]).Trim();
+            string mode = (rawSource.Length > 0 ? rawSource : (fallbackMode ?? "")).Trim();
             if (mode.Length == 0) return null;
-            string title = ((string)row["title"] ?? "").Trim();
-            string subtitle = ((string)row["subtitle"] ?? "").Trim();
-            string author = ((string)row["author"] ?? "").Trim();
-            string badge = ((string)row["badge"] ?? "").Trim();
-            bool isLive = (bool?)row["isLive"] == true;
-            bool isVertical = (bool?)row["isVertical"] == true;
-            string aspect = ((string)row["aspect"] ?? "").Trim();
-            int totalEps = Math.Max(0, (int?)row["totalEpisodes"] ?? 0);
-            int epNum = Math.Max(0, (int?)row["episode"] ?? 0);
+            string title = ReadStringToken(row["title"]).Trim();
+            string subtitle = ReadStringToken(row["subtitle"]).Trim();
+            string author = ReadStringToken(row["author"]).Trim();
+            string badge = ReadStringToken(row["badge"]).Trim();
+            bool isLive = ReadOptionalBool(row["isLive"]) == true;
+            bool isVertical = ReadOptionalBool(row["isVertical"]) == true;
+            string aspect = ReadStringToken(row["aspect"]).Trim();
+            int totalEps = Math.Max(0, ReadIntToken(row["totalEpisodes"]));
+            int epNum = Math.Max(0, ReadIntToken(row["episode"]));
 
             string displayAuthor = author;
             if (string.IsNullOrEmpty(displayAuthor)) displayAuthor = subtitle;
@@ -975,11 +1123,22 @@ namespace ABPlayer
             else if (totalEps > 1) displayAuthor = string.IsNullOrEmpty(displayAuthor) ? $"共 {totalEps} 集" : $"{displayAuthor} · {totalEps}集";
             else if (!string.IsNullOrEmpty(badge) && displayAuthor.Length < 14) displayAuthor = string.IsNullOrEmpty(displayAuthor) ? badge : $"{displayAuthor} · {badge}";
 
+            var extraObj = row["extra"] as JObject;
+            string mediaKind = ReadStringToken(row["mediaKind"]);
+            string album = ReadStringToken(row["album"]);
+            string entitlement = ReadStringToken(row["entitlement"]);
+            string authorId = ReadStringToken(row["authorId"]).Trim();
+            string coverRaw = ReadStringToken(row["cover"]);
+            string avatarRaw = ReadStringToken(row["avatar"]).Trim();
+            if (avatarRaw.Length == 0) avatarRaw = ReadStringToken(row["authorAvatar"]).Trim();
+            if (avatarRaw.Length == 0 && extraObj != null) avatarRaw = ReadStringToken(extraObj["authorAvatar"]).Trim();
+            int durationSec = Math.Max(0, ReadIntToken(row["durationSec"]));
+
             meta = new ExternalItemMeta
             {
                 ModeId = mode,
                 ItemId = id,
-                ExtraJson = row["extra"] is JObject ex && ex.HasValues ? ex.ToString(Formatting.None) : "",
+                ExtraJson = extraObj != null && extraObj.HasValues ? extraObj.ToString(Formatting.None) : "",
                 Aspect = aspect,
                 Badge = badge,
                 Subtitle = subtitle,
@@ -987,23 +1146,26 @@ namespace ABPlayer
                 IsVertical = isVertical,
                 Episode = epNum,
                 TotalEpisodes = totalEps,
-                MediaKind = (string)row["mediaKind"],
+                AuthorId = authorId,
+                MediaKind = mediaKind.Length > 0 ? mediaKind : null,
                 Artist = author,
-                Album = (string)row["album"],
-                Entitlement = (string)row["entitlement"]
+                Album = album.Length > 0 ? album : null,
+                Entitlement = entitlement.Length > 0 ? entitlement : null
             };
             return new CatalogMedia
             {
                 Source = ExternalSourceRules.SourceId,
                 Uri = ExternalSourceRules.BuildItemUri(mode, id),
                 ExternalCoverAspect = ExternalSourceRules.CoverAspect(aspect, isVertical),
-                ExternalAuthorChannel = id.StartsWith("user:", StringComparison.Ordinal) && id.Length > 5
-                    && id.Substring(5) == (string)row["authorId"] ? "author:" + id.Substring(5) : null,
+                ExternalAuthorChannel = ExternalSourceRules.TryParseAuthorCardChannel(id, authorId),
+                ExternalAuthorId = authorId,
+                ExternalModeId = mode,
+                ExternalRawAuthor = author,
                 Title = title.Length > 0 ? title : id,
                 Author = displayAuthor,
-                Cover = ExternalSourceRules.ResolveMediaUrl(origin, lounge ? store.ActiveEndpoint?.MediaOrigin : null, (string)row["cover"] ?? ""),
-                Avatar = ExternalSourceRules.ResolveUrl(origin, (string)row["avatar"] ?? ""),
-                Duration = Math.Max(0, (int?)row["durationSec"] ?? 0),
+                Cover = ExternalSourceRules.ResolveMediaUrl(origin, lounge ? store.ActiveEndpoint?.MediaOrigin : null, coverRaw),
+                Avatar = ExternalSourceRules.ResolveUrl(origin, avatarRaw),
+                Duration = durationSec,
                 Native = false,
                 Layout = "mono",
                 Projection = "flat"

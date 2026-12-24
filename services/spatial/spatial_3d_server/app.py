@@ -10,7 +10,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 import anyio
@@ -44,14 +44,20 @@ from .job_manager import EngineProtocol, SpatialJobManager
 from .media_streams import MediaRead, MediaRouteError
 from .models import (
     CacheUsage,
+    CreateEnhanceSessionRequest,
     CreateJobRequest,
+    OutputProfile,
     DeleteResponse,
+    EnhanceCapabilitiesInfo,
+    EnhanceSessionResponse,
     HealthResponse,
     JobMetrics,
     RetainRequest,
+    SeekEnhanceSessionRequest,
     SpatialItem,
     SpatialItemsResponse,
 )
+from .enhance_worker import EnhanceSessionManager
 from .net_diag import format_startup_banner
 from .pipeline.engine import Spatial3DEngine
 from .realtime import scrub_frame
@@ -126,6 +132,7 @@ def create_app(
     auth_manager: Any | None = None,
     feed_service: Any | None = None,
     subtitle_translator: Translator | None = None,
+    enhance_manager: EnhanceSessionManager | None = None,
 ) -> FastAPI:
     cfg = config or ServerConfig()
     cfg.ensure_dirs()
@@ -144,6 +151,11 @@ def create_app(
             logger.warning("OnlineFeedService bootstrap deferred: %s", type(exc).__name__)
 
     manager = SpatialJobManager(config=cfg, engine=eng, feed_service=feeds)
+    enhancer = enhance_manager or EnhanceSessionManager(
+        ffmpeg_bin=cfg.ffmpeg_bin,
+        ffprobe_bin=cfg.ffprobe_bin,
+        models_dir=cfg.models_dir,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -175,9 +187,12 @@ def create_app(
                     tasks.cancel_scope.cancel()
         finally:
             try:
-                subtitles.close()
+                enhancer.shutdown()
             finally:
-                manager.shutdown()
+                try:
+                    subtitles.close()
+                finally:
+                    manager.shutdown()
 
     app = FastAPI(
         title="Spatial 3D Server",
@@ -190,6 +205,7 @@ def create_app(
     app.state.auth = auth
     app.state.feeds = feeds
     app.state.manager = manager
+    app.state.enhancer = enhancer
     preview_2d_cache = Preview2DCache(cfg.cache_dir, index=manager)
     hls2d_store = Hls2DSessionStore()
     app.state.preview_2d_cache = preview_2d_cache
@@ -221,7 +237,7 @@ def create_app(
     photo_released: anyio.Event | None = None
     photo_waiters = 0
 
-    def _prepare_photo_image(photo_id: int, library: str) -> tuple[Path, Image.Image]:
+    def _prepare_photo_image(photo_id: int, library: str, max_edge: int) -> tuple[Path, Image.Image]:
         path = lookup_photo(photo_id, library)
         if not path:
             raise HTTPException(404, "请刷新图片文件夹")
@@ -229,7 +245,7 @@ def create_app(
             with Image.open(path, formats=("JPEG", "PNG", "WEBP", "BMP")) as src:
                 if src.width * src.height > 64_000_000 or min(src.size) < 64:
                     raise HTTPException(413, "图片尺寸不适合立体转换")
-                src.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+                src.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
                 image = ImageOps.exif_transpose(src).convert("RGB")
                 if min(image.size) < 64:
                     raise HTTPException(413, "图片过窄")
@@ -260,8 +276,11 @@ def create_app(
         return out.getvalue(), model
 
     @app.get("/api/spatial/photos/{photo_id}")
-    async def stereo_photo(photo_id: int, library: str, request: Request):
+    async def stereo_photo(photo_id: int, library: str, request: Request,
+                           max_edge: int = 2048):
         nonlocal photo_busy, photo_released, photo_waiters
+        if not 64 <= max_edge <= 4096:
+            raise HTTPException(422, "单眼图片长边应在 64 到 4096 像素之间")
         if photo_busy and photo_waiters >= 32:
             raise HTTPException(429, "正在处理另一张图片")
         photo_waiters += 1
@@ -280,7 +299,7 @@ def create_app(
                     if wait_event is not None:
                         await wait_event.wait()
             photo_waiters -= 1
-            path, image = await run_in_threadpool(_prepare_photo_image, photo_id, library)
+            path, image = await run_in_threadpool(_prepare_photo_image, photo_id, library, max_edge)
             if await request.is_disconnected():
                 return Response(status_code=499)
             body, model = await run_in_threadpool(_render_photo_sbs, photo_id, library, path, image)
@@ -336,15 +355,19 @@ def create_app(
             avm_library_id=library_id,
             avm_library_match=library_match,
             capabilities=subtitles.selection.capabilities,
+            enhance=EnhanceCapabilitiesInfo(**enhancer.capabilities().to_dict()),
             lan_peer_ip=peer_ip,
             lan_peer_active=peer_active,
             lan_peer_seen=peer_seen,
         )
 
     @app.get("/api/spatial/items", response_model=SpatialItemsResponse)
-    async def list_items() -> SpatialItemsResponse:
+    async def list_items(output_profile: OutputProfile | Literal["all"] = "quest") -> SpatialItemsResponse:
+        # Old Quest clients don't supply a profile and cannot safely play Space Pro
+        # outputs. The desktop queue and management dashboard opt in to both.
         return SpatialItemsResponse(
-            items=manager.list_items(),
+            items=[item for item in manager.list_items()
+                   if output_profile == "all" or item.output_profile == output_profile],
             cache=CacheUsage(**manager.cache.usage_summary(manager.used_bytes)),
         )
 
@@ -380,10 +403,11 @@ def create_app(
         return item
 
     @app.get("/api/spatial/lookup")
-    def lookup_item_by_uri(uri: str = Query(...), library_id: str = "") -> dict[str, Any]:
+    def lookup_item_by_uri(uri: str = Query(...), library_id: str = "",
+                           output_profile: OutputProfile = "quest") -> dict[str, Any]:
         """Check if a 2D video URI (AVM 8770 ticket, Bilibili, YouTube, stream2d, or local path) has an active or ready 3D job."""
         try:
-            item = manager.find_job_by_uri(uri, library_id=library_id)
+            item = manager.find_job_by_uri(uri, library_id=library_id, output_profile=output_profile)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
@@ -399,6 +423,7 @@ def create_app(
         source: str = Query(default="auto"),
         quality: str = Query(default=""),
         max_height: int | None = Query(default=None),
+        output_profile: OutputProfile = "quest",
     ) -> Response:
         """
         Universal 2D video stream endpoint for playing local/AVM/Bilibili/YouTube videos in 2D
@@ -419,7 +444,7 @@ def create_app(
             local_cand_ = Path(unwrapped_)
             if local_cand_.is_absolute():
                 return unwrapped_, hint_src_ or "", local_cand_, None, 0
-            existing_ = manager.find_job_by_uri(unwrapped_)
+            existing_ = manager.find_job_by_uri(unwrapped_, output_profile=output_profile)
             if existing_ is not None:
                 jdir_ = manager.touch_media(existing_.id)
                 if jdir_ is not None:
@@ -769,11 +794,21 @@ def create_app(
         return DeleteResponse(ok=True)
 
     @app.post("/api/spatial/cache/clear-unretained")
-    async def clear_unretained_cache() -> dict[str, Any]:
-        result = await run_in_threadpool(manager.clear_unretained)
-        removed_preview2d = await run_in_threadpool(preview_2d_cache.clear_all)
-        hls2d_store.clear()
-        result["freed_bytes"] += manager.previews_removed(removed_preview2d)
+    async def clear_unretained_cache(request: Request,
+                                     output_profile: OutputProfile | Literal["all"] = "quest") -> dict[str, Any]:
+        local = bool(getattr(request.state, "is_local", False))
+        if output_profile == "all" and not local:
+            raise HTTPException(403, "仅桌面端可以同时清理多个平台的缓存")
+        # Preserve the legacy local single-platform command, while a scoped
+        # headset action never discards another player's shared 2D stream.
+        legacy = (local and "output_profile" not in request.query_params
+                  and all(item.output_profile == "quest" for item in manager.list_items()))
+        result = await run_in_threadpool(manager.clear_unretained, None if output_profile == "all" else output_profile)
+        removed_preview2d = []
+        if output_profile == "all" or legacy:
+            removed_preview2d = await run_in_threadpool(preview_2d_cache.clear_all)
+            hls2d_store.clear()
+            result["freed_bytes"] += manager.previews_removed(removed_preview2d)
         return {
             "ok": not result["failed"],
             **result,
@@ -1021,6 +1056,122 @@ def create_app(
             headers["Cache-Control"] = "no-cache"
 
         return FileResponse(path=target, media_type=mime, headers=headers)
+
+    def _resolve_local_enhance_source(uri: str) -> Path:
+        unwrapped, _hint = stream_source(uri)
+        avm_key = parse_avm_uri(unwrapped)
+        if avm_key:
+            file = lookup_avm_file(avm_key)
+            if file is None:
+                raise HTTPException(status_code=404, detail=f"找不到 AVM 原文件：{avm_key.uri}")
+            return file.path
+        cand = Path(unwrapped)
+        if cand.is_absolute():
+            reg = registered_file(cand)
+            if reg is not None:
+                return reg
+            raise HTTPException(status_code=404, detail="找不到本地媒体文件")
+        raise HTTPException(status_code=400, detail="PC 实时增强仅支持电脑本地/AVM 片源")
+
+    def _enhance_response(sess, gen: int) -> EnhanceSessionResponse:
+        p = sess.plan
+        return EnhanceSessionResponse(
+            session_id=sess.id,
+            generation=gen,
+            stream_url=f"/api/spatial/enhance/sessions/{sess.id}/g{gen}/index.m3u8",
+            applied_width=p.target_width,
+            applied_height=p.target_height,
+            applied_fps=p.target_fps,
+            source_width=p.source_width,
+            source_height=p.source_height,
+            source_fps=p.source_fps,
+            sr_mode=p.sr_mode,
+            vfi_mode=p.vfi_mode,
+            sr_backend=p.sr_backend,
+            vfi_backend=p.vfi_backend,
+            video_codec=p.video_codec,
+            segment_seconds=p.segment_seconds,
+        )
+
+    @app.get("/api/spatial/enhance/capabilities", response_model=EnhanceCapabilitiesInfo)
+    def enhance_capabilities() -> EnhanceCapabilitiesInfo:
+        return EnhanceCapabilitiesInfo(**enhancer.capabilities().to_dict())
+
+    @app.post("/api/spatial/enhance/sessions", response_model=EnhanceSessionResponse)
+    async def create_enhance_session(payload: CreateEnhanceSessionRequest) -> EnhanceSessionResponse:
+        def _start() -> tuple[Any, int]:
+            src_path = _resolve_local_enhance_source(payload.uri)
+            try:
+                sess = enhancer.create_session(
+                    src_path,
+                    sr_mode=payload.sr_mode,
+                    vfi_mode=payload.vfi_mode,
+                    target_height=payload.target_height,
+                    target_fps=payload.target_fps,
+                    start_sec=payload.start_sec,
+                    segment_seconds=payload.segment_seconds,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return sess, sess.generation
+
+        sess, gen = await run_in_threadpool(_start)
+        return _enhance_response(sess, gen)
+
+    @app.post("/api/spatial/enhance/sessions/{session_id}/seek", response_model=EnhanceSessionResponse)
+    async def seek_enhance_session(session_id: str, payload: SeekEnhanceSessionRequest) -> EnhanceSessionResponse:
+        res = await run_in_threadpool(enhancer.seek, session_id, payload.position_sec)
+        if res is None:
+            raise HTTPException(status_code=404, detail=f"Enhance session not found: {session_id}")
+        sess, gen = res
+        return _enhance_response(sess, gen)
+
+    @app.delete("/api/spatial/enhance/sessions/{session_id}", response_model=DeleteResponse)
+    async def delete_enhance_session(session_id: str) -> DeleteResponse:
+        await run_in_threadpool(enhancer.delete, session_id)
+        return DeleteResponse(ok=True)
+
+    @app.get("/api/spatial/enhance/sessions/{session_id}/g{gen}/index.m3u8")
+    async def enhance_playlist(session_id: str, gen: int) -> Response:
+        sess = enhancer.get(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Enhance session not found")
+        text = await run_in_threadpool(sess.get_playlist, gen)
+        if text is None:
+            raise HTTPException(status_code=503, detail="Enhance stream not ready")
+        return Response(
+            content=text,
+            media_type=MEDIA_MIME_MAP[".m3u8"],
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
+
+    @app.get("/api/spatial/enhance/sessions/{session_id}/g{gen}/init.mp4")
+    async def enhance_init(session_id: str, gen: int) -> Response:
+        sess = enhancer.get(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Enhance session not found")
+        data = await run_in_threadpool(sess.get_init, gen)
+        if not data:
+            raise HTTPException(status_code=404, detail="Enhance init segment unavailable")
+        return Response(
+            content=data,
+            media_type=MEDIA_MIME_MAP[".mp4"],
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/spatial/enhance/sessions/{session_id}/g{gen}/seg/{seg_idx}.m4s")
+    async def enhance_segment(session_id: str, gen: int, seg_idx: int) -> Response:
+        sess = enhancer.get(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail="Enhance session not found")
+        data = await run_in_threadpool(sess.get_segment, gen, seg_idx)
+        if not data:
+            raise HTTPException(status_code=404, detail="Enhance segment unavailable")
+        return Response(
+            content=data,
+            media_type=MEDIA_MIME_MAP[".m4s"],
+            headers={"Cache-Control": "no-store"},
+        )
 
     return app
 

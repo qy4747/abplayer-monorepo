@@ -28,11 +28,13 @@ public final class LoungeMedia {
     private static final String TAG = "LoungeMedia";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final OkHttpClient HTTP = new OkHttpClient();
+    private static final MusicSpectrumTap SPECTRUM = new MusicSpectrumTap();
     private static ExoPlayer player;
     private static volatile int state;
-    private static volatile long position, duration;
+    private static volatile long position, duration, positionNs;
     private static volatile int generation;
     private static volatile String lastError = "";
+    private static volatile float volume = 1.0f;
 
     private LoungeMedia() {}
 
@@ -40,19 +42,37 @@ public final class LoungeMedia {
         @Override public void run() {
             if (player == null) return;
             position = Math.max(0, player.getCurrentPosition());
+            positionNs = System.nanoTime();
             duration = Math.max(0, player.getDuration());
             if (state != -1) {
                 state = player.getPlaybackState() == Player.STATE_ENDED ? 4 :
                     player.isPlaying() ? 2 : player.getPlayWhenReady() ? 1 : 3;
             }
-            MAIN.postDelayed(this, 100);
+            MAIN.postDelayed(this, 20);
         }
     };
 
     private static void release() {
         MAIN.removeCallbacks(sample);
+        SPECTRUM.flush();
+        MusicScoreScanner.setActivePlaybackPath("");
         if (player != null) { player.release(); player = null; }
     }
+
+    public static int prepareScore(String cacheKey, String url, String mime, String headerJson, boolean prefetch) {
+        android.app.Activity act = UnityPlayer.currentActivity;
+        if (act == null) return 0;
+        return MusicScoreScanner.prepare(act.getApplicationContext(), cacheKey, url, mime, headerJson, prefetch);
+    }
+
+    public static int getScoreState(int jobId) { return MusicScoreScanner.state(jobId); }
+    public static float getScoreProgress(int jobId) { return MusicScoreScanner.progress(jobId); }
+    public static String getScorePlaybackUrl(int jobId) { return MusicScoreScanner.playbackUrl(jobId); }
+    public static byte[] getScoreBytes(int jobId) { return MusicScoreScanner.scoreBytes(jobId); }
+    public static String getScoreError(int jobId) { return MusicScoreScanner.error(jobId); }
+    public static void cancelScore(int jobId) { MusicScoreScanner.cancel(jobId); }
+    public static void cancelScorePrefetches() { MusicScoreScanner.cancelPrefetches(); }
+    public static void cancelScorePrefetchesExcept(String keepCacheKey) { MusicScoreScanner.cancelPrefetchesExcept(keepCacheKey); }
 
     public static void play(String url, String mime, String headerJson, long startMs) {
         final int request = ++generation;
@@ -61,6 +81,7 @@ public final class LoungeMedia {
         MAIN.post(() -> {
             if (request != generation) return;
             release();
+            if (origin.isEmpty() && url != null) MusicScoreScanner.setActivePlaybackPath(url);
             position = duration = 0;
             lastError = "";
             state = 1;
@@ -80,12 +101,17 @@ public final class LoungeMedia {
                 OkHttpDataSource.Factory http = new OkHttpDataSource.Factory(client);
                 DefaultMediaSourceFactory sources = new DefaultMediaSourceFactory(
                     origin.isEmpty() ? new DefaultDataSource.Factory(context) : http);
-                MediaItem.Builder item = new MediaItem.Builder().setUri(origin.isEmpty() ? Uri.fromFile(new File(url)) : Uri.parse(url));
+                Uri mediaUri = origin.isEmpty()
+                    ? (url != null && (url.startsWith("content://") || url.startsWith("file://"))
+                        ? Uri.parse(url)
+                        : Uri.fromFile(new File(url)))
+                    : Uri.parse(url);
+                MediaItem.Builder item = new MediaItem.Builder().setUri(mediaUri);
                 if (mime != null && !mime.isEmpty()) item.setMimeType(mime);
                 SpatialAudio.setSyncSpeed(1f);
                 SpatialAudio.setSyncDelayMs(0);
                 player = new ExoPlayer.Builder(context)
-                    .setRenderersFactory(SpatialAudio.renderersFactory(context)).build();
+                    .setRenderersFactory(SpatialAudio.renderersFactory(context, null, SPECTRUM)).build();
                 player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
                     .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build());
@@ -99,6 +125,7 @@ public final class LoungeMedia {
                     }
                 });
                 player.setMediaSource(sources.createMediaSource(item.build()), Math.max(0, startMs));
+                player.setVolume(volume);
                 player.prepare();
                 player.play();
                 sample.run();
@@ -126,11 +153,30 @@ public final class LoungeMedia {
 
     public static void pause(boolean pause) { MAIN.post(() -> { if (player != null) player.setPlayWhenReady(!pause); }); }
     public static void seek(long ms) { MAIN.post(() -> { if (player != null) player.seekTo(Math.max(0, ms)); }); }
+    public static void setVolume(float vol) {
+        final float clamped = Math.max(0f, Math.min(1f, Float.isFinite(vol) ? vol : 1f));
+        volume = clamped;
+        MAIN.post(() -> { if (player != null) player.setVolume(clamped); });
+    }
     public static void stop() {
         ++generation;
         MAIN.post(() -> { release(); state = 0; position = duration = 0; lastError = ""; });
     }
-    public static long[] status() { return new long[] { state, position, duration }; }
+    public static long[] status() {
+        long pos = position;
+        long dur = duration;
+        int st = state;
+        long ts = positionNs;
+        if (st == 2 && ts > 0L) {
+            long deltaMs = (System.nanoTime() - ts) / 1_000_000L;
+            if (deltaMs > 0L && deltaMs < 150L) {
+                pos += deltaMs;
+                if (dur > 0L && pos > dur) pos = dur;
+            }
+        }
+        return new long[] { st, pos, dur };
+    }
+    public static float[] spectrum() { return SPECTRUM.poll(System.nanoTime()); }
     public static String lastError() { return lastError != null ? lastError : ""; }
 
     // Run on the file worker, before LoadImage can allocate a too-large GPU texture.
@@ -172,12 +218,13 @@ public final class LoungeMedia {
         int side = Math.max(opts.outWidth, opts.outHeight);
         opts.inJustDecodeBounds = false;
         opts.inScaled = false;
-        opts.inPremultiplied = false;
         opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
         opts.inSampleSize = 1;
         while ((long) side >= (long) maxEdge * opts.inSampleSize * 2L) {
             opts.inSampleSize *= 2;
         }
+        // Bitmap.createScaledBitmap draws through Canvas, which requires premultiplied alpha.
+        opts.inPremultiplied = (long) side > (long) maxEdge * opts.inSampleSize;
         Bitmap work = BitmapFactory.decodeByteArray(src, 0, src.length, opts);
         if (work == null) return null;
         try {
@@ -205,8 +252,6 @@ public final class LoungeMedia {
             long byteCount = (long) w * (long) h * 4L;
             if (byteCount <= 0L || byteCount > 64L * 1024L * 1024L) return null;
             int pixelBytes = (int) byteCount;
-            byte[] topDown = new byte[pixelBytes];
-            work.copyPixelsToBuffer(ByteBuffer.wrap(topDown));
             byte[] out = new byte[8 + pixelBytes];
             out[0] = (byte) (w & 0xFF);
             out[1] = (byte) ((w >>> 8) & 0xFF);
@@ -217,8 +262,23 @@ public final class LoungeMedia {
             out[6] = (byte) ((h >>> 16) & 0xFF);
             out[7] = (byte) ((h >>> 24) & 0xFF);
             int stride = w * 4;
-            for (int y = 0; y < h; y++) {
-                System.arraycopy(topDown, (h - 1 - y) * stride, out, 8 + y * stride, stride);
+            if (work.hasAlpha() && work.isPremultiplied()) {
+                // getPixels returns straight ARGB. A negative stride puts Unity's bottom row first.
+                int[] argb = new int[w * h];
+                work.getPixels(argb, (h - 1) * w, -w, 0, 0, w, h);
+                int i = 8;
+                for (int pixel : argb) {
+                    out[i++] = (byte) (pixel >>> 16);
+                    out[i++] = (byte) (pixel >>> 8);
+                    out[i++] = (byte) pixel;
+                    out[i++] = (byte) (pixel >>> 24);
+                }
+            } else {
+                byte[] topDown = new byte[pixelBytes];
+                work.copyPixelsToBuffer(ByteBuffer.wrap(topDown));
+                for (int y = 0; y < h; y++) {
+                    System.arraycopy(topDown, (h - 1 - y) * stride, out, 8 + y * stride, stride);
+                }
             }
             return out;
         } catch (OutOfMemoryError oom) {

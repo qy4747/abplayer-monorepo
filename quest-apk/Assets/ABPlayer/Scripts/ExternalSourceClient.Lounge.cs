@@ -4,26 +4,170 @@ using System.Collections.Generic;
 using System.Linq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using UnityEngine;
+using UnityEngine.Networking;
 
 namespace ABPlayer
 {
+    internal sealed class IdjPluginAuthProfile
+    {
+        public string PluginId = "";
+        public string PluginName = "";
+        public bool Supported;
+        public bool CanQr;
+        public bool CanWebLogin;
+        public string LoginUrl = "";
+        public bool LoggedIn;
+        public string UserId = "";
+        public string Nickname = "";
+        public string Avatar = "";
+        public string Subtitle = "";
+    }
+
+    internal sealed class IdjPluginQrStart
+    {
+        public bool Ok;
+        public string Error = "";
+        public string SessionId = "";
+        public string PluginId = "";
+        public string PluginName = "";
+        public string QrUrl = "";
+        public string Hint = "";
+        public int ExpiresInSec = 180;
+        public int PollIntervalSec = 2;
+    }
+
+    internal sealed class IdjPluginQrPoll
+    {
+        public bool Ok;
+        public string Error = "";
+        public string Status = "";
+        public string Message = "";
+        public string Account = "";
+        public string Subtitle = "";
+        public IdjPluginAuthProfile Profile;
+    }
+
     internal sealed partial class ExternalSourceClient
     {
         static string LoungeError(JObject body, string fallback)
         {
             string message = ExtractServerError(body, fallback);
+            bool alreadyMentionsLogin = message.IndexOf("登录", StringComparison.Ordinal) >= 0;
             string advice = (string)body?["code"] switch
             {
-                "need_login" => "请打开插件登录",
+                "need_login" => alreadyMentionsLogin ? "" : "请先登录账号",
                 "cf_required" => "暂不支持站点验证",
                 "need_proxy" => "请配置代理或换源",
                 "rate_limit" or "timeout" or "upstream" => "请稍后重试",
                 _ => (string)body?["action"] switch
                 {
-                    "login" => "请打开插件登录", "retry" => "请稍后重试", "proxy" => "请配置代理", _ => ""
+                    "login" => alreadyMentionsLogin ? "" : "请先登录账号", "retry" => "请稍后重试", "proxy" => "请配置代理", _ => ""
                 }
             };
             return advice.Length == 0 || message == advice ? message : message + " · " + advice;
+        }
+
+        static IdjPluginAuthProfile ParseIdjPluginAuthProfile(JObject json, string fallbackPluginId)
+        {
+            if (json == null) return null;
+            return new IdjPluginAuthProfile
+            {
+                PluginId = (string)json["pluginId"] ?? fallbackPluginId ?? "",
+                PluginName = (string)json["pluginName"] ?? "",
+                Supported = (bool?)json["supported"] == true,
+                CanQr = (bool?)json["canQr"] == true,
+                CanWebLogin = (bool?)json["canWebLogin"] == true,
+                LoginUrl = (string)json["loginUrl"] ?? "",
+                LoggedIn = (bool?)json["loggedIn"] == true,
+                UserId = (string)json["userId"] ?? "",
+                Nickname = (string)json["nickname"] ?? "",
+                Avatar = (string)json["avatar"] ?? "",
+                Subtitle = (string)json["subtitle"] ?? ""
+            };
+        }
+
+        public IEnumerator FetchIdjPluginAuth(string pluginId, bool forceRefresh, Action<IdjPluginAuthProfile, string> done)
+        {
+            SyncVersion();
+            if (string.IsNullOrWhiteSpace(pluginId))
+            {
+                done?.Invoke(null, "缺少插件 ID");
+                yield break;
+            }
+            JObject json = null;
+            string err = "";
+            string path = LoungeRules.PluginAuthPath(pluginId, forceRefresh);
+            yield return SendJson(UnityWebRequest.kHttpVerbGET, path, null, 10, (j, _, e) => { json = j; err = e; });
+            if (!string.IsNullOrEmpty(err))
+            {
+                done?.Invoke(null, err);
+                yield break;
+            }
+            done?.Invoke(ParseIdjPluginAuthProfile(json, pluginId), "");
+        }
+
+        public IEnumerator StartIdjPluginQrLogin(string pluginId, Action<IdjPluginQrStart> done)
+        {
+            SyncVersion();
+            JObject json = null;
+            string err = "";
+            string path = LoungeRules.PluginQrStartPath(pluginId);
+            yield return SendJson(UnityWebRequest.kHttpVerbPOST, path, "{}", 14, (j, _, e) => { json = j; err = e; });
+            if (!string.IsNullOrEmpty(err))
+            {
+                done?.Invoke(new IdjPluginQrStart { Ok = false, Error = err });
+                yield break;
+            }
+            var res = new IdjPluginQrStart
+            {
+                Ok = true,
+                SessionId = (string)json?["sessionId"] ?? "",
+                PluginId = (string)json?["pluginId"] ?? pluginId ?? "",
+                PluginName = (string)json?["pluginName"] ?? "",
+                QrUrl = (string)json?["qrUrl"] ?? "",
+                Hint = (string)json?["hint"] ?? "",
+                ExpiresInSec = Math.Max(30, (int?)json?["expiresInSec"] ?? 180),
+                PollIntervalSec = Mathf.Clamp((int?)json?["pollIntervalSec"] ?? 2, 2, 6)
+            };
+            if (string.IsNullOrEmpty(res.SessionId) || string.IsNullOrEmpty(res.QrUrl))
+            {
+                res.Ok = false;
+                res.Error = "插件未返回有效的登录二维码";
+            }
+            done?.Invoke(res);
+        }
+
+        public IEnumerator PollIdjPluginQrLogin(string pluginId, string sessionId, Action<IdjPluginQrPoll> done)
+        {
+            SyncVersion();
+            JObject json = null;
+            string err = "";
+            string path = LoungeRules.PluginQrPollPath(pluginId, sessionId);
+            yield return SendJson(UnityWebRequest.kHttpVerbGET, path, null, 10, (j, _, e) => { json = j; err = e; });
+            if (!string.IsNullOrEmpty(err))
+            {
+                done?.Invoke(new IdjPluginQrPoll { Ok = false, Error = err });
+                yield break;
+            }
+            done?.Invoke(new IdjPluginQrPoll
+            {
+                Ok = true,
+                Status = ((string)json?["status"] ?? "").Trim().ToLowerInvariant(),
+                Message = (string)json?["message"] ?? "",
+                Account = (string)json?["account"] ?? "",
+                Subtitle = (string)json?["subtitle"] ?? "",
+                Profile = ParseIdjPluginAuthProfile(json?["profile"] as JObject, pluginId)
+            });
+        }
+
+        public IEnumerator LogoutIdjPlugin(string pluginId, Action<bool, string> done)
+        {
+            SyncVersion();
+            string err = "";
+            string path = LoungeRules.PluginLogoutPath(pluginId);
+            yield return SendJson(UnityWebRequest.kHttpVerbPOST, path, "{}", 10, (_, _, e) => err = e);
+            done?.Invoke(string.IsNullOrEmpty(err), err);
         }
 
         internal sealed class LoungeProvider : ILoungeComicSource, ILoungeMusicSource
@@ -236,14 +380,42 @@ namespace ABPlayer
                     foreach (var line in lines.OfType<JObject>())
                         if (line["timeMs"]?.Type == JTokenType.Integer && line["text"]?.Type == JTokenType.String)
                             result.Lines.Add(((long)line["timeMs"], (string)line["text"], (string)line["trans"] ?? ""));
+                ParseChorusHints(lyrics["chorus"] ?? lyrics["choruses"] ?? lyrics["climax"], result.ChorusHints);
                 if (result.Lines.Count > 0)
                 {
                     result.Lines.Sort((a,b) => a.ms.CompareTo(b.ms));
                     return result;
                 }
                 string lrc = (string)lyrics["lrc"];
-                return string.IsNullOrWhiteSpace(lrc) ? null :
-                    LoungeLyrics.Parse(lrc, (string)lyrics["tlyric"], (string)lyrics["format"] == "plain");
+                if (string.IsNullOrWhiteSpace(lrc)) return result.ChorusHints.Count > 0 ? result : null;
+                var parsed = LoungeLyrics.Parse(lrc, (string)lyrics["tlyric"], (string)lyrics["format"] == "plain");
+                if (result.ChorusHints.Count > 0)
+                {
+                    parsed.ChorusHints.AddRange(result.ChorusHints);
+                    parsed.ChorusHints.Sort((a, b) => a.start.CompareTo(b.start));
+                }
+                return parsed;
+            }
+
+            static void ParseChorusHints(JToken token, List<(long start, long end)> dst)
+            {
+                if (token == null || dst == null) return;
+                void AddObj(JObject obj)
+                {
+                    if (obj == null) return;
+                    long? s = (long?)obj["startMs"] ?? (long?)obj["startTime"] ?? (long?)obj["start"];
+                    long? e = (long?)obj["endMs"] ?? (long?)obj["endTime"] ?? (long?)obj["end"];
+                    if (!s.HasValue || !e.HasValue) return;
+                    long startMs = s.Value, endMs = e.Value;
+                    // Support both milliseconds and seconds if a provider returns small second values.
+                    if (endMs > 0 && endMs < 1000 && startMs < 1000) { startMs *= 1000L; endMs *= 1000L; }
+                    if (endMs > startMs + 2000L) dst.Add((Math.Max(0L, startMs), endMs));
+                }
+                if (token is JArray arr)
+                    foreach (var el in arr.OfType<JObject>()) AddObj(el);
+                else if (token is JObject single)
+                    AddObj(single);
+                dst.Sort((a, b) => a.start.CompareTo(b.start));
             }
 
             public IEnumerator Lyrics(LoungeItem track, LoungeSong song, Action<LoungeLyrics> done)

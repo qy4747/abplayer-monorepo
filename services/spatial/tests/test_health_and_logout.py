@@ -132,6 +132,9 @@ def test_photo_route_requires_matching_active_grant(isolated, tmp_path, monkeypa
         settings.write_text('{"photo_model":"unknown"}', "utf-8")
         assert client.get(url, params=params).headers["X-Photo-Model"] == "v3"
         assert seen == ["v3", "v2", "v3"]
+        result = client.get(url, params={**params, "max_edge": 144}).raise_for_status()
+        assert Image.open(io.BytesIO(result.content)).size == (192, 144)
+        assert client.get(url, params={**params, "max_edge": 4097}).status_code == 422
         conn.execute("DELETE FROM photo_roots")
         conn.commit()
         assert client.get(url, params=params).status_code == 404

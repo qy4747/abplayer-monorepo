@@ -268,6 +268,9 @@ public final class ExternalProviderBridge {
 
     private static void handleEndpointReply(long replyGen, Bundle data) {
         synchronized (LOCK) {
+            if (serviceMessenger == null) {
+                return;
+            }
             if (replyGen != 0) {
                 if ((bindGeneration & 0x7fffffffL) != replyGen) {
                     return;
@@ -355,10 +358,11 @@ public final class ExternalProviderBridge {
         int reuseTag = 0;
         synchronized (LOCK) {
             boolean sameTarget = pkg.equals(activePackage) && svc.equals(activeService);
-            if (!forceRefresh && sameTarget && ("binding".equals(state) || "ready".equals(state))) {
+            boolean binderAlive = serviceMessenger != null && serviceMessenger.getBinder().isBinderAlive();
+            if (!forceRefresh && sameTarget && ("binding".equals(state) || ("ready".equals(state) && binderAlive))) {
                 return true;
             }
-            if (forceRefresh && sameTarget && serviceMessenger != null && activeConn != null) {
+            if (forceRefresh && sameTarget && binderAlive && activeConn != null) {
                 ensureReplyMessengerLocked();
                 reuseTag = nextGenTagLocked();
                 reuseGen = bindGeneration;
@@ -388,8 +392,9 @@ public final class ExternalProviderBridge {
             }
         }
         synchronized (LOCK) {
+            boolean binderAlive = serviceMessenger != null && serviceMessenger.getBinder().isBinderAlive();
             if (!forceRefresh && pkg.equals(activePackage) && svc.equals(activeService)
-                    && ("binding".equals(state) || "ready".equals(state))) {
+                    && ("binding".equals(state) || ("ready".equals(state) && binderAlive))) {
                 return true;
             }
             unbindLocked();
@@ -512,6 +517,10 @@ public final class ExternalProviderBridge {
 
     public static String getBoundStateJson() {
         synchronized (LOCK) {
+            if ("ready".equals(state) && (serviceMessenger == null || !serviceMessenger.getBinder().isBinderAlive())) {
+                serviceMessenger = null;
+                setErrorLocked("插件服务连接已断开");
+            }
             JSONObject obj = new JSONObject();
             try {
                 obj.put("state", state);

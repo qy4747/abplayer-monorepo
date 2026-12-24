@@ -29,7 +29,12 @@ namespace ABPlayer
         static readonly int PortalMaskId = Shader.PropertyToID("_PortalMask");
         static readonly int PortalCompId = Shader.PropertyToID("_PortalComp");
 
-        Mesh quadMesh;
+        Mesh holeMesh;
+        Mesh depthMesh;
+        float lastHoleScreenW = -1f, lastHoleW = -1f, lastHoleH = -1f, lastHoleR = -1f;
+        Vector3 lastHoleScale = Vector3.zero;
+        float lastDepthW = -1f, lastDepthH = -1f, lastDepthR = -1f;
+        Vector3 lastDepthScale = Vector3.zero;
         Material holeMaterial, hardMaterial;
         MeshRenderer holeRenderer;
         MyVulkanSurfacePlugin player;
@@ -116,26 +121,16 @@ namespace ABPlayer
                 return;
             }
 
-            quadMesh = new Mesh { name = "ABPlayer Environment Screen Hole", hideFlags = HideFlags.DontSave };
-            quadMesh.vertices = new[]
-            {
-                new Vector3(-0.5f, -0.5f, 0f),
-                new Vector3(-0.5f,  0.5f, 0f),
-                new Vector3( 0.5f,  0.5f, 0f),
-                new Vector3( 0.5f, -0.5f, 0f)
-            };
-            quadMesh.uv = new[]
-            {
-                new Vector2(0f, 0f),
-                new Vector2(0f, 1f),
-                new Vector2(1f, 1f),
-                new Vector2(1f, 0f)
-            };
-            quadMesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
-            quadMesh.RecalculateBounds();
+            holeMesh = new Mesh { name = "ABPlayer Environment Screen Hole", hideFlags = HideFlags.DontSave };
+            holeMesh.MarkDynamic();
+            ScreenCurvatureMesh.BuildCurvedQuad(holeMesh, 1f, 1f, 0f, Vector3.one);
+
+            depthMesh = new Mesh { name = "ABPlayer Environment Screen Depth", hideFlags = HideFlags.DontSave };
+            depthMesh.MarkDynamic();
+            ScreenCurvatureMesh.BuildCurvedQuad(depthMesh, 1f, 1f, 0f, Vector3.one);
 
             var filter = gameObject.AddComponent<MeshFilter>();
-            filter.sharedMesh = quadMesh;
+            filter.sharedMesh = holeMesh;
 
             holeMaterial = new Material(shader) { hideFlags = HideFlags.DontSave };
             var depthShader = Resources.Load<Shader>("Shaders/ABPlayerScreenDepth");
@@ -228,12 +223,50 @@ namespace ABPlayer
             }
             Vector2 scale = ComputeOpaqueInterior(aspect, corner, feather);
             if (scale == Vector2.zero) return;
+            float radius = ScreenCurvature.ResolveEffectiveRadius(screen, eye.transform);
+            float interiorW = Mathf.Abs(size.x) * scale.x;
+            float interiorH = Mathf.Abs(size.y) * scale.y;
+            SyncDepthMesh(interiorW, interiorH, radius, size);
             // Submit for this eye camera and this frame only. Glass cubemaps
             // and transition captures must still see the complete environment.
             var rp = new RenderParams(screenDepth) { camera = eye, layer = gameObject.layer,
                 shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false,
                 lightProbeUsage = LightProbeUsage.Off, reflectionProbeUsage = ReflectionProbeUsage.Off };
-            Graphics.RenderMesh(rp, quadMesh, 0, matrix * Matrix4x4.Scale(new Vector3(scale.x, scale.y, 1f)));
+            Graphics.RenderMesh(rp, depthMesh, 0, matrix);
+        }
+
+        void SyncHoleMesh(float screenArcW, float arcW, float height, float radius, Vector3 lossyScale)
+        {
+            if (!holeMesh) return;
+            const float eps = 0.001f;
+            if (Mathf.Abs(screenArcW - lastHoleScreenW) <= eps &&
+                Mathf.Abs(arcW - lastHoleW) <= eps &&
+                Mathf.Abs(height - lastHoleH) <= eps &&
+                Mathf.Abs(radius - lastHoleR) <= eps &&
+                (lossyScale - lastHoleScale).sqrMagnitude <= eps * eps)
+                return;
+            lastHoleScreenW = screenArcW;
+            lastHoleW = arcW;
+            lastHoleH = height;
+            lastHoleR = radius;
+            lastHoleScale = lossyScale;
+            ScreenCurvatureMesh.BuildCurvedHoleQuad(holeMesh, screenArcW, arcW, height, radius, lossyScale);
+        }
+
+        void SyncDepthMesh(float arcW, float height, float radius, Vector3 lossyScale)
+        {
+            if (!depthMesh) return;
+            const float eps = 0.001f;
+            if (Mathf.Abs(arcW - lastDepthW) <= eps &&
+                Mathf.Abs(height - lastDepthH) <= eps &&
+                Mathf.Abs(radius - lastDepthR) <= eps &&
+                (lossyScale - lastDepthScale).sqrMagnitude <= eps * eps)
+                return;
+            lastDepthW = arcW;
+            lastDepthH = height;
+            lastDepthR = radius;
+            lastDepthScale = lossyScale;
+            ScreenCurvatureMesh.BuildCurvedQuad(depthMesh, arcW, height, radius, lossyScale, 32);
         }
 
         void LateUpdate()
@@ -255,6 +288,7 @@ namespace ABPlayer
             }
 
             Vector3 lossy = screen.lossyScale;
+            float curveRadius = ScreenCurvature.ResolveEffectiveRadius(screen);
             if (FixedVenueAdapter.IsSeated)
             {
                 if (!hardMaterial)
@@ -262,6 +296,8 @@ namespace ABPlayer
                 if (holeRenderer.sharedMaterial != hardMaterial) holeRenderer.sharedMaterial = hardMaterial;
                 transform.SetPositionAndRotation(screen.position, screen.rotation);
                 transform.localScale = lossy;
+                float seatedW = Mathf.Abs(lossy.x);
+                SyncHoleMesh(seatedW, seatedW, Mathf.Abs(lossy.y), curveRadius, lossy);
                 hardMaterial.SetFloat(AlphaId, Relighted.GetCurrentFlatVideoVisualAlpha());
                 holeRenderer.enabled = true;
                 return;
@@ -303,8 +339,10 @@ namespace ABPlayer
             float padScaleY = (h + 2f * pad) / h;
 
             Transform tr = transform;
+            Vector3 paddedScale = new Vector3(lossy.x * padScaleX, lossy.y * padScaleY, lossy.z);
             tr.SetPositionAndRotation(screen.position, screen.rotation);
-            tr.localScale = new Vector3(lossy.x * padScaleX, lossy.y * padScaleY, lossy.z);
+            tr.localScale = paddedScale;
+            SyncHoleMesh(w, w * padScaleX, h * padScaleY, curveRadius, paddedScale);
 
             holeMaterial.SetShaderPassEnabled("OutwardSkirt", enableOutwardPass);
             holeMaterial.SetShaderPassEnabled("AmbientHalo", enableHaloPass);
@@ -342,11 +380,17 @@ namespace ABPlayer
                 else DestroyImmediate(holeMaterial);
                 holeMaterial = null;
             }
-            if (quadMesh)
+            if (holeMesh)
             {
-                if (Application.isPlaying) Destroy(quadMesh);
-                else DestroyImmediate(quadMesh);
-                quadMesh = null;
+                if (Application.isPlaying) Destroy(holeMesh);
+                else DestroyImmediate(holeMesh);
+                holeMesh = null;
+            }
+            if (depthMesh)
+            {
+                if (Application.isPlaying) Destroy(depthMesh);
+                else DestroyImmediate(depthMesh);
+                depthMesh = null;
             }
         }
     }

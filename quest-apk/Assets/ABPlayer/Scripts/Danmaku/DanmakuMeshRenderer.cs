@@ -1174,7 +1174,8 @@ namespace ABPlayer
             float panoRadiusMeters = PanoRadiusMeters,
             float panoHalfAzimuthDeg = 36f,
             float panoMinElevDeg = 0f,
-            float panoMaxElevDeg = 24f)
+            float panoMaxElevDeg = 24f,
+            float cylinderRadiusMeters = 0f)
         {
             if (items == null || items.Count == 0 || laneCount <= 0 ||
                 bandWidthMeters <= 1e-4f || lanePitchMeters <= 1e-4f || baseRowHeightMeters <= 1e-4f)
@@ -1254,7 +1255,8 @@ namespace ABPlayer
                         item.Color, itemAlpha,
                         clipMinX, clipMaxX, edgeFadeW,
                         curved, halfBandW, bottomYOffsetMeters, bandHeightMeters,
-                        panoRadiusMeters, halfAzRad, minElevRad, elevSpanRad);
+                        panoRadiusMeters, halfAzRad, minElevRad, elevSpanRad,
+                        cylinderRadiusMeters);
                 }
             }
 
@@ -1264,11 +1266,25 @@ namespace ABPlayer
                 return;
             }
 
-            var meshBounds = curved
-                ? new Bounds(new Vector3(0f, 0.2f, panoRadiusMeters), new Vector3(5.5f, 3.2f, 3.2f))
-                : new Bounds(
+            Bounds meshBounds;
+            if (curved)
+            {
+                meshBounds = new Bounds(new Vector3(0f, 0.2f, panoRadiusMeters), new Vector3(5.5f, 3.2f, 3.2f));
+            }
+            else if (cylinderRadiusMeters > 0.05f)
+            {
+                float maxAngle = Mathf.Min(Mathf.PI * 0.48f, halfBandW / cylinderRadiusMeters);
+                float maxZDepth = cylinderRadiusMeters * (1f - Mathf.Cos(maxAngle));
+                meshBounds = new Bounds(
+                    new Vector3(0f, topYOffsetMeters - bandHeightMeters * 0.5f, -maxZDepth * 0.5f),
+                    new Vector3(bandWidthMeters + 0.4f, bandHeightMeters + 0.4f, maxZDepth + 0.5f));
+            }
+            else
+            {
+                meshBounds = new Bounds(
                     new Vector3(0f, topYOffsetMeters - bandHeightMeters * 0.5f, 0f),
                     new Vector3(bandWidthMeters + 0.4f, bandHeightMeters + 0.4f, 0.4f));
+            }
             UploadTextMesh(meshBounds);
             SetVisible(true);
         }
@@ -1290,7 +1306,8 @@ namespace ABPlayer
             float panoRadiusMeters,
             float halfAzRad,
             float minElevRad,
-            float elevSpanRad)
+            float elevSpanRad,
+            float cylinderRadiusMeters)
         {
             if (ch == ' ' || ch == '\t')
             {
@@ -1356,7 +1373,7 @@ namespace ABPlayer
 
             var col = new Color32(baseRgb.r, baseRgb.g, baseRgb.b, alphaByte);
             int baseVert = vertices.Count;
-            if (!curved)
+            if (!curved && cylinderRadiusMeters <= 0.05f)
             {
                 vertices.Add(new Vector3(x0, y0, 0f));
                 vertices.Add(new Vector3(x0, y1, 0f));
@@ -1368,6 +1385,29 @@ namespace ABPlayer
                 normals.Add(n);
                 normals.Add(n);
                 normals.Add(n);
+            }
+            else if (!curved)
+            {
+                float t0 = x0 / cylinderRadiusMeters;
+                float t1 = x1 / cylinderRadiusMeters;
+                float s0 = Mathf.Sin(t0), c0 = Mathf.Cos(t0);
+                float s1 = Mathf.Sin(t1), c1 = Mathf.Cos(t1);
+                float lx0 = cylinderRadiusMeters * s0;
+                float lz0 = cylinderRadiusMeters * (c0 - 1f);
+                float lx1 = cylinderRadiusMeters * s1;
+                float lz1 = cylinderRadiusMeters * (c1 - 1f);
+
+                vertices.Add(new Vector3(lx0, y0, lz0));
+                vertices.Add(new Vector3(lx0, y1, lz0));
+                vertices.Add(new Vector3(lx1, y1, lz1));
+                vertices.Add(new Vector3(lx1, y0, lz1));
+
+                var n0 = new Vector3(-s0, 0f, -c0).normalized;
+                var n1 = new Vector3(-s1, 0f, -c1).normalized;
+                normals.Add(n0);
+                normals.Add(n0);
+                normals.Add(n1);
+                normals.Add(n1);
             }
             else
             {

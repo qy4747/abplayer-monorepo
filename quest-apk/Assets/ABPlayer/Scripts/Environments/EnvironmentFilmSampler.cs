@@ -16,6 +16,7 @@ namespace ABPlayer
         static readonly int SourceIsGammaId = Shader.PropertyToID("_SourceIsGamma");
         static readonly int VideoToneGainId = Shader.PropertyToID("_VideoToneGain");
         static readonly int VideoToneOffsetId = Shader.PropertyToID("_VideoToneOffset");
+        static readonly int VideoSaturationId = Shader.PropertyToID("_VideoSaturation");
 
         Material copyMaterial;
         RenderTexture mirror;
@@ -23,6 +24,7 @@ namespace ABPlayer
         uint lastPhotoUpdate;
         (string track, int buffer, uint updates) lastFrame;
         Vector4 lastGain, lastOffset;
+        float lastSaturation = 1f;
         string lastSessionId;
         int lastStereoLayout = -1;
         float nextSampleAt;
@@ -97,7 +99,8 @@ namespace ABPlayer
             var stamp = (player.CurrentTrackId, player.NativeBuffersThisSelection, src.updateCount);
             bool reset = recreated || !hasValidFrame || !string.Equals(session, lastSessionId) ||
                 player.CurrentTrackId != lastFrame.track || layout != lastStereoLayout ||
-                player.ToneGain != lastGain || player.ToneOffset != lastOffset;
+                player.ToneGain != lastGain || player.ToneOffset != lastOffset ||
+                Mathf.Abs(player.ToneSaturation - lastSaturation) > 1e-4f;
             if (!reset)
             {
                 // A rotating depth ring should still respect the Quest copy budget.
@@ -110,6 +113,7 @@ namespace ABPlayer
             copyMaterial.SetFloat(SourceIsGammaId, Application.platform == RuntimePlatform.Android ? 1f : 0f);
             copyMaterial.SetVector(VideoToneGainId, player.ToneGain);
             copyMaterial.SetVector(VideoToneOffsetId, player.ToneOffset);
+            copyMaterial.SetFloat(VideoSaturationId, player.ToneSaturation);
 
             var prevActive = RenderTexture.active;
             try
@@ -124,6 +128,7 @@ namespace ABPlayer
             lastFrame = stamp;
             lastGain = player.ToneGain;
             lastOffset = player.ToneOffset;
+            lastSaturation = player.ToneSaturation;
             lastSource = src;
             lastSessionId = session;
             lastStereoLayout = layout;

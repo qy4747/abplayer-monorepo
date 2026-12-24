@@ -446,9 +446,11 @@ def _photo_path(photo_id: int, expected: str) -> Path:
 
 
 @router.get("/quest/photos/{photo_id}")
-def photo(photo_id: int, library: str, thumb: bool = False):
+def photo(photo_id: int, library: str, thumb: bool = False, max_edge: int = 3072):
     # Decode locally. Send only bounded pixels without EXIF location or embedded previews.
-    edge = 320 if thumb else 3072
+    if not 64 <= max_edge <= 8192:
+        raise HTTPException(422, "图片长边应在 64 到 8192 像素之间")
+    edge = 320 if thumb else max_edge
     path, size, mtime_ns = _photo_info(photo_id, library)
     cache_key = (library, photo_id, str(path), size, mtime_ns)
     if thumb:

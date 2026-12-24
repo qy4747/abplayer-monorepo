@@ -18,6 +18,7 @@ namespace ABPlayer
         readonly RectTransform transport;
         readonly PlaybackTonePopup tonePopup;
         readonly PlaybackFormatPopup formatPopup;
+        readonly PlaybackDepthCalibrationPopup depthCalibrationPopup;
         readonly SubtitleController subtitleController;
         readonly PlaybackSubtitlePopup subtitlePopup;
         readonly DanmakuController danmakuController;
@@ -74,17 +75,20 @@ namespace ABPlayer
 
         public bool AdjustingTone => tonePopup && tonePopup.IsOpen;
         public bool AdjustingFormat => formatPopup && formatPopup.IsOpen;
+        public bool AdjustingDepthCalibration => depthCalibrationPopup && depthCalibrationPopup.IsOpen;
         public bool AdjustingSubtitle => subtitlePopup && subtitlePopup.IsOpen;
         public bool AdjustingDanmaku => danmakuPopup && danmakuPopup.IsOpen;
         public bool AdjustingParts => partsPopup && partsPopup.IsOpen;
         public bool IsTonePopupHoveredOrOpen => tonePopup && (tonePopup.IsOpen || tonePopup.IsHovered);
         public bool IsPopupHoveredOrOpen => IsTonePopupHoveredOrOpen ||
             (formatPopup && (formatPopup.IsOpen || formatPopup.IsHovered)) ||
+            (depthCalibrationPopup && (depthCalibrationPopup.IsOpen || depthCalibrationPopup.IsHovered)) ||
             (subtitlePopup && (subtitlePopup.IsOpen || subtitlePopup.IsHovered)) ||
             (danmakuPopup && (danmakuPopup.IsOpen || danmakuPopup.IsHovered)) ||
             (partsPopup && (partsPopup.IsOpen || partsPopup.IsHovered));
         public PlaybackTonePopup TonePopup => tonePopup;
         public PlaybackFormatPopup FormatPopup => formatPopup;
+        public PlaybackDepthCalibrationPopup DepthCalibrationPopup => depthCalibrationPopup;
         public PlaybackSubtitlePopup SubtitlePopup => subtitlePopup;
         public SubtitleController SubtitleController => subtitleController;
         public PlaybackDanmakuPopup DanmakuPopup => danmakuPopup;
@@ -391,6 +395,9 @@ namespace ABPlayer
             // Floating frosted-glass 3D & VR spatial format dropdown (shown for 3D / VR180 / VR360 playback).
             formatPopup = hostOwner.gameObject.AddComponent<PlaybackFormatPopup>();
             formatPopup.Initialize(style, sharedUiParent, player, manager, view, msg => Feedback(msg, 2.4f));
+            // Floating frosted-glass On-Device 3D visual calibration popup (all 9 depth settings).
+            depthCalibrationPopup = hostOwner.gameObject.AddComponent<PlaybackDepthCalibrationPopup>();
+            depthCalibrationPopup.Initialize(style, sharedUiParent, player, manager, view, msg => Feedback(msg, 2.4f));
             // Subtitle session controller + Quest 3 Underlay -3 stereo renderer + floating Subtitle popup.
             subtitleController = hostOwner.gameObject.AddComponent<SubtitleController>();
             subtitleController.Initialize(home, player, manager, view, msg => Feedback(msg, 2.6f));
@@ -699,6 +706,7 @@ namespace ABPlayer
         {
             if (on && AdjustingTone) SetToneMenu(false);
             if (on && AdjustingFormat) SetFormatMenu(false);
+            if (on && AdjustingDepthCalibration) SetDepthCalibrationMenu(false);
             if (on && AdjustingSubtitle) SetSubtitleMenu(false);
             if (on && AdjustingDanmaku) SetDanmakuMenu(false);
             if (on && AdjustingParts) SetPartsMenu(false);
@@ -710,6 +718,7 @@ namespace ABPlayer
             if (open)
             {
                 if (AdjustingTone) SetToneMenu(false);
+                if (AdjustingDepthCalibration) SetDepthCalibrationMenu(false);
                 if (AdjustingSubtitle) SetSubtitleMenu(false);
                 if (AdjustingDanmaku) SetDanmakuMenu(false);
                 if (AdjustingParts) SetPartsMenu(false);
@@ -724,12 +733,33 @@ namespace ABPlayer
             if (formatHover) formatHover.SetSelected(AdjustingFormat);
         }
 
+        public void SetDepthCalibrationMenu(bool open, Transform customAnchor = null, bool placeAbove = false)
+        {
+            if (!depthCalibrationPopup) return;
+            if (open)
+            {
+                if (AdjustingTone) SetToneMenu(false);
+                if (AdjustingFormat) SetFormatMenu(false);
+                if (AdjustingSubtitle) SetSubtitleMenu(false);
+                if (AdjustingDanmaku) SetDanmakuMenu(false);
+                if (AdjustingParts) SetPartsMenu(false);
+                if (view.brightnessController && view.brightnessController.brightnessMode)
+                    view.brightnessController.ToggleBrightnessMode();
+                depthCalibrationPopup.Open(customAnchor, placeAbove);
+            }
+            else
+            {
+                depthCalibrationPopup.Close();
+            }
+        }
+
         public void SetToneMenu(bool open, Transform customAnchor = null, bool placeAbove = false)
         {
             if (!tonePopup) return;
             if (open)
             {
                 if (AdjustingFormat) SetFormatMenu(false);
+                if (AdjustingDepthCalibration) SetDepthCalibrationMenu(false);
                 if (AdjustingSubtitle) SetSubtitleMenu(false);
                 if (AdjustingDanmaku) SetDanmakuMenu(false);
                 if (AdjustingParts) SetPartsMenu(false);
@@ -751,6 +781,7 @@ namespace ABPlayer
             {
                 if (AdjustingTone) SetToneMenu(false);
                 if (AdjustingFormat) SetFormatMenu(false);
+                if (AdjustingDepthCalibration) SetDepthCalibrationMenu(false);
                 if (AdjustingDanmaku) SetDanmakuMenu(false);
                 if (AdjustingParts) SetPartsMenu(false);
                 if (view.brightnessController && view.brightnessController.brightnessMode)
@@ -771,6 +802,7 @@ namespace ABPlayer
             {
                 if (AdjustingTone) SetToneMenu(false);
                 if (AdjustingFormat) SetFormatMenu(false);
+                if (AdjustingDepthCalibration) SetDepthCalibrationMenu(false);
                 if (AdjustingSubtitle) SetSubtitleMenu(false);
                 if (AdjustingParts) SetPartsMenu(false);
                 if (view.brightnessController && view.brightnessController.brightnessMode)
@@ -791,6 +823,7 @@ namespace ABPlayer
             {
                 if (AdjustingTone) SetToneMenu(false);
                 if (AdjustingFormat) SetFormatMenu(false);
+                if (AdjustingDepthCalibration) SetDepthCalibrationMenu(false);
                 if (AdjustingSubtitle) SetSubtitleMenu(false);
                 if (AdjustingDanmaku) SetDanmakuMenu(false);
                 if (view.brightnessController && view.brightnessController.brightnessMode)
@@ -818,14 +851,19 @@ namespace ABPlayer
                 ApplyTitleAndTooltipLayout(false, "", force: true);
                 SetToneMenu(false);
                 SetFormatMenu(false);
+                SetDepthCalibrationMenu(false);
                 SetSubtitleMenu(false);
                 SetDanmakuMenu(false);
                 SetPartsMenu(false);
             }
             avatarPending = feed != null;
+            lastBoundAvatarUrl = "";
             if (feed != null)
             {
-                bool showFavorite = feed.catalogMedia != null && !RemoteMediaRules.IsRemoteMediaSource(feed.catalogMedia.Source) && repository != null;
+                bool showFavorite = feed.catalogMedia != null &&
+                    !RemoteMediaRules.IsRemoteMediaSource(feed.catalogMedia.Source) &&
+                    feed.catalogMedia.Source != DeviceFolderRules.SourceId &&
+                    repository != null;
                 bool showDepth = ShouldShowDepthControl();
                 bool showFormat = ShouldShowFormatControl();
                 bool showUpgradePc = ShouldShowUpgradePcControl();
@@ -849,14 +887,29 @@ namespace ABPlayer
         }
 
         bool avatarPending;
+        string lastBoundAvatarUrl = "";
         void BindVisibleAvatar()
         {
             // The first feed binding can precede the handoff that activates PlayControls.
             if (!avatarPending || !view.TopBarCreatorAvatar || !view.TopBarCreatorAvatar.isActiveAndEnabled) return;
             var net = home ? home.Network : PlayerApp.GetNetworkManager();
             if (!net) return;
-            net.BindCover(view.TopBarCreatorAvatar, feed.catalogMedia?.Avatar ?? feed.avatar_url, view.DefaultCreatorAvator as Texture2D);
+            string avatarUrl = feed?.catalogMedia?.Avatar ?? feed?.avatar_url ?? "";
+            net.BindCover(view.TopBarCreatorAvatar, avatarUrl, view.DefaultCreatorAvator as Texture2D);
+            lastBoundAvatarUrl = avatarUrl;
             avatarPending = false;
+        }
+
+        internal void RefreshCreatorMetadata()
+        {
+            if (feed == null) return;
+            UpdateCreatorClickability();
+            string desiredAvatar = feed.catalogMedia?.Avatar ?? feed.avatar_url ?? "";
+            if (!string.IsNullOrEmpty(desiredAvatar) && desiredAvatar != lastBoundAvatarUrl)
+            {
+                avatarPending = true;
+                BindVisibleAvatar();
+            }
         }
 
         bool lastLayoutShowFormat = true;
@@ -1036,7 +1089,7 @@ namespace ABPlayer
             var media = feed?.catalogMedia;
             bool selected = media != null && repository != null && repository.IsFavorite(media);
             bool busy = media != null && repository != null && repository.Busy(media);
-            bool isRemoteBlocked = media != null && RemoteMediaRules.IsRemoteMediaSource(media.Source);
+            bool isRemoteBlocked = media != null && (RemoteMediaRules.IsRemoteMediaSource(media.Source) || media.Source == DeviceFolderRules.SourceId);
             favorite.interactable = media != null && !media.IsPcLocalSource && !isRemoteBlocked && repository != null && !busy;
             if (favoriteIcon)
             {
@@ -1050,7 +1103,7 @@ namespace ABPlayer
         {
             if (BiliFeed) { ClickBiliHeart(); return; }
             var media = feed?.catalogMedia;
-            if (media == null || media.IsPcLocalSource || RemoteMediaRules.IsRemoteMediaSource(media.Source) || repository == null || repository.Busy(media)) return;
+            if (media == null || media.IsPcLocalSource || RemoteMediaRules.IsRemoteMediaSource(media.Source) || media.Source == DeviceFolderRules.SourceId || repository == null || repository.Busy(media)) return;
             var requestFeed = feed;
             favorite.interactable = false;
             if (favoriteIcon) favoriteIcon.color = new Color(1f, 1f, 1f, .45f);
@@ -1202,9 +1255,12 @@ namespace ABPlayer
         bool CanOpenCurrentUploader()
         {
             var media = feed?.catalogMedia;
-            return home != null && media != null && media.Group == null &&
-                   string.Equals(media.Source, "bilibili", StringComparison.OrdinalIgnoreCase) &&
-                   !BilibiliClient.IsPgcUri(media.Uri);
+            if (home == null || media == null || media.Group != null) return false;
+            if (string.Equals(media.Source, "bilibili", StringComparison.OrdinalIgnoreCase))
+                return !BilibiliClient.IsPgcUri(media.Uri);
+            if (string.Equals(media.Source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase))
+                return home.CanOpenExternalAuthor(media, allowCurrentAuthor: true);
+            return false;
         }
 
         void UpdateCreatorClickability()
@@ -1239,13 +1295,20 @@ namespace ABPlayer
             var media = feed.catalogMedia;
             hoveredTool = "";
             if (view && view.TopBarCreatorName) view.TopBarCreatorName.color = style.muted;
-            home.OpenBilibiliUploader(media);
+            if (string.Equals(media.Source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase))
+                home.OpenExternalAuthor(media);
+            else
+                home.OpenBilibiliUploader(media);
         }
 
         string HoverTooltip(in VideoPlayerManager.DepthToolbarState state)
         {
             if (hoveredTool == "uploader")
-                return CanOpenCurrentUploader() ? "查看 UP主投稿" : "";
+                return CanOpenCurrentUploader()
+                    ? (string.Equals(feed?.catalogMedia?.Source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase)
+                        ? "查看作者主页"
+                        : "查看 UP主投稿")
+                    : "";
             if (hoveredTool == "upgradePc")
             {
                 if (state.Switching) return "正在切换 PC 3D…";
@@ -1301,6 +1364,7 @@ namespace ABPlayer
             if (!transport || !manager || !player) return;
             if (BiliFeed) UpdateSocial();
             if (avatarPending) BindVisibleAvatar();
+            UpdateCreatorClickability();
             RefreshParts();
             RefreshDepthVisibility();
             var state = new VideoPlayerManager.DepthToolbarState(manager);

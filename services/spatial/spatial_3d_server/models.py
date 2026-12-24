@@ -10,6 +10,7 @@ StereoMode = Literal["sbs", "ou", "2d"]
 QualityPreset = Literal["fast", "quality"]
 ConversionMode = Literal["prewarm", "full", "priority"]
 RenderProfile = Literal["realtime", "offline"]
+OutputProfile = Literal["quest", "pico_space_pro"]
 MetricStage = Literal["queued", "prewarming", "prewarmed_idle", "rendering", "ready_full", "error"]
 IngestMode = Literal["local", "head_first", "full_fast", "weak_net_full", "native_3d_passthrough"]
 JobStage = Literal[
@@ -35,6 +36,53 @@ class AvmFileKey:
         return movie if self.file_id is None else f"{movie}:{self.file_id}"
 
 
+class EnhanceCapabilitiesInfo(BaseModel):
+    available: bool = False
+    gpu_tier: str = ""
+    gpu_name: str = ""
+    max_target_height: int = 0
+    max_target_fps: float = 0.0
+    supports_sr: bool = False
+    supports_vfi: bool = False
+    sr_backend: str = ""
+    vfi_backend: str = ""
+    video_codec: str = ""
+    reason: str = ""
+
+
+class CreateEnhanceSessionRequest(BaseModel):
+    uri: str
+    sr_mode: Literal["off", "auto", "anime"] = "auto"
+    vfi_mode: Literal["off", "ai"] = "off"
+    # Decoupling Hook #3: Target resolution and FPS are supplied dynamically by the headset.
+    target_height: int | None = Field(default=None, ge=240, le=4320)
+    target_fps: float | None = Field(default=None, ge=15.0, le=240.0)
+    start_sec: float = Field(default=0.0, ge=0.0)
+    segment_seconds: float = Field(default=0.5, ge=0.25, le=2.0)
+
+
+class SeekEnhanceSessionRequest(BaseModel):
+    position_sec: float = Field(default=0.0, ge=0.0)
+
+
+class EnhanceSessionResponse(BaseModel):
+    session_id: str
+    generation: int
+    stream_url: str
+    applied_width: int
+    applied_height: int
+    applied_fps: float
+    source_width: int
+    source_height: int
+    source_fps: float
+    sr_mode: str
+    vfi_mode: str
+    sr_backend: str
+    vfi_backend: str
+    video_codec: str
+    segment_seconds: float
+
+
 class SpatialCapabilities(BaseModel):
     subtitle_models: list[str]
     active_subtitle_model: str
@@ -56,6 +104,7 @@ class HealthResponse(BaseModel):
     avm_library_id: str
     avm_library_match: bool
     capabilities: SpatialCapabilities
+    enhance: EnhanceCapabilitiesInfo | None = None
     lan_peer_ip: str = ""
     lan_peer_active: bool = False
     lan_peer_seen: bool = False
@@ -108,6 +157,7 @@ class SpatialItem(BaseModel):
     convergence: float | None = None
     mode: ConversionMode | None = None
     render_profile: RenderProfile = "realtime"
+    output_profile: OutputProfile = "quest"
     metrics: MetricSnapshot | None = None
 
 
@@ -144,6 +194,7 @@ class CreateJobRequest(BaseModel):
     focus: bool = False
     mode: ConversionMode | None = None
     render_profile: RenderProfile | None = None
+    output_profile: OutputProfile = "quest"
     library_id: str = ""
 
 

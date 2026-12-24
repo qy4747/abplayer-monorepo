@@ -75,8 +75,12 @@ namespace ABPlayer
             throw new IOException();
         }
 
-        internal static Stream OpenArchive(LoungeFile file, CancellationToken token = default) =>
-            HttpUrl(file.Url) ? new RangeStream(file, token) : File.OpenRead(file.Url);
+        internal static Stream OpenArchive(LoungeFile file, CancellationToken token = default)
+        {
+            if (HttpUrl(file.Url)) return new RangeStream(file, token);
+            string localPath = DeviceFolderRules.ExtractLocalFilePath(file.Url);
+            return File.OpenRead(string.IsNullOrEmpty(localPath) ? file.Url : localPath);
+        }
 
         internal static byte[] Bytes(LoungeFile file, bool image, CancellationToken cancel = default)
         {
@@ -85,7 +89,17 @@ namespace ABPlayer
             int limit = image ? LoungeRules.MaxImageBytes : LoungeRules.MaxLyricsBytes;
             if (!HttpUrl(file.Url))
             {
-                using var local = File.OpenRead(file.Url);
+#if UNITY_ANDROID && !UNITY_EDITOR
+                if (DeviceFolderRules.IsContentUri(file.Url))
+                {
+                    using var bridge = new UnityEngine.AndroidJavaClass("com.abplayer.xr.DeviceMediaBridge");
+                    byte[] contentBytes = bridge.CallStatic<byte[]>("readContentBytes", file.Url, limit);
+                    if (contentBytes == null || contentBytes.Length == 0) throw new FileNotFoundException();
+                    return contentBytes;
+                }
+#endif
+                string localPath = DeviceFolderRules.ExtractLocalFilePath(file.Url);
+                using var local = File.OpenRead(string.IsNullOrEmpty(localPath) ? file.Url : localPath);
                 return LoungeRules.ReadBytes(local, local.Length, limit);
             }
             using var timer = CancellationTokenSource.CreateLinkedTokenSource(cancel);

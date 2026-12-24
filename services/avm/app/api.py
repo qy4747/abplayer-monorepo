@@ -1945,13 +1945,17 @@ def _build_date() -> str:
         return BUILD_DATE
 
 
+def _bind_port(request: Request) -> int:
+    return int(getattr(request.app.state, "bind_port", None) or os.getenv("AVM_PORT")
+               or load_config(refresh=True).get("server", {}).get("port", 8770))
+
+
 @router.get("/server/info")
 def server_info(request: Request) -> Dict[str, Any]:
     """返回访问令牌与监听信息（供前端设置页展示）。"""
     from .config import ensure_access_token
-    cfg = load_config(refresh=True)
     host = _bind_host(request)
-    port = getattr(request.app.state, "bind_port", cfg.get("server", {}).get("port", 8770))
+    port = _bind_port(request)
     tok = ensure_access_token()
     lan = _lan_addresses()
     local_url = f"http://127.0.0.1:{port}/"
@@ -1990,13 +1994,12 @@ def download_update(sha256: str) -> StreamingResponse:
 
 
 @router.get("/server/qr")
-def server_qr(addr: str = "", size: int = 220) -> Response:
+def server_qr(request: Request, addr: str = "", size: int = 220) -> Response:
     """生成不含凭据的地址二维码。
 
     addr 可为空（默认取首个局域网地址）、主机名/IP，或完整 URL。
     """
-    cfg = load_config(refresh=True)
-    port = cfg.get("server", {}).get("port", 8770)
+    port = _bind_port(request)
     if addr:
         if addr.startswith("http://") or addr.startswith("https://"):
             text = addr

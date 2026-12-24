@@ -1,6 +1,9 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
+using System.Threading;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -17,6 +20,15 @@ namespace ABPlayer
         FolderGridCells folderGridCells;
         bool? pcFolderGridCached;
         bool? cloudDriveGridCached;
+        readonly DeviceFolderBrowser deviceBrowser = new();
+        bool forceDeviceRescan;
+        bool pendingDevicePermissionRefresh;
+        const int MaxDeviceThumbCache = 48;
+        readonly Dictionary<string, Texture2D> deviceThumbCache = new(StringComparer.Ordinal);
+        readonly LinkedList<string> deviceThumbLru = new();
+        readonly HashSet<string> deviceThumbInFlight = new(StringComparer.Ordinal);
+        readonly Dictionary<RawImage, string> deviceThumbTargets = new();
+        CancellationTokenSource deviceThumbCts;
 
         bool PcFolderGridMode
         {
@@ -119,39 +131,138 @@ namespace ABPlayer
         void BuildFolderToolbar(float y, float height, float reserve)
         {
             if (photo != null) return;
+            bool canPc = Repository.Capabilities.CanBrowsePcFolders;
             float left = Style.inset, right = Style.panel.x - Style.inset - reserve;
-            At(header, "视频查看", () => SwitchFolderTab(AvmFolderBrowser.Tab), left, y, 132, height, !InPhotos && !InPcRecent);
-            At(header, "图片查看", () => SwitchFolderTab(AvmFolderBrowser.Photos), left + 146, y, 132, height, InPhotos);
-            At(header, "最近播放", () => SwitchFolderTab(AvmFolderBrowser.Recent), left + 292, y, 132, height, InPcRecent);
-            left += 446;
+            if (canPc)
+            {
+                At(header, "视频查看", () => SwitchFolderTab(AvmFolderBrowser.Tab), left, y, 124, height, !InPhotos && !InPcRecent && !InDeviceFolders);
+                At(header, "图片查看", () => SwitchFolderTab(AvmFolderBrowser.Photos), left + 136, y, 124, height, InPhotos);
+                At(header, "头显本地", () => SwitchFolderTab(DeviceFolderRules.Tab), left + 272, y, 124, height, InDeviceFolders);
+                At(header, "最近播放", () => SwitchFolderTab(AvmFolderBrowser.Recent), left + 408, y, 124, height, InPcRecent);
+                left += 546;
+            }
+            else
+            {
+                At(header, "头显本地", () => SwitchFolderTab(DeviceFolderRules.Tab), left, y, 132, height, InDeviceFolders);
+                At(header, "最近播放", () => SwitchFolderTab(AvmFolderBrowser.Recent), left + 146, y, 132, height, InPcRecent);
+                left += 292;
+            }
 
             float x = Style.gridInset + Style.cellInset, w = Style.panel.x - x * 2;
             if (InPcRecent)
             {
-                var recentPath = PanelText(header, "Folder path", "PC 文件夹  /  最近播放", Style.headingSize, Style.ink);
+                string recentCaption = canPc ? "文件夹  /  最近播放" : "头显本地  /  最近播放";
+                var recentPath = PanelText(header, "Folder path", recentCaption, Style.headingSize, Style.ink);
                 recentPath.font = Style.cardTemplate.Title.font;
                 Box(recentPath.rectTransform, left, y - 4, right - left - 166, height + 8);
                 if (State.Items.Count > 0)
                 {
                     At(header, "清空记录", () => Confirm(
-                        "清空 PC 文件夹最近播放记录？\n仅清理头显本地记录，不影响电脑原文件与 AVM 片匣历史。",
+                        "清空文件夹最近播放记录？\n仅清理头显本地记录，不影响电脑原文件、机内文件与 AVM 片匣历史。",
                         () =>
                         {
                             Repository.ClearPcFolderRecent();
+                            Repository.ClearDeviceFolderRecent();
                             UpdateCached();
                             DrawGrid(false);
                             Clear(header);
                             BuildToolbar();
-                            Feedback("已清空 PC 文件夹最近播放");
+                            Feedback("已清空文件夹最近播放");
                         }), right - 140, y, 140, height);
                 }
+                string recentSummary = canPc
+                    ? $"共 {State.Items.Count} 条（记录头显本地与 PC 文件夹播放的视频）"
+                    : $"共 {State.Items.Count} 条（记录头显本地播放的视频）";
                 if (PcFolderGridMode)
-                    Column("Name", $"共 {State.Items.Count} 条（仅记录头显本地播放的 PC 文件夹视频）", 0, w - 220);
+                    Column("Name", recentSummary, 0, w - 220);
                 else
                 {
-                    Column("Name", $"名称    ·    共 {State.Items.Count} 条（仅记录头显本地播放的 PC 文件夹视频）", 100, w - 760);
+                    Column("Name", $"名称    ·    {recentSummary}", 100, w - 760);
                     Column("Type", "类型", w - 620, 168);
                     Column("Size", "大小", w - 420, 186);
+                }
+                At(header, "封面", () => SetPcFolderGridMode(true), x + w - 186, 102, 88, height, PcFolderGridMode);
+                At(header, "列表", () => SetPcFolderGridMode(false), x + w - 90, 102, 88, height, !PcFolderGridMode);
+                return;
+            }
+
+            if (InDeviceFolders)
+            {
+                if (!deviceBrowser.IsRoot)
+                {
+                    At(header, "上一级", BackDeviceFolder, left, y, 100, height);
+                    left += 110;
+                    At(header, "根目录", () =>
+                    {
+                        deviceBrowser.ResetToRoot();
+                        RefreshDeviceFolderView(rescan: false);
+                    }, left, y, 100, height);
+                    left += 114;
+                }
+
+                float rightCursor = right;
+                At(header, "刷新", () =>
+                {
+                    if (!State.Loading) RefreshDeviceFolderView(rescan: true);
+                }, rightCursor - 94, y, 94, height);
+                rightCursor -= 106;
+
+                if (deviceBrowser.PermissionState < 2)
+                {
+                    At(header, "授权影音", RequestDeviceMediaPermission, rightCursor - 118, y, 118, height, true);
+                    rightCursor -= 130;
+                }
+                else if (deviceBrowser.PermissionState == 2)
+                {
+                    At(header, "全部文件", RequestDeviceAllFilesPermission, rightCursor - 118, y, 118, height);
+                    rightCursor -= 130;
+                }
+
+                var folderImages = deviceBrowser.GetAllCurrentFolderMediaByKind(DeviceMediaKind.Photo);
+                if (folderImages.Count > 0)
+                {
+                    string readLbl = $"漫画阅读({folderImages.Count}页)";
+                    float readW = Mathf.Clamp(readLbl.Length * Style.labelSize * 0.85f + 30f, 138f, 196f);
+                    At(header, readLbl, () => OpenDeviceComicImages(folderImages, deviceBrowser.Caption, deviceBrowser.CurrentRelativePath),
+                        rightCursor - readW, y, readW, height, true);
+                    rightCursor -= readW + 12f;
+                }
+
+                if (deviceBrowser.HasNext)
+                {
+                    At(header, "下一页", () => { if (!State.Loading && deviceBrowser.ChangePage(1)) RefreshDeviceFolderView(rescan: false); },
+                        rightCursor - 104, y, 104, height);
+                    rightCursor -= 114;
+                }
+                if (State.Loaded && (deviceBrowser.HasPrevious || deviceBrowser.HasNext))
+                {
+                    var pg = PanelText(header, "DevicePage", $"{deviceBrowser.PageNumber} / {deviceBrowser.PageCount}", Style.labelSize, Style.muted, true);
+                    Box(pg.rectTransform, rightCursor - 96, y, 96, height);
+                    rightCursor -= 102;
+                }
+                if (deviceBrowser.HasPrevious)
+                {
+                    At(header, "上一页", () => { if (!State.Loading && deviceBrowser.ChangePage(-1)) RefreshDeviceFolderView(rescan: false); },
+                        rightCursor - 104, y, 104, height);
+                    rightCursor -= 114;
+                }
+
+                var devPath = PanelText(header, "Folder path", deviceBrowser.Caption, Style.headingSize, Style.ink);
+                devPath.font = Style.cardTemplate.Title.font;
+                devPath.textWrappingMode = TextWrappingModes.NoWrap;
+                devPath.overflowMode = SafeEllipsis(devPath.font);
+                Box(devPath.rectTransform, left, y - 4, Mathf.Max(120f, rightCursor - left - 12f), height + 8);
+
+                string devSummary = State.Loaded
+                    ? $"共 {deviceBrowser.Total} 项{(deviceBrowser.Truncated ? "（已达上限）" : "")}    ·    视频 / 图片 / 音乐 / 漫画"
+                    : "头显本地影音";
+                if (PcFolderGridMode)
+                    Column("Name", devSummary, 0, w - 220);
+                else
+                {
+                    Column("Name", $"名称    ·    {devSummary}", 100, w - 760);
+                    Column("Type", "类型", w - 620, 168);
+                    Column("Size", "大小 / 内容", w - 420, 186);
                 }
                 At(header, "封面", () => SetPcFolderGridMode(true), x + w - 186, 102, 88, height, PcFolderGridMode);
                 At(header, "列表", () => SetPcFolderGridMode(false), x + w - 90, 102, 88, height, !PcFolderGridMode);
@@ -168,7 +279,9 @@ namespace ABPlayer
             }
             var path = PanelText(header, "Folder path", folders.Caption, Style.headingSize, Style.ink);
             path.font = Style.cardTemplate.Title.font;
-            Box(path.rectTransform, left, y - 4, right - left - 534, height + 8);
+            path.textWrappingMode = TextWrappingModes.NoWrap;
+            path.overflowMode = SafeEllipsis(path.font);
+            Box(path.rectTransform, left, y - 4, Mathf.Max(120f, right - left - 534), height + 8);
             At(header, "刷新", () => { if (!State.Loading) Reload(); }, right - 105, y, 105, height);
             if (folders.HasPrevious)
                 At(header, "上一页", () => ChangePage(-1), right - 518, y, 116, height);
@@ -214,6 +327,234 @@ namespace ABPlayer
             {
                 if (InPcFolders && !State.Loading && folders.ChangePage(direction)) Reload();
             }
+        }
+
+        void RefreshDeviceFolderView(bool rescan)
+        {
+            if (rescan) forceDeviceRescan = true;
+            State.Invalidate();
+            Show();
+        }
+
+        void BackDeviceFolder()
+        {
+            if (!InDeviceFolders || deviceBrowser.IsRoot) return;
+            State.Invalidate();
+            State.Offset = deviceBrowser.Up();
+            Show();
+        }
+
+        void RequestDeviceMediaPermission()
+        {
+            pendingDevicePermissionRefresh = true;
+            if (DeviceFolderScanner.RequestMediaPermissions())
+                Feedback("请在系统弹窗中允许访问影音文件");
+            else
+                RefreshDeviceFolderView(rescan: true);
+        }
+
+        void RequestDeviceAllFilesPermission()
+        {
+            pendingDevicePermissionRefresh = true;
+            if (DeviceFolderScanner.OpenAllFilesAccessSettings())
+                Feedback("开启「所有文件访问」后可额外扫描公共目录中的漫画包与外挂字幕");
+            else
+                Feedback("当前系统不支持跳转全部文件权限设置");
+        }
+
+        void OnFocusReturnedToDeviceFolders()
+        {
+            if (!pendingDevicePermissionRefresh) return;
+            pendingDevicePermissionRefresh = false;
+            if (visible && InDeviceFolders && !State.Loading)
+                RefreshDeviceFolderView(rescan: true);
+            else
+                forceDeviceRescan = true;
+        }
+
+        IEnumerator BrowseDeviceFolders(CatalogBrowseState state, Action<CatalogPage> done)
+        {
+            if (!deviceBrowser.HasScanned || forceDeviceRescan)
+            {
+                forceDeviceRescan = false;
+                DeviceScanResult scan = null;
+                yield return DeviceFolderScanner.Scan(r => scan = r);
+                if (scan == null)
+                {
+                    done?.Invoke(new CatalogPage { Message = "扫描头显文件失败，点此重试" });
+                    yield break;
+                }
+                deviceBrowser.ApplyScan(scan);
+                if (!string.IsNullOrEmpty(scan.Error) && scan.Root.TotalMediaCount == 0)
+                {
+                    done?.Invoke(new CatalogPage { Message = scan.Error });
+                    yield break;
+                }
+            }
+            var page = new CatalogPage();
+            var items = deviceBrowser.BuildCurrentPageItems(out _);
+            page.Items.AddRange(items);
+            done?.Invoke(page);
+        }
+
+        void OpenDeviceFolderMedia(CatalogMedia media)
+        {
+            if (media == null) return;
+            if (media.Group == DeviceFolderRules.FolderGroup)
+            {
+                if (!InDeviceFolders) return;
+                if (deviceBrowser.Enter(media.Value, media.Title, Offset))
+                    RefreshDeviceFolderView(rescan: false);
+                return;
+            }
+
+            var kind = media.DeviceKind != DeviceMediaKind.Other
+                ? media.DeviceKind
+                : DeviceFolderRules.ClassifyFilename(media.Title);
+
+            if (kind == DeviceMediaKind.Archive)
+            {
+                var siblings = deviceBrowser.GetAllCurrentFolderMediaByKind(DeviceMediaKind.Archive);
+                if (siblings.Count == 0 && State?.Items != null) siblings.AddRange(State.Items);
+                OpenDeviceComicArchive(media, siblings);
+                return;
+            }
+            if (kind == DeviceMediaKind.Music)
+            {
+                var siblings = deviceBrowser.GetAllCurrentFolderMediaByKind(DeviceMediaKind.Music);
+                if (siblings.Count == 0 && State?.Items != null) siblings.AddRange(State.Items);
+                PlayDeviceAudio(media, siblings, deviceBrowser.Caption);
+                return;
+            }
+            if (kind == DeviceMediaKind.Photo)
+            {
+                if (media.PhotoId <= 0) media.PhotoId = 1_000_001;
+                OpenPhoto(media);
+                return;
+            }
+
+            // Video: build natural-sorted playlist of all videos in this folder (or recent list when opened from 最近播放).
+            List<CatalogMedia> playable;
+            if (InDeviceFolders)
+            {
+                playable = deviceBrowser.GetAllCurrentFolderMediaByKind(DeviceMediaKind.Video);
+            }
+            else
+            {
+                playable = new List<CatalogMedia>();
+                if (State?.Items != null)
+                {
+                    for (int i = 0; i < State.Items.Count; i++)
+                    {
+                        var it = State.Items[i];
+                        if (it != null && it.Source == DeviceFolderRules.SourceId && string.IsNullOrEmpty(it.Group))
+                            playable.Add(it);
+                    }
+                }
+            }
+            if (!playable.Exists(m => m != null && m.Key == media.Key))
+                playable.Insert(0, media);
+            Repository.RecordDeviceFolderRecent(media);
+            PlayerApp.GetVideoPlayerManager().PlaySingleMedia(media, null, false, -1, playable);
+        }
+
+        void BindDeviceThumbnail(RawImage target, CatalogMedia item)
+        {
+            if (!target || item == null) return;
+            string key = item.Key;
+            deviceThumbTargets[target] = key;
+            if (deviceThumbCache.TryGetValue(key, out var cached) && cached)
+            {
+                TouchDeviceThumbLru(key);
+                target.texture = cached;
+                target.gameObject.SetActive(true);
+                return;
+            }
+            target.texture = null;
+            target.gameObject.SetActive(false);
+            var kind = item.DeviceKind != DeviceMediaKind.Other
+                ? item.DeviceKind
+                : DeviceFolderRules.ClassifyFilename(item.Title);
+            if (kind != DeviceMediaKind.Video && kind != DeviceMediaKind.Photo) return;
+            if (!deviceThumbInFlight.Add(key)) return;
+            deviceThumbCts ??= new CancellationTokenSource();
+            StartCoroutine(LoadDeviceThumbnailRoutine(key, item.DeviceContentUri, item.DeviceFilePath, kind, deviceThumbCts.Token));
+        }
+
+        void UnbindDeviceThumbnail(RawImage target)
+        {
+            if (!target) return;
+            deviceThumbTargets.Remove(target);
+        }
+
+        IEnumerator LoadDeviceThumbnailRoutine(string key, string contentUri, string filePath, DeviceMediaKind kind, CancellationToken token)
+        {
+            Texture2D tex = null;
+            yield return DeviceFolderScanner.LoadLocalTexture(contentUri, filePath, kind, 360, thumbnail: true, t => tex = t, token);
+            deviceThumbInFlight.Remove(key);
+            if (token.IsCancellationRequested || !this)
+            {
+                if (tex) Destroy(tex);
+                yield break;
+            }
+            if (!tex) yield break;
+
+            if (deviceThumbCache.TryGetValue(key, out var old) && old)
+                Destroy(old);
+            deviceThumbCache[key] = tex;
+            TouchDeviceThumbLru(key);
+            EvictDeviceThumbCache();
+
+            foreach (var kv in deviceThumbTargets)
+            {
+                if (kv.Key && kv.Value == key)
+                {
+                    kv.Key.texture = tex;
+                    kv.Key.gameObject.SetActive(true);
+                }
+            }
+        }
+
+        void TouchDeviceThumbLru(string key)
+        {
+            deviceThumbLru.Remove(key);
+            deviceThumbLru.AddLast(key);
+        }
+
+        void EvictDeviceThumbCache()
+        {
+            while (deviceThumbLru.Count > MaxDeviceThumbCache)
+            {
+                string victim = deviceThumbLru.First.Value;
+                deviceThumbLru.RemoveFirst();
+                if (!deviceThumbCache.TryGetValue(victim, out var tex)) continue;
+                deviceThumbCache.Remove(victim);
+                foreach (var kv in deviceThumbTargets)
+                {
+                    if (kv.Key && kv.Value == victim)
+                    {
+                        kv.Key.texture = null;
+                        kv.Key.gameObject.SetActive(false);
+                    }
+                }
+                if (tex) Destroy(tex);
+            }
+        }
+
+        void DisposeDeviceThumbnails()
+        {
+            if (deviceThumbCts != null)
+            {
+                deviceThumbCts.Cancel();
+                deviceThumbCts.Dispose();
+                deviceThumbCts = null;
+            }
+            deviceThumbInFlight.Clear();
+            deviceThumbTargets.Clear();
+            deviceThumbLru.Clear();
+            foreach (var kv in deviceThumbCache)
+                if (kv.Value) Destroy(kv.Value);
+            deviceThumbCache.Clear();
         }
 
         sealed class FolderCells : BaseLoopScrollDataSource
@@ -267,8 +608,11 @@ namespace ABPlayer
             {
                 var row = rows[cell];
                 var item = row.Item = home.State.Items[index];
-                bool folder = item.Group == AvmFolderBrowser.Tab || item.Group == RemoteMediaRules.CloudDriveFolderGroup;
-                cell.name = (home.InCloudDrive ? "Cloud " : "PC ") + (folder ? "folder " : "file ") + index;
+                bool folder = item.Group == AvmFolderBrowser.Tab ||
+                    item.Group == RemoteMediaRules.CloudDriveFolderGroup ||
+                    item.Group == DeviceFolderRules.FolderGroup;
+                string prefix = home.InCloudDrive ? "Cloud " : item.Source == DeviceFolderRules.SourceId ? "Device " : "PC ";
+                cell.name = prefix + (folder ? "folder " : "file ") + index;
                 row.Folder.gameObject.SetActive(folder);
                 row.File.gameObject.SetActive(!folder);
                 row.Name.text = item.Title;
@@ -277,9 +621,14 @@ namespace ABPlayer
                 bool isMusic = !folder && LoungeRules.IsMusic(item.Title);
                 bool isArchive = !folder && LoungeRules.IsArchive(item.Title);
                 bool isPic = !folder && LoungeRules.IsPicture(item.Title);
-                row.File.text = isMusic ? "♪" : isArchive ? "漫" : isPic ? "图" : "▶";
-                row.Kind.text = folder ? "文件夹" : isMusic ? $"音乐 · {ext}" : isArchive ? $"漫画 · {ext}" : isPic ? $"漫画页 · {ext}" : ext;
-                row.Size.text = folder ? (item.FolderOffline ? "磁盘离线" : "") : FormatSize(item.FileBytes);
+                row.File.text = isMusic ? "♪" : isArchive ? "漫" : isPic ? "图" : item.Native ? "3D" : "▶";
+                string kindText = folder ? "文件夹" : isMusic ? $"音乐 · {ext}" : isArchive ? $"漫画 · {ext}" : isPic ? $"图片 · {ext}" : ext;
+                if (!folder && home.InPcRecent && item.Source == DeviceFolderRules.SourceId)
+                    kindText = "头显 · " + kindText;
+                row.Kind.text = kindText;
+                row.Size.text = folder
+                    ? (item.FolderOffline ? "磁盘离线" : (item.Group == DeviceFolderRules.FolderGroup ? (item.Author ?? "") : ""))
+                    : FormatSize(item.FileBytes);
             }
 
             public override void ReturnObject(Transform cell)
@@ -386,17 +735,23 @@ namespace ABPlayer
             {
                 var tile = tiles[cell];
                 var item = tile.Item = home.State.Items[index];
-                bool folder = item.Group == AvmFolderBrowser.Tab || item.Group == RemoteMediaRules.CloudDriveFolderGroup;
-                cell.name = (home.InCloudDrive ? "Cloud " : "PC ") + (folder ? "folder " : "file ") + index;
+                bool folder = item.Group == AvmFolderBrowser.Tab ||
+                    item.Group == RemoteMediaRules.CloudDriveFolderGroup ||
+                    item.Group == DeviceFolderRules.FolderGroup;
+                string prefix = home.InCloudDrive ? "Cloud " : item.Source == DeviceFolderRules.SourceId ? "Device " : "PC ";
+                cell.name = prefix + (folder ? "folder " : "file ") + index;
 
                 tile.Title.text = item.Title;
                 if (folder)
                 {
-                    tile.Meta.text = item.FolderOffline ? "磁盘离线" : "文件夹";
+                    tile.Meta.text = item.FolderOffline
+                        ? "磁盘离线"
+                        : (item.Group == DeviceFolderRules.FolderGroup && !string.IsNullOrEmpty(item.Author) ? item.Author : "文件夹");
                     tile.Folder.gameObject.SetActive(true);
                     tile.PlayBadge.gameObject.SetActive(false);
                     tile.Cover.gameObject.SetActive(false);
                     home.Network.Covers.Unbind(tile.Cover);
+                    home.UnbindDeviceThumbnail(tile.Cover);
                     return;
                 }
 
@@ -405,13 +760,24 @@ namespace ABPlayer
                 bool isMusic = LoungeRules.IsMusic(item.Title);
                 bool isArchive = LoungeRules.IsArchive(item.Title);
                 bool isPic = LoungeRules.IsPicture(item.Title);
-                string kindTag = isMusic ? $"音乐 · {ext}" : isArchive ? $"漫画 · {ext}" : isPic ? $"漫画页 · {ext}" : ext;
+                string kindTag = isMusic ? $"音乐 · {ext}" : isArchive ? $"漫画 · {ext}" : isPic ? $"图片 · {ext}" :
+                    item.Native ? $"原生 3D · {ext}" : ext;
+                if (home.InPcRecent && item.Source == DeviceFolderRules.SourceId)
+                    kindTag = "头显 · " + kindTag;
                 string sizeTxt = FormatFolderFileSize(item.FileBytes);
                 tile.Meta.text = string.IsNullOrEmpty(sizeTxt) ? kindTag : $"{kindTag}  ·  {sizeTxt}";
                 tile.Folder.gameObject.SetActive(false);
                 tile.PlayBadge.text = isMusic ? "♪" : isArchive ? "漫" : isPic ? "图" : "▶";
                 tile.PlayBadge.gameObject.SetActive(true);
 
+                if (item.Source == DeviceFolderRules.SourceId)
+                {
+                    home.Network.Covers.Unbind(tile.Cover);
+                    home.BindDeviceThumbnail(tile.Cover, item);
+                    return;
+                }
+
+                home.UnbindDeviceThumbnail(tile.Cover);
                 string coverUrl = "";
                 if (home.InPcFolders && item.FileId >= AvmFolderBrowser.FirstFileId && !string.IsNullOrEmpty(item.LibraryId))
                     coverUrl = home.Repository.Avm.Asset(AvmFolderBrowser.VideoThumbPath(item));
@@ -435,6 +801,7 @@ namespace ABPlayer
                 var tile = tiles[cell];
                 tile.Item = null;
                 if (home.Network) home.Network.Covers.Unbind(tile.Cover);
+                home.UnbindDeviceThumbnail(tile.Cover);
                 tile.Cover.texture = null;
                 base.ReturnObject(cell);
             }

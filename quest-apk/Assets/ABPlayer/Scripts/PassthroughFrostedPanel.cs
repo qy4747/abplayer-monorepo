@@ -79,6 +79,7 @@ namespace ABPlayer
         static MyVulkanSurfacePlugin.VideoProjection lastSharedPanoProjection;
         static Vector4 lastSharedPanoToneGain = Vector4.one;
         static Vector4 lastSharedPanoToneOffset = Vector4.zero;
+        static float lastSharedPanoToneSaturation = 1f;
 
         // Shared 360-degree Gaussian blur for active virtual environment frosted glass.
         static RenderTexture sharedEnvFrame;
@@ -411,23 +412,26 @@ namespace ABPlayer
 
             Vector4 gain = player.ToneGain;
             Vector4 offset = player.ToneOffset;
+            float saturation = player.ToneSaturation;
             bool metaChanged = videoTex != lastSharedPanoSource ||
                 player.StereoLayout != lastSharedPanoLayout ||
                 player.Projection != lastSharedPanoProjection ||
                 (gain - lastSharedPanoToneGain).sqrMagnitude > 1e-5f ||
-                (offset - lastSharedPanoToneOffset).sqrMagnitude > 1e-5f;
+                (offset - lastSharedPanoToneOffset).sqrMagnitude > 1e-5f ||
+                Mathf.Abs(saturation - lastSharedPanoToneSaturation) > 1e-4f;
 
             float now = Time.unscaledTime;
             bool playing = player.IsPlaying != null && player.IsPlaying.Value;
             if (!coldInit && !metaChanged && (!playing || now < nextSharedPanoBlurAt))
                 return;
 
-            BlurPanoEyeTexture(videoTex, sharedPanoFrame, sharedBlur, player.StereoLayout, is360, gain, offset);
+            BlurPanoEyeTexture(videoTex, sharedPanoFrame, sharedBlur, player.StereoLayout, is360, gain, offset, saturation);
             lastSharedPanoSource = videoTex;
             lastSharedPanoLayout = player.StereoLayout;
             lastSharedPanoProjection = player.Projection;
             lastSharedPanoToneGain = gain;
             lastSharedPanoToneOffset = offset;
+            lastSharedPanoToneSaturation = saturation;
             nextSharedPanoBlurAt = now + PanoBlurIntervalSeconds;
             sharedPanoVersion++;
         }
@@ -986,7 +990,8 @@ namespace ABPlayer
             int stereoLayout,
             bool wrapHorizontal,
             Vector4 toneGain,
-            Vector4 toneOffset)
+            Vector4 toneOffset,
+            float toneSaturation = 1f)
         {
             var profile = UIThemeManager.CurrentProfile;
             float baseSigma = Mathf.Clamp(profile ? profile.gaussianSigma : gaussianBlurSigmaPixels, .5f, 20f);
@@ -1012,6 +1017,7 @@ namespace ABPlayer
                 filter.SetFloat("_UseSourceTone", 1f);
                 filter.SetVector("_SourceToneGain", toneGain);
                 filter.SetVector("_SourceToneOffset", toneOffset);
+                filter.SetFloat("_SourceSaturation", toneSaturation);
                 filter.SetFloat("_WrapHorizontal", wrapHorizontal ? 1f : 0f);
                 filter.SetFloat("_DownsampleFactor", divisor);
                 filter.SetFloat("_BlurSigma", panoSigma);
@@ -1024,6 +1030,7 @@ namespace ABPlayer
                 RenderTexture.active = prevActive;
                 filter.SetVector("_SourceRect", new Vector4(0f, 0f, 1f, 1f));
                 filter.SetFloat("_UseSourceTone", 0f);
+                filter.SetFloat("_SourceSaturation", 1f);
                 filter.SetFloat("_WrapHorizontal", 0f);
                 RenderTexture.ReleaseTemporary(down);
                 RenderTexture.ReleaseTemporary(horizontal);

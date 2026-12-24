@@ -29,6 +29,16 @@ def remote(app, monkeypatch):
     return TestClient(app, client=("192.0.2.5", 1234), headers={"X-Access-Token": "fixture"})
 
 
+def test_remote_clear_is_scoped_even_with_valid_token(app, remote):
+    url = API + "cache/clear-unretained"
+    assert remote.post(url + "?output_profile=all").status_code == 403
+    preview = app.state.preview_2d_cache.path_for("dummy2d")
+    preview.write_bytes(b"0" * 4096)
+    for suffix in ("", "?output_profile=quest", "?output_profile=pico_space_pro"):
+        result = remote.post(url + suffix).raise_for_status().json()
+        assert result["ok"] and not result["removed_preview2d"] and preview.exists()
+
+
 def test_every_route(app, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
     from access_checks import check_routes

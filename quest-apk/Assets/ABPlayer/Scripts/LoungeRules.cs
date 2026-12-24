@@ -127,6 +127,45 @@ namespace ABPlayer
                 + (string.IsNullOrEmpty(extra) ? "" : "&extra=" + Escape(extra));
         }
 
+        internal static bool TryExtractIdjPluginId(string channelId, out string pluginId)
+        {
+            pluginId = "";
+            if (string.IsNullOrEmpty(channelId) || !channelId.StartsWith("p:", StringComparison.Ordinal))
+                return false;
+            string raw = channelId.Substring(2).Trim();
+            if (raw.Length == 0) return false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (char.IsWhiteSpace(c) || char.IsControl(c)) return false;
+            }
+            pluginId = raw;
+            return true;
+        }
+
+        internal static string PluginAuthPath(string pluginId, bool forceRefresh = false) =>
+            "/api/v1/idj/plugins/" + Uri.EscapeDataString(pluginId ?? "") + "/auth" + (forceRefresh ? "?refresh=1" : "");
+
+        internal static string PluginQrStartPath(string pluginId) =>
+            "/api/v1/idj/plugins/" + Uri.EscapeDataString(pluginId ?? "") + "/auth/qr/start";
+
+        internal static string PluginQrPollPath(string pluginId, string sessionId) =>
+            "/api/v1/idj/plugins/" + Uri.EscapeDataString(pluginId ?? "") + "/auth/qr/poll?sessionId=" + Uri.EscapeDataString(sessionId ?? "");
+
+        internal static string PluginLogoutPath(string pluginId) =>
+            "/api/v1/idj/plugins/" + Uri.EscapeDataString(pluginId ?? "") + "/auth/logout";
+
+        internal static string FormatPluginAccountBadge(string nickname, string subtitle)
+        {
+            string nick = (nickname ?? "").Trim();
+            string sub = (subtitle ?? "").Trim();
+            bool isVip = sub.IndexOf("VIP", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (nick.Length == 0) return isVip ? "✓ VIP" : "✓ 已登录";
+            int maxLen = isVip ? 6 : 8;
+            if (nick.Length > maxLen) nick = nick.Substring(0, maxLen) + "…";
+            return isVip ? $"✓ {nick}·VIP" : $"✓ {nick}";
+        }
+
         internal static string[] ListPages(Stream input)
         {
             using var zip = new ZipArchive(input, ZipArchiveMode.Read);
@@ -170,8 +209,10 @@ namespace ABPlayer
     internal sealed class LoungeLyrics
     {
         internal readonly List<(long ms, string text, string translation)> Lines = new();
+        internal readonly List<(long start, long end)> ChorusHints = new();
         static readonly Regex Stamp = new(@"\[(\d{1,4}):([0-5]\d)(?:\.(\d{1,3}))?\]");
         static readonly Regex Offset = new(@"\[offset:\s*([+-]?\d+)\]", RegexOptions.IgnoreCase);
+        static readonly Regex ChorusTag = new(@"\[(?:chorus|climax|highlight)\s*:\s*(\d{1,4}):([0-5]\d)(?:\.(\d{1,3}))?\s*[-~–]\s*(\d{1,4}):([0-5]\d)(?:\.(\d{1,3}))?\]", RegexOptions.IgnoreCase);
         internal static LoungeLyrics Parse(string lrc, string translated = null, bool plain = false)
         {
             var result = new LoungeLyrics();
@@ -180,6 +221,17 @@ namespace ABPlayer
             {
                 if (string.IsNullOrWhiteSpace(source)) return;
                 int.TryParse(Offset.Match(source).Groups[1].Value, out int offset);
+                if (!isTranslation)
+                {
+                    foreach (Match cm in ChorusTag.Matches(source))
+                    {
+                        long s = int.Parse(cm.Groups[1].Value) * 60000L + int.Parse(cm.Groups[2].Value) * 1000L
+                            + int.Parse(cm.Groups[3].Value.PadRight(3, '0')) - offset;
+                        long e = int.Parse(cm.Groups[4].Value) * 60000L + int.Parse(cm.Groups[5].Value) * 1000L
+                            + int.Parse(cm.Groups[6].Value.PadRight(3, '0')) - offset;
+                        if (e > s + 2000L) result.ChorusHints.Add((Math.Max(0L, s), Math.Max(0L, e)));
+                    }
+                }
                 foreach (string row in source.TrimStart('\uFEFF').Split('\n'))
                 {
                     var matches = Stamp.Matches(row);
@@ -200,6 +252,7 @@ namespace ABPlayer
                 Read(lrc, false);
             }
             result.Lines.Sort((a, b) => a.ms.CompareTo(b.ms));
+            result.ChorusHints.Sort((a, b) => a.start.CompareTo(b.start));
             if (result.Lines.Count == 0 && !string.IsNullOrWhiteSpace(lrc))
                 result.Lines.Add((0, lrc.Trim(), ""));
             return result;

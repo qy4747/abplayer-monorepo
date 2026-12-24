@@ -10,6 +10,7 @@ import time
 import traceback
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -32,6 +33,7 @@ from ..dependencies import (
     local_checkpoint_source,
 )
 from ..gpu_profile import (
+    EYE_HEIGHT_LADDER,
     align_depth_resolution,
     max_codec_dimension,
     plan_adaptive_fps_and_stereo,
@@ -39,7 +41,7 @@ from ..gpu_profile import (
     step_down_eye_height,
     step_down_stereo_method,
 )
-from ..models import QualityPreset, RenderProfile, StereoMode
+from ..models import OutputProfile, QualityPreset, RenderProfile, StereoMode
 from ..recycle import recycle_inside_cache
 from ..sources import ResolvedMedia
 from .convergence import ShotConvergence
@@ -103,6 +105,7 @@ class ProgressSnapshot:
     output_fps: float = 0.0
     out_width: int = 0
     out_height: int = 0
+    pico_eye_height: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +123,7 @@ class RuntimeRenderPlan:
     video_codec: str
     max_sbs_width: int = 0
     render_profile: RenderProfile = "realtime"
+    output_profile: OutputProfile = "quest"
 
     def degrade_for_oom(self, *, preserve_dimensions: bool = False) -> RuntimeRenderPlan | None:
         """Return a lower-VRAM fallback plan after CUDA OOM, or None if already at floor.
@@ -208,12 +212,28 @@ def _stereo_divergence_level(divergence: float) -> int:
     return 3
 
 
+@contextmanager
+def _live_kernel_policy(plan: RuntimeRenderPlan):
+    # Every resolution on the ladder has different convolution shapes. Avoid an
+    # exhaustive CUDA kernel search per level while the user waits for playback.
+    before = torch.backends.cudnn.benchmark
+    disable = before and plan.output_profile == "pico_space_pro" and plan.render_profile == "realtime"
+    try:
+        if disable:
+            torch.backends.cudnn.benchmark = False
+        yield
+    finally:
+        if disable:
+            torch.backends.cudnn.benchmark = before
+
+
 class Spatial3DEngine:
     """GPU 2D->3D Video-Depth-Anything + Tiered Neural Stereo Synthesis Engine."""
 
     def __init__(self, config: ServerConfig) -> None:
         self.config = config
         self._lock = threading.Lock()
+        self._pico_levels: dict[tuple, tuple[float, int]] = {}
         self._runtime_ready = False
         self._loaded = False
         self._depth_model: Any = None
@@ -596,13 +616,20 @@ class Spatial3DEngine:
         max_eye_height_override: int | None = None,
         *,
         render_profile: RenderProfile = "realtime",
+        output_profile: OutputProfile = "quest",
+        realtime_eye_height: int = 0,
         max_sbs_width_override: int | None = None,
         video_codec_override: str | None = None,
     ) -> tuple[int, int, int, int]:
         """Return `(eye_w, eye_h, out_w, out_h)` with even pixel dimensions."""
         eye_w, eye_h = src_w, src_h
         is_offline = render_profile == "offline"
-        if max_eye_height_override is not None and not is_native_3d:
+        if output_profile == "pico_space_pro":
+            defaults = self.config.resolve_render_defaults(quality_preset, render_profile, output_profile,
+                                                           realtime_eye_height)
+            max_h = max_eye_height_override or defaults.max_eye_height
+            max_sbs_width_override = max_sbs_width_override or defaults.max_sbs_width
+        elif max_eye_height_override is not None and not is_native_3d:
             max_h = max_eye_height_override
         elif is_native_3d:
             max_h = int(self.config.offline_max_eye_height if is_offline else self.config.max_eye_height)
@@ -685,9 +712,12 @@ class Spatial3DEngine:
         effective_stereo: StereoMode,
         *,
         render_profile: RenderProfile = "realtime",
+        output_profile: OutputProfile = "quest",
+        realtime_eye_height: int = 0,
     ) -> RuntimeRenderPlan:
         is_offline = render_profile == "offline"
-        defaults = self.config.resolve_render_defaults(quality_preset, render_profile)
+        defaults = self.config.resolve_render_defaults(quality_preset, render_profile, output_profile,
+                                                       realtime_eye_height)
         depth_res = align_depth_resolution(defaults.depth_resolution)
         batch_size = defaults.batch_size
 
@@ -706,6 +736,7 @@ class Spatial3DEngine:
                 video_codec=defaults.video_codec,
                 max_sbs_width=defaults.max_sbs_width,
                 render_profile=render_profile,
+                output_profile=output_profile,
             )
 
         decision = plan_adaptive_fps_and_stereo(
@@ -732,7 +763,9 @@ class Spatial3DEngine:
                 max_sbs_width_override=defaults.max_sbs_width or None,
                 video_codec_override=defaults.video_codec,
             )
-            if eye_w * eye_h > 1920 * 1080:
+            if output_profile == "pico_space_pro" and eye_w * eye_h > 2560 * 1440:
+                batch_size = min(batch_size, 2)
+            elif eye_w * eye_h > 1920 * 1080:
                 batch_size = min(batch_size, 4)
 
         return RuntimeRenderPlan(
@@ -749,6 +782,7 @@ class Spatial3DEngine:
             video_codec=defaults.video_codec,
             max_sbs_width=defaults.max_sbs_width,
             render_profile=render_profile,
+            output_profile=output_profile,
         )
 
     @torch.inference_mode()
@@ -1212,6 +1246,78 @@ class Spatial3DEngine:
         Image.fromarray(depth_np).save(job_dir / "preview_depth.png", compress_level=3)
         Image.fromarray(ana_np).save(job_dir / "preview_anaglyph.png", compress_level=3)
 
+    def select_pico_realtime_height(
+        self, media: ResolvedMedia, quality_preset: QualityPreset, *,
+        divergence: float | None, convergence: float | None, auto_convergence: bool,
+        cancel_event: threading.Event, preempt_event: threading.Event,
+    ) -> int:
+        """Measure full decode/inference/encode throughput before exposing the first HLS segment."""
+        base = self.build_render_plan(media, quality_preset, "sbs", output_profile="pico_space_pro")
+        key = (media.width, media.height, base, quality_preset, divergence, convergence, auto_convergence)
+        cached = self._pico_levels.get(key)
+        if cached and time.monotonic() < cached[0]:
+            return cached[1]
+        # Short clips would finish before a meaningful warm sample can be taken.
+        if media.duration_seconds * base.output_fps < 48:
+            return base.max_eye_height
+        self._ensure_runtime_ready()
+        seen = set()
+        selected = EYE_HEIGHT_LADDER[-1]
+        for level in EYE_HEIGHT_LADDER:
+            if cancel_event.is_set() or preempt_event.is_set():
+                return 0
+            dims = self.resolve_output_dimensions(media.width, media.height, "sbs", quality_preset,
+                                                  output_profile="pico_space_pro", realtime_eye_height=level)[2:]
+            if dims in seen:
+                continue
+            seen.add(dims)
+            plan = self.build_render_plan(media, quality_preset, "sbs", output_profile="pico_space_pro",
+                                          realtime_eye_height=level)
+            # Use the in-memory seek encoder. Never expose probe segments, previews or counters to clients.
+            # Warm up the model and the CUDA kernels, then sample at most 80 more frames.
+            anchor = last = None
+
+            def sample(snap: ProgressSnapshot) -> None:
+                nonlocal anchor, last
+                if snap.frames_processed >= 16:
+                    if anchor is None:
+                        anchor = snap
+                    # Include encoder drain. Counting only GPU submissions overestimates
+                    # throughput when the encoder still has several batches in flight.
+                    last = snap
+
+            try:
+                self._convert_to_hls_once(
+                    media=media, job_dir=None, stereo_mode="sbs", effective_stereo="sbs", plan=plan,
+                    divergence=divergence, convergence=convergence, cancel_event=cancel_event, on_progress=sample,
+                    quality_preset=quality_preset, max_seconds=min(media.duration_seconds, 96 / plan.output_fps),
+                    is_native_3d=False, preempt_event=preempt_event, auto_convergence=auto_convergence,
+                    start_seconds=0.0, on_segment=lambda *_: None,
+                )
+            except Exception as exc:
+                if cancel_event.is_set() or preempt_event.is_set():
+                    return 0
+                if not is_cuda_oom_error(exc):
+                    raise
+                with self._lock:
+                    self._release_cached_models_for_oom()
+                gc.collect()
+                torch.cuda.empty_cache()
+                continue
+            if preempt_event.is_set() or cancel_event.is_set():
+                return 0
+            if anchor is None or last is None or last.elapsed_seconds <= anchor.elapsed_seconds:
+                continue
+            fps = (last.frames_processed - anchor.frames_processed) / (last.elapsed_seconds - anchor.elapsed_seconds)
+            logger.info("PICO realtime probe %dx%d: %.1f fps, target %.1f", *dims, fps, plan.output_fps)
+            if fps >= 1.10 * plan.output_fps:
+                selected = level
+                break
+        if len(self._pico_levels) >= 32:
+            self._pico_levels.pop(next(iter(self._pico_levels)))
+        self._pico_levels[key] = (time.monotonic() + 300, selected)
+        return selected
+
     def convert_to_hls(
         self,
         media: ResolvedMedia,
@@ -1231,6 +1337,8 @@ class Spatial3DEngine:
         audio_resume_delta_ticks: int | None = None,
         audio_duration: float | None = None,
         render_profile: RenderProfile = "realtime",
+        output_profile: OutputProfile = "quest",
+        realtime_eye_height: int = 0,
     ) -> ProgressSnapshot:
         """Write persistent HLS to job_dir or pipe a seek window to on_segment."""
         if (job_dir is None) != (on_segment is not None) or (job_dir is None and start_seconds is None):
@@ -1238,7 +1346,8 @@ class Spatial3DEngine:
         if start_seconds is not None and not 0 <= start_seconds < media.duration_seconds:
             raise ValueError("Seek start outside video")
         effective_stereo: StereoMode = "2d" if is_native_3d else stereo_mode
-        plan = self.build_render_plan(media, quality_preset, effective_stereo, render_profile=render_profile)
+        plan = self.build_render_plan(media, quality_preset, effective_stereo, render_profile=render_profile,
+                                      output_profile=output_profile, realtime_eye_height=realtime_eye_height)
         max_attempts = 1 + max(0, int(self.config.oom_max_retries))
         preserve_live_hls = False
         live_buffered_floor = 0.0
@@ -1345,6 +1454,7 @@ class Spatial3DEngine:
                         quality_preset=quality_preset, is_native_3d=is_native_3d,
                         max_eye_height_override=plan.max_eye_height,
                         render_profile=plan.render_profile,
+                        output_profile=plan.output_profile,
                         max_sbs_width_override=plan.max_sbs_width or None,
                         video_codec_override=plan.video_codec,
                     )[2:]
@@ -1353,6 +1463,7 @@ class Spatial3DEngine:
                         quality_preset=quality_preset, is_native_3d=is_native_3d,
                         max_eye_height_override=next_plan.max_eye_height,
                         render_profile=next_plan.render_profile,
+                        output_profile=next_plan.output_profile,
                         max_sbs_width_override=next_plan.max_sbs_width or None,
                         video_codec_override=next_plan.video_codec,
                     )[2:]
@@ -1433,6 +1544,7 @@ class Spatial3DEngine:
             is_native_3d=is_native_3d,
             max_eye_height_override=plan.max_eye_height,
             render_profile=plan.render_profile,
+            output_profile=plan.output_profile,
             max_sbs_width_override=plan.max_sbs_width or None,
             video_codec_override=plan.video_codec,
         )
@@ -1443,6 +1555,9 @@ class Spatial3DEngine:
 
         decoder_cmd = [
             self.config.ffmpeg_bin,
+            # Only the media file is input. On Windows the parent may be
+            # blocking on a control pipe that FFmpeg would also try to read.
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -1485,6 +1600,7 @@ class Spatial3DEngine:
             # frame. The interactive encoder pads audio and follows video EOF.
             copy_audio=False,
             video_codec=plan.video_codec,
+            output_profile=plan.output_profile,
             segment_prefix=segment_prefix,
             start_seconds=start_seconds or 0.0,
             on_segment=on_segment,
@@ -1519,6 +1635,7 @@ class Spatial3DEngine:
                 output_fps=out_fps,
                 out_width=out_w,
                 out_height=out_h,
+                pico_eye_height=plan.max_eye_height if plan.output_profile == "pico_space_pro" else 0,
             )
 
         startup_buffer = self.config.target_prebuffer_seconds(media.duration_seconds)
@@ -1568,7 +1685,7 @@ class Spatial3DEngine:
         decode_slots = self.config.decoder_host_slots if device.type == "cuda" else 2
         if device.type == "cuda" and eye_w * eye_h > 1920 * 1080:
             decode_slots = min(decode_slots, 8)
-        with self._lock, torch.inference_mode():
+        with self._lock, torch.inference_mode(), _live_kernel_policy(plan):
             if self._photo_depth is not None:
                 self._photo_depth = None
                 gc.collect()

@@ -16,7 +16,7 @@ namespace ABPlayer
         CanvasGroup group;
         BoxCollider hit;
         TMPro.TMP_Text caption;
-        bool playing, photoMode;
+        bool showPause, photoMode;
         string lastPhotoCaption;
         float hideAfter;
 
@@ -69,30 +69,36 @@ namespace ABPlayer
             group = rt.gameObject.AddComponent<CanvasGroup>();
             RoundedSurface(rt, new Color(.045f, .042f, .053f, .94f), 47f, true);
             var style = CatalogAppearance.Active;
-            Button Key(string label, float x, float w, System.Action click, bool primary = false, bool ghost = true)
+            Button Key(string label, float x, float w, System.Action click, bool primary = false, bool ghost = true, float fontSize = 24f)
             {
-                var button = PillButton(rt, label, click, style, primary, !primary && ghost, 27);
+                var button = PillButton(rt, label, click, style, primary, !primary && ghost, fontSize);
                 Box((RectTransform)button.transform, x, 10, w, 74);
                 return button;
             }
             if (photoMode)
             {
-                Key("上一张", 10, 148, () => { Haptics.Click(); CatalogHomeView.Instance?.StepPhotoFromUi(-1); });
-                caption = Key("转 3D", 160, 162, () => { Haptics.Click(); CatalogHomeView.Instance?.TogglePhotoStereoFromUi(); }, primary: true)
+                Key("上一张", 10, 116, () => { Haptics.Click(); CatalogHomeView.Instance?.StepPhotoFromUi(-1); });
+                caption = Key("转 3D", 132, 122, () => { Haptics.Click(); CatalogHomeView.Instance?.TogglePhotoStereoFromUi(); }, primary: true, fontSize: 25f)
                     .GetComponentInChildren<TMPro.TMP_Text>();
-                Key("下一张", 324, 140, () => { Haptics.Click(); CatalogHomeView.Instance?.StepPhotoFromUi(1); });
+                Key("下一张", 260, 116, () => { Haptics.Click(); CatalogHomeView.Instance?.StepPhotoFromUi(1); });
             }
             else
             {
-                Key("退 10 秒", 10, 148, () => { Haptics.Click(); player.StepSeekSeconds(-10f); });
-                caption = Key("播放", 160, 162, () => { Haptics.Click(); PlayerApp.GetVideoPlayerManager()?.TogglePlayPause(); }, primary: true)
+                Key("退 10 秒", 10, 116, () => { Haptics.Click(); player.StepSeekSeconds(-10f); });
+                caption = Key("播放", 132, 122, () => { Haptics.Click(); PlayerApp.GetVideoPlayerManager()?.TogglePlayPause(); }, primary: true, fontSize: 25f)
                     .GetComponentInChildren<TMPro.TMP_Text>();
-                Key("进 10 秒", 324, 140, () => { Haptics.Click(); player.StepSeekSeconds(10f); });
+                Key("进 10 秒", 260, 116, () => { Haptics.Click(); player.StepSeekSeconds(10f); });
             }
             var divider = Rect(rt, "RecenterDivider");
-            Box(divider, 468, 24, 2, 46);
+            Box(divider, 384, 24, 2, 46);
             Surface(divider, new Color(1f, 1f, 1f, 0.22f), false, null);
-            Key("回正", 474, 162, () =>
+            Key("自由屏", 394, 128, () =>
+            {
+                Haptics.Click();
+                if (FixedVenueAdapter.SetFreeScreenUnlocked(true))
+                    FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include)?.ShowFeedback("已解锁自由屏（保留氛围联动），可在空间环境切回银幕", 2.4f);
+            }, primary: false, ghost: false);
+            Key("回正", 528, 108, () =>
             {
                 Haptics.Click();
                 VirtualEnvironmentManager.Instance?.RefreshAnchorToCurrentViewer();
@@ -123,16 +129,16 @@ namespace ABPlayer
             }
             else
             {
-                if (playing != player.IsPlaying.Value)
+                if (showPause != player.PlayIntent.Value)
                 {
-                    playing = !playing;
-                    caption.text = playing ? "暂停" : "播放";
-                    if (!playing && !ui.ChromeVisible && player.HasFrame &&
+                    showPause = player.PlayIntent.Value;
+                    caption.text = showPause ? "暂停" : "播放";
+                    if (!showPause && !ui.ChromeVisible && player.HasFrame &&
                         (player.PlaybackError != null || PlayerApp.GetVideoPlayerManager()?.PlaybackFinished == true))
                         ui.ExitImmersiveUIMode();
                     hideAfter = Time.unscaledTime + 4f;
                 }
-                if (!playing || !ui.ChromeVisible || ui.UsingPlaybackTools || ui.PointingAtUI())
+                if (!player.IsPlaying.Value || !ui.ChromeVisible || ui.UsingPlaybackTools || ui.PointingAtUI())
                     hideAfter = Time.unscaledTime + 4f;
                 else if (Time.unscaledTime >= hideAfter) ui.EnterImmersiveUIMode();
             }

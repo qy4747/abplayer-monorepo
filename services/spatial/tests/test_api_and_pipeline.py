@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import threading
 import time
@@ -55,6 +56,7 @@ EXPECTED_ITEM_KEYS = {
     "convergence",
     "mode",
     "render_profile",
+    "output_profile",
     "metrics",
 }
 
@@ -225,6 +227,13 @@ def test_api_contract_progressive_lifecycle_and_cleanup(tmp_path: Path) -> None:
         assert item["stereo_mode"] == "sbs"
         assert item["seekable"] is False
         job_id = item["id"]
+        assert item["output_profile"] == "quest"
+        pico = {"output_profile": "pico_space_pro"}
+        assert client.get("/api/spatial/items", params=pico).json()["items"] == []
+        assert not client.get("/api/spatial/lookup", params={"uri": str(sample), **pico}).json()["found"]
+        assert client.get("/api/spatial/lookup", params={"uri": str(sample)}).json()["item"]["id"] == job_id
+        assert client.post("/api/spatial/jobs", json={"source": "local", "uri": str(sample),
+                                                      "output_profile": "unsupported"}).status_code == 422
 
         # 3. Wait for ready_partial while holding gate -> verify seekable == False and EVENT m3u8 without ENDLIST
         assert engine.partial_reached.wait(timeout=15.0), "Job did not reach ready_partial in time"
@@ -316,6 +325,67 @@ def test_lru_cache_manager_evicts_oldest_finished_only(tmp_path: Path) -> None:
     # Clean remaining temporary test cache directories to Recycle Bin
     cm.remove_job_cache("job_active")
     cm.remove_job_cache("job_new")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+def test_transient_playlist_lock_retries_are_bounded(tmp_path, monkeypatch):
+    from spatial_3d_server.pipeline.hls_writer import HlsPlaylistReader
+    reader = HlsPlaylistReader(tmp_path / "index.m3u8")
+    calls = []
+
+    def locked(strict):
+        calls.append(strict)
+        if len(calls) < 3:
+            raise PermissionError("FFmpeg is swapping playlists")
+        return reader.progress
+
+    monkeypatch.setattr(reader, "_read", locked)
+    assert reader.read(strict=True) is reader.progress
+    assert calls == [True] * 3
+    calls.clear()
+
+    def permanent(strict):
+        calls.append(strict)
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(reader, "_read", permanent)
+    with pytest.raises(OSError, match="locked"):
+        reader.read(strict=True)
+    assert calls == [True] * 4
+
+
+@pytest.mark.parametrize("scope,removed", [("", {"legacy"}), ("?output_profile=pico_space_pro", {"swan"}),
+                                           ("?output_profile=all", {"legacy", "swan"})])
+def test_legacy_clients_see_only_quest_cache_after_restart(tmp_path, scope, removed):
+    cfg = ServerConfig(cache_dir=tmp_path / "cache", samples_dir=tmp_path / "samples")
+    for jid in ("legacy", "swan"):
+        folder = cfg.cache_dir / jid
+        folder.mkdir(parents=True)
+        item = dict(id=jid, title=jid, source="local", status="ready_full", progress=1, buffered_seconds=5,
+                    duration_seconds=5, seekable=True, width=320, height=180, fps=30, cover_url="",
+                    hls_url="", created_at="2026-01-01T00:00:00Z")
+        if jid == "swan":
+            item["output_profile"] = "pico_space_pro"
+        (folder / "job.json").write_text(json.dumps({"item": item}))
+        (folder / "clip.ts").write_bytes(b"synthetic")
+        (folder / "index.m3u8").write_text("#EXTM3U\n#EXTINF:5,\nclip.ts\n#EXT-X-ENDLIST\n")
+    app = create_app(cfg, auth_manager=object(), feed_service=object())
+    with local_client(app) as client:
+        for query, expected in [("", {"legacy"}), ("?output_profile=quest", {"legacy"}),
+                                ("?output_profile=pico_space_pro", {"swan"}),
+                                ("?output_profile=all", {"legacy", "swan"})]:
+            items = client.get("/api/spatial/items" + query).raise_for_status().json()["items"]
+            assert {item["id"] for item in items} == expected
+        assert client.get("/api/spatial/items?output_profile=invalid").status_code == 422
+        endpoint = "/api/spatial/cache/clear-unretained"
+        assert client.post(endpoint + "?output_profile=invalid").status_code == 422
+        preview = app.state.preview_2d_cache.path_for("dummy2d")
+        preview.write_bytes(b"0" * 4096)
+        result = client.post(endpoint + scope).raise_for_status().json()
+        assert result["ok"] and set(result["removed"]) == removed
+        assert preview.exists() == (scope != "?output_profile=all")
+        items = client.get("/api/spatial/items?output_profile=all").json()["items"]
+        assert {item["id"] for item in items} == {"legacy", "swan"} - removed
 
 
 def test_failed_cache_removal_keeps_job_visible_and_retryable(tmp_path, monkeypatch):

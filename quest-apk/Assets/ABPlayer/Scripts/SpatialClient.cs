@@ -123,5 +123,40 @@ namespace ABPlayer
         public IEnumerator TranslateSubtitleTrack(string trackId, string targetLanguage, Action<JObject, long> done) =>
             http.Request(false, "/api/spatial/subtitles/tracks/" + CatalogTransport.Q(trackId ?? "") + "/translations",
                 done, "POST", new JObject { ["target_language"] = targetLanguage ?? "zh-Hans" });
+
+        // Decoupling Hook #3: Target resolution and FPS are supplied dynamically by the headset client.
+        public IEnumerator StartEnhanceSession(
+            string uri,
+            string srMode,
+            string vfiMode,
+            int targetHeight,
+            float targetFps,
+            double startSec,
+            Action<JObject, long> done)
+        {
+            var body = new JObject
+            {
+                ["uri"] = uri ?? "",
+                ["sr_mode"] = string.IsNullOrEmpty(srMode) ? "off" : srMode,
+                ["vfi_mode"] = string.IsNullOrEmpty(vfiMode) ? "off" : vfiMode,
+                ["start_sec"] = Math.Max(0d, startSec),
+                ["segment_seconds"] = 0.5
+            };
+            if (targetHeight > 0) body["target_height"] = targetHeight;
+            if (targetFps > 0f) body["target_fps"] = Math.Round(targetFps, 2);
+            return http.Request(false, "/api/spatial/enhance/sessions", done, "POST", body);
+        }
+
+        public IEnumerator SeekEnhanceSession(string sessionId, double positionSec, Action<JObject, long> done) =>
+            http.Request(false, "/api/spatial/enhance/sessions/" + CatalogTransport.Q(sessionId ?? "") + "/seek",
+                done, "POST", new JObject { ["position_sec"] = Math.Max(0d, positionSec) });
+
+        public IEnumerator DeleteEnhanceSession(string sessionId, Action<JObject, long> done = null) =>
+            http.Request(false, "/api/spatial/enhance/sessions/" + CatalogTransport.Q(sessionId ?? ""),
+                done ?? ((_, __) => { }), "DELETE");
+
+        public string EnhanceStreamUrl(string relativePath) => string.IsNullOrWhiteSpace(relativePath)
+            ? ""
+            : CatalogTransport.Url(network.spatialOrigin, relativePath);
     }
 }

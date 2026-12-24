@@ -74,8 +74,9 @@ namespace ABPlayer
         [SerializeField, Min(0)] float ThumbstickMinSpeed = 1.8f;
         [SerializeField, Min(0)] float ThumbstickMaxSpeed = 6f;
 
+        private float EffectiveMaxDistance => FixedVenueAdapter.EffectiveFreeScreenMaxDistance;
         private float MinimumDistanceMargin => ScreenSpatialLimits.MinDistance * Mathf.Clamp(distanceStretchInputRatio, 0f, 0.3f);
-        private float MaximumDistanceMargin => ScreenSpatialLimits.MaxDistance * Mathf.Clamp(distanceStretchInputRatio, 0f, 0.5f);
+        private float MaximumDistanceMargin => EffectiveMaxDistance * Mathf.Clamp(distanceStretchInputRatio, 0f, 0.5f);
 
         private void Awake()
         {
@@ -231,8 +232,9 @@ namespace ABPlayer
             Vector3 localEyeToPanel = Quaternion.Inverse(currentAxisRot) * eyeToPanel;
             Vector3 localHandDelta = Quaternion.Inverse(stablizedAxisRotation) * relativeHandDelta;
 
+            float maxDist = EffectiveMaxDistance;
             float baseGain = currentDraggingMode == DraggingMode.MultiTouch ? MultiTouchGain : RayInteractorGain;
-            float distFactor = Mathf.Clamp(localEyeToPanel.z, MinGainDistance, ScreenSpatialLimits.MaxDistance);
+            float distFactor = Mathf.Clamp(localEyeToPanel.z, MinGainDistance, maxDist);
             float depthLeverage = Mathf.Lerp(1.0f, DepthLeverageMultiplier, Mathf.InverseLerp(0.6f, 2.5f, distFactor));
             Vector3 scaledLocalDelta = new Vector3(
                 localHandDelta.x * distFactor * baseGain,
@@ -240,7 +242,7 @@ namespace ABPlayer
                 localHandDelta.z * distFactor * baseGain * depthLeverage);
 
             float minRawDist = Mathf.Max(0.2f, ScreenSpatialLimits.MinDistance - 3f * MinimumDistanceMargin);
-            float maxRawDist = ScreenSpatialLimits.MaxDistance + 3f * MaximumDistanceMargin;
+            float maxRawDist = maxDist + 3f * MaximumDistanceMargin;
 
             Vector3 targetLocal = Quaternion.Inverse(currentAxisRot) * (worldTargetPosition - prevCenterEyePosition);
             targetLocal += scaledLocalDelta;
@@ -281,21 +283,21 @@ namespace ABPlayer
                 transitionDone = t >= 1f;
             }
 
-            Vector3 clampedOffset = ClampDistance(rawOffset, ScreenSpatialLimits.MinDistance, ScreenSpatialLimits.MaxDistance);
+            Vector3 clampedOffset = ClampDistance(rawOffset, ScreenSpatialLimits.MinDistance, maxDist);
             Vector3 targetPos = eyePos + clampedOffset + grabPositionCorrectionOffset * correctionWeight;
             UIParent.position = ABPlayer.Interaction.CommonMath.SafeVector3(
                 Vector3.Lerp(UIParent.position, targetPos, Mathf.Clamp01(dt * PositionLerpSpeed)));
 
             if (isGrabDistanceTransitionActive && transitionDone)
             {
-                Vector3 snapped = eyePos + ClampDistance(UIParent.position - eyePos, ScreenSpatialLimits.MinDistance, ScreenSpatialLimits.MaxDistance);
+                Vector3 snapped = eyePos + ClampDistance(UIParent.position - eyePos, ScreenSpatialLimits.MinDistance, maxDist);
                 if ((snapped - UIParent.position).sqrMagnitude <= 2.5e-5f)
                     isGrabDistanceTransitionActive = false;
             }
             if (!isGrabDistanceTransitionActive)
             {
                 UIParent.position = ABPlayer.Interaction.CommonMath.SafeVector3(
-                    eyePos + ClampDistance(UIParent.position - eyePos, ScreenSpatialLimits.MinDistance, ScreenSpatialLimits.MaxDistance));
+                    eyePos + ClampDistance(UIParent.position - eyePos, ScreenSpatialLimits.MinDistance, maxDist));
             }
 
             ApplyDragScaleRatio(correctionWeight, false);
@@ -343,7 +345,7 @@ namespace ABPlayer
         private Vector3 ApplyElasticDistance(Vector3 offset)
         {
             float dist = offset.magnitude;
-            float clamped = ScreenSpatialLimits.ClampDistance(dist);
+            float clamped = ScreenSpatialLimits.ClampDistance(dist, EffectiveMaxDistance);
             if (Mathf.Approximately(dist, clamped)) return offset;
 
             float margin = dist < ScreenSpatialLimits.MinDistance ? MinimumDistanceMargin : MaximumDistanceMargin;
@@ -355,7 +357,7 @@ namespace ABPlayer
         private Vector3 GetUncompressedOffset(Vector3 offset)
         {
             float dist = offset.magnitude;
-            float clamped = ScreenSpatialLimits.ClampDistance(dist);
+            float clamped = ScreenSpatialLimits.ClampDistance(dist, EffectiveMaxDistance);
             if (Mathf.Approximately(dist, clamped)) return offset;
 
             float margin = dist < ScreenSpatialLimits.MinDistance ? MinimumDistanceMargin : MaximumDistanceMargin;
@@ -374,10 +376,11 @@ namespace ABPlayer
                 float t = margin > 0f ? Mathf.Clamp01((ScreenSpatialLimits.MinDistance - dist) / margin) : 0f;
                 return 1f - t * overshoot;
             }
-            if (dist > ScreenSpatialLimits.MaxDistance)
+            float maxDist = EffectiveMaxDistance;
+            if (dist > maxDist)
             {
                 float margin = MaximumDistanceMargin;
-                float t = margin > 0f ? Mathf.Clamp01((dist - ScreenSpatialLimits.MaxDistance) / margin) : 0f;
+                float t = margin > 0f ? Mathf.Clamp01((dist - maxDist) / margin) : 0f;
                 return 1f + t * overshoot;
             }
             return 1f;
@@ -469,7 +472,7 @@ namespace ABPlayer
             Vector3 cameraToPanel = panelPos - eyePos;
             dragScaleFraction = ScreenSpatialLimits.ScaleFraction(cameraToPanel.magnitude, UIParent.localScale.x);
 
-            Vector3 clampedStart = ClampDistance(cameraToPanel, ScreenSpatialLimits.MinDistance, ScreenSpatialLimits.MaxDistance);
+            Vector3 clampedStart = ClampDistance(cameraToPanel, ScreenSpatialLimits.MinDistance, EffectiveMaxDistance);
             grabPositionCorrectionOffset = cameraToPanel - clampedStart;
             float clampedTargetScale = ScreenSpatialLimits.ScaleAtDistance(clampedStart.magnitude, dragScaleFraction) * distanceScaleMultiplier;
             grabScaleCorrectionOffset = UIParent.localScale.x - clampedTargetScale;
@@ -515,7 +518,7 @@ namespace ABPlayer
             {
                 Vector3 eyePos = CenterEye.position;
                 returnStartPosition = UIParent.position;
-                Vector3 clampedOffset = ClampDistance(returnStartPosition - eyePos, ScreenSpatialLimits.MinDistance, ScreenSpatialLimits.MaxDistance);
+                Vector3 clampedOffset = ClampDistance(returnStartPosition - eyePos, ScreenSpatialLimits.MinDistance, EffectiveMaxDistance);
                 returnTargetPosition = eyePos + clampedOffset;
                 returnStartMultiplier = distanceScaleMultiplier;
                 returnStartScale = UIParent.localScale.x;
@@ -560,7 +563,8 @@ namespace ABPlayer
         public void SetTargetDistanceWithTransition(float targetCenterEyeDistance, float transitionDuration)
         {
             if (FixedVenueAdapter.IsSeated) return;
-            float clampedTarget = ScreenSpatialLimits.ClampDistance(targetCenterEyeDistance);
+            float maxDist = EffectiveMaxDistance;
+            float clampedTarget = ScreenSpatialLimits.ClampDistance(targetCenterEyeDistance, maxDist);
             if (!isAdjustingPosition)
             {
                 if (UIParent != null && CenterEye != null)
@@ -579,7 +583,7 @@ namespace ABPlayer
                 Vector3 eyePos = CenterEye.position;
                 Vector3 offset = worldTargetPosition - eyePos;
                 Vector3 dir = offset.sqrMagnitude > 1e-6f ? offset.normalized : CenterEye.forward;
-                Vector3 oldClamped = ClampDistance(UIParent.position - eyePos, ScreenSpatialLimits.MinDistance, ScreenSpatialLimits.MaxDistance);
+                Vector3 oldClamped = ClampDistance(UIParent.position - eyePos, ScreenSpatialLimits.MinDistance, maxDist);
                 worldTargetPosition = eyePos + dir * clampedTarget;
                 grabPositionCorrectionOffset = oldClamped - dir * clampedTarget;
                 grabScaleCorrectionOffset = UIParent.localScale.x - ScreenSpatialLimits.ScaleAtDistance(clampedTarget, dragScaleFraction) * distanceScaleMultiplier;

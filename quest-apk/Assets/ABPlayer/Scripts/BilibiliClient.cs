@@ -92,19 +92,6 @@ namespace ABPlayer
         const string DmAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ,.-_/";
         static readonly System.Random DmRand = new();
 
-        static readonly string[] AllowedMediaHostSuffixes =
-        {
-            "bilivideo.com",
-            "bilivideo.cn",
-            "bilivideo.net",
-            "biliapi.net",
-            "hdslb.com",
-            "akamaized.net",
-            "upos-hz-mirrorakam.akamaized.com",
-            "szbdyd.com",
-            "bilibili.com"
-        };
-
         static readonly Regex BvRe = new(@"(BV1[A-Za-z0-9]{9})", RegexOptions.Compiled);
         static readonly Regex AvRe = new(@"\bav(\d{4,12})\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex EpRe = new(@"(?:bangumi/play/|\b)ep(\d{1,12})\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -144,6 +131,10 @@ namespace ABPlayer
         readonly Dictionary<string, (float fetchedAt, JObject data)> dashCache = new(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<int, (float fetchedAt, List<JObject> rows)> regionRankCache = new();
         readonly Dictionary<string, (float fetchedAt, List<string> items)> suggestCache = new(StringComparer.OrdinalIgnoreCase);
+        int recommendFreshIdx;
+        int regionFeedDisplayId;
+
+        public void ClearRegionRankCache() => regionRankCache.Clear();
 
         string wbiImgKey = "";
         string wbiSubKey = "";
@@ -300,25 +291,8 @@ namespace ABPlayer
             return host == "hdslb.com" || host.EndsWith(".hdslb.com", StringComparison.Ordinal);
         }
 
-        bool IsAllowedMediaUrl(string rawUrl)
-        {
-            if (string.IsNullOrWhiteSpace(rawUrl)) return false;
-            if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri)) return false;
-            if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return false;
-            string host = (uri.Host ?? "").ToLowerInvariant();
-            string preview = ResolvePreviewOrigin();
-            if (!string.IsNullOrEmpty(preview) &&
-                (host == "127.0.0.1" || host == "localhost" || host == "::1" ||
-                 string.Equals(uri.GetLeftPart(UriPartial.Authority), preview, StringComparison.OrdinalIgnoreCase)))
-                return true;
-            for (int i = 0; i < AllowedMediaHostSuffixes.Length; i++)
-            {
-                string suffix = AllowedMediaHostSuffixes[i];
-                if (host == suffix || host.EndsWith("." + suffix, StringComparison.Ordinal))
-                    return true;
-            }
-            return false;
-        }
+        bool IsAllowedMediaUrl(string rawUrl) =>
+            BilibiliMediaUrlRules.IsAllowedMediaUrl(rawUrl, ResolvePreviewOrigin());
 
         public static string NormalizeImageUrl(string rawUrl)
         {
@@ -1479,6 +1453,9 @@ namespace ABPlayer
                 favFoldersAuthVersion = -1;
                 viewCache.Clear();
                 dashCache.Clear();
+                regionRankCache.Clear();
+                recommendFreshIdx = 0;
+                regionFeedDisplayId = 0;
             }
             IsVip = vip;
             SessionVerified = true;
@@ -1839,18 +1816,26 @@ namespace ABPlayer
 
         CatalogMedia ParseArchiveMedia(JObject row)
         {
-            string bvid = ((string)row["bvid"] ?? "").Trim();
+            if (row == null) return null;
+            string bvid = TryReadString(row["bvid"]).Trim();
             if (string.IsNullOrEmpty(bvid)) return null;
-            var owner = row["owner"] as JObject;
-            string title = StripHtmlTags((string)row["title"] ?? bvid);
-            string author = ((string)owner?["name"] ?? (string)row["author"] ?? "B站UP主").Trim();
+            var owner = row["owner"] as JObject ?? row["author"] as JObject;
+            string title = StripHtmlTags(TryReadString(row["title"], bvid));
+            string rawAuthor = owner != null ? TryReadString(owner["name"]) : "";
+            if (string.IsNullOrWhiteSpace(rawAuthor))
+                rawAuthor = TryReadString(row["author"]);
+            string author = string.IsNullOrWhiteSpace(rawAuthor) ? "B站UP主" : rawAuthor.Trim();
             long authorMid = TryReadLong(owner?["mid"], out long ownerMid) ? ownerMid
                 : (TryReadLong(row["mid"], out long rowMid) ? rowMid : 0L);
-            string cover = NormalizeImageUrl((string)row["pic"]);
-            string avatar = NormalizeImageUrl((string)owner?["face"] ?? (string)row["pic"]);
+            string rawPic = TryReadString(row["pic"]);
+            if (string.IsNullOrEmpty(rawPic)) rawPic = TryReadString(row["cover"]);
+            string cover = NormalizeImageUrl(rawPic);
+            string rawFace = TryReadString(owner?["face"]);
+            string avatar = NormalizeImageUrl(!string.IsNullOrEmpty(rawFace) ? rawFace : rawPic);
             double dur = ParseDuration(row["duration"]);
-            string desc = (string)row["desc"] ?? (string)row["description"] ?? "";
-            string uri = ((string)row["uri"] ?? "").Trim();
+            string desc = TryReadString(row["desc"]);
+            if (string.IsNullOrEmpty(desc)) desc = TryReadString(row["description"]);
+            string uri = TryReadString(row["uri"]).Trim();
             if (string.IsNullOrEmpty(uri) || !uri.StartsWith("http", StringComparison.OrdinalIgnoreCase))
                 uri = "https://www.bilibili.com/video/" + bvid;
             return BuildCatalogMedia(bvid, uri, title, author, cover, avatar, dur, desc, authorMid);

@@ -3,6 +3,92 @@ using Xunit;
 
 public class ExternalSourceRulesRegressions
 {
+    [Theory]
+    [InlineData("GET", "/api/v1/modes/a/feed", 502, "upstream", "retry", true)]
+    [InlineData("GET", "/api/v1/modes/b/feed", 504, "timeout", "retry", true)]
+    [InlineData("GET", "/api/v1/modes", 0, null, null, true)]
+    [InlineData("GET", "/api/v1/modes", 401, "unauthorized", "none", true)]
+    [InlineData("GET", "/api/v1/modes", 401, "need_login", "login", false)]
+    [InlineData("GET", "/api/v1/modes", 403, "need_verify", "login", false)]
+    [InlineData("GET", "/api/v1/modes", 502, "need_proxy", "proxy", false)]
+    [InlineData("GET", "/api/v1/modes", 502, "upstream", "none", false)]
+    [InlineData("POST", "/api/v1/play", 502, "upstream", "retry", true)]
+    [InlineData("POST", "/api/v1/play", 504, "timeout", "retry", true)]
+    [InlineData("POST", "/api/v1/play", 0, null, null, false)]
+    [InlineData("POST", "/api/v1/play", 404, "not_found", "none", false)]
+    [InlineData("POST", "/api/v1/auth/a/logout", 502, "upstream", "retry", false)]
+    [InlineData("POST", "/api/v1/auth/a/qr", 0, null, null, false)]
+    public void LocalRetryRequiresASafeRequestOrExplicitRejection(string method, string path,
+        long status, string code, string action, bool retry)
+    {
+        Assert.Equal(retry, ExternalSourceRules.CanRetryLocalRequest(method, path, status, code, action));
+    }
+
+    [Theory]
+    [InlineData(false, true, 1, 1, false)]
+    [InlineData(false, true, 1, 2, true)]
+    [InlineData(true, true, 2, 2, true)]
+    [InlineData(false, false, 0, 2, false)]
+    [InlineData(true, false, 0, 2, true)]
+    public void SupersededPlayAndEndpointGuardBlocksStaleRetries(bool endpointChanged, bool isPlayRequest,
+        int requestSeq, int latestPlaySeq, bool expectedSuperseded)
+    {
+        Assert.Equal(expectedSuperseded, ExternalSourceRules.IsRequestSuperseded(
+            endpointChanged, isPlayRequest, requestSeq, latestPlaySeq));
+    }
+
+    [Theory]
+    [InlineData(true, true, false, false, 0, true)]   // POST /api/v1/play disconnect -> mark stale for next manual retry
+    [InlineData(true, true, false, true, 0, false)]   // GET disconnect on attempt 0 -> immediate auto-rebind handles it
+    [InlineData(true, true, false, true, 1, true)]    // GET disconnect persisted on attempt 1 -> mark stale
+    [InlineData(true, false, true, true, 0, false)]   // 401 unauthorized on attempt 0 -> immediate auto-rebind handles it
+    [InlineData(true, false, true, true, 1, true)]    // 401 unauthorized persisted on attempt 1 -> mark stale
+    [InlineData(true, false, true, false, 0, false)]  // 401 need_login -> upstream auth error, keep local binding
+    [InlineData(true, false, false, true, 0, false)]  // 502 upstream retry -> plugin HTTP is reachable
+    [InlineData(true, false, false, true, 1, false)]  // 502 upstream on attempt 1 -> plugin HTTP is reachable
+    [InlineData(false, true, false, false, 0, false)] // Remote HTTP disconnect -> no local binding to invalidate
+    public void DisconnectedLocalBindingInvalidatesWhenNotAutoRetried(bool local, bool connectionError,
+        bool authError, bool retryLocal, int attempt, bool expectedInvalidate)
+    {
+        Assert.Equal(expectedInvalidate, ExternalSourceRules.ShouldInvalidateLocalBinding(
+            local, connectionError, authError, retryLocal, attempt));
+    }
+
+    [Fact]
+    public void AuthorFeedSupportAndHeroDetectionFollowTvCoreContract()
+    {
+        Assert.True(ExternalSourceRules.SupportsAuthorFeed("short_video", null));
+        Assert.True(ExternalSourceRules.SupportsAuthorFeed("video_community", null));
+        Assert.True(ExternalSourceRules.SupportsAuthorFeed("vod_drama", new[] { "author" }));
+        Assert.True(ExternalSourceRules.SupportsAuthorFeed("", new[] { "creator" }));
+        Assert.False(ExternalSourceRules.SupportsAuthorFeed("short_drama", null));
+        Assert.False(ExternalSourceRules.SupportsAuthorFeed("live_hub", null));
+        Assert.False(ExternalSourceRules.SupportsAuthorFeed("vod_drama", new[] { "home" }));
+        Assert.False(ExternalSourceRules.SupportsAuthorFeed("", null));
+
+        Assert.Equal("author:sec123", ExternalSourceRules.AuthorChannelForId("sec123"));
+        Assert.Equal("author:sec123", ExternalSourceRules.AuthorChannelForId("author:sec123"));
+        Assert.Equal("", ExternalSourceRules.AuthorChannelForId("  "));
+        Assert.True(ExternalSourceRules.IsAuthorChannel("author:sec123"));
+        Assert.False(ExternalSourceRules.IsAuthorChannel("author:"));
+        Assert.False(ExternalSourceRules.IsAuthorChannel("mine"));
+
+        Assert.Equal("author:sec123", ExternalSourceRules.TryParseAuthorCardChannel("user:sec123", "sec123"));
+        Assert.Equal("author:sec123", ExternalSourceRules.TryParseAuthorCardChannel("author:sec123", "sec123"));
+        Assert.Null(ExternalSourceRules.TryParseAuthorCardChannel("7482001", "sec123"));
+        Assert.Null(ExternalSourceRules.TryParseAuthorCardChannel("user:other", "sec123"));
+
+        Assert.True(ExternalSourceRules.IsAuthorHeroCard("user:sec123", "sec123", "author:sec123"));
+        Assert.True(ExternalSourceRules.IsAuthorHeroCard("author:sec123", "sec123", "author:sec123"));
+        Assert.True(ExternalSourceRules.IsAuthorHeroCard("user:sec123", "", "author:sec123"));
+        Assert.False(ExternalSourceRules.IsAuthorHeroCard("7482001", "sec123", "author:sec123"));
+        Assert.False(ExternalSourceRules.IsAuthorHeroCard("user:sec123", "sec123", "mine"));
+
+        Assert.Equal("创作者A  ·  12.3万粉丝 · 45作品", ExternalSourceRules.FormatAuthorHeader("创作者A", "12.3万粉丝 · 45作品"));
+        Assert.Equal("创作者A", ExternalSourceRules.FormatAuthorHeader("创作者A", ""));
+        Assert.Equal("作者主页", ExternalSourceRules.FormatAuthorHeader("", ""));
+    }
+
     [Fact]
     public void QualityUsesExactProviderIdWhenAvailable()
     {
@@ -189,5 +275,62 @@ public class ExternalSourceRulesRegressions
         filters["sort"] = "1";
         Assert.Equal("/api/v1/modes/clips/feed?channel=mine&filter=tab%3Dposts%26sort%3D1",
             ExternalSourceRules.FeedPath("clips", "mine", null, filters));
+    }
+
+    [Theory]
+    [InlineData(true, "p2", "p2")]
+    [InlineData(null, "p2", "p2")]
+    [InlineData(null, "  p2  ", "p2")]
+    [InlineData(false, "p2", "")]
+    [InlineData(true, "", "")]
+    [InlineData(true, "   ", "")]
+    [InlineData(null, null, "")]
+    public void ResolveNextCursorHandlesOmittedAndExplicitHasMore(bool? hasMore, string rawCursor, string expected) =>
+        Assert.Equal(expected, ExternalSourceRules.ResolveNextCursor(hasMore, rawCursor));
+    [Fact]
+    public void ResolveSearchNextCursorRespectsRequestedModeBoundary()
+    {
+        var sections = new (string modeId, bool? hasMore, string nextCursor)[]
+        {
+            ("A", false, "A2"),
+            ("B", true, "B2")
+        };
+        // Requested mode A explicitly stopped: never borrow mode B or root cursor.
+        Assert.Equal("", ExternalSourceRules.ResolveSearchNextCursor("A", sections, true, "root"));
+        // Mode B still has more when requesting B.
+        Assert.Equal("B2", ExternalSourceRules.ResolveSearchNextCursor("B", sections, true, "root"));
+        // Unscoped search can pick the next available section cursor.
+        Assert.Equal("B2", ExternalSourceRules.ResolveSearchNextCursor("", sections, true, "root"));
+        // Mode C absent from sections may fall back to top-level cursor when root allows it.
+        Assert.Equal("root", ExternalSourceRules.ResolveSearchNextCursor("C", sections, true, "root"));
+        Assert.Equal("", ExternalSourceRules.ResolveSearchNextCursor("C", sections, false, "root"));
+    }
+
+    [Fact]
+    public void LargeIntegerTokenHelpersHandleValuesBeyondInt64WithoutThrowing()
+    {
+        var uint64High = System.Numerics.BigInteger.Parse("9223372036854775808"); // 2^63
+        var huge60Digits = System.Numerics.BigInteger.Parse("123456789012345678901234567890123456789012345678901234567890");
+        var negBeyondInt64 = System.Numerics.BigInteger.Parse("-9223372036854775809");
+
+        Assert.Equal("9223372036854775808", ExternalSourceRules.FormatIntegerTokenValue(uint64High));
+        Assert.Equal("123456789012345678901234567890123456789012345678901234567890",
+            ExternalSourceRules.FormatIntegerTokenValue(huge60Digits));
+        Assert.Equal("-9223372036854775809", ExternalSourceRules.FormatIntegerTokenValue(negBeyondInt64));
+        Assert.Equal("42", ExternalSourceRules.FormatIntegerTokenValue(42L));
+        Assert.Equal("0", ExternalSourceRules.FormatIntegerTokenValue(System.Numerics.BigInteger.Zero));
+
+        Assert.True(ExternalSourceRules.TryParseIntegerBool("9223372036854775808"));
+        Assert.True(ExternalSourceRules.TryParseIntegerBool("-9223372036854775809"));
+        Assert.False(ExternalSourceRules.TryParseIntegerBool("0"));
+        Assert.False(ExternalSourceRules.TryParseIntegerBool("-0"));
+        Assert.Null(ExternalSourceRules.TryParseIntegerBool(""));
+        Assert.Null(ExternalSourceRules.TryParseIntegerBool("12.3"));
+
+        Assert.Equal(0, ExternalSourceRules.TryParseBoundedInt("9223372036854775808"));
+        Assert.Equal(7, ExternalSourceRules.TryParseBoundedInt("9223372036854775808", 7));
+        Assert.Equal(0, ExternalSourceRules.TryParseBoundedInt("3000000000"));
+        Assert.Equal(123, ExternalSourceRules.TryParseBoundedInt(" 123 "));
+        Assert.Equal(-4, ExternalSourceRules.TryParseBoundedInt("-4"));
     }
 }

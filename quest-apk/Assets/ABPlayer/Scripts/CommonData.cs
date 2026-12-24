@@ -321,9 +321,12 @@ namespace ABPlayer.Interaction
             return eye.position + fwd * dist - UnityEngine.Vector3.up * DefaultVerticalDrop;
         }
 
-        public static float ClampDistance(float distance)
+        public static float ClampDistance(float distance) => ClampDistance(distance, MaxDistance);
+
+        public static float ClampDistance(float distance, float maxDistance)
         {
-            return Mathf.Clamp(ABPlayer.Interaction.CommonMath.SafeNumber(distance, DefaultDistance), MinDistance, MaxDistance);
+            float hi = Mathf.Clamp(ABPlayer.Interaction.CommonMath.SafeNumber(maxDistance, MaxDistance), MinDistance, MaxDistance);
+            return Mathf.Clamp(ABPlayer.Interaction.CommonMath.SafeNumber(distance, DefaultDistance), MinDistance, hi);
         }
 
         public static void GetScaleRangeForDistance(float distance, out float minScale, out float referenceScale)

@@ -1125,6 +1125,9 @@ namespace ABPlayer.Interaction
             var oldLeft = leftCtrlState;
             var oldRight = rightCtrlState;
             var oldCooldown = waveCooldown;
+            var oldRightGesture = rightGesture;
+            var oldOwner = owner;
+            var oldRightTriggerChord = rightTriggerUsedChord;
             int clicks = 0;
             UnityEngine.Events.UnityAction onClick = () => clicks++;
             OnPinchClick.AddListener(onClick);
@@ -1133,6 +1136,9 @@ namespace ABPlayer.Interaction
                 // Clenching into a fist after a transient index pinch must NOT emit OnPinchClick.
                 GlobalHandGestures.Enabled = true;
                 ResetGlobalGestures();
+                owner = Source.None;
+                rightGesture = default;
+                rightTriggerUsedChord = false;
                 using var handSim = new ReplayInput(scene, eye, false);
                 handSim.SetMode(true);
                 handSim.HandOffset = new Vector3(0f, .10f, .18f);
@@ -1143,27 +1149,28 @@ namespace ABPlayer.Interaction
                 data.JointPoses[(int)HandJointId.HandIndex1] = new Pose(new Vector3(-.022f, .088f, 0f), Quaternion.identity);
                 data.JointPoses[(int)HandJointId.HandMiddle1] = new Pose(new Vector3(0f, .092f, 0f), Quaternion.identity);
                 data.JointPoses[(int)HandJointId.HandRing1] = new Pose(new Vector3(.022f, .088f, 0f), Quaternion.identity);
-                // Frame 1: transient pinch while fingers still half open
+                // Frame 1: transient pinch while fingers still half open.
+                // Pass null for handRay because synchronous headless replay does not tick Meta XR's InteractorGroup out of Disabled.
                 data.JointPoses[(int)HandJointId.HandIndexTip] = new Pose(new Vector3(-.018f, .105f, -.045f), Quaternion.identity);
                 data.JointPoses[(int)HandJointId.HandMiddleTip] = new Pose(new Vector3(0f, .148f, -.020f), Quaternion.identity);
                 data.JointPoses[(int)HandJointId.HandRingTip] = new Pose(new Vector3(.022f, .142f, -.020f), Quaternion.identity);
                 handSim.Trigger(true);
                 SampleFistControl(scene, true, true);
-                SampleGesture(ref rightGesture, false, scene.rightHand, scene.rightController, scene.rightHandRayInteractor, scene.rightControllerRayInteractor);
+                SampleGesture(ref rightGesture, false, scene.rightHand, scene.rightController, null, scene.rightControllerRayInteractor);
                 if (!rightGesture.pressed)
-                    throw new InvalidOperationException("Transient pinch setup did not engage before fist clench");
+                    throw new InvalidOperationException($"Transient pinch setup did not engage before fist clench (blocked={rightGesture.blocked}, suppress={suppressRightHandPinch}, owner={owner}, connected={hand.IsConnected}, enabled={hand.isActiveAndEnabled})");
                 // Frame 2: fingers close into fist -> cancels transient pinch
                 data.JointPoses[(int)HandJointId.HandIndexTip] = new Pose(new Vector3(-.020f, .055f, -.032f), Quaternion.identity);
                 data.JointPoses[(int)HandJointId.HandMiddleTip] = new Pose(new Vector3(0f, .052f, -.034f), Quaternion.identity);
                 data.JointPoses[(int)HandJointId.HandRingTip] = new Pose(new Vector3(.020f, .056f, -.032f), Quaternion.identity);
                 handSim.Tick();
                 SampleFistControl(scene, true, true);
-                SampleGesture(ref rightGesture, false, scene.rightHand, scene.rightController, scene.rightHandRayInteractor, scene.rightControllerRayInteractor);
+                SampleGesture(ref rightGesture, false, scene.rightHand, scene.rightController, null, scene.rightControllerRayInteractor);
                 if (rightGesture.pressed || !IsFistControlActive)
                     throw new InvalidOperationException("Fist clench failed to cancel transient pinch");
                 // Frame 3: release hand -> no click should have fired
                 handSim.Trigger(false);
-                SampleGesture(ref rightGesture, false, scene.rightHand, scene.rightController, scene.rightHandRayInteractor, scene.rightControllerRayInteractor);
+                SampleGesture(ref rightGesture, false, scene.rightHand, scene.rightController, null, scene.rightControllerRayInteractor);
                 if (clicks != 0)
                     throw new InvalidOperationException("Clenching into fist triggered an unintended OnPinchClick");
 
@@ -1181,6 +1188,9 @@ namespace ABPlayer.Interaction
                 leftCtrlState = oldLeft;
                 rightCtrlState = oldRight;
                 waveCooldown = oldCooldown;
+                rightGesture = oldRightGesture;
+                owner = oldOwner;
+                rightTriggerUsedChord = oldRightTriggerChord;
             }
         }
 #endif

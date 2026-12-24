@@ -401,9 +401,9 @@ namespace ABPlayer
             {
                 _vulkanPlugin = UnityEngine.Object.FindFirstObjectByType<MyVulkanSurfacePlugin>(FindObjectsInactive.Include);
             }
-            if (_vulkanPlugin != null && _vulkanPlugin.IsPlaying != null)
+            if (_vulkanPlugin != null)
             {
-                _playStatusSub = _vulkanPlugin.IsPlaying.Subscribe(UpdatePlayButtonIcon);
+                _playStatusSub = _vulkanPlugin.PlayIntent.Subscribe(UpdatePlayButtonIcon);
             }
         }
 
@@ -447,11 +447,11 @@ namespace ABPlayer
             }
         }
 
-        public void UpdatePlayButtonIcon(bool isPlaying)
+        public void UpdatePlayButtonIcon(bool showPause)
         {
             if (playButtonImage != null)
             {
-                Sprite sp = isPlaying ? pause_fill : play_fill;
+                Sprite sp = showPause ? pause_fill : play_fill;
                 if (sp != null) playButtonImage.sprite = sp;
             }
         }
