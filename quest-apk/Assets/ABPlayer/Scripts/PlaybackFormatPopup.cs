@@ -29,6 +29,7 @@ namespace ABPlayer
 
         static readonly string[] ProjectionLabels = { "平面", "VR 180°", "VR 360°" };
         static readonly string[] StereoLabels = { "2D", "左右 3D", "上下 3D" };
+        static readonly string[] CurvatureLabels = { "直屏", "柔和", "影院", "环绕" };
         static readonly string[] SbsPackingLabels = { "自动（按标记）", "半宽（压缩）", "全宽（全解）" };
         static readonly string[] OuPackingLabels = { "自动（按标记）", "半高（压缩）", "全高（全解）" };
         static readonly float[] SpeedChoices = { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };
@@ -53,6 +54,10 @@ namespace ABPlayer
         TMP_Text headingText;
         readonly Button[] projectionButtons = new Button[3];
         readonly Button[] stereoButtons = new Button[3];
+        readonly Button[] curvatureButtons = new Button[4];
+        RectTransform curvatureRow;
+        TMP_Text fixedCurvatureStatus;
+        Button fixedUnlockFreeButton;
         readonly Button[] packingButtons = new Button[3];
         readonly TMP_Text[] packingLabels = new TMP_Text[3];
         RectTransform packingRow;
@@ -66,12 +71,18 @@ namespace ABPlayer
         TMP_Text qualityHint;
 
         // Dynamic VR / 3D / Multi-part rows
-        RectTransform vrViewRow, vrZoomRow, ai3DRow, disparityRow, partRow, partPillsHost, bottomDivider, viewModeRow;
+        RectTransform vrViewRow, vrZoomRow, ai3DRow, depthPresetRow, disparityRow, partRow, partPillsHost, bottomDivider, viewModeRow;
+#if ABPLAYER_PICO
+        RectTransform picoSharpnessRow;
+        readonly Button[] picoSharpnessButtons = new Button[OnDeviceDepthController.PicoSharpnessCount];
+#endif
         TMP_Text zoomReadout, disparityReadout, bottomHint;
-        Button zoomResetButton, disparityResetButton, onDevice3DButton, pcRtx3DButton;
+        Button zoomResetButton, disparityResetButton, onDevice3DButton, pcRtx3DButton, advancedDepthButton;
+        readonly Button[] depthPresetButtons = new Button[3];
         RectTransform restartDialog;
         Action restartAction;
         Button sphereButton, flatPreviewButton, recenterButton;
+        OnDeviceDepthController subscribedDepth;
 
         readonly List<Button> partButtons = new();
         int lastPartCount = -1;
@@ -134,8 +145,15 @@ namespace ABPlayer
                 player.QualityChanged += OnQualityChanged;
                 player.SpeedChanged += RefreshVisuals;
                 player.OnDevice3DStateChanged += RefreshVisuals;
+                if (player.OnDeviceDepth)
+                {
+                    subscribedDepth = player.OnDeviceDepth;
+                    subscribedDepth.StateChanged += RefreshVisuals;
+                }
             }
             if (manager) manager.PartsChanged += RefreshVisuals;
+            ScreenCurvature.Changed += RefreshVisuals;
+            FixedVenueAdapter.SeatChanged += RefreshVisuals;
             RefreshVisuals();
         }
 
@@ -200,6 +218,32 @@ namespace ABPlayer
                 packingLabels[i] = btn.GetComponentInChildren<TMP_Text>(true);
             }
 
+            // Dynamic Row: 屏幕弯曲 (shown for flat projection)
+            curvatureRow = CreateRowContainer("屏幕弯曲行", 42f);
+            RowLabel(curvatureRow, "屏幕弯曲", PadX, 5f);
+            const float curveGap = 12f;
+            float curvePillW = (ControlWidth - curveGap * 3f) / 4f; // 124f
+            for (int i = 0; i < curvatureButtons.Length; i++)
+            {
+                var preset = (ScreenCurvaturePreset)i;
+                var btn = PillButton(curvatureRow, CurvatureLabels[i], () => SelectCurvature(preset), style, false, false, 16.5f);
+                btn.name = "Curvature_" + preset;
+                Box((RectTransform)btn.transform, ControlX + i * (curvePillW + curveGap), 1f, curvePillW, 40f);
+                curvatureButtons[i] = btn;
+            }
+            fixedCurvatureStatus = BuildReadoutPill(curvatureRow, "固定幕状态", "固定直幕", ControlX, 342f);
+            fixedUnlockFreeButton = PillButton(curvatureRow, "解锁自由屏", () =>
+            {
+                Haptics.Click();
+                if (FixedVenueAdapter.SetFreeScreenUnlocked(true))
+                    feedbackSink?.Invoke("已解锁自由屏 · 保留氛围联动，可调屏幕弯曲");
+                RefreshVisuals();
+            }, style, true, false, 16.5f);
+            fixedUnlockFreeButton.name = "FormatUnlockFreeScreen";
+            Box((RectTransform)fixedUnlockFreeButton.transform, ControlX + 356f, 1f, 176f, 40f);
+            fixedCurvatureStatus.transform.parent.gameObject.SetActive(false);
+            fixedUnlockFreeButton.gameObject.SetActive(false);
+
             // Dynamic Row A: VR 视角 (shown when Projection != Flat || IsPanoMode)
             vrViewRow = CreateRowContainer("VR视角行", 42f);
             RowLabel(vrViewRow, "VR 视角", PadX, 5f);
@@ -237,6 +281,43 @@ namespace ABPlayer
             pcRtx3DButton = PillButton(ai3DRow, "电脑实时 3D", TriggerPcRtx3DFromPopup, style, false, false, 16.5f);
             pcRtx3DButton.name = "PC 3D 转换";
             Box((RectTransform)pcRtx3DButton.transform, ControlX + 274f, 1f, 258f, 40f);
+
+            // Dynamic Row B3: 端侧 3D 快捷预设 + 高级调校入口（仅端侧 3D 开启时显示）
+            depthPresetRow = CreateRowContainer("端侧3D预设行", 42f);
+            RowLabel(depthPresetRow, "深度预设", PadX, 5f);
+            OnDeviceDepthPreset[] quickPresets =
+            {
+                OnDeviceDepthPreset.Comfort,
+                OnDeviceDepthPreset.Standard,
+                OnDeviceDepthPreset.Strong
+            };
+            for (int i = 0; i < quickPresets.Length; i++)
+            {
+                var preset = quickPresets[i];
+                string caption = OnDeviceDepthController.PresetLabel(preset);
+                var pBtn = PillButton(depthPresetRow, caption, () => SelectDepthPreset(preset), style, false, false, 15.5f);
+                pBtn.name = "FormatDepthPreset_" + preset;
+                Box((RectTransform)pBtn.transform, ControlX + i * 114f, 2f, 104f, 38f);
+                depthPresetButtons[i] = pBtn;
+            }
+            advancedDepthButton = PillButton(depthPresetRow, "高级调校 ›", OpenDepthCalibrationFromPopup, style, false, false, 15.5f);
+            advancedDepthButton.name = "高级调校";
+            Box((RectTransform)advancedDepthButton.transform, ControlX + 350f, 2f, ControlWidth - 350f, 38f);
+#if ABPLAYER_PICO
+            picoSharpnessRow = CreateRowContainer("PICO深度边缘行", 42f);
+            RowLabel(picoSharpnessRow, "深度边缘", PadX, 5f);
+            float psGap = 10f;
+            float psW = (ControlWidth - psGap * (OnDeviceDepthController.PicoSharpnessCount - 1)) / OnDeviceDepthController.PicoSharpnessCount;
+            for (int i = 0; i < OnDeviceDepthController.PicoSharpnessCount; i++)
+            {
+                int targetSharpness = i;
+                var btn = PillButton(picoSharpnessRow, OnDeviceDepthController.PicoSharpnessShortLabels[i],
+                    () => SelectPicoDepthSharpness(targetSharpness), style, false, false, 15.5f);
+                btn.name = "PicoDepthSharpness_" + i;
+                Box((RectTransform)btn.transform, ControlX + i * (psW + psGap), 1f, psW, 40f);
+                picoSharpnessButtons[i] = btn;
+            }
+#endif
 
             // Dynamic Row C: 3D 视差 (shown when stereo != 0 or OnDevice3D active)
             disparityRow = CreateRowContainer("3D视差行", 42f);
@@ -354,6 +435,18 @@ namespace ABPlayer
             manager?.SetManualStereoLayout(layout);
             string label = layout == 1 ? "左右 3D (SBS)" : layout == 2 ? "上下 3D (OU)" : "2D 平面";
             feedbackSink?.Invoke("立体格式：" + label);
+            RefreshVisuals();
+        }
+
+        void SelectCurvature(ScreenCurvaturePreset preset)
+        {
+            Haptics.Click();
+            ScreenCurvature.SetFreePreset(preset, persist: true);
+            float deg = ScreenCurvatureRules.TargetArcDegrees(preset);
+            string note = deg > 0f
+                ? $"屏幕弯曲：{ScreenCurvatureRules.PresetLabel(preset)} ({deg:0}°)"
+                : "屏幕弯曲：直屏";
+            feedbackSink?.Invoke(note);
             RefreshVisuals();
         }
 
@@ -558,6 +651,22 @@ namespace ABPlayer
             RefreshVisuals();
         }
 
+        void SelectDepthPreset(OnDeviceDepthPreset preset)
+        {
+            if (!player || !player.OnDeviceDepth) return;
+            Haptics.Click();
+            player.OnDeviceDepth.ApplyPreset(preset, persist: true);
+            feedbackSink?.Invoke($"端侧 3D 预设：{OnDeviceDepthController.PresetLabel(preset)}");
+            RefreshVisuals();
+        }
+
+        void OpenDepthCalibrationFromPopup()
+        {
+            Haptics.Click();
+            Close();
+            topBar?.OpenDepthCalibrationPopup();
+        }
+
         void StepDisparity(float delta)
         {
             if (!player) return;
@@ -594,6 +703,18 @@ namespace ABPlayer
             feedbackSink?.Invoke("3D 视差已复位");
             RefreshVisuals();
         }
+
+#if ABPLAYER_PICO
+        void SelectPicoDepthSharpness(int level)
+        {
+            if (!player) return;
+            Haptics.Click();
+            int clamped = Mathf.Clamp(level, 0, OnDeviceDepthController.PicoSharpnessCount - 1);
+            player.SetPicoDepthSharpness(clamped);
+            feedbackSink?.Invoke("深度边缘：" + OnDeviceDepthController.PicoSharpnessDescriptions[clamped]);
+            RefreshVisuals();
+        }
+#endif
 
         void RecenterView()
         {
@@ -745,12 +866,17 @@ namespace ABPlayer
             }
         }
 
-        void UpdateDynamicLayout(bool showVr, bool showAi3D, bool showDisparity, bool showPacking)
+        void UpdateDynamicLayout(bool showVr, bool showCurvature, bool showAi3D, bool showDepthPreset, bool showSharpness, bool showDisparity, bool showPacking)
         {
             float y = 202f;
             const float rowStep = 50f;
             bool anyExtra = false;
 
+            if (curvatureRow)
+            {
+                curvatureRow.gameObject.SetActive(showCurvature);
+                if (showCurvature) { Box(curvatureRow, 0f, y, PanelWidth, 42f); y += rowStep; anyExtra = true; }
+            }
             packingRow.gameObject.SetActive(showPacking);
             if (showPacking) { Box(packingRow, 0f, y, PanelWidth, 42f); y += rowStep; anyExtra = true; }
             if (vrViewRow)
@@ -768,6 +894,18 @@ namespace ABPlayer
                 ai3DRow.gameObject.SetActive(showAi3D);
                 if (showAi3D) { Box(ai3DRow, 0f, y, PanelWidth, 42f); y += rowStep; anyExtra = true; }
             }
+            if (depthPresetRow)
+            {
+                depthPresetRow.gameObject.SetActive(showDepthPreset);
+                if (showDepthPreset) { Box(depthPresetRow, 0f, y, PanelWidth, 42f); y += rowStep; anyExtra = true; }
+            }
+#if ABPLAYER_PICO
+            if (picoSharpnessRow)
+            {
+                picoSharpnessRow.gameObject.SetActive(showSharpness);
+                if (showSharpness) { Box(picoSharpnessRow, 0f, y, PanelWidth, 42f); y += rowStep; anyExtra = true; }
+            }
+#endif
             if (disparityRow)
             {
                 disparityRow.gameObject.SetActive(showDisparity);
@@ -814,7 +952,15 @@ namespace ABPlayer
             string qualityKey = MyVulkanSurfacePlugin.NormalizeQualityKey(player.CurrentQualityKey);
             bool inPano = player.IsPanoMode.Value;
             bool onDeviceActive = manager && manager.IsOnDevice3DActive;
+            if (player.OnDeviceDepth && !ReferenceEquals(subscribedDepth, player.OnDeviceDepth))
+            {
+                if (subscribedDepth) subscribedDepth.StateChanged -= RefreshVisuals;
+                subscribedDepth = player.OnDeviceDepth;
+                subscribedDepth.StateChanged += RefreshVisuals;
+            }
             bool showAi3D = manager && manager.OrdinaryFlat;
+            bool showDepthPreset = showAi3D && onDeviceActive;
+            bool showCurvature = !inPano && player.Projection == Projection.Flat;
             bool showDisparity = displayStereo != 0 || onDeviceActive;
             bool showPacking = manager && manager.CanAdjustStereoPacking;
             int partCount = manager ? manager.PartCount : 0;
@@ -828,6 +974,27 @@ namespace ABPlayer
                 if (projectionButtons[i]) SetPillSelected(projectionButtons[i], i == proj);
             for (int i = 0; i < stereoButtons.Length; i++)
                 if (stereoButtons[i]) SetPillSelected(stereoButtons[i], !onDeviceActive && i == sourceStereo);
+            if (showCurvature)
+            {
+                bool seatedLocked = FixedVenueAdapter.IsSeated;
+                for (int i = 0; i < curvatureButtons.Length; i++)
+                {
+                    if (!curvatureButtons[i]) continue;
+                    curvatureButtons[i].gameObject.SetActive(!seatedLocked);
+                    if (!seatedLocked) SetPillSelected(curvatureButtons[i], i == (int)ScreenCurvature.FreePreset);
+                }
+                if (fixedCurvatureStatus)
+                {
+                    fixedCurvatureStatus.transform.parent.gameObject.SetActive(seatedLocked);
+                    if (seatedLocked)
+                    {
+                        float vr = FixedVenueAdapter.ActiveCurveRadius;
+                        fixedCurvatureStatus.text = vr > 0f ? $"固定弧幕 · R={vr:0.0}m" : "固定直幕 · 需解锁自由屏";
+                    }
+                }
+                if (fixedUnlockFreeButton)
+                    fixedUnlockFreeButton.gameObject.SetActive(seatedLocked);
+            }
             if (showPacking)
             {
                 var captions = sourceStereo == 2 ? OuPackingLabels : SbsPackingLabels;
@@ -907,6 +1074,14 @@ namespace ABPlayer
                     disparityReadout.text = Mathf.Abs(pct) < 0.005f ? "+0.00%" : $"{pct:+0.00;-0.00}%";
                 }
             }
+            if (player.OnDeviceDepth)
+            {
+                for (int i = 0; i < depthPresetButtons.Length; i++)
+                {
+                    if (depthPresetButtons[i])
+                        SetPillSelected(depthPresetButtons[i], player.OnDeviceDepth.MatchesPreset((OnDeviceDepthPreset)i));
+                }
+            }
             if (disparityResetButton)
             {
                 disparityResetButton.interactable = (onDeviceActive && player.OnDeviceDepth)
@@ -942,11 +1117,18 @@ namespace ABPlayer
                             : "原生 3D 立体模式：可微调视差或校准片源左右/上下分屏";
             }
 
-            UpdateDynamicLayout(inPano, showAi3D, showDisparity, showPacking);
+#if ABPLAYER_PICO
+            int activeSharpness = OnDeviceDepthController.PicoDepthSharpness;
+            for (int i = 0; i < picoSharpnessButtons.Length; i++)
+                if (picoSharpnessButtons[i]) SetPillSelected(picoSharpnessButtons[i], i == activeSharpness);
+#endif
+
+            UpdateDynamicLayout(inPano, showCurvature, showAi3D, showDepthPreset, showAi3D && onDeviceActive, showDisparity, showPacking);
         }
 
         void OnDestroy()
         {
+            if (subscribedDepth) subscribedDepth.StateChanged -= RefreshVisuals;
             if (player)
             {
                 player.FormatChanged -= RefreshVisuals;
@@ -955,6 +1137,8 @@ namespace ABPlayer
                 player.OnDevice3DStateChanged -= RefreshVisuals;
             }
             if (manager) manager.PartsChanged -= RefreshVisuals;
+            ScreenCurvature.Changed -= RefreshVisuals;
+            FixedVenueAdapter.SeatChanged -= RefreshVisuals;
             host?.Dispose();
         }
     }

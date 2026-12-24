@@ -71,9 +71,54 @@ public sealed class PicoXrProbe
     }
 
 #if UNITY_EDITOR
+    static void CheckNearScreenPose()
+    {
+        var origin = new GameObject("PICO test origin");
+        var plane = new GameObject("PICO test screen");
+        var hole = new GameObject("PICO test aperture");
+        var video = new GameObject("PICO test layer");
+        try
+        {
+            origin.transform.SetPositionAndRotation(new Vector3(2,0,-1),Quaternion.Euler(0,29,0));
+            var eye = new GameObject("PICO test eye",typeof(Camera)).GetComponent<Camera>();
+            eye.enabled = false;
+            eye.transform.SetParent(origin.transform,false);
+            plane.transform.SetPositionAndRotation(origin.transform.TransformPoint(0,1.5f,.55f),origin.transform.rotation);
+            plane.transform.localScale = new Vector3(.8f,.45f,1f);
+            var reference = OVRCameraRig.LayerPose(plane.transform,eye);
+            for (int i=-16; i<=16; ++i)
+            {
+                eye.transform.localPosition = new Vector3(i*.01f,1.5f+i*.003f,i*.005f);
+                eye.transform.localRotation = Quaternion.Euler(0,i,0);
+                float px = i % 2 == 0 ? 1 : 1.45f, py = i % 2 == 0 ? 1 : 1.8f;
+                ABPlayer.EnvironmentScreenHole.AlignScreen(plane.transform, hole.transform, video.transform, px, py);
+                var p = OVRCameraRig.LayerPose(video.transform,eye);
+                if ((Position(p)-new Vector3(0,1.5f,-.55f)).sqrMagnitude > 1e-9f ||
+                    Rotation(p)!=Rotation(reference))
+                    throw new InvalidOperationException("Near video layer moved with the head");
+                foreach (float x in new[] { -.5f, .5f })
+                foreach (float y in new[] { -.5f, .5f })
+                {
+                    var aperture = eye.WorldToViewportPoint(hole.transform.TransformPoint(x/px,y/py,0));
+                    var edge = eye.WorldToViewportPoint(video.transform.TransformPoint(x,y,0));
+                    if ((aperture-edge).sqrMagnitude > 1e-9f)
+                        throw new InvalidOperationException("Near aperture lost video corner alignment");
+                }
+            }
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(video);
+            UnityEngine.Object.DestroyImmediate(hole);
+            UnityEngine.Object.DestroyImmediate(plane);
+            UnityEngine.Object.DestroyImmediate(origin);
+        }
+    }
+
     public static void CheckQuads()
     {
         ABPlayer.PicoUiOrientation.Check();
+        CheckNearScreenPose();
         var q = new PxrLayerQuad2();
         q.sizeLeft.x = q.sizeRight.x = 2;
         q.sizeLeft.y = q.sizeRight.y = 1;

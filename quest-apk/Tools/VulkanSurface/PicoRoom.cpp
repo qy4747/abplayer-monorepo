@@ -14,6 +14,10 @@ std::atomic<PFN_xrEndFrame> downstream;
 std::atomic<XrSession> current;
 std::atomic<XrTime> display;
 std::atomic<bool> skipPausedRoom;
+// Unity's opaque environment blend mode and a projection's own texture
+// alpha are independent. Only the latter must change for a video aperture.
+enum VideoAlpha { Off, Waiting, Submitted, Rejected };
+std::atomic<int> videoAlpha{Off};
 std::atomic<int> tintState; // -1 rejected, 0 no layer, 1 observed, 2 KHR or 3 PICO submitted
 constexpr int scaleBias=1, colourMatrix=2;
 std::atomic<int> tintCaps;
@@ -66,6 +70,32 @@ bool withoutPausedRoom(const XrFrameEndInfo& src, XrFrameEndInfo& dst,
     return true;
 }
 
+// The SDK owns both the array and layer chain. Preserve ordering, view
+// subimages, passthrough and any extension data for this one xrEndFrame.
+bool withVideoAlpha(const XrFrameEndInfo& src, XrFrameEndInfo& dst,
+                    XrCompositionLayerProjection& copy,
+                    const XrCompositionLayerBaseHeader* (&layers)[64]) {
+    if (!src.layers || !src.layerCount || src.layerCount > 64) return false;
+    int projection = -1;
+    for (uint32_t i=0; i<src.layerCount; ++i) {
+        if (!src.layers[i]) return false;
+        if (src.layers[i]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+        if (projection != -1) return false;
+        projection = int(i);
+    }
+    if (projection < 0) return false;
+    dst = src;
+    const auto* eye = reinterpret_cast<const XrCompositionLayerProjection*>(src.layers[projection]);
+    if (!(eye->layerFlags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT)) {
+        copy = *eye;
+        copy.layerFlags |= XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        std::copy_n(src.layers,src.layerCount,layers);
+        layers[projection] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&copy);
+        dst.layers = layers;
+    }
+    return true;
+}
+
 XrResult XRAPI_CALL submit(XrSession session, const XrFrameEndInfo* frame) {
     auto end = downstream.load();
     if (!frame || !session || session != current.load()) return end(session,frame);
@@ -75,16 +105,29 @@ XrResult XRAPI_CALL submit(XrSession session, const XrFrameEndInfo* frame) {
     const XrCompositionLayerBaseHeader* visible[64];
     if (!caps && skipPausedRoom.load() && withoutPausedRoom(*frame,opaqueFrame,visible))
         frame = &opaqueFrame;
+    if (!caps) {
 #if defined(ABPLAYER_FIELD_DEBUG)
-    if (!caps && traceFrames.load()) {
-        if (frame == &opaqueFrame) ++pausedRoomSkipped;
-        observeLayers(frame);
-        XrResult result = end(session,frame);
-        if (XR_FAILED(result)) { lastFailure.store(result); ++failedFrames; }
+        const bool trace = traceFrames.load();
+        if (trace && frame == &opaqueFrame) ++pausedRoomSkipped;
+        if (trace) observeLayers(frame);
+#endif
+        int state = videoAlpha.load();
+        XrFrameEndInfo blended;
+        XrCompositionLayerProjection eyes;
+        const XrCompositionLayerBaseHeader* layers[64];
+        const bool modified = (state == Waiting || state == Submitted) &&
+            withVideoAlpha(*frame,blended,eyes,layers);
+        XrResult result = end(session,modified ? &blended : frame);
+        if (modified && (XR_FAILED(result) || state == Waiting))
+            videoAlpha.compare_exchange_strong(state, XR_FAILED(result) ? Rejected : Submitted);
+        else if (!modified && state == Submitted && frame->layerCount)
+            videoAlpha.compare_exchange_strong(state, Waiting);
+#if defined(ABPLAYER_FIELD_DEBUG)
+        if (trace && XR_FAILED(result)) { lastFailure.store(result); ++failedFrames; }
+#endif
         return result;
     }
-#endif
-    if (!caps || !frame->layers || frame->layerCount > 64)
+    if (!frame->layers || frame->layerCount > 64)
         return end(session,frame);
 
     // Compose with an existing scale if it is first. Skip an unknown chain
@@ -337,6 +380,7 @@ ROOM_API void PicoRoomClose() {
 ROOM_API void PicoRoomSession(XrSession session,int enabled) {
     current.store({});
     skipPausedRoom.store(false);
+    videoAlpha.store(Off);
     PicoRoomClose();
 #if !defined(XR_PICO_layer_color_matrix)
     enabled &= scaleBias;
@@ -346,6 +390,15 @@ ROOM_API void PicoRoomSession(XrSession session,int enabled) {
     current.store(session);
 }
 ROOM_API void PicoRoomSkipPaused(int enabled) { skipPausedRoom.store(enabled!=0); }
+// A rejection latches until the caller leaves the scene or disables the mode.
+ROOM_API int PicoRoomVideoAlpha(int enabled) {
+    if (!enabled) { videoAlpha.store(Off); return 0; }
+    if (!current.load() || tintCaps.load()) return -1;
+    int expected = Off;
+    videoAlpha.compare_exchange_strong(expected, Waiting);
+    const int state = videoAlpha.load();
+    return state == Submitted ? 1 : state == Waiting ? 0 : -1;
+}
 ROOM_API void PicoRoomPreferMatrix(int enabled) { preferMatrix.store(enabled!=0); }
 ROOM_API int PicoRoomTint(float r,float g,float b) {
     auto pack=[](float x){return uint32_t(std::clamp(x,0.f,1.f)*1023.f+.5f);};

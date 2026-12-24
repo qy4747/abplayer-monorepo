@@ -79,8 +79,8 @@ namespace ABPlayer
                     var pano = plugin.transform.Find("PanoModeOverlay");
                     if (pano) return pano;
                 }
-                var flat = plugin.FlatOverlay;
-                if (flat) return flat.transform;
+                var anchor = plugin.FlatScreenAnchorTransform;
+                if (anchor) return anchor;
             }
             return Relighted.GetScreenTransform();
         }
@@ -115,10 +115,25 @@ namespace ABPlayer
                 return;
             }
             centre = inv * toCentre.normalized;
-            // The video quad's mesh is one unit wide, so lossyScale.x is its width in metres.
-            Vector3 rightW = anchor.right * (0.5f * anchor.lossyScale.x);
-            left = ClampAzimuth(centre, inv * (toCentre - rightW).normalized, -1f);
-            right = ClampAzimuth(centre, inv * (toCentre + rightW).normalized, 1f);
+            // The video quad's mesh is one unit wide, so lossyScale.x is its arc width in metres.
+            float halfW = 0.5f * Mathf.Abs(anchor.lossyScale.x);
+            float radius = ScreenCurvature.ResolveEffectiveRadius(anchor, head);
+            Vector3 leftWorld, rightWorld;
+            if (radius > 0f)
+            {
+                ScreenCurvatureRules.EvaluateCylinderSurfaceLocal(-halfW, 0f, radius, out float lx, out _, out float lz);
+                ScreenCurvatureRules.EvaluateCylinderSurfaceLocal( halfW, 0f, radius, out float rx, out _, out float rz);
+                leftWorld = anchor.position + anchor.right * lx + anchor.forward * lz - head.position;
+                rightWorld = anchor.position + anchor.right * rx + anchor.forward * rz - head.position;
+            }
+            else
+            {
+                Vector3 rightW = anchor.right * halfW;
+                leftWorld = toCentre - rightW;
+                rightWorld = toCentre + rightW;
+            }
+            left = ClampAzimuth(centre, inv * leftWorld.normalized, -1f);
+            right = ClampAzimuth(centre, inv * rightWorld.normalized, 1f);
         }
 
         /// <summary>Rotates a head-frame direction around the vertical axis.</summary>

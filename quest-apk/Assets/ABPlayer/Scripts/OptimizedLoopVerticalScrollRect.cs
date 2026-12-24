@@ -10,6 +10,9 @@ namespace ABPlayer
     public class OptimizedLoopVerticalScrollRect : ABPlayer.LoopVerticalScrollRect
     {
         public bool recycleCellsInPlace;
+        // True in-place sibling rotation: moves exiting cards directly to the entering edge
+        // without SetParent or SetActive(false/true) cascades across 50+ child components per row.
+        public bool reuseSiblingsInPlace;
         // Thumbnail-heavy lists can opt out of the catalog's one-row overscan.
         public bool visibleRowsOnly;
         public bool avoidSynchronousCanvasRebuild;
@@ -29,6 +32,24 @@ namespace ABPlayer
                 return;
             }
             windowed = true;
+            PositionWindow(startItem, contentOffset);
+            UpdateWindow(true);
+        }
+
+        // An inline playlist keeps the same viewport and card pool as its parent.
+        internal bool TryReplaceWindow(float contentOffset)
+        {
+            if (!windowed || !reuseSiblingsInPlace || m_Dragging || !m_Content || !viewRect ||
+                layout is not CatalogGridLayout cards || cards.Waterfall ||
+                !ReadWindowMetrics(cards, out int cols, out float stride) ||
+                cols != columns || !Mathf.Approximately(stride, rowStride)) return false;
+            PositionWindow(0, contentOffset);
+            UpdateWindow(false, refreshExisting: true);
+            return true;
+        }
+
+        void PositionWindow(int startItem, float contentOffset)
+        {
             var pos = m_Content.anchoredPosition;
             float spacing = layout is GridLayoutGroup grid ? grid.spacing.y : ((VerticalLayoutGroup)layout).spacing;
             float contentHeight = topPadding + bottomPadding + Mathf.Max(0, RowCount * rowStride - spacing);
@@ -41,43 +62,58 @@ namespace ABPlayer
             pos.y = Mathf.Clamp(start + contentOffset, 0, Mathf.Max(0, contentHeight - viewRect.rect.height));
             m_Content.anchoredPosition = pos;
             m_Velocity = Vector2.zero;
-            UpdateWindow(true);
         }
 
         bool ConfigureWindow()
         {
             if (!m_Content || !viewRect || totalCount < 0) return false;
             var group = m_Content.GetComponent<LayoutGroup>();
-            if (group is GridLayoutGroup grid && grid.constraint == GridLayoutGroup.Constraint.FixedColumnCount &&
-                grid.startAxis == GridLayoutGroup.Axis.Horizontal && grid.startCorner == GridLayoutGroup.Corner.UpperLeft)
-            {
-                columns = Mathf.Max(1, grid.constraintCount);
-                rowStride = grid.cellSize.y + grid.spacing.y;
-            }
-            else if (group is VerticalLayoutGroup list && prefabSource is BaseLoopScrollDataSource source && source.TemplateHeight > 0)
-            {
-                columns = 1;
-                rowStride = source.TemplateHeight + list.spacing;
-            }
-            else return false;
+            if (!ReadWindowMetrics(group, out columns, out rowStride)) return false;
             layout = group;
             topPadding = group.padding.top;
             bottomPadding = group.padding.bottom;
             return rowStride > 0;
         }
 
+        bool ReadWindowMetrics(LayoutGroup group, out int cols, out float stride)
+        {
+            cols = 1;
+            stride = 0f;
+            if (group is GridLayoutGroup grid && grid.constraint == GridLayoutGroup.Constraint.FixedColumnCount &&
+                grid.startAxis == GridLayoutGroup.Axis.Horizontal && grid.startCorner == GridLayoutGroup.Corner.UpperLeft)
+            {
+                cols = Mathf.Max(1, grid.constraintCount);
+                stride = grid.cellSize.y + grid.spacing.y;
+                return stride > 0f;
+            }
+            if (group is VerticalLayoutGroup list && prefabSource is BaseLoopScrollDataSource source && source.TemplateHeight > 0)
+            {
+                cols = 1;
+                stride = source.TemplateHeight + list.spacing;
+                return stride > 0f;
+            }
+            return false;
+        }
+
         int RowCount => (totalCount + columns - 1) / columns;
+
+        internal static float LastFrameUpdateWindowMs;
+        internal static int LastFrameUpdateWindowId;
 
         void UpdateWindow(bool force, bool refreshExisting = false)
         {
+            long sw0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            var cards = layout as CatalogGridLayout;
+            bool waterfall = cards && cards.Waterfall;
+            if (!waterfall && rowStride <= 0f) return;
             float y = m_Content.anchoredPosition.y - topPadding;
             int rows = RowCount;
             int overscan = visibleRowsOnly ? 0 : 1;
             float gap = visibleRowsOnly && layout is GridLayoutGroup grid ? grid.spacing.y : 0f;
-            int firstRow = Mathf.Clamp(Mathf.FloorToInt((y + gap - extraTopVirtualizationExtent) / rowStride) - overscan, 0, Mathf.Max(0, rows - 1));
-            int endRow = Mathf.Clamp(Mathf.CeilToInt((y + viewRect.rect.height + extraBottomVirtualizationExtent) / rowStride) + overscan, firstRow, rows);
+            int firstRow = waterfall ? 0 : Mathf.Clamp(Mathf.FloorToInt((y + gap - extraTopVirtualizationExtent) / rowStride) - overscan, 0, Mathf.Max(0, rows - 1));
+            int endRow = waterfall ? 0 : Mathf.Clamp(Mathf.CeilToInt((y + viewRect.rect.height + extraBottomVirtualizationExtent) / rowStride) + overscan, firstRow, rows);
 #if ABPLAYER_PICO
-            if (!visibleRowsOnly && CatalogHomeView.Instance?.Grid == this)
+            if (!waterfall && !visibleRowsOnly && CatalogHomeView.Instance?.Grid == this)
             {
                 // Allocate the catalog's peak window up front. A fractional scroll
                 // exposes one more row. Recycle the departing row before binding
@@ -90,8 +126,7 @@ namespace ABPlayer
 #endif
             int first = firstRow * columns;
             int end = Mathf.Min(totalCount, endRow * columns);
-            var cards = layout as CatalogGridLayout;
-            if (cards && cards.Waterfall)
+            if (waterfall)
             {
                 cards.Window(y, viewRect.rect.height, out first, out end);
                 cards.First = first;
@@ -102,25 +137,88 @@ namespace ABPlayer
             double start = trace != null ? Time.realtimeSinceStartupAsDouble : 0;
 #endif
 
-            while (itemTypeStart < first && m_Content.childCount > 0)
-            {
-                prefabSource.ReturnObject(m_Content.GetChild(0));
-                itemTypeStart++;
-            }
-            while (itemTypeEnd > end && m_Content.childCount > 0)
-            {
-                prefabSource.ReturnObject(m_Content.GetChild(m_Content.childCount - 1));
-                itemTypeEnd--;
-            }
             int existingStart = itemTypeStart;
             int existingEnd = itemTypeEnd;
-            if (m_Content.childCount == 0)
+            if (reuseSiblingsInPlace && m_Content.childCount > 0 && end > first)
             {
-                itemTypeStart = itemTypeEnd = first;
-                existingStart = existingEnd = first;
+                // Rotate existing children in-place without SetParent or SetActive toggles.
+                if (first >= itemTypeEnd || end <= itemTypeStart)
+                {
+                    // Large jump with no overlap: reuse every active child directly in-place.
+                    int need = end - first;
+                    while (m_Content.childCount > need)
+                        prefabSource.ReturnObject(m_Content.GetChild(m_Content.childCount - 1));
+                    int reused = m_Content.childCount;
+                    for (int i = 0; i < reused; i++)
+                        dataSource?.ProvideData(m_Content.GetChild(i), first + i);
+                    itemTypeStart = first;
+                    itemTypeEnd = first + reused;
+                    existingStart = existingEnd = first;
+                    while (itemTypeEnd < end) BindCell(itemTypeEnd++, false);
+                }
+                else
+                {
+                    // Scrolling down: rotate exiting top cards straight to the bottom edge.
+                    while (itemTypeStart < first && itemTypeEnd < end && m_Content.childCount > 0)
+                    {
+                        var child = m_Content.GetChild(0);
+                        child.SetAsLastSibling();
+                        itemTypeStart++;
+                        int newIdx = itemTypeEnd++;
+                        dataSource?.ProvideData(child, newIdx);
+                    }
+                    // Scrolling up: rotate exiting bottom cards straight to the top edge.
+                    while (itemTypeEnd > end && itemTypeStart > first && m_Content.childCount > 0)
+                    {
+                        var child = m_Content.GetChild(m_Content.childCount - 1);
+                        child.SetAsFirstSibling();
+                        itemTypeEnd--;
+                        int newIdx = --itemTypeStart;
+                        dataSource?.ProvideData(child, newIdx);
+                    }
+                    while (itemTypeStart < first && m_Content.childCount > 0)
+                    {
+                        prefabSource.ReturnObject(m_Content.GetChild(0));
+                        itemTypeStart++;
+                    }
+                    while (itemTypeEnd > end && m_Content.childCount > 0)
+                    {
+                        prefabSource.ReturnObject(m_Content.GetChild(m_Content.childCount - 1));
+                        itemTypeEnd--;
+                    }
+                    existingStart = Mathf.Max(existingStart, first);
+                    existingEnd = Mathf.Min(existingEnd, end);
+                    if (m_Content.childCount == 0)
+                    {
+                        itemTypeStart = itemTypeEnd = first;
+                        existingStart = existingEnd = first;
+                    }
+                    while (itemTypeStart > first) BindCell(--itemTypeStart, true);
+                    while (itemTypeEnd < end) BindCell(itemTypeEnd++, false);
+                }
             }
-            while (itemTypeStart > first) BindCell(--itemTypeStart, true);
-            while (itemTypeEnd < end) BindCell(itemTypeEnd++, false);
+            else
+            {
+                while (itemTypeStart < first && m_Content.childCount > 0)
+                {
+                    prefabSource.ReturnObject(m_Content.GetChild(0));
+                    itemTypeStart++;
+                }
+                while (itemTypeEnd > end && m_Content.childCount > 0)
+                {
+                    prefabSource.ReturnObject(m_Content.GetChild(m_Content.childCount - 1));
+                    itemTypeEnd--;
+                }
+                existingStart = itemTypeStart;
+                existingEnd = itemTypeEnd;
+                if (m_Content.childCount == 0)
+                {
+                    itemTypeStart = itemTypeEnd = first;
+                    existingStart = existingEnd = first;
+                }
+                while (itemTypeStart > first) BindCell(--itemTypeStart, true);
+                while (itemTypeEnd < end) BindCell(itemTypeEnd++, false);
+            }
             if (refreshExisting && dataSource != null && existingEnd > existingStart)
             {
                 int childCount = m_Content.childCount;
@@ -136,7 +234,13 @@ namespace ABPlayer
                 layout.padding.top = topPadding + Mathf.RoundToInt(firstRow * rowStride);
                 layout.padding.bottom = bottomPadding + Mathf.RoundToInt((rows - endRow) * rowStride);
             }
-            LayoutRebuilder.ForceRebuildLayoutImmediate(m_Content);
+            if (force || !avoidSynchronousCanvasRebuild)
+                LayoutRebuilder.ForceRebuildLayoutImmediate(m_Content);
+            else
+                LayoutRebuilder.MarkLayoutForRebuild(m_Content);
+            float elapsedMs = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - sw0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            if (LastFrameUpdateWindowId != Time.frameCount) { LastFrameUpdateWindowId = Time.frameCount; LastFrameUpdateWindowMs = 0f; }
+            LastFrameUpdateWindowMs += elapsedMs;
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
             trace?.Window(start);
 #endif
@@ -153,10 +257,17 @@ namespace ABPlayer
             base.ClearCells();
         }
 
-        public override void RefreshItemCount()
+        public override void RefreshItemCount() => RefreshItemCount(refreshExisting: true);
+
+        public void RefreshItemCount(bool refreshExisting)
         {
             if (!windowed) { base.RefreshItemCount(); return; }
-            UpdateWindow(true, refreshExisting: true);
+            if (layout && ReadWindowMetrics(layout, out int cols, out float stride))
+            {
+                columns = cols;
+                rowStride = stride;
+            }
+            UpdateWindow(true, refreshExisting: refreshExisting);
             if (!m_Dragging) ClampAndSetContentAnchoredPosition(m_Content.anchoredPosition);
         }
 

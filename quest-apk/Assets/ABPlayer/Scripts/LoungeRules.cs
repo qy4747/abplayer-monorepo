@@ -14,12 +14,139 @@ namespace ABPlayer
         internal const int MaxLyricsBytes = 1024 * 1024;
         internal const int MaxEdge = 4096;
         internal const int ComicMaxEdge = 2048;
-        internal const int MaxRequests = 3;
+        internal const int MaxRequests = 5;
         internal const float ComicBaseWidth = 1.92f;
         internal const float ComicBaseHeight = 1.08f;
         internal const float ComicChromeMinScale = 1.0f;
         internal const float ComicChromeMaxScale = 1.45f;
+        internal static readonly int[] PagePrefetchOffsets = { 0, 1, -1, 2, -2, 3 };
+        internal static readonly int[] WebtoonPrefetchOffsets = { 0, 1, 2, 3, 4, 5, 6, 7, 8, -1, -2, -3 };
         internal static bool InWindow(int index, int current) => index >= current - 2 && index <= current + 3;
+        internal static bool InComicWindow(int index, int current, bool webtoon) =>
+            webtoon ? (index >= current - 3 && index <= current + 8) : InWindow(index, current);
+
+        /// <summary>
+        /// Resolves (mode, webtoon, autoDecided) when opening a chapter.
+        /// Mode encoding: 0 = auto, 1 = spread, 2 = webtoon, 3 = single.
+        /// Preserves the active reading mode across chapters of the same work and restores saved
+        /// per-work preference on reopen instead of resetting back to auto-spread.
+        /// </summary>
+        internal static void ResolveChapterReadingMode(
+            bool sameWork,
+            int currentMode,
+            bool currentWebtoon,
+            int savedMode,
+            string chapterModeHint,
+            out int resolvedMode,
+            out bool resolvedWebtoon,
+            out bool resolvedAutoDecided)
+        {
+            int candidate = sameWork ? currentMode : savedMode;
+            resolvedMode = candidate >= 0 && candidate <= 3 ? candidate : 0;
+            if (resolvedMode == 2)
+            {
+                resolvedWebtoon = true;
+                resolvedAutoDecided = true;
+                return;
+            }
+            if (resolvedMode == 1 || resolvedMode == 3)
+            {
+                resolvedWebtoon = false;
+                resolvedAutoDecided = true;
+                return;
+            }
+            if (chapterModeHint == "webtoon")
+            {
+                resolvedWebtoon = true;
+                resolvedAutoDecided = true;
+            }
+            else if (chapterModeHint == "page")
+            {
+                resolvedWebtoon = false;
+                resolvedAutoDecided = true;
+            }
+            else if (sameWork && currentWebtoon)
+            {
+                resolvedWebtoon = true;
+                resolvedAutoDecided = true;
+            }
+            else
+            {
+                resolvedWebtoon = false;
+                resolvedAutoDecided = false;
+            }
+        }
+
+        internal static float ComputeWebtoonRemainingHeight(int pageCount, int page, float ratio, Func<int, float> heightOf)
+        {
+            if (pageCount <= 0 || heightOf == null) return 0f;
+            page = Math.Max(0, Math.Min(pageCount - 1, page));
+            float clampedRatio = float.IsFinite(ratio) ? Math.Max(0f, Math.Min(1f, ratio)) : 0f;
+            float h0 = Math.Max(1f, heightOf(page));
+            float remain = (1f - clampedRatio) * h0;
+            for (int i = page + 1; i < pageCount; i++)
+                remain += Math.Max(1f, heightOf(i));
+            return remain;
+        }
+
+        /// <summary>
+        /// Advances and clamps webtoon scroll position while preventing short tail slices from
+        /// leaving an empty gap at the bottom of the viewport. Returns positive overscroll px when
+        /// scrolling downward past the chapter end.
+        /// </summary>
+        internal static float StepWebtoonScroll(
+            int pageCount,
+            ref int page,
+            ref float ratio,
+            float delta,
+            float viewportHeight,
+            Func<int, float> heightOf,
+            out bool hitStart,
+            out bool hitEnd)
+        {
+            hitStart = false;
+            hitEnd = false;
+            if (pageCount <= 0 || heightOf == null) return 0f;
+            page = Math.Max(0, Math.Min(pageCount - 1, page));
+            float clampedRatio = float.IsFinite(ratio) ? Math.Max(0f, Math.Min(1f, ratio)) : 0f;
+            float top = clampedRatio * Math.Max(1f, heightOf(page)) + delta;
+            while (top >= Math.Max(1f, heightOf(page)) && page < pageCount - 1)
+                top -= Math.Max(1f, heightOf(page++));
+            while (top < 0f && page > 0)
+                top += Math.Max(1f, heightOf(--page));
+
+            if (page == 0 && top < 0f)
+            {
+                top = 0f;
+                hitStart = true;
+            }
+
+            float curH = Math.Max(1f, heightOf(page));
+            float remain = Math.Max(0f, curH - top);
+            for (int i = page + 1; i < pageCount; i++)
+                remain += Math.Max(1f, heightOf(i));
+
+            float overscroll = 0f;
+            if (remain < viewportHeight)
+            {
+                float pullBack = viewportHeight - remain;
+                overscroll = Math.Max(0f, pullBack);
+                top -= pullBack;
+                while (top < 0f && page > 0)
+                    top += Math.Max(1f, heightOf(--page));
+                if (page == 0 && top < 0f)
+                    top = 0f;
+                hitEnd = true;
+            }
+            else if (delta > 0f && remain <= viewportHeight + 0.5f)
+            {
+                hitEnd = true;
+            }
+
+            float finalH = Math.Max(1f, heightOf(page));
+            ratio = Math.Max(0f, Math.Min(1f, top / finalH));
+            return hitEnd && delta > 0f ? Math.Min(delta, overscroll) : 0f;
+        }
 
         internal static void ComputeComicChromeLayout(
             float readerScale,
@@ -127,6 +254,45 @@ namespace ABPlayer
                 + (string.IsNullOrEmpty(extra) ? "" : "&extra=" + Escape(extra));
         }
 
+        internal static bool TryExtractIdjPluginId(string channelId, out string pluginId)
+        {
+            pluginId = "";
+            if (string.IsNullOrEmpty(channelId) || !channelId.StartsWith("p:", StringComparison.Ordinal))
+                return false;
+            string raw = channelId.Substring(2).Trim();
+            if (raw.Length == 0) return false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (char.IsWhiteSpace(c) || char.IsControl(c)) return false;
+            }
+            pluginId = raw;
+            return true;
+        }
+
+        internal static string PluginAuthPath(string pluginId, bool forceRefresh = false) =>
+            "/api/v1/idj/plugins/" + Uri.EscapeDataString(pluginId ?? "") + "/auth" + (forceRefresh ? "?refresh=1" : "");
+
+        internal static string PluginQrStartPath(string pluginId) =>
+            "/api/v1/idj/plugins/" + Uri.EscapeDataString(pluginId ?? "") + "/auth/qr/start";
+
+        internal static string PluginQrPollPath(string pluginId, string sessionId) =>
+            "/api/v1/idj/plugins/" + Uri.EscapeDataString(pluginId ?? "") + "/auth/qr/poll?sessionId=" + Uri.EscapeDataString(sessionId ?? "");
+
+        internal static string PluginLogoutPath(string pluginId) =>
+            "/api/v1/idj/plugins/" + Uri.EscapeDataString(pluginId ?? "") + "/auth/logout";
+
+        internal static string FormatPluginAccountBadge(string nickname, string subtitle)
+        {
+            string nick = (nickname ?? "").Trim();
+            string sub = (subtitle ?? "").Trim();
+            bool isVip = sub.IndexOf("VIP", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (nick.Length == 0) return isVip ? "✓ VIP" : "✓ 已登录";
+            int maxLen = isVip ? 6 : 8;
+            if (nick.Length > maxLen) nick = nick.Substring(0, maxLen) + "…";
+            return isVip ? $"✓ {nick}·VIP" : $"✓ {nick}";
+        }
+
         internal static string[] ListPages(Stream input)
         {
             using var zip = new ZipArchive(input, ZipArchiveMode.Read);
@@ -170,8 +336,10 @@ namespace ABPlayer
     internal sealed class LoungeLyrics
     {
         internal readonly List<(long ms, string text, string translation)> Lines = new();
+        internal readonly List<(long start, long end)> ChorusHints = new();
         static readonly Regex Stamp = new(@"\[(\d{1,4}):([0-5]\d)(?:\.(\d{1,3}))?\]");
         static readonly Regex Offset = new(@"\[offset:\s*([+-]?\d+)\]", RegexOptions.IgnoreCase);
+        static readonly Regex ChorusTag = new(@"\[(?:chorus|climax|highlight)\s*:\s*(\d{1,4}):([0-5]\d)(?:\.(\d{1,3}))?\s*[-~–]\s*(\d{1,4}):([0-5]\d)(?:\.(\d{1,3}))?\]", RegexOptions.IgnoreCase);
         internal static LoungeLyrics Parse(string lrc, string translated = null, bool plain = false)
         {
             var result = new LoungeLyrics();
@@ -180,6 +348,17 @@ namespace ABPlayer
             {
                 if (string.IsNullOrWhiteSpace(source)) return;
                 int.TryParse(Offset.Match(source).Groups[1].Value, out int offset);
+                if (!isTranslation)
+                {
+                    foreach (Match cm in ChorusTag.Matches(source))
+                    {
+                        long s = int.Parse(cm.Groups[1].Value) * 60000L + int.Parse(cm.Groups[2].Value) * 1000L
+                            + int.Parse(cm.Groups[3].Value.PadRight(3, '0')) - offset;
+                        long e = int.Parse(cm.Groups[4].Value) * 60000L + int.Parse(cm.Groups[5].Value) * 1000L
+                            + int.Parse(cm.Groups[6].Value.PadRight(3, '0')) - offset;
+                        if (e > s + 2000L) result.ChorusHints.Add((Math.Max(0L, s), Math.Max(0L, e)));
+                    }
+                }
                 foreach (string row in source.TrimStart('\uFEFF').Split('\n'))
                 {
                     var matches = Stamp.Matches(row);
@@ -200,6 +379,7 @@ namespace ABPlayer
                 Read(lrc, false);
             }
             result.Lines.Sort((a, b) => a.ms.CompareTo(b.ms));
+            result.ChorusHints.Sort((a, b) => a.start.CompareTo(b.start));
             if (result.Lines.Count == 0 && !string.IsNullOrWhiteSpace(lrc))
                 result.Lines.Add((0, lrc.Trim(), ""));
             return result;

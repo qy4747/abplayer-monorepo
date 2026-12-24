@@ -81,6 +81,15 @@ namespace ABPlayer
 #endif
         Renderer screenRenderer;
         Renderer glowRenderer;
+        MeshFilter screenMeshFilter;
+        Mesh authoredScreenMesh;
+        Mesh curvedScreenMesh;
+        float lastCurvedScreenW = -1f, lastCurvedScreenH = -1f, lastCurvedScreenR = -1f;
+        Vector3 lastCurvedScreenScale;
+        MeshFilter glowMeshFilter;
+        Mesh authoredGlowMesh;
+        Mesh curvedGlowMesh;
+        float lastCurvedGlowW = -1f, lastCurvedGlowH = -1f, lastCurvedGlowLocalR = -1f, lastCurvedGlowSpan = -1f;
 
         public static Relighted Instance
         {
@@ -178,6 +187,20 @@ namespace ABPlayer
                     glowRenderer.sharedMaterial = sptialVideoGlowingMaterial;
                 Destroy(runtimeGlowMaterial);
             }
+            if (curvedScreenMesh)
+            {
+                if (screenMeshFilter && authoredScreenMesh && screenMeshFilter.sharedMesh == curvedScreenMesh)
+                    screenMeshFilter.sharedMesh = authoredScreenMesh;
+                Destroy(curvedScreenMesh);
+                curvedScreenMesh = null;
+            }
+            if (curvedGlowMesh)
+            {
+                if (glowMeshFilter && authoredGlowMesh && glowMeshFilter.sharedMesh == curvedGlowMesh)
+                    glowMeshFilter.sharedMesh = authoredGlowMesh;
+                Destroy(curvedGlowMesh);
+                curvedGlowMesh = null;
+            }
             if (floorProjection) Destroy(floorProjection.gameObject);
             if (roomRelight) Destroy(roomRelight.gameObject);
             if (virtualEnvironments) Destroy(virtualEnvironments.gameObject);
@@ -227,6 +250,103 @@ namespace ABPlayer
             if (syncShaderVariable != null)
             {
                 syncShaderVariable.Sync();
+            }
+        }
+
+        private void LateUpdate()
+        {
+            SyncCurvedVisualMeshes();
+        }
+
+        void SyncCurvedVisualMeshes()
+        {
+            if (!Application.isPlaying || !screenTransform) return;
+
+            bool freeActive = !FixedVenueAdapter.IsSeated;
+            float worldR = freeActive ? ScreenCurvature.ResolveEffectiveRadius(screenTransform) : 0f;
+            Vector3 lossy = screenTransform.lossyScale;
+            float w = Mathf.Abs(lossy.x);
+            float h = Mathf.Abs(lossy.y);
+
+            if (!screenMeshFilter)
+            {
+                screenTransform.TryGetComponent(out screenMeshFilter);
+                if (screenMeshFilter) authoredScreenMesh = screenMeshFilter.sharedMesh;
+            }
+            if (screenMeshFilter)
+            {
+                if (worldR <= 0f)
+                {
+                    if (authoredScreenMesh && screenMeshFilter.sharedMesh != authoredScreenMesh)
+                        screenMeshFilter.sharedMesh = authoredScreenMesh;
+                    lastCurvedScreenR = 0f;
+                }
+                else
+                {
+                    if (!curvedScreenMesh)
+                    {
+                        curvedScreenMesh = new Mesh { name = "ABPlayer Curved Screen Mesh", hideFlags = HideFlags.DontSave };
+                        curvedScreenMesh.MarkDynamic();
+                    }
+                    const float eps = 0.0015f;
+                    if (Mathf.Abs(w - lastCurvedScreenW) > eps ||
+                        Mathf.Abs(h - lastCurvedScreenH) > eps ||
+                        Mathf.Abs(worldR - lastCurvedScreenR) > eps ||
+                        (lossy - lastCurvedScreenScale).sqrMagnitude > eps * eps ||
+                        screenMeshFilter.sharedMesh != curvedScreenMesh)
+                    {
+                        lastCurvedScreenW = w;
+                        lastCurvedScreenH = h;
+                        lastCurvedScreenR = worldR;
+                        lastCurvedScreenScale = lossy;
+                        ScreenCurvatureMesh.BuildCurvedQuad(curvedScreenMesh, w, h, worldR, lossy);
+                        screenMeshFilter.sharedMesh = curvedScreenMesh;
+                    }
+                }
+            }
+
+            if (glowingMesh)
+            {
+                if (!glowMeshFilter)
+                {
+                    glowingMesh.TryGetComponent(out glowMeshFilter);
+                    if (glowMeshFilter) authoredGlowMesh = glowMeshFilter.sharedMesh;
+                }
+                if (glowMeshFilter)
+                {
+                    float localR = worldR > 0f ? ScreenCurvature.ResolveEffectiveLocalRadius(screenTransform) : 0f;
+                    if (localR <= 0f)
+                    {
+                        if (authoredGlowMesh && glowMeshFilter.sharedMesh != authoredGlowMesh)
+                            glowMeshFilter.sharedMesh = authoredGlowMesh;
+                        lastCurvedGlowLocalR = 0f;
+                    }
+                    else
+                    {
+                        if (!curvedGlowMesh)
+                        {
+                            curvedGlowMesh = new Mesh { name = "ABPlayer Curved Glowing Mesh", hideFlags = HideFlags.DontSave };
+                            curvedGlowMesh.MarkDynamic();
+                        }
+                        float localW = Mathf.Abs(screenTransform.localScale.x);
+                        float localH = Mathf.Abs(screenTransform.localScale.y);
+                        float glowSpan = Mathf.Max(1f, Mathf.Abs(glowingMesh.localScale.x));
+                        const float eps = 0.0015f;
+                        if (Mathf.Abs(localW - lastCurvedGlowW) > eps ||
+                            Mathf.Abs(localH - lastCurvedGlowH) > eps ||
+                            Mathf.Abs(localR - lastCurvedGlowLocalR) > eps ||
+                            Mathf.Abs(glowSpan - lastCurvedGlowSpan) > eps ||
+                            glowMeshFilter.sharedMesh != curvedGlowMesh)
+                        {
+                            lastCurvedGlowW = localW;
+                            lastCurvedGlowH = localH;
+                            lastCurvedGlowLocalR = localR;
+                            lastCurvedGlowSpan = glowSpan;
+                            ScreenCurvatureMesh.BuildCurvedGlowingMesh(curvedGlowMesh, localW, localR, glowSpan, localH);
+                            glowMeshFilter.sharedMesh = curvedGlowMesh;
+                        }
+                    }
+                }
             }
         }
 

@@ -83,6 +83,9 @@
 | Bool | `ABPPlaying`、`ABPVideo`、`ABPPhoto` | 正在播放视频、已有视频帧、正在展示照片 |
 | Float | `ABPSeconds` | 视频时间（秒） |
 | Int | `ABPComments`、`ABPReaction` | 可见弹幕数、最近一条情绪编号（0–5） |
+| Int | `ABPFocus`、`ABPPet` | 可选，分别为头部朝向对准和手指靠近的目标编号，0 为无。将空节点 `ABPFocus1` 到 `ABPFocus32` 放在距头顶约 5 厘米处。摸头采用 16 厘米范围并保留 0.65 秒 |
+| Int | `ABPChoice` | 可选，0–6，每 3.7 秒换值。旧版保持默认值，需有默认演出 |
+| Bool | `ABPDark`、`ABPFlash` | 可选，影片染光持续暗场及突亮短脉冲。旧版默认 false |
 
 ### 5.3 环境音与声学混响
 

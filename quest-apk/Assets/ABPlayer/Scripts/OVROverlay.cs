@@ -8,7 +8,9 @@ using UnityEngine;
 public sealed class OVROverlay : MonoBehaviour
 {
     public enum OverlayType { None = 0, Underlay = 1, Overlay = 2 }
+    public enum OverlayShape { Quad = 0, Cylinder = 1, Equirect = 4 }
     public OverlayType currentOverlayType;
+    public OverlayShape currentOverlayShape = OverlayShape.Quad;
     public int compositionDepth;
     public bool isAlphaPremultiplied;
     public Texture[] textures = new Texture[2];
@@ -24,6 +26,8 @@ public sealed class OVROverlay : MonoBehaviour
 #endif
     [DllImport(PXR_Plugin.PXR_PLATFORM_DLL, CallingConvention = CallingConvention.Cdecl)]
     private static extern int Pxr_SubmitLayerQuad(IntPtr ptr);
+    [DllImport(PXR_Plugin.PXR_PLATFORM_DLL, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int Pxr_SubmitLayerCylinder(IntPtr ptr);
     public bool hidden
     {
         get => hide;
@@ -58,7 +62,9 @@ public sealed class OVROverlay : MonoBehaviour
         }
         var type = currentOverlayType == OverlayType.Underlay
             ? PXR_CompositionLayer.OverlayType.Underlay : PXR_CompositionLayer.OverlayType.Overlay;
-        if (layer && (layer.overlayType != type || layer.layerTextures[0] != textures[0]))
+        var shape = currentOverlayShape == OverlayShape.Cylinder
+            ? PXR_CompositionLayer.OverlayShape.Cylinder : PXR_CompositionLayer.OverlayShape.Quad;
+        if (layer && (layer.overlayType != type || layer.overlayShape != shape || layer.layerTextures[0] != textures[0]))
         {
             layer.enabled = false;
             Destroy(layer.gameObject);
@@ -73,7 +79,7 @@ public sealed class OVROverlay : MonoBehaviour
             child.transform.SetParent(transform, false);
             layer = child.AddComponent<PXR_CompositionLayer>();
             layer.overlayType = type;
-            layer.overlayShape = PXR_CompositionLayer.OverlayShape.Quad;
+            layer.overlayShape = shape;
             layer.layerDepth = LayerDepth(compositionDepth);
             layer.textureType = PXR_CompositionLayer.TextureType.DynamicTexture;
             layer.layerTextures[0] = layer.layerTextures[1] = textures[0];
@@ -130,38 +136,67 @@ public sealed class OVROverlay : MonoBehaviour
                 var size = transform.lossyScale;
                 var flags = PxrLayerSubmitFlags.PxrLayerFlagSourceAlpha_1_0;
                 if (isAlphaPremultiplied) flags |= PxrLayerSubmitFlags.PxrLayerFlagPremultipliedAlpha;
-                var quad = new PxrLayerQuad2
+                var header = new PxrLayerHeader2
                 {
-                    header = new PxrLayerHeader2
-                    {
-                        layerId = layer.overlayIndex, layerShape = layer.overlayShape,
-                        compositionDepth = layer.layerDepth, colorMatrix = layer.colorMatrix,
-                        colorScaleX = 1, colorScaleY = 1, colorScaleZ = 1, colorScaleW = 1,
-                        layerFlags = (uint)flags, headPose = OVRCameraRig.LayerPose(eye.transform, eye)
-                    },
-                    poseLeft = pose, poseRight = pose
+                    layerId = layer.overlayIndex, layerShape = layer.overlayShape,
+                    compositionDepth = layer.layerDepth, colorMatrix = layer.colorMatrix,
+                    colorScaleX = 1, colorScaleY = 1, colorScaleZ = 1, colorScaleW = 1,
+                    layerFlags = (uint)flags, headPose = OVRCameraRig.LayerPose(eye.transform, eye)
                 };
-                quad.sizeLeft.x = quad.sizeRight.x = size.x;
-                quad.sizeLeft.y = quad.sizeRight.y = size.y;
-                // PXR_CompositionLayer frees layerSubmitPtr on swapchain destruction.
-                if (layer.layerSubmitPtr == IntPtr.Zero)
-                    layer.layerSubmitPtr = Marshal.AllocHGlobal(Marshal.SizeOf<PxrLayerQuad2>());
-                Marshal.StructureToPtr(quad, layer.layerSubmitPtr, false);
-                result = Pxr_SubmitLayerQuad(layer.layerSubmitPtr);
-                submitted = result >= 0;
+                if (layer.overlayShape == PXR_CompositionLayer.OverlayShape.Cylinder)
+                {
+                    float radius = Mathf.Max(0.05f, size.z);
+                    var cyl = new PxrLayerCylinder2
+                    {
+                        header = header,
+                        poseLeft = pose,
+                        poseRight = pose,
+                        radiusLeft = radius,
+                        radiusRight = radius,
+                        centralAngleLeft = Mathf.Abs(size.x) / radius,
+                        centralAngleRight = Mathf.Abs(size.x) / radius,
+                        heightLeft = Mathf.Abs(size.y),
+                        heightRight = Mathf.Abs(size.y)
+                    };
+                    // PXR_CompositionLayer frees layerSubmitPtr on swapchain destruction.
+                    if (layer.layerSubmitPtr == IntPtr.Zero)
+                        layer.layerSubmitPtr = Marshal.AllocHGlobal(Marshal.SizeOf<PxrLayerCylinder2>());
+                    Marshal.StructureToPtr(cyl, layer.layerSubmitPtr, false);
+                    result = Pxr_SubmitLayerCylinder(layer.layerSubmitPtr);
+                    submitted = result >= 0;
+#if DEVELOPMENT_BUILD
+                    if (submitted) ReplayFrame = lastSubmission;
+#endif
+                }
+                else
+                {
+                    var quad = new PxrLayerQuad2
+                    {
+                        header = header,
+                        poseLeft = pose, poseRight = pose
+                    };
+                    quad.sizeLeft.x = quad.sizeRight.x = size.x;
+                    quad.sizeLeft.y = quad.sizeRight.y = size.y;
+                    // PXR_CompositionLayer frees layerSubmitPtr on swapchain destruction.
+                    if (layer.layerSubmitPtr == IntPtr.Zero)
+                        layer.layerSubmitPtr = Marshal.AllocHGlobal(Marshal.SizeOf<PxrLayerQuad2>());
+                    Marshal.StructureToPtr(quad, layer.layerSubmitPtr, false);
+                    result = Pxr_SubmitLayerQuad(layer.layerSubmitPtr);
+                    submitted = result >= 0;
 #if ABPLAYER_FIELD_DEBUG
-                trace?.Submit(start, compositionDepth, result, PicoXrProbe.ValidQuad(in quad, 1, 0, 0), eye.transform, transform,
-                    layer.overlayType == PXR_CompositionLayer.OverlayType.Overlay, quad.header.compositionDepth);
+                    trace?.Submit(start, compositionDepth, result, PicoXrProbe.ValidQuad(in quad, 1, 0, 0), eye.transform, transform,
+                        layer.overlayType == PXR_CompositionLayer.OverlayType.Overlay, quad.header.compositionDepth);
 #endif
 #if DEVELOPMENT_BUILD
-                if (submitted)
-                {
-                    ReplayFrame = lastSubmission;
-                    ReplaySubmission = quad;
-                }
+                    if (submitted)
+                    {
+                        ReplayFrame = lastSubmission;
+                        ReplaySubmission = quad;
+                    }
 #endif
-                if (compositionDepth == -2)
-                    PicoXrProbe.Panel?.Sample(in quad, eye, result, 1, 0, 0);
+                    if (compositionDepth == -2)
+                        PicoXrProbe.Panel?.Sample(in quad, eye, result, 1, 0, 0);
+                }
             }
         }
         catch (Exception e)

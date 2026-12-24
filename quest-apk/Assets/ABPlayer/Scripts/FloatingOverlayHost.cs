@@ -30,6 +30,8 @@ namespace ABPlayer
         // Layers 17, 18, 19 are dynamically claimed by CursorUnderlayRenderer for multi-cursor capture (i = 1, 2, 3).
         // Layer 20 is reserved for VirtualEnvironmentManager.EnvironmentRenderLayer.
         public const int LoungeComic = 22;
+        public const int MusicLyrics = 23;
+        public const int MusicControls = 24;
     }
 
     /// <summary>
@@ -71,7 +73,7 @@ namespace ABPlayer
             Transform sharedUiParent,
             TopBarPanelView owner,
             int compositionDepth = -5,
-            int maxTextureSize = 1024,
+            int maxTextureSize = 1536,
             bool withFrostedBackground = true)
         {
             this.captureLayer = captureLayer;

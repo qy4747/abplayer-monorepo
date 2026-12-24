@@ -300,6 +300,10 @@ namespace ABPlayer
             bool crossing=(target==feed && from==library) || (target==library && from==feed);
             if(target==feed && from==library)
             {
+                var topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
+                topBar?.CloseAllAdjustments();
+                EnvironmentDockButton.Instance?.ClosePopup();
+                LoungeMusicDockButton.Instance?.ClosePopup();
                 ReleaseStill();
                 State=Phase.WaitingForFrame;
                 position=0;

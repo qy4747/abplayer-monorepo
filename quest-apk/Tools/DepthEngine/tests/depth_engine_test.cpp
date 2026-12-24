@@ -57,10 +57,11 @@ int main(int argc, char** argv) {
     auto p_info = reinterpret_cast<decltype(&abp_depth_get_info)>(resolve("abp_depth_get_info"));
     auto p_submit = reinterpret_cast<decltype(&abp_depth_submit_rgba)>(resolve("abp_depth_submit_rgba"));
     auto p_reset = reinterpret_cast<decltype(&abp_depth_reset_temporal)>(resolve("abp_depth_reset_temporal"));
+    auto p_set_ac = reinterpret_cast<decltype(&abp_depth_set_adaptive_contrast)>(resolve("abp_depth_set_adaptive_contrast"));
     auto p_acquire = reinterpret_cast<decltype(&abp_depth_try_acquire_r16)>(resolve("abp_depth_try_acquire_r16"));
     auto p_acquire_fp16 = reinterpret_cast<decltype(&abp_depth_try_acquire_fp16)>(resolve("abp_depth_try_acquire_fp16"));
     auto p_selftest = reinterpret_cast<decltype(&abp_depth_run_selftest)>(resolve("abp_depth_run_selftest"));
-    REQUIRE(p_create && p_destroy && p_info && p_submit && p_reset && p_acquire && p_acquire_fp16 && p_selftest, "Missing DLL exports");
+    REQUIRE(p_create && p_destroy && p_info && p_submit && p_reset && p_set_ac && p_acquire && p_acquire_fp16 && p_selftest, "Missing DLL exports");
 
     std::string land_model = depth_dir + "\\zipdepth_192x320_wi8.tflite";
     std::string port_model = depth_dir + "\\zipdepth_320x192_wi8.tflite";
@@ -221,7 +222,38 @@ int main(int argc, char** argv) {
     printf("[FP16 Frame 104] top_sky=%.3f bot_fg=%.3f\n", fp16_sky_mean, fp16_fg_mean);
     REQUIRE(fp16_fg_mean > fp16_sky_mean + 0.15, "fp16 upright depth ordering mismatch");
 
-    // 6. Stale generation submission must be rejected cleanly
+    // 6. Adaptive contrast monotonicity check: higher adaptive contrast increases fg-sky separation
+    auto measure_spread = [&](float ac, int32_t gen, int64_t seq) -> double {
+        p_set_ac(eng, ac);
+        p_reset(eng, gen);
+        if (p_submit(eng, scene_rgba.data(), 320, 192, seq, 3700 + gen * 100, gen, 0) != 1) return -1.0;
+        int g = 0;
+        for (int i = 0; i < 400; ++i) {
+            g = p_acquire(eng, r16.data(), static_cast<int32_t>(r16.size()), &meta);
+            if (g == 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        if (g != 1 || meta.frame_seq != seq) return -1.0;
+        double fg_s = 0.0, sky_s = 0.0;
+        int fg_c = 0, sky_c = 0;
+        for (int y = 0; y < 192; ++y) {
+            for (int x = 0; x < 320; ++x) {
+                float v = r16[static_cast<size_t>(y) * 320u + static_cast<size_t>(x)] / 65535.0f;
+                if (y < 48 && x < 96) { sky_s += v; sky_c++; }
+                if (y >= 106 && y < 172 && x >= 134 && x < 186) { fg_s += v; fg_c++; }
+            }
+        }
+        return (fg_s / fg_c) - (sky_s / sky_c);
+    };
+    double spread_low = measure_spread(0.0f, 5, 105);
+    double spread_mid = measure_spread(0.5f, 6, 106);
+    double spread_high = measure_spread(1.0f, 7, 107);
+    printf("[AdaptiveContrast] spread low=%.4f mid=%.4f high=%.4f\n", spread_low, spread_mid, spread_high);
+    REQUIRE(spread_low > 0.10 && spread_mid > spread_low + 0.03 && spread_high > spread_mid + 0.03,
+            "Adaptive contrast spread must be strictly monotonic (low < mid < high)");
+    p_set_ac(eng, 0.5f);
+
+    // 7. Stale generation submission must be rejected cleanly
     REQUIRE(p_submit(eng, scene_rgba.data(), 320, 192, /*seq=*/99, /*pts=*/1000, /*gen=*/1, /*flip_y=*/0) == 0,
             "Stale generation submission should be rejected");
 

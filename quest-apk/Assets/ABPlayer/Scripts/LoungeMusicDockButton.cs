@@ -480,7 +480,7 @@ namespace ABPlayer
             }
             if (labelText)
             {
-                labelText.text = !hasSong ? "唱片" : (playing ? "播放" : "暂停");
+                labelText.text = "唱片";
                 labelText.color = new Color(0.97f, 0.98f, 1f, hoveredNow || open || playing ? 1f : 0.90f);
             }
             if (outerRim)

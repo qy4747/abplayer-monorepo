@@ -21,6 +21,19 @@ XrResult XRAPI_CALL finishPanorama(XrSession s,const XrFrameEndInfo* info) {
     return reject ? XR_ERROR_LAYER_INVALID : XR_SUCCESS;
 }
 
+XrResult XRAPI_CALL finishScene(XrSession s,const XrFrameEndInfo* info) {
+    assert(s==session && info && info->layerCount==3);
+    assert(info->layers[0]==video && info->layers[2]->type==XR_TYPE_COMPOSITION_LAYER_QUAD);
+    auto p=reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[1]);
+    assert(p->type==XR_TYPE_COMPOSITION_LAYER_PROJECTION && p->next==original->next);
+    assert(p->layerFlags==(XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+                           XR_COMPOSITION_LAYER_CORRECT_CHROMATIC_ABERRATION_BIT));
+    assert(p->viewCount==2 && p->space==space);
+    assert(info->environmentBlendMode==XR_ENVIRONMENT_BLEND_MODE_OPAQUE && info->displayTime==789);
+    ++frames;
+    return reject ? XR_ERROR_LAYER_INVALID : XR_SUCCESS;
+}
+
 XrResult XRAPI_CALL finish(XrSession s,const XrFrameEndInfo* info) {
     assert(s==session && info && info->layerCount==2 && info->layers[1]==video);
     assert(info->displayTime==789);
@@ -199,6 +212,37 @@ int main() {
     assert(!withoutPausedRoom(probe,filtered,kept));
     probe.layers=multiple; assert(!withoutPausedRoom(probe,filtered,kept));
     probe.layerCount=65; assert(!withoutPausedRoom(probe,filtered,kept));
+    // Real headset order: video below eyes, UI above. Dropping the paused
+    // camera and enabling projection alpha must compose without editing either input.
+    XrCompositionLayerQuad ui{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    auto chrome=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&ui);
+    const XrCompositionLayerBaseHeader* stacked[]{video,layers[0],eye,chrome};
+    eyes.next=&style; eyes.space=space; eyes.viewCount=2;
+    eyes.layerFlags=XR_COMPOSITION_LAYER_CORRECT_CHROMATIC_ABERRATION_BIT;
+    scene.layers=stacked; scene.layerCount=4;
+    XrCompositionLayerProjection copy{};
+    assert(!withVideoAlpha(probe,filtered,copy,kept));
+    probe.layerCount=3; probe.layers=invalid;
+    assert(!withVideoAlpha(probe,filtered,copy,kept));
+    const XrCompositionLayerBaseHeader* duplicate[]{eye,eye,chrome};
+    probe.layers=duplicate;
+    assert(!withVideoAlpha(probe,filtered,copy,kept));
+    assert(!withVideoAlpha(frame,filtered,copy,kept));
+    assert(PicoRoomVideoAlpha(1)==0);
+    downstream.store(finishScene);
+    const int beforeScene=frames;
+    assert(end(session,&scene)==XR_SUCCESS && PicoRoomVideoAlpha(1)==1);
+    assert(eyes.layerFlags==XR_COMPOSITION_LAYER_CORRECT_CHROMATIC_ABERRATION_BIT);
+    assert(scene.layers==stacked && stacked[2]==eye && scene.layerCount==4);
+    eyes.layerFlags |= XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    assert(withVideoAlpha(scene,filtered,copy,kept) && filtered.layers==stacked);
+    reject=true;
+    assert(end(session,&scene)==XR_ERROR_LAYER_INVALID && PicoRoomVideoAlpha(1)==-1);
+    assert(PicoRoomVideoAlpha(1)==-1 && frames==beforeScene+2);
+    reject=false;
+    assert(PicoRoomVideoAlpha(0)==0 && PicoRoomVideoAlpha(1)==0);
+    PicoRoomSession(session,0);
+    assert(videoAlpha.load()==Off);
     downstream.store(finish);
     PicoRoomSkipPaused(0);
     assert(!skipPausedRoom.load() && end(session,&frame)==XR_SUCCESS);

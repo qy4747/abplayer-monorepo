@@ -152,7 +152,7 @@ def check_pico_wave3(preset, steps, counts):
     return errors + [key for key, minimum in expected.items() if counts.get(key, 0) < minimum]
 
 
-def serve(root, counts, replay_id=None, preset=None, role=None):
+def serve(root, counts, replay_id=None, preset=None, role=None, *, output_profile=None):
     movie_id = 1000000000 + int(replay_id[:7], 16) if replay_id else 17
     media_prefix = "/api/quest/media/" + (replay_id or "fixture")
     primary_media = media_prefix + "-b"
@@ -205,7 +205,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 hls_url=f"/perf/{'pc5' if i == 1 else 'pc4'}/index.m3u8", cover_url="/media/a.jpg")
             if pico_perf:
                 cache_jobs[name].update(width=1920 if i == 1 else 3840, height=540 if i == 1 else 1080,
-                    duration_seconds=20, buffered_seconds=20,
+                    duration_seconds=20, buffered_seconds=20, output_profile="pico_space_pro",
                     hls_url="/wave3pc/b.m3u8" if i == 1 else "/wave3pc/a.m3u8")
     if preset == "wave2-seek":
         cache_jobs["seek"] = dict(id="seek", source="local", source_uri=f"fixture/{replay_id}/seek",
@@ -339,6 +339,11 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
             pass
 
         def json(self, obj):
+            if output_profile and role == "spatial" and isinstance(obj, dict):
+                if urlparse(self.path).path == "/api/spatial/items" and "items" in obj:
+                    obj = {**obj, "items": [{**row, "output_profile": output_profile} for row in obj["items"]]}
+                elif "id" in obj and "status" in obj:
+                    obj = {**obj, "output_profile": output_profile}
             body = json.dumps(obj).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -434,6 +439,9 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 })
             if self.path == "/api/spatial/jobs":
                 payload = json.loads(body)
+                if output_profile and payload.get("output_profile") != output_profile:
+                    counts["wrongProfile"] += 1
+                    return self.send_error(422)
                 counts["queuePosts"] += 1
                 if replay_id and payload.get("uri") != f"fixture/{replay_id}/queued":
                     counts["unexpectedQueue"] += 1
@@ -463,7 +471,10 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     return self.json({"retained": locks[ident]})
                 if action == "cancel": removed.add(ident)
                 return self.json({"ok": True})
-            if self.path == "/api/spatial/cache/clear-unretained":
+            if urlparse(self.path).path == "/api/spatial/cache/clear-unretained":
+                if output_profile and parse_qs(urlparse(self.path).query).get("output_profile") != [output_profile]:
+                    counts["wrongProfile"] += 1
+                    return self.send_error(422)
                 for ident in list(cache_jobs):
                     if not locks.get(ident): removed.add(ident)
                 counts["rotationClean"] += 1
@@ -757,7 +768,13 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     return self.send_error(401)
                 thumb = query.get("thumb") == ["true"]
                 counts["photoThumb" if thumb else "photoStereo" if stereo else "photoMono"] += 1
-                if stereo and (set(query) != {"library"} or photo[2] == "1" and counts["photoStereo"] != 1):
+                expected = {"library"}
+                if output_profile == "pico_space_pro" and not thumb:
+                    expected.add("max_edge")
+                    if query.get("max_edge") != ["4096" if stereo else "8192"]:
+                        counts["wrongPhotoSize"] += 1
+                        return self.send_error(400)
+                if stereo and (set(query) != expected or photo[2] == "1" and counts["photoStereo"] != 1):
                     return self.send_error(400)
                 if stereo and photo[2] == "2":
                     counts["photoStereoBusy"] += 1
@@ -1535,6 +1552,9 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 return self.json({"run": replay_id})
             if parsed.path == "/api/spatial/items":
                 if role == "avm": return self.send_error(404)
+                if output_profile and query.get("output_profile") != [output_profile]:
+                    counts["wrongProfile"] += 1
+                    return self.send_error(422)
                 counts["spatialCatalogs"] += 1
                 if counts["spatialOffline"]: return self.send_error(503)
                 if perf:
@@ -1717,6 +1737,9 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     counts["bili_audio"] += 1
                     path = root / "bili-audio.mp4"
             elif parsed.path == "/api/spatial/stream2d":
+                if output_profile and query.get("output_profile") != [output_profile]:
+                    counts["wrongProfile"] += 1
+                    return self.send_error(422)
                 counts["stream2d"] += 1
                 if parse_qs(parsed.query).get("source") == ["local"]:
                     counts["localStream"] += 1

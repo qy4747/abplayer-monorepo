@@ -14,7 +14,7 @@ namespace ABPlayer
     /// </summary>
     public sealed class LoungeMusicDrawer : MonoBehaviour
     {
-        static readonly Vector2 ActiveSize = new(476f, 578f);
+        static readonly Vector2 ActiveSize = new(476f, 640f);
         static readonly Vector2 IdleSize = new(420f, 276f);
         static readonly Color CardBg = new(1f, 1f, 1f, .075f);
         static readonly Color SurfaceSubtle = new(1f, 1f, 1f, .055f);
@@ -36,6 +36,7 @@ namespace ABPlayer
         RawImage discArt;
         TMP_Text ttTime, ttLyricCurrent, ttLyricNext, ttPauseLabel, ttNotice;
         int queuePage, lastLyricLine = -2;
+        LoungeLyrics lastLyrics;
         bool lastHadSong;
 
         public bool IsOpen => host != null && host.IsOpen;
@@ -63,7 +64,8 @@ namespace ABPlayer
                 captureLayer: OverlayCaptureLayers.PlaybackPopover,
                 style: style,
                 sharedUiParent: sharedUiParent,
-                owner: topBar);
+                owner: topBar,
+                maxTextureSize: 1440);
             contentRoot = Rect(host.Front, "Drawer Content");
             Stretch(contentRoot);
 
@@ -204,10 +206,17 @@ namespace ABPlayer
             host.SetRenderInterval(audioCtrl && audioCtrl.State == 2 ? 2 : 1);
 
             float w = size.x;
-            string heading = song != null && song.Entitlement == "preview" ? "♪ 试听唱片" : "♪ 漫听唱片";
-            var hdr = PlaceLabel(contentRoot, "Heading", heading, 20f, 16f, 180f, 36f, 20f, AccentTint, false);
+            string heading = song != null && song.Entitlement == "preview" ? "唱片 · 试听" : "唱片";
+            var hdr = PlaceLabel(contentRoot, "Heading", heading, 20f, 16f, 152f, 36f, 20f, AccentTint, false);
             hdr.fontStyle = FontStyles.Bold;
-            PlacePill(contentRoot, "去曲库选歌", w - 216f, 12f, 124f, 38f, OpenMusicLibrary, selected: song == null, fontSize: 16f);
+            if (song != null)
+            {
+                PlacePill(contentRoot, "去曲库", w - 196f, 10f, 104f, 42f, OpenMusicLibrary, fontSize: 18f);
+            }
+            else
+            {
+                PlacePill(contentRoot, "去曲库选歌", w - 216f, 12f, 124f, 38f, OpenMusicLibrary, selected: true, fontSize: 16f);
+            }
             PlacePill(contentRoot, "关闭", w - 84f, 12f, 68f, 38f, () => Close(), fontSize: 16f);
             Surface(PlaceBox(contentRoot, "HeaderDivider", 18f, 58f, w - 36f, 1f), new Color(1f, 1f, 1f, .10f), false);
 
@@ -216,7 +225,7 @@ namespace ABPlayer
                 BuildVinylDisc(contentRoot, 24f, 80f, 112f, null);
                 var idleTitle = PlaceLabel(contentRoot, "IdleTitle", "尚未点歌", 156f, 88f, w - 176f, 34f, 22f, InkPrimary, false);
                 idleTitle.fontStyle = FontStyles.Bold;
-                var idleHint = PlaceLabel(contentRoot, "IdleHint", "支持网盘音频与 i短剧音乐源，\n看漫画或浏览片库时可随时暂停切歌",
+                var idleHint = PlaceLabel(contentRoot, "IdleHint", "选歌后，在这里开启悬浮歌词\n或进入音乐舞台",
                     156f, 126f, w - 176f, 68f, 16f, InkMuted, false);
                 idleHint.textWrappingMode = TextWrappingModes.Normal;
 
@@ -240,8 +249,8 @@ namespace ABPlayer
 
             var lyrBox = PlaceBox(contentRoot, "LyricsBox", 154f, 130f, w - 174f, 64f);
             RoundedSurface(lyrBox, SurfaceSubtle, 10f, false);
-            ttLyricCurrent = PlaceLabel(lyrBox, "LyricNow", "", 10f, 6f, w - 194f, 30f, 15f, AccentTint, false);
-            ttLyricNext = PlaceLabel(lyrBox, "LyricNext", "", 10f, 36f, w - 194f, 22f, 13f, InkSubtle, false);
+            ttLyricCurrent = PlaceLabel(lyrBox, "LyricNow", "", 10f, 3f, w - 194f, 31f, 19f, Color.white);
+            ttLyricNext = PlaceLabel(lyrBox, "LyricNext", "", 10f, 33f, w - 194f, 26f, 16f, InkMuted);
 
             // Interactive seek bar + clock.
             var seekBar = PlaceBox(contentRoot, "SeekBar", 20f, 202f, w - 134f, 28f);
@@ -260,8 +269,12 @@ namespace ABPlayer
             PlacePill(contentRoot, "下曲", 270f, tY, 84f, 40f, () => audioCtrl?.NextTrack(1), fontSize: 17f);
             PlacePill(contentRoot, "停止", 362f, tY, 94f, 40f, () => { audioCtrl?.Stop(); Rebuild(); }, fontSize: 17f);
 
-            // Options row (Audio preset + optional Quality).
-            float oY = 284f;
+            PlacePill(contentRoot, "悬浮歌词", 20f, 288f, 212f, 48f,
+                () => OpenStage(inScene: true), fontSize: 21f);
+            PlacePill(contentRoot, "音乐舞台", 242f, 288f, 214f, 48f,
+                () => OpenStage(inScene: false), selected: true, fontSize: 21f);
+
+            float oY = 346f;
             if (song.Qualities.Count > 1)
             {
                 int qIdx = Math.Max(0, song.Qualities.FindIndex(q => q.id == song.Quality));
@@ -283,20 +296,20 @@ namespace ABPlayer
             }
 
             // Inline Queue Picker ("当前队列选歌").
-            Surface(PlaceBox(contentRoot, "QueueDivider", 20f, 326f, w - 40f, 1f), new Color(1f, 1f, 1f, .10f), false);
+            Surface(PlaceBox(contentRoot, "QueueDivider", 20f, 388f, w - 40f, 1f), new Color(1f, 1f, 1f, .10f), false);
             var queue = audioCtrl.Queue;
             int total = queue?.Count ?? 0;
             int totalPages = Math.Max(1, (total + QueuePerPage - 1) / QueuePerPage);
             queuePage = Mathf.Clamp(queuePage, 0, totalPages - 1);
 
-            PlaceLabel(contentRoot, "QueueTitle", $"当前队列 · 共 {total} 首", 20f, 334f, 220f, 28f, 16f, InkMuted, false);
+            PlaceLabel(contentRoot, "QueueTitle", $"当前队列 · 共 {total} 首", 20f, 396f, 220f, 28f, 16f, InkMuted, false);
             if (totalPages > 1)
             {
                 if (queuePage > 0)
-                    PlacePill(contentRoot, "‹", w - 140f, 332f, 36f, 28f, () => { queuePage--; Rebuild(); }, fontSize: 16f);
-                PlaceLabel(contentRoot, "QPage", $"{queuePage + 1}/{totalPages}", w - 102f, 334f, 44f, 26f, 14f, InkSubtle, true);
+                    PlacePill(contentRoot, "‹", w - 140f, 394f, 36f, 28f, () => { queuePage--; Rebuild(); }, fontSize: 16f);
+                PlaceLabel(contentRoot, "QPage", $"{queuePage + 1}/{totalPages}", w - 102f, 396f, 44f, 26f, 14f, InkSubtle, true);
                 if (queuePage + 1 < totalPages)
-                    PlacePill(contentRoot, "›", w - 56f, 332f, 36f, 28f, () => { queuePage++; Rebuild(); }, fontSize: 16f);
+                    PlacePill(contentRoot, "›", w - 56f, 394f, 36f, 28f, () => { queuePage++; Rebuild(); }, fontSize: 16f);
             }
 
             int start = queuePage * QueuePerPage;
@@ -305,7 +318,7 @@ namespace ABPlayer
                 int idx = start + i;
                 var item = queue[idx];
                 bool active = ReferenceEquals(item, audioCtrl.Track);
-                float rowY = 368f + i * 44f;
+                float rowY = 430f + i * 44f;
                 string prefix = active ? "♪ " : $"{idx + 1:00}  ";
                 string suffix = string.IsNullOrWhiteSpace(item.Artist) ? "" : " · " + item.Artist;
                 var rowBtn = PlacePill(contentRoot, prefix + item.Label + suffix, 20f, rowY, w - 40f, 38f,
@@ -323,6 +336,13 @@ namespace ABPlayer
 
             RefreshDynamicFields();
             host.PlaceAtAnchor(player);
+        }
+
+        void OpenStage(bool inScene)
+        {
+            if (!audioCtrl || !audioCtrl.HasSong) return;
+            Close();
+            LoungeMusicStage.EnterOrRecenter(inScene);
         }
 
         void BuildVinylDisc(Transform parent, float x, float y, float discSize, Texture2D coverTex)
@@ -407,8 +427,9 @@ namespace ABPlayer
             }
             if (!ttLyricCurrent) return;
             var lyrics = audioCtrl.Lyrics;
-            int index = lyrics?.IndexAt(pos) ?? -1;
-            if (index == lastLyricLine) return;
+            int index = lyrics?.IndexAt(audioCtrl.LyricPositionMs) ?? -1;
+            if (index == lastLyricLine && ReferenceEquals(lastLyrics, lyrics)) return;
+            lastLyrics = lyrics;
             lastLyricLine = index;
             if (index < 0)
             {

@@ -263,6 +263,19 @@ public final class PlayerAPI implements VideoOutput.Events {
         long bw = (d != null && d.videoTrack != null) ? Math.max(0L, d.videoTrack.bandwidth) : 0L;
         boolean isLocal = d != null && ("local".equalsIgnoreCase(d.source) || isLocalNetworkUrl(d.primaryUrl()));
         boolean high = bw >= HIGH_BITRATE_BPS || (isLocal && bw >= LOCAL_HIGH_BITRATE_BPS);
+        if (d != null && d.primaryUrl() != null && d.primaryUrl().contains("/api/spatial/enhance/")) {
+            // Ultra-low-latency LAN profile for PC realtime enhancement streams (0.5s short-GOP memory HLS).
+            int playMs = standby ? 350 : 250;
+            int rebufferMs = 600;
+            int minMs = 1500;
+            int maxMs = 4500;
+            Log.i("PlayerAPI", "buffer_profile enhance_realtime minMs=" + minMs + " maxMs=" + maxMs
+                + " playMs=" + playMs + " rebufferMs=" + rebufferMs + " standby=" + standby);
+            return new DefaultLoadControl.Builder()
+                .setBufferDurationsMs(minMs, maxMs, playMs, rebufferMs)
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .build();
+        }
         if (d != null && VodLoadControl.applies(d.primaryUrl(), d.live, d.seekable)) {
             long audio = d.hasAudioTrack() ? Math.max(0L, d.audioTrack.bandwidth) : 0;
             long total = bw <= 0 ? 0 : Math.min(bw, Integer.MAX_VALUE) + Math.min(audio, Integer.MAX_VALUE);
@@ -357,6 +370,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         boolean bypassCache = true;
         boolean isExternalLaunch;
         boolean bilibiliRangeCompat;
+        boolean picoHdrOriginal;
         int deliveryId;
         int authVersion;
         String activeQuality = "";
@@ -430,6 +444,8 @@ public final class PlayerAPI implements VideoOutput.Events {
             d.live = root.optBoolean("live", false);
             d.bypassCache = root.optBoolean("bypassCache", true);
             d.isExternalLaunch = root.optBoolean("isExternalLaunch", false);
+            d.picoHdrOriginal = !d.isExternalLaunch && d.avmFileId > 0 && "local".equals(d.source)
+                && root.optBoolean("picoHdrOriginal", false);
             d.deliveryId = root.optInt("deliveryId", 0);
             d.authVersion = root.optInt("authVersion", 0);
             d.activeQuality = root.optString("activeQuality", "");
@@ -535,7 +551,9 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     private float playbackVolume = 1f;
     private float playbackSpeed = 1f;
-    private boolean wantPlay, flat = true, pano, sendTime = true, sendProgress = true;
+    private volatile boolean wantPlay;
+    private boolean flat = true, pano, sendTime = true, sendProgress = true;
+    private final BilibiliMirror.History videoCdn = new BilibiliMirror.History(), audioCdn = new BilibiliMirror.History();
     private int routeVersion;
 
     static final class Slot {
@@ -548,7 +566,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         boolean adjacentOpened;
         final List<OkHttpClient> clients = new ArrayList<>();
         VodLoadControl vod;
-        BilibiliMirror mirror;
+        final List<BilibiliMirror> mirrors = new ArrayList<>();
         OkHttpClient client;
         ExoPlayer player;
         volatile Format frameFormat;
@@ -659,10 +677,8 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     private void cancelSlotCalls(Slot slot) {
         if (slot == null) return;
-        if (slot.mirror != null) {
-            slot.mirror.cancel();
-            slot.mirror = null;
-        }
+        for (BilibiliMirror mirror : slot.mirrors) mirror.cancel();
+        slot.mirrors.clear();
         for (OkHttpClient c : slot.clients) {
             if (c == null) continue;
             for (Call call : c.dispatcher().queuedCalls())
@@ -969,6 +985,16 @@ public final class PlayerAPI implements VideoOutput.Events {
         }
     };
 
+    private long activeNetworkHandle() {
+        try {
+            android.net.ConnectivityManager manager = context.getSystemService(android.net.ConnectivityManager.class);
+            android.net.Network network = manager == null ? null : manager.getActiveNetwork();
+            return network == null ? 0 : network.getNetworkHandle();
+        } catch (SecurityException ignored) {
+            return 0;
+        }
+    }
+
     /**
      * Builds a track-scoped DataSource.Factory with per-hop OkHttp header enforcement,
      * Host/Range stripping, strict origin gating for auth headers, DefaultDataSource
@@ -1006,15 +1032,18 @@ public final class PlayerAPI implements VideoOutput.Events {
                 return chain.proceed(next.build());
             });
         Descriptor d = s.descriptor;
-        if (s.vod != null && "video".equals(trackRole) && "bilibili".equals(d.source)
+        boolean audio = "audio".equals(trackRole);
+        TrackSpec track = audio ? d.audioTrack : d.videoTrack;
+        int index = audio ? s.audioUrlIndex : s.videoUrlIndex;
+        BilibiliMirror mirror = null;
+        if (s.vod != null && ("video".equals(trackRole) || audio) && "bilibili".equals(d.source)
                 && d.contentKey.startsWith("bili:") && !d.isExternalLaunch && !effectiveStrict
-                && d.videoTrack != null && d.durlSegments.isEmpty() && bypassCache
-                && d.videoTrack.urls.size() > s.videoUrlIndex + 1) {
-            // Only the scoped network interceptor is shared with the alternate request.
-            // It already has explicit byte bounds and cannot affect normal error failover.
-            s.mirror = new BilibiliMirror(clientBuilder.build(), d.videoTrack.urls, s.videoUrlIndex,
-                () -> s.vod.slowDemandBps);
-            clientBuilder.addInterceptor(s.mirror);
+                && track != null && d.durlSegments.isEmpty() && bypassCache && track.urls.size() > index + 1) {
+            // Only the final result counts as a track failure. Every candidate keeps per-hop header scoping.
+            mirror = new BilibiliMirror(clientBuilder.build(), track.urls, index,
+                () -> audio ? 0 : s.vod.slowDemandBps, () -> s == active && wantPlay,
+                track.bandwidth, audio, d.bilibiliRangeCompat, audio ? audioCdn : videoCdn, activeNetworkHandle());
+            s.mirrors.add(mirror);
         }
         if (trackRole != null && !trackRole.isEmpty()) {
             clientBuilder.addInterceptor(chain -> {
@@ -1033,7 +1062,8 @@ public final class PlayerAPI implements VideoOutput.Events {
                 }
             });
         }
-        if (s.descriptor.bilibiliRangeCompat && ("video".equals(trackRole) || "audio".equals(trackRole))) {
+        if (mirror != null) clientBuilder.addInterceptor(mirror);
+        if (s.descriptor.bilibiliRangeCompat && ("video".equals(trackRole) || audio)) {
             // Inside the failure tracker: a rejected probe alone is not a failed playback.
             clientBuilder.addInterceptor(new BilibiliRangeInterceptor(activeUrl));
         }
@@ -1540,6 +1570,34 @@ public final class PlayerAPI implements VideoOutput.Events {
         }
     }
 
+    // Media3 can report READY for audio-only playback or when none of a movie's
+    // audio tracks are decodable. In either case use the desktop's compatible stream.
+    private static boolean supportsPcHdrOriginal(Tracks tracks) {
+        boolean video = false, hasAudio = false, audio = false;
+        for (Tracks.Group group : tracks.getGroups()) {
+            int type = group.getType();
+            if (type == C.TRACK_TYPE_AUDIO) hasAudio = true;
+            else if (type != C.TRACK_TYPE_VIDEO) continue;
+            for (int i = 0; i < group.length; i++) {
+                if (!group.isTrackSelected(i) || !group.isTrackSupported(i)) continue;
+                if (type == C.TRACK_TYPE_AUDIO) {
+                    audio = true;
+                    continue;
+                }
+                Format f = group.getTrackFormat(i);
+                if (f.colorInfo == null || (f.colorInfo.colorTransfer != C.COLOR_TRANSFER_ST2084
+                    && f.colorInfo.colorTransfer != C.COLOR_TRANSFER_HLG)) continue;
+                if (!"video/hevc".equals(f.sampleMimeType) && !"video/av01".equals(f.sampleMimeType)) continue;
+                try {
+                    video |= DecodeCapabilities.supports(f.sampleMimeType, f.width, f.height, f.frameRate, true);
+                } catch (RuntimeException unavailable) {
+                    return false;
+                }
+            }
+        }
+        return video && (!hasAudio || audio);
+    }
+
     private void reportTextTrackAvailability(Slot s, Tracks tracks) {
         if (s != active || tracks == null) return;
         boolean hasText = false;
@@ -1707,6 +1765,11 @@ public final class PlayerAPI implements VideoOutput.Events {
                         }
                     }
                     @Override public void onPlaybackStateChanged(int state) {
+                        if (state == Player.STATE_READY && picoPlayer && s.descriptor.picoHdrOriginal
+                                && s.player != null && !supportsPcHdrOriginal(s.player.getCurrentTracks())) {
+                            failSlot(s, "PICO_HDR_TRACK_UNSUPPORTED");
+                            return;
+                        }
                         if (s.input != null) {
                             if (state == Player.STATE_READY) s.input.onPlayerReady();
                             else s.input.setPlayerBuffering(state == Player.STATE_BUFFERING);
@@ -2149,6 +2212,37 @@ public final class PlayerAPI implements VideoOutput.Events {
     public void SetOnDevice3DParams(float strength, float convergence) {
         output.setOnDevice3DParams(strength, convergence);
     }
+    public void SetOnDevice3DSharpness(int level) {
+        main.post(() -> output.setOnDevice3DSharpness(level));
+    }
+    public void SetOnDevice3DAdvancedParams(
+        float strength,
+        float convergence,
+        float depthContrast,
+        float adaptiveContrast,
+        boolean depthFilter,
+        boolean smoothing,
+        boolean edgeBlend
+    ) {
+        main.post(() -> output.setOnDevice3DAdvancedParams(
+            strength, convergence, depthContrast, adaptiveContrast,
+            depthFilter, smoothing, edgeBlend));
+    }
+    public void SetVideoEnhanceConfig(int srMode, float srStrength) {
+        main.post(() -> output.setVideoEnhanceConfig(srMode, srStrength));
+    }
+    public void RefreshDisplayTiming() {
+        output.refreshDisplayTimingAsync();
+    }
+    public int GetThermalStatus() {
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) return pm.getCurrentThermalStatus();
+            } catch (RuntimeException ignored) {}
+        }
+        return 0;
+    }
     public void NotifyOnDevice3DDiscontinuity() {
         main.post(() -> {
             if (active != null && active.input != null) {
@@ -2206,4 +2300,5 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     public void SetPanoDisparity(float disparity) { output.setPanoDisparity(disparity); }
     public void SetPanoZoom(float zoom) { output.setPanoZoom(zoom); }
+    public void SetPictureSaturation(float saturation) { output.setPictureSaturation(saturation); }
 }

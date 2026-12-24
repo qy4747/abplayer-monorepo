@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -209,11 +210,156 @@ namespace ABPlayer
             field.richText=false; field.textComponent.richText=false; field.lineType=TMP_InputField.LineType.SingleLine;
             field.restoreOriginalTextOnEscape=false;
             ((TMP_Text)field.placeholder).text=placeholder; field.SetTextWithoutNotify(value);
-            void Finish(string input) { field.DeactivateInputField(); submit?.Invoke(input.Trim()); }
+            string committed=(value ?? "").Trim();
+            var helper=field.gameObject.GetComponent<QuestInputFieldKeyboardHelper>() ?? field.gameObject.AddComponent<QuestInputFieldKeyboardHelper>();
+            helper.Bind(field);
+            void Finish(string input)
+            {
+                field.DeactivateInputField(clearSelection: true);
+                var es=EventSystem.current;
+                if (es && !es.alreadySelecting && es.currentSelectedGameObject == field.gameObject) es.SetSelectedGameObject(null);
+                submit?.Invoke((input ?? "").Trim());
+            }
             field.onSubmit.AddListener(Finish);
             var search=field.GetComponentInChildren<Button>(true);
-            search.name="搜索"; search.onClick.AddListener(()=>Finish(field.text));
+            search.name="搜索";
+            search.onClick.AddListener(()=>
+            {
+                if (string.IsNullOrWhiteSpace(field.text) && committed.Length == 0)
+                    helper.FocusAndOpenKeyboard();
+                else
+                    Finish(field.text);
+            });
             return field;
+        }
+    }
+    internal sealed class QuestInputFieldKeyboardHelper : MonoBehaviour, IPointerDownHandler, IPointerClickHandler
+    {
+        static bool questDeviceFlagPatched;
+        static bool questDevicePatchWarned;
+        TMP_InputField field;
+        float lastActivateAt = -10f;
+        bool suppressEndEditClear;
+
+        internal bool IsActivationPending =>
+            field && !field.isFocused && (Time.unscaledTime - lastActivateAt) < 0.25f;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+        static void EnsureQuestTmpKeyboardSupport()
+        {
+            if (questDeviceFlagPatched) return;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (!CatalogPaginationRules.ShouldForceTouchScreenKeyboard(SystemInfo.deviceModel, isAndroidPlayer: true))
+            {
+                questDeviceFlagPatched = true;
+                return;
+            }
+            try
+            {
+                const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+                var tmpType = typeof(TMP_InputField);
+                var isQuestField = tmpType.GetField("s_IsQuestDevice", flags);
+                var evaluatedField = tmpType.GetField("s_IsQuestDeviceEvaluated", flags);
+                if (isQuestField != null && evaluatedField != null)
+                {
+                    isQuestField.SetValue(null, true);
+                    evaluatedField.SetValue(null, true);
+                    questDeviceFlagPatched = true;
+                }
+                else if (!questDevicePatchWarned)
+                {
+                    questDevicePatchWarned = true;
+                    Debug.LogWarning("[QuestKeyboard] TMP_InputField static Quest fields not found; falling back to default IME check.");
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!questDevicePatchWarned)
+                {
+                    questDevicePatchWarned = true;
+                    Debug.LogWarning($"[QuestKeyboard] Failed to patch TMP_InputField Quest flag: {ex.GetType().Name}");
+                }
+            }
+#else
+            questDeviceFlagPatched = true;
+#endif
+        }
+
+        void Awake() => EnsureQuestTmpKeyboardSupport();
+
+        internal void Bind(TMP_InputField target)
+        {
+            if (field == target) return;
+            if (field) field.onEndEdit.RemoveListener(OnFieldEndEdit);
+            field = target;
+            if (field) field.onEndEdit.AddListener(OnFieldEndEdit);
+        }
+
+        void OnDestroy()
+        {
+            if (field) field.onEndEdit.RemoveListener(OnFieldEndEdit);
+        }
+
+        void OnFieldEndEdit(string _)
+        {
+            if (!field || field.isFocused || suppressEndEditClear) return;
+            var es = EventSystem.current;
+            if (es && !es.alreadySelecting && es.currentSelectedGameObject == field.gameObject)
+                es.SetSelectedGameObject(null);
+        }
+
+        public void OnPointerDown(PointerEventData eventData)
+        {
+            if (eventData == null || eventData.button != PointerEventData.InputButton.Left) return;
+            EnsureKeyboardOnInteraction(forceReopenIfHidden: false);
+        }
+
+        public void OnPointerClick(PointerEventData eventData)
+        {
+            if (eventData == null || eventData.button != PointerEventData.InputButton.Left) return;
+            EnsureKeyboardOnInteraction(forceReopenIfHidden: false);
+        }
+
+        internal void FocusAndOpenKeyboard() => EnsureKeyboardOnInteraction(forceReopenIfHidden: true);
+
+        void EnsureKeyboardOnInteraction(bool forceReopenIfHidden)
+        {
+            if (!field || !field.IsActive() || !field.IsInteractable() || field.readOnly || field.shouldHideSoftKeyboard)
+                return;
+
+            float now = Time.unscaledTime;
+            if (!field.isFocused)
+            {
+                lastActivateAt = now;
+                var es = EventSystem.current;
+                if (es && !es.alreadySelecting && es.currentSelectedGameObject != field.gameObject)
+                    es.SetSelectedGameObject(field.gameObject);
+                field.ActivateInputField();
+                return;
+            }
+
+            if (!TouchScreenKeyboard.isSupported) return;
+            var kb = field.touchScreenKeyboard;
+            bool kbVisible = TouchScreenKeyboard.visible && kb != null && kb.active &&
+                kb.status == TouchScreenKeyboard.Status.Visible;
+            if (kbVisible) return;
+            if (!forceReopenIfHidden && now - lastActivateAt < 0.65f) return;
+
+            lastActivateAt = now;
+            suppressEndEditClear = true;
+            try
+            {
+                field.DeactivateInputField(clearSelection: true);
+                var es = EventSystem.current;
+                if (es && !es.alreadySelecting && es.currentSelectedGameObject == field.gameObject)
+                    es.SetSelectedGameObject(null);
+            }
+            finally
+            {
+                suppressEndEditClear = false;
+            }
+            field.Select();
+            field.ActivateInputField();
         }
     }
     internal sealed class CatalogTagInk : MonoBehaviour
@@ -300,104 +446,114 @@ namespace ABPlayer
             image.pixelsPerUnitMultiplier = Mathf.Clamp(baseBorder / radius, 0.05f, 32f);
         }
     }
-    internal sealed class RoundedCoverCropper : MonoBehaviour
+    /// <summary>
+    /// Aspect-crops a rounded RawImage using a SINGLE shared RoundedFeatherRect material (_UseUV1Rect = 1)
+    /// by writing uncropped quad UV (TEXCOORD1) and live half-size (TEXCOORD2) into the mesh vertices.
+    /// Eliminates per-card Material cloning (25-30 extra draw calls) and per-frame material sync stalls.
+    /// </summary>
+    internal sealed class RoundedCoverCropper : MonoBehaviour, IMeshModifier
     {
-        static readonly int HalfWidthId = Shader.PropertyToID("_HalfWidth");
-        static readonly int HalfHeightId = Shader.PropertyToID("_HalfHeight");
-        static readonly int RadiusId = Shader.PropertyToID("_Radius");
-        static readonly int FeatherId = Shader.PropertyToID("_Feather");
-        static readonly int UvRectXId = Shader.PropertyToID("_UVRectX");
-        static readonly int UvRectYId = Shader.PropertyToID("_UVRectY");
-        static readonly int UvRectWId = Shader.PropertyToID("_UVRectW");
-        static readonly int UvRectHId = Shader.PropertyToID("_UVRectH");
-        static readonly int UseUv1RectId = Shader.PropertyToID("_UseUV1Rect");
-
         RawImage raw;
-        Material instance;
-        Material source;
-        Material lastRenderedMat;
-        bool syncPending;
-        float radius = 16f, feather = 1.5f, verticalBias = 0.72f;
+        float verticalBias = 0.72f;
         Vector4 lastKey;
 
-        public void Bind(RawImage target, Material template, float cornerRadius, float featherPx = 1.5f, float verticalAnchor = 0.72f)
+        public void Bind(RawImage target, Material sharedRoundedMat, float cornerRadius, float featherPx = 1.5f, float verticalAnchor = 0.72f)
         {
-            if (raw && raw != target) raw.UnregisterDirtyMaterialCallback(ScheduleSync);
-            if (raw != target) target.RegisterDirtyMaterialCallback(ScheduleSync);
             raw = target;
-            radius = cornerRadius;
-            feather = featherPx;
             verticalBias = verticalAnchor;
-            if (instance && source != template) { Destroy(instance); instance = null; }
-            source = template;
-            if (template)
-            {
-                if (!instance) instance = new Material(template);
-                raw.material = instance;
-            }
-            raw.uvRect = new Rect(0f, 0f, 1f, 1f);
+            if (sharedRoundedMat && raw.material != sharedRoundedMat)
+                raw.material = sharedRoundedMat;
+            EnsureCanvasChannels();
             lastKey = Vector4.zero;
-            lastRenderedMat = null;
             Sync();
+            if (raw) raw.SetVerticesDirty();
         }
 
-        void OnEnable() { lastRenderedMat = null; Sync(); }
-        void OnRectTransformDimensionsChange() => Sync();
-        void ScheduleSync() => syncPending = true;
-        void LateUpdate()
+        void OnEnable()
         {
-            if (!syncPending) return;
-            syncPending = false;
+            EnsureCanvasChannels();
+            lastKey = Vector4.zero;
             Sync();
+            if (raw) raw.SetVerticesDirty();
         }
-        void OnDestroy()
+
+        void OnRectTransformDimensionsChange()
         {
-            if (raw) raw.UnregisterDirtyMaterialCallback(ScheduleSync);
-            if (instance) Destroy(instance);
-            instance = null;
-            lastRenderedMat = null;
+            Sync();
+            if (raw) raw.SetVerticesDirty();
+        }
+
+        void EnsureCanvasChannels()
+        {
+            if (!raw) raw = GetComponent<RawImage>();
+            if (!raw) return;
+            const AdditionalCanvasShaderChannels needed =
+                AdditionalCanvasShaderChannels.TexCoord1 | AdditionalCanvasShaderChannels.TexCoord2;
+            var canvas = raw.canvas;
+            if (canvas && (canvas.additionalShaderChannels & needed) != needed)
+                canvas.additionalShaderChannels |= needed;
+            var root = canvas ? canvas.rootCanvas : null;
+            if (root && root != canvas && (root.additionalShaderChannels & needed) != needed)
+                root.additionalShaderChannels |= needed;
+        }
+
+        public void ModifyMesh(Mesh mesh) { }
+
+        public void ModifyMesh(VertexHelper vh)
+        {
+            if (!enabled || vh == null) return;
+            if (!raw) raw = GetComponent<RawImage>();
+            if (!raw) return;
+            Rect r = raw.rectTransform.rect;
+            if (r.width <= 1f || r.height <= 1f) return;
+            float halfW = r.width * 0.5f;
+            float halfH = r.height * 0.5f;
+            float invW = 1f / r.width;
+            float invH = 1f / r.height;
+            UIVertex v = default;
+            int count = vh.currentVertCount;
+            for (int i = 0; i < count; i++)
+            {
+                vh.PopulateUIVertex(ref v, i);
+                v.uv1 = new Vector2(Mathf.Clamp01((v.position.x - r.xMin) * invW), Mathf.Clamp01((v.position.y - r.yMin) * invH));
+                v.uv2 = new Vector2(halfW, halfH);
+                vh.SetUIVertex(v, i);
+            }
         }
 
         public void Sync()
         {
-            if (!enabled || !raw || !instance || raw.material != instance) return;
-            if (raw.uvRect != new Rect(0f, 0f, 1f, 1f)) raw.uvRect = new Rect(0f, 0f, 1f, 1f);
+            if (!enabled) return;
+            if (!raw) raw = GetComponent<RawImage>();
+            if (!raw) return;
             var r = raw.rectTransform.rect;
             if (r.width <= 0.5f || r.height <= 0.5f) return;
             var tex = raw.texture;
             float tw = tex ? tex.width : r.width;
             float th = tex ? tex.height : r.height;
-            var rendered = raw.materialForRendering;
             var key = new Vector4(r.width, r.height, tw, th);
-            if (key == lastKey && rendered == lastRenderedMat) return;
+            if (key == lastKey) return;
             lastKey = key;
-            lastRenderedMat = rendered;
 
             float targetAspect = r.width / r.height;
             float texAspect = tw / Mathf.Max(1f, th);
-            float ux = 0f, uy = 0f, uw = 1f, uh = 1f;
-            if (tex && !Mathf.Approximately(targetAspect, texAspect))
+            Rect nextUv;
+            if (!tex || Mathf.Abs(targetAspect - texAspect) < 0.01f)
             {
-                if (texAspect > targetAspect) { uw = targetAspect / texAspect; ux = (1f - uw) * 0.5f; }
-                else { uh = texAspect / targetAspect; uy = (1f - uh) * verticalBias; }
+                nextUv = new Rect(0f, 0f, 1f, 1f);
             }
-            Apply(instance, r.width * 0.5f, r.height * 0.5f, ux, uy, uw, uh);
-            // UGUI Mask clones `instance` via StencilMaterial.Add; mirror live crop uniforms onto the
-            // active masked copy so downloaded textures never stay frozen at UV (0,0,1,1).
-            if (rendered && rendered != instance) Apply(rendered, r.width * 0.5f, r.height * 0.5f, ux, uy, uw, uh);
-        }
-
-        void Apply(Material mat, float halfW, float halfH, float ux, float uy, float uw, float uh)
-        {
-            mat.SetFloat(HalfWidthId, halfW);
-            mat.SetFloat(HalfHeightId, halfH);
-            mat.SetFloat(RadiusId, radius);
-            mat.SetFloat(FeatherId, feather);
-            mat.SetFloat(UvRectXId, ux);
-            mat.SetFloat(UvRectYId, uy);
-            mat.SetFloat(UvRectWId, uw);
-            mat.SetFloat(UvRectHId, uh);
-            mat.SetFloat(UseUv1RectId, 0f);
+            else if (texAspect > targetAspect)
+            {
+                float uw = targetAspect / texAspect;
+                nextUv = new Rect((1f - uw) * 0.5f, 0f, uw, 1f);
+            }
+            else
+            {
+                float uh = texAspect / targetAspect;
+                nextUv = new Rect(0f, (1f - uh) * verticalBias, 1f, uh);
+            }
+            if (raw.uvRect != nextUv)
+                raw.uvRect = nextUv;
         }
     }
 }

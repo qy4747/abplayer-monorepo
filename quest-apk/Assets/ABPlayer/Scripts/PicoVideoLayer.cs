@@ -8,6 +8,7 @@ namespace ABPlayer
 {
     // SDK 6.3.2's component fixes external Android surfaces at 1024x1024.
     // Use the same public render API, but allocate the actual video dimensions.
+    [DefaultExecutionOrder(110)] // LateUpdate fallback follows EnvironmentScreenHole (105).
     public sealed class PicoVideoLayer : MonoBehaviour
     {
         public int externalSurfaceWidth, externalSurfaceHeight, compositionDepth = -1;
@@ -19,16 +20,19 @@ namespace ABPlayer
         public event Action externalSurfaceObjectCreated;
         public event Action<PicoVideoLayer> Failed;
         public bool Panorama { get; set; }
+        public bool Cylinder { get; set; }
         public Rect Destination { get; set; } = new Rect(0, 0, 1, 1);
 
         static readonly float[] Identity = { 1,0,0, 0,1,0, 0,0,1, 1,0,0, 0,1,0, 0,0,1 };
         PXR_CompositionLayer.OverlayShape Shape => Panorama
-            ? PXR_CompositionLayer.OverlayShape.Equirect : PXR_CompositionLayer.OverlayShape.Quad;
+            ? PXR_CompositionLayer.OverlayShape.Equirect
+            : (Cylinder ? PXR_CompositionLayer.OverlayShape.Cylinder : PXR_CompositionLayer.OverlayShape.Quad);
         IntPtr submit;
         bool bound, failed;
         int warmupFrames;
         IntPtr pendingSurface;
         public bool HasSwappedFrame => bound && packing != 0 && !failed;
+        public int Packing => packing;
         bool reportedSubmission;
         int submitErrors, lastRenderCallback = -1;
         double nextStatus;
@@ -37,6 +41,8 @@ namespace ABPlayer
         // otherwise look like successful submissions and leave the picture hidden.
         [DllImport(PXR_Plugin.PXR_PLATFORM_DLL, CallingConvention = CallingConvention.Cdecl)]
         static extern int Pxr_SubmitLayerQuad(IntPtr layer);
+        [DllImport(PXR_Plugin.PXR_PLATFORM_DLL, CallingConvention = CallingConvention.Cdecl)]
+        static extern int Pxr_SubmitLayerCylinder(IntPtr layer);
         [DllImport(PXR_Plugin.PXR_PLATFORM_DLL, CallingConvention = CallingConvention.Cdecl)]
         static extern int Pxr_SubmitLayerEquirect(IntPtr layer);
         static bool qualitySupersampling = true;
@@ -141,7 +147,9 @@ namespace ABPlayer
                         // A single Surface. Eye selection uses only imageRect, never the additional 3D split flag.
                         layerFlags = (uint)PxrLayerCreateFlags.PxrLayerFlagAndroidSurface
                     });
-                    submit = Marshal.AllocHGlobal(Panorama ? Marshal.SizeOf<PxrLayerEquirect2>() : Marshal.SizeOf<PxrLayerQuad2>());
+                    submit = Marshal.AllocHGlobal(Panorama
+                        ? Marshal.SizeOf<PxrLayerEquirect2>()
+                        : (Cylinder ? Marshal.SizeOf<PxrLayerCylinder2>() : Marshal.SizeOf<PxrLayerQuad2>()));
                 }
                 IntPtr surface = IntPtr.Zero;
                 int result = PXR_Plugin.Render.UPxr_GetLayerAndroidSurface(LayerId, 0, ref surface);
@@ -264,6 +272,17 @@ namespace ABPlayer
                     layer.lowerVerticalAngleLeft = layer.lowerVerticalAngleRight = (Destination.yMin - .5f) * Mathf.PI;
                     Marshal.StructureToPtr(layer, submit, false);
                     result = Pxr_SubmitLayerEquirect(submit);
+                }
+                else if (Cylinder)
+                {
+                    var size = transform.lossyScale;
+                    float radius = Mathf.Max(0.05f, size.z);
+                    var layer = new PxrLayerCylinder2 { header = header, poseLeft = pose, poseRight = pose };
+                    layer.radiusLeft = layer.radiusRight = radius;
+                    layer.centralAngleLeft = layer.centralAngleRight = Mathf.Abs(size.x) / radius;
+                    layer.heightLeft = layer.heightRight = Mathf.Abs(size.y);
+                    Marshal.StructureToPtr(layer, submit, false);
+                    result = Pxr_SubmitLayerCylinder(submit);
                 }
                 else
                 {

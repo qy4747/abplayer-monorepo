@@ -15,6 +15,7 @@ namespace ABPlayer.SceneKit
         CommentPlacement comments;
         bool link = true, mirror;
         float decay = .45f;
+        float screenCurveRadius;
         Color accent = new(.42f,.76f,1);
 
         [MenuItem("ABPlayer/Scene Kit/Export Quest scene")]
@@ -33,7 +34,11 @@ namespace ABPlayer.SceneKit
             subtitle = EditorGUILayout.TextField("Subtitle",subtitle);
             bool fixedScreen = room && room.transform.Find(SceneManifest.Screen);
             EditorGUILayout.LabelField("Presentation", fixedScreen ? "FixedScreen" : "Floating screen");
-            if (fixedScreen) comments = (CommentPlacement)EditorGUILayout.EnumPopup("Danmaku",comments);
+            if (fixedScreen)
+            {
+                comments = (CommentPlacement)EditorGUILayout.EnumPopup("Danmaku",comments);
+                screenCurveRadius = Mathf.Max(0f, EditorGUILayout.FloatField("Curve radius (m, 0=flat)", screenCurveRadius));
+            }
             ambience = (AudioClip)EditorGUILayout.ObjectField("Ambience",ambience,typeof(AudioClip),false);
             tuning = (TextAsset)EditorGUILayout.ObjectField("Tuning JSON (optional)",tuning,typeof(TextAsset),false);
             link = EditorGUILayout.Toggle("Film light",link);
@@ -51,7 +56,8 @@ namespace ABPlayer.SceneKit
                     Export(dest,room,new SceneManifest {
                         id=sceneId, title=sceneTitle, subtitle=subtitle, accent=accent,
                         comments=fixedScreen ? comments : CommentPlacement.Standard,
-                        reverbSeconds=decay, filmLink=link, mirror=link && mirror
+                        reverbSeconds=decay, filmLink=link, mirror=link && mirror,
+                        screenCurveRadius=fixedScreen ? Mathf.Max(0f, screenCurveRadius) : 0f
                     },ambience,tuning);
                     ShowNotification(new GUIContent("Scene exported"));
                 }

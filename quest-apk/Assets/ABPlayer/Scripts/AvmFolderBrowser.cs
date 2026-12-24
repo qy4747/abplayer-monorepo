@@ -50,6 +50,10 @@ namespace ABPlayer
             string path = (stereo ? "/api/spatial/photos/" : "/api/quest/photos/") + item.PhotoId +
                 "?library=" + CatalogTransport.Q(item.LibraryId);
             if (thumbnail) return path + "&thumb=true";
+#if ABPLAYER_PICO
+            int limit = System.Math.Min(UnityEngine.SystemInfo.maxTextureSize, 8192);
+            if (limit > 0) path += "&max_edge=" + (stereo ? limit / 2 : limit);
+#endif
             return path;
         }
 

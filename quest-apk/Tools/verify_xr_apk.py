@@ -27,6 +27,7 @@ NOTICE_TERMS = ("Twemoji", "Twitter, Inc.", "jdecked/twemoji", "CC BY 4.0",
                 "LiteRT", "Depth Anything V2", "ZipDepth", "MIT License", "Apache License")
 DEPTH_LIBS = ("libLiteRt.so", "libLiteRtClGlAccelerator.so", "libabplayer_depth.so")
 DEPTH_MODELS = ("zipdepth_192x320_wi8.tflite", "zipdepth_320x192_wi8.tflite")
+DEPTH_CALIBRATION_DEMO = "depth_calibration_demo.mp4"
 DEPTH_ENGINE_EXPORTS = {
     "abp_depth_create_async",
     "abp_depth_create_from_fd_async",
@@ -34,6 +35,7 @@ DEPTH_ENGINE_EXPORTS = {
     "abp_depth_get_info",
     "abp_depth_submit_rgba",
     "abp_depth_reset_temporal",
+    "abp_depth_set_adaptive_contrast",
     "abp_depth_try_acquire_r16",
     "abp_depth_try_acquire_fp16",
     "abp_depth_run_selftest",
@@ -43,6 +45,7 @@ DEPTH_ENGINE_EXPORTS = {
     "Java_com_abplayer_xr_NativeDepthPipeline_nativeGetInfo",
     "Java_com_abplayer_xr_NativeDepthPipeline_nativeSubmitRgba",
     "Java_com_abplayer_xr_NativeDepthPipeline_nativeResetTemporal",
+    "Java_com_abplayer_xr_NativeDepthPipeline_nativeSetAdaptiveContrast",
     "Java_com_abplayer_xr_NativeDepthPipeline_nativeTryAcquireDepth",
     "Java_com_abplayer_xr_NativeDepthPipeline_nativeSetWakeupCallback",
 }
@@ -683,6 +686,7 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
                                            *(pico_libs if pico else meta_libs), *DEPTH_LIBS))
         require(not ({Path(n).name for n in names} & (meta_libs if pico else pico_libs)), "cross-platform XR plugin")
         expected.update("assets/Depth/" + m for m in DEPTH_MODELS)
+        expected.add("assets/Depth/" + DEPTH_CALIBRATION_DEMO)
         require(not expected - names, "missing APK members: " + str(sorted(expected - names)))
         leaked = [n for n in names if n.lower().endswith(".dll") or "x86_64" in n.lower() or "midas_v21_small_256" in n.lower() or "dav2_s_" in n.lower()]
         require(not leaked, "unexpected Windows DLL, x86_64 plugin, or retired depth asset in APK: " + str(sorted(leaked)))
@@ -705,6 +709,11 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
             if model_source.is_file():
                 require(apk.read(member) == model_source.read_bytes(),
                         f"packaged {member} differs from StreamingAssets/Depth")
+        demo_member = "assets/Depth/" + DEPTH_CALIBRATION_DEMO
+        demo_source = PROJECT / "Assets/StreamingAssets/Depth" / DEPTH_CALIBRATION_DEMO
+        if demo_source.is_file():
+            require(apk.read(demo_member) == demo_source.read_bytes(),
+                    f"packaged {demo_member} differs from StreamingAssets/Depth")
         shader = apk.read(SHADER)
         require(all(m in shader for m in (b"uFlatten", b"uFxOriginOffset", b"videoAlpha", b"uOutput",
                                           b"uOnDevice3D", b"uWarpMapTex", b"uCutGuardTex", b"uDepthMix")),
@@ -733,7 +742,7 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
             require(native == compiled.read_bytes(), "packaged Vulkan bridge differs from the compiled ARM64 library")
         required_exports = {JNI, "UnityPluginLoad", "UnityPluginUnload", "GetUpdateTextureFunction",
                             "GetSurfaceEventBase", "TryTakeSurfaceFrame", "JNI_OnUnload"}
-        room_exports = {"PicoRoomProc", "PicoRoomSession", "PicoRoomSkipPaused", "PicoRoomTint",
+        room_exports = {"PicoRoomProc", "PicoRoomSession", "PicoRoomSkipPaused", "PicoRoomVideoAlpha", "PicoRoomTint",
                         "PicoRoomStep", "PicoRoomReceiver", "PicoRoomClose"}
         if pico:
             required_exports.update(room_exports)
@@ -758,7 +767,8 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
         require("OnExternalLaunchJson" in methods.get("ABPlayer.ExternalPlaybackBridge", set()),
                 "missing ABPlayer.ExternalPlaybackBridge.OnExternalLaunchJson in IL2CPP metadata")
         depth_methods = methods.get("ABPlayer.OnDeviceDepthController", set())
-        require({"Activate", "Deactivate", "RunSelfTest", "SetStereoStrength"} <= depth_methods,
+        require({"Activate", "Deactivate", "RunSelfTest", "SetStereoStrength",
+                 "SetConvergence", "SetDepthContrast", "SetAdaptiveContrast", "ResetAllSettings"} <= depth_methods,
                 "missing Wave 3 OnDeviceDepthController methods in IL2CPP metadata: " + str(sorted(depth_methods)))
         require(all("ABPlayer.ViewModel+" + view not in methods for view in ("MessageView", "MyProfileView", "OtherProfileView"))
                 and {"SwitchToProfileView", "SwitchToOtherProfileView", "SwitchToNotificationsView"}.isdisjoint(

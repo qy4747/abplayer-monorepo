@@ -12,6 +12,7 @@ Shader "Hidden/ABPlayer/PassthroughCameraGaussianBlur"
         _UseSourceTone ("Use Source Tone", Float) = 0.0
         _SourceToneGain ("Source Tone Gain", Vector) = (1, 1, 1, 1)
         _SourceToneOffset ("Source Tone Offset", Vector) = (0, 0, 0, 0)
+        _SourceSaturation ("Source Saturation", Float) = 1.0
         _WrapHorizontal ("Wrap Horizontal", Float) = 0.0
         [HideInInspector] _PicoTapGrid ("PICO taps and UV step", Vector) = (0, 0, 0, 0)
         [HideInInspector] _PicoSourceGamma ("PICO encoded video", Float) = 0
@@ -27,7 +28,7 @@ Shader "Hidden/ABPlayer/PassthroughCameraGaussianBlur"
         float4 _PicoTapGrid;
         float _PicoSourceGamma;
         float _BlurSigma, _EdgeSampleRadius, _EdgeExtensionScale, _DownsampleFactor;
-        float _CaptureEdgeFeatherPixels, _CornerRadiusPixels, _UseSourceTone, _WrapHorizontal;
+        float _CaptureEdgeFeatherPixels, _CornerRadiusPixels, _UseSourceTone, _WrapHorizontal, _SourceSaturation;
         half4 sampleAt(float2 uv)
         {
             float u = _WrapHorizontal > 0.5 ? (uv.x - floor(uv.x)) : saturate(uv.x);
@@ -89,7 +90,14 @@ Shader "Hidden/ABPlayer/PassthroughCameraGaussianBlur"
             if (_PicoSourceGamma > 0.5)
                 col.rgb = GammaToLinearSpace(col.rgb);
             if (_UseSourceTone > 0.5)
+            {
+                if (abs(_SourceSaturation - 1.0) > 0.001)
+                {
+                    half y = dot(col.rgb, half3(0.2126, 0.7152, 0.0722));
+                    col.rgb = saturate(lerp(y.xxx, col.rgb, (half)_SourceSaturation));
+                }
                 col.rgb = saturate(col.rgb * _SourceToneGain.rgb + _SourceToneOffset.rgb);
+            }
             return col;
         }
         half4 horizontal(v2f_img i):SV_Target { return gaussian(i.uv,float2(_MainTex_TexelSize.x,0)); }

@@ -119,7 +119,9 @@ namespace ABPlayer
             get
             {
                 if (string.IsNullOrEmpty(currentSourceUri)) return false;
-                if (boundFeed != null && (boundFeed.isExternalLaunch || RemoteMediaRules.IsRemoteMediaSource(boundFeed.catalogMedia?.Source))) return false;
+                if (boundFeed != null && (boundFeed.isExternalLaunch ||
+                    RemoteMediaRules.IsRemoteMediaSource(boundFeed.catalogMedia?.Source) ||
+                    boundFeed.catalogMedia?.Source == DeviceFolderRules.SourceId)) return false;
                 var resolver = PlaybackSourceResolverRegistry.Current;
                 if (resolver != null)
                     return resolver.Capabilities != null && resolver.Capabilities.IsSpatialOnline;
@@ -128,10 +130,10 @@ namespace ABPlayer
             }
         }
         public string StatusMessage => statusMessage;
-        public string ActiveText => primaryText && displayRoot && displayRoot.gameObject.activeSelf ? primaryText.text : "";
-        public string ActiveTranslation => translationText && translationText.gameObject.activeSelf && displayRoot && displayRoot.gameObject.activeSelf ? translationText.text : "";
+        public string ActiveText => IsShowingCue && primaryText ? primaryText.text : "";
+        public string ActiveTranslation => IsShowingCue && translationText && translationText.gameObject.activeSelf ? translationText.text : "";
         public SubtitleCuePlan? CurrentCuePlan => currentCuePlan;
-        public bool IsShowingCue => displayRoot && displayRoot.gameObject.activeSelf;
+        public bool IsShowingCue => displayRoot && displayRoot.gameObject.activeSelf && plateRect && plateRect.gameObject.activeSelf;
 
         internal void Initialize(CatalogHomeView catalog, MyVulkanSurfacePlugin videoPlayer,
             VideoPlayerManager playerManager, TopBarPanelView owner, Action<string> onFeedback = null)
@@ -236,6 +238,7 @@ namespace ABPlayer
             // while remaining behind PanoGrabBar (-4), popups (-5), and cursor (-10). Isolated captureLayer 14.
             overlayCanvas = canvasRect.gameObject.AddComponent<PlayerOverlayCanvas>();
             overlayCanvas._overlayEnabled = true;
+            overlayCanvas.opacity = PlayerOverlayCanvas.DrawMode.TransparentCorrectAlpha;
             overlayCanvas.maxTextureSize = 1536;
             overlayCanvas.renderInterval = 1;
             overlayCanvas.layer = 5;
@@ -763,7 +766,9 @@ namespace ABPlayer
 
         public void StartTranscription(string language = null)
         {
-            if (string.IsNullOrEmpty(currentSourceUri) || (boundFeed != null && (boundFeed.isExternalLaunch || RemoteMediaRules.IsRemoteMediaSource(boundFeed.catalogMedia?.Source))))
+            if (string.IsNullOrEmpty(currentSourceUri) || (boundFeed != null && (boundFeed.isExternalLaunch ||
+                RemoteMediaRules.IsRemoteMediaSource(boundFeed.catalogMedia?.Source) ||
+                boundFeed.catalogMedia?.Source == DeviceFolderRules.SourceId)))
             {
                 statusMessage = "当前片源不支持 AI 语音转写";
                 feedbackSink?.Invoke(statusMessage);
@@ -936,8 +941,19 @@ namespace ABPlayer
 
         void HideDisplay()
         {
+            if (plateRect && plateRect.gameObject.activeSelf)
+                plateRect.gameObject.SetActive(false);
             if (displayRoot && displayRoot.gameObject.activeSelf)
                 displayRoot.gameObject.SetActive(false);
+        }
+
+        // Keep displayRoot active during inter-cue gaps while a subtitle track is playing so
+        // SharedOVROverlayCanvas hides its compositor layer without tearing down and recreating
+        // the native Vulkan swapchain on every sentence.
+        void HideCueVisuals()
+        {
+            if (plateRect && plateRect.gameObject.activeSelf)
+                plateRect.gameObject.SetActive(false);
         }
 
         void LateUpdate()
@@ -979,7 +995,7 @@ namespace ABPlayer
             }
             if (activeCues.Count == 0)
             {
-                HideDisplay();
+                HideCueVisuals();
                 return;
             }
 
@@ -1025,10 +1041,12 @@ namespace ABPlayer
                 }
             }
 
+            UpdateWorldPlacement();
+
+            if (plateRect && !plateRect.gameObject.activeSelf)
+                plateRect.gameObject.SetActive(true);
             if (!displayRoot.gameObject.activeSelf)
                 displayRoot.gameObject.SetActive(true);
-
-            UpdateWorldPlacement();
         }
 
         static string BuildCueSignature(List<SubtitleCue> cues)
@@ -1123,8 +1141,8 @@ namespace ABPlayer
 
         Transform ResolveFlatScreen()
         {
-            if (player && player.FlatOverlay && player.FlatOverlayVisible)
-                return player.FlatOverlay.transform;
+            if (player && player.FlatOverlayVisible && player.FlatScreenAnchorTransform)
+                return player.FlatScreenAnchorTransform;
             return Relighted.GetScreenTransform();
         }
 
@@ -1168,24 +1186,106 @@ namespace ABPlayer
             float venueScale = FixedVenueAdapter.ActiveScreenScale;
             float anchoredScale = Mathf.Clamp(screenH * 0.00105f, 0.00045f * venueScale, 0.0022f * venueScale);
             float plateWorldHalfH = (plateRect ? plateRect.sizeDelta.y : 72f) * 0.5f * anchoredScale;
-            var uiCtrl = PlayerApp.GetUIController();
-            float chromeClearance = (!inPicture && uiCtrl && uiCtrl.ChromeVisible) ? screenH * 0.14f : 0f;
-            float yOffset = inPicture
-                ? -screenH * 0.37f
-                : (-screenH * 0.5f - Mathf.Max(0.035f, screenH * 0.045f) - plateWorldHalfH - chromeClearance);
-
-            Vector3 anchorOnScreen = screen.position + screen.up * yOffset;
             float depthPull = (lastStereoState && inPicture && lastPlannedScreenDist > 0.25f)
                 ? Mathf.Clamp(lastPlannedScreenDist - plan.ZM, 0.014f, 0.35f)
                 : 0.014f;
+            float yOffset;
+            if (inPicture)
+            {
+                yOffset = -screenH * 0.37f;
+            }
+            else
+            {
+                var uiCtrl = PlayerApp.GetUIController();
+                bool hasBar = TryProjectBottomChromeOntoSubtitlePlane(
+                    head, screen, depthPull, uiCtrl, out float barTopY, out float barBottomY);
+                yOffset = ScreenCurvatureRules.ResolveBelowScreenSubtitleY(
+                    screenH, plateWorldHalfH, hasBar, barTopY, barBottomY);
+            }
+
+            Vector3 anchorOnScreen = screen.position + screen.up * yOffset;
             Vector3 worldPos = anchorOnScreen - screen.forward * depthPull;
 
             displayRoot.SetPositionAndRotation(worldPos, screen.rotation);
             canvasRect.localScale = Vector3.one * anchoredScale;
+
+            if (overlayCanvas)
+            {
+                float screenCurveR = ScreenCurvature.ResolveEffectiveRadius(screen, head);
+                float subArcW = CanvasSize.x * anchoredScale;
+                Vector3 screenToEye = head.position - screen.position;
+                float eyeForwardDist = -Vector3.Dot(screenToEye, screen.forward);
+                float eyePerpSq = Mathf.Max(0f, screenToEye.sqrMagnitude - eyeForwardDist * eyeForwardDist);
+                float subCurveR = ScreenCurvatureRules.ComputeSafeSubtitleCurveRadius(
+                    screenCurveR, depthPull, subArcW, eyeForwardDist, eyePerpSq);
+                if (subCurveR > 0f)
+                {
+                    overlayCanvas.shape = PlayerOverlayCanvas.CanvasShape.Curved;
+                    overlayCanvas.curveRadius = subCurveR;
+                }
+                else
+                {
+                    overlayCanvas.shape = PlayerOverlayCanvas.CanvasShape.Flat;
+                    overlayCanvas.curveRadius = 0f;
+                }
+            }
+        }
+
+        static bool TryProjectBottomChromeOntoSubtitlePlane(
+            Transform head, Transform screen, float depthPull, UIController uiCtrl,
+            out float barTopY, out float barBottomY)
+        {
+            barTopY = 0f;
+            barBottomY = 0f;
+            if (!head || !screen || !uiCtrl || !uiCtrl.ChromeVisible || uiCtrl.ChromeAlpha <= 0.05f)
+                return false;
+
+            Transform barTr;
+            float localHalfH;
+            if (FixedVenueAdapter.IsSeated)
+            {
+                barTr = FixedVenueAdapter.ActiveBottomBarTransform;
+                localHalfH = 0.047f;
+            }
+            else
+            {
+                barTr = uiCtrl.PositionControllerTransform;
+                localHalfH = 0.036f;
+            }
+            if (!barTr || !barTr.gameObject.activeInHierarchy)
+                return false;
+
+            Vector3 planeOrigin = screen.position - screen.forward * depthPull;
+            Vector3 planeNormal = screen.forward;
+            Vector3 screenUp = screen.up;
+            float worldHalfH = localHalfH * Mathf.Abs(barTr.lossyScale.y);
+            Vector3 barCenter = barTr.position;
+            Vector3 barUp = barTr.up;
+
+            return TryProjectPointOntoPlaneY(head.position, barCenter + barUp * worldHalfH, planeOrigin, planeNormal, screenUp, out barTopY) &&
+                   TryProjectPointOntoPlaneY(head.position, barCenter - barUp * worldHalfH, planeOrigin, planeNormal, screenUp, out barBottomY);
+        }
+
+        static bool TryProjectPointOntoPlaneY(
+            Vector3 headPos, Vector3 worldPoint, Vector3 planeOrigin, Vector3 planeNormal, Vector3 screenUp,
+            out float projectedY)
+        {
+            projectedY = 0f;
+            Vector3 dir = worldPoint - headPos;
+            float denom = Vector3.Dot(dir, planeNormal);
+            float numer = Vector3.Dot(planeOrigin - headPos, planeNormal);
+            if (denom <= 0.05f || numer <= 0.05f) return false;
+            float t = numer / denom;
+            if (!float.IsFinite(t) || t <= 0.05f || t > 20f) return false;
+            Vector3 hit = headPos + dir * t;
+            projectedY = Vector3.Dot(hit - planeOrigin, screenUp);
+            return float.IsFinite(projectedY);
         }
 
         void UpdatePanoPlacement(Transform head)
         {
+            if (overlayCanvas && overlayCanvas.shape != PlayerOverlayCanvas.CanvasShape.Flat)
+                overlayCanvas.shape = PlayerOverlayCanvas.CanvasShape.Flat;
             Vector3 fwd = head.forward.sqrMagnitude > 1e-6f ? head.forward.normalized : Vector3.forward;
             Vector3 flatForward = Vector3.ProjectOnPlane(fwd, Vector3.up);
             if (flatForward.sqrMagnitude < 1e-4f) flatForward = Vector3.forward;

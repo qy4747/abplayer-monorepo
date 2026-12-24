@@ -252,12 +252,20 @@ namespace ABPlayer
         protected virtual void LateUpdate()
         {
             if (!Application.isPlaying || m_Content == null) return;
-            if (!m_Dragging && m_Inertia && m_Velocity.sqrMagnitude > 0.01f)
+            if (!m_Dragging && m_Inertia && m_Velocity.sqrMagnitude > 0f)
             {
-                float dt = Time.unscaledDeltaTime;
-                Vector2 pos = m_Content.anchoredPosition + m_Velocity * dt;
-                m_Velocity *= Mathf.Pow(m_DecelerationRate, dt);
-                ClampAndSetContentAnchoredPosition(pos);
+                if (m_Velocity.sqrMagnitude < 100f)
+                {
+                    m_Velocity = Vector2.zero;
+                }
+                else
+                {
+                    float dt = Time.unscaledDeltaTime;
+                    Vector2 pos = m_Content.anchoredPosition + m_Velocity * dt;
+                    m_Velocity *= Mathf.Pow(m_DecelerationRate, dt);
+                    if (m_Velocity.sqrMagnitude < 100f) m_Velocity = Vector2.zero;
+                    ClampAndSetContentAnchoredPosition(pos);
+                }
             }
         }
     }
@@ -330,15 +338,21 @@ namespace ABPlayer
         {
             if (eventData.button != PointerEventData.InputButton.Left) return;
             if (!IsActive() || m_Content == null) return;
+            Vector2 start = eventData.position;
 #if ABPLAYER_PICO
             if (m_Dragging && dragHand && dragHand.ray.Identifier != eventData.pointerId) return;
             dragHand = m_Vertical && !m_Horizontal ? HandForPointer(eventData.pointerId) : null;
-            if (dragHand) handMotion.Begin(Time.unscaledTime);
+            if (dragHand)
+            {
+                // ISDK starts dragging at the threshold. Recover the travel without seeding a fling.
+                start = eventData.pressPosition;
+                handMotion.Begin(Time.unscaledTime);
+            }
 #endif
             m_Dragging = true;
             m_FirstDragFrame = true;
             m_Velocity = Vector2.zero;
-            RectTransformUtility.ScreenPointToLocalPointInRectangle(viewRect, eventData.position, eventData.pressEventCamera, out m_PrevDragLocalPos);
+            RectTransformUtility.ScreenPointToLocalPointInRectangle(viewRect, start, eventData.pressEventCamera, out m_PrevDragLocalPos);
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
             FieldDebug.PicoFieldTrace.Current?.DragEdge(this, eventData.pointerId, true, dragHand, 0f);
 #endif
@@ -477,6 +491,8 @@ namespace ABPlayer
                 var motion = new PicoScrollMotion();
                 float dt = 1f / hz, v = 0;
                 motion.Begin(0);
+                if (motion.Sample(0, 62, 0) != 0)
+                    throw new InvalidOperationException("PICO first drag movement seeded a fling.");
                 for (int i = 1; i <= hz; i++) v = motion.Sample(v, -3000 * dt, i * dt);
                 if (motion.Release(v, 1000, 1.08f) != 0 || motion.Release(450, 1000, 1) != 0 ||
                     motion.Release(0, 1000, 1) != 0)

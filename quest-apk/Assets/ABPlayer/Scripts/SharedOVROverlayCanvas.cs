@@ -151,13 +151,9 @@ namespace ABPlayer
 #if DEVELOPMENT_BUILD
                 if (PicoWorldReplay) return true;
 #endif
-                // UiPlacement puts these quads above both the sphere and the eye projection.
-                // The inactive library shares layer 7 and also drives the cursor routing.
-                if (isCursorLayer || captureLayer == OverlayCaptureLayers.PanoUI ||
-                    captureLayer == OverlayCaptureLayers.PanoGrabBar)
-                    return false;
-                var player = MyVulkanSurfacePlugin.Instance;
-                return player && player.IsPanoMode.Value;
+                // UiPlacement puts every UI quad above both the sphere and the eye projection,
+                // so panorama popups, subtitles, loading and toasts stay on compositor quads too.
+                return false;
 #elif UNITY_ANDROID && !UNITY_EDITOR
                 return false;
 #else
@@ -170,6 +166,7 @@ namespace ABPlayer
 
         internal int drawInterval = 1;
         internal int drawOffset;
+        internal float curveRadius;
         internal OVROverlay.OverlayType placement = OVROverlay.OverlayType.Underlay;
         internal OVROverlay Overlay => overlay;
         internal static bool XrActive
@@ -209,6 +206,9 @@ namespace ABPlayer
         internal bool releaseResourcesOnDisable;
         readonly List<(Renderer renderer, Color tint, Matrix4x4 pose, Vector3 scale)> rendererStates = new();
         Vector3 capturedCenter;
+        Vector3 capturedExtent;
+        Vector3 surfaceCenter;
+        float lastQuadW, lastQuadH, lastQuadR;
         int requestedSamples;
         int lastRenderFrame = int.MinValue;
         private bool anyVisibleVisual;
@@ -465,14 +465,14 @@ namespace ABPlayer
             cam.cullingMask = (savedEyeMask & ~hide) | show;
         }
 
-        // OpenXR quad layers are single-sided per eye. Keep a 4 cm (> half-IPD) front clearance so
-        // turning the head close to a panel never culls one eye's quad while the other eye still draws,
-        // and behind/at the plane let the stereo eye buffer render the two-sided fallback surface.
+        // OpenXR quad/cylinder layers are single-sided per eye. Compare against the panel/cylinder
+        // apex (surfaceCenter) rather than the cylinder origin (which can sit behind the viewer)
+        // while keeping a 4 cm (> half-IPD) front clearance.
         private bool IsViewerInFrontOfQuad() =>
-            !viewer || Vector3.Dot(viewer.transform.position - overlay.transform.position, overlay.transform.forward) <= -0.04f;
+            !viewer || Vector3.Dot(viewer.transform.position - surfaceCenter, overlay.transform.forward) <= -0.04f;
 
         private bool CompositorDrawsEye(Camera eye, bool submitted) =>
-            submitted && (!viewer || Vector3.Dot(eye.transform.position - overlay.transform.position, overlay.transform.forward) <= -0.04f);
+            submitted && (!viewer || Vector3.Dot(eye.transform.position - surfaceCenter, overlay.transform.forward) <= -0.04f);
 
         private static void EndEye(Camera cam)
         {
@@ -494,8 +494,12 @@ namespace ABPlayer
             renderingEye = null;
         }
 
+        internal static float LastFrameOverlayRenderMs;
+        internal static int LastFrameOverlayRenderId;
+
         private void LateUpdate()
         {
+            long overlaySw0 = System.Diagnostics.Stopwatch.GetTimestamp();
             bool native = XrActive;
 #if ABPLAYER_PICO
             native &= OVRManager.CanSubmitLayers;
@@ -620,6 +624,12 @@ namespace ABPlayer
 #else
                 Debug.Log($"[ABPlayerCanvas] Compositor visible: {name}, {texture.width}x{texture.height}, depth {compositionDepth}, canvases {sourceCanvases?.Length ?? 0}", this);
 #endif
+            }
+            if (!isCursorLayer)
+            {
+                float ms = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - overlaySw0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+                if (LastFrameOverlayRenderId != Time.frameCount) { LastFrameOverlayRenderId = Time.frameCount; LastFrameOverlayRenderMs = 0f; }
+                LastFrameOverlayRenderMs += ms;
             }
         }
 
@@ -814,7 +824,8 @@ namespace ABPlayer
             }
             Vector3 center = transform.TransformPoint(localCenter);
             Quaternion rotation = transform.rotation;
-            // The quad, its mask and its texels stay in the panel's coordinate system.
+            surfaceCenter = center;
+            // The quad/cylinder, its mask and its texels stay in the panel's coordinate system.
             // The camera never pans a capture window across the text or the posters.
             helpers.transform.localScale = new Vector3(1f / Mathf.Max(.00001f, Mathf.Abs(scale.x)),
                 1f / Mathf.Max(.00001f, Mathf.Abs(scale.y)), 1f / Mathf.Max(.00001f, Mathf.Abs(scale.z)));
@@ -822,15 +833,60 @@ namespace ABPlayer
             // Cursor quads scale uniformly with eye distance while keeping identical normalized framing
             // inside the 128x128 capture texture; only update the overlay quad transform without re-rendering.
             bool changed = !isCursorLayer &&
-                ((overlay.transform.localScale - extent).sqrMagnitude > 0.000001f ||
+                ((capturedExtent - extent).sqrMagnitude > 0.000001f ||
                  (localCenter - capturedCenter).sqrMagnitude > 1e-10f);
-            if (changed || !hasFrame) capturedCenter = localCenter;
-            overlay.transform.SetPositionAndRotation(center, rotation);
-            overlay.transform.localScale = extent;
-            if (hole != null)
+            if (changed || !hasFrame)
             {
-                hole.transform.SetPositionAndRotation(center, rotation);
-                hole.transform.localScale = extent;
+                capturedCenter = localCenter;
+                capturedExtent = extent;
+            }
+
+            float safeR = curveRadius > 0f && float.IsFinite(curveRadius)
+                ? Mathf.Max(curveRadius, extent.x / (ScreenCurvatureRules.MaxHardCylinderArcDegrees * Mathf.Deg2Rad))
+                : 0f;
+            var desiredShape = safeR > 0f ? OVROverlay.OverlayShape.Cylinder : OVROverlay.OverlayShape.Quad;
+            if (overlay.currentOverlayShape != desiredShape)
+            {
+                bool wasEnabled = overlay.enabled;
+                if (wasEnabled) overlay.enabled = false;
+                overlay.currentOverlayShape = desiredShape;
+                if (wasEnabled) overlay.enabled = true;
+            }
+
+            if (safeR > 0f)
+            {
+                overlay.transform.SetPositionAndRotation(center - rotation * Vector3.forward * safeR, rotation);
+                overlay.transform.localScale = new Vector3(extent.x, extent.y, safeR);
+                if (hole != null)
+                {
+                    hole.transform.SetPositionAndRotation(center, rotation);
+                    hole.transform.localScale = extent;
+                    const float meshEps = 0.0005f;
+                    if (quad != null && (Mathf.Abs(extent.x - lastQuadW) > meshEps ||
+                        Mathf.Abs(extent.y - lastQuadH) > meshEps ||
+                        Mathf.Abs(safeR - lastQuadR) > meshEps))
+                    {
+                        lastQuadW = extent.x;
+                        lastQuadH = extent.y;
+                        lastQuadR = safeR;
+                        ScreenCurvatureMesh.BuildCurvedQuad(quad, extent.x, extent.y, safeR, extent);
+                    }
+                }
+            }
+            else
+            {
+                overlay.transform.SetPositionAndRotation(center, rotation);
+                overlay.transform.localScale = extent;
+                if (hole != null)
+                {
+                    hole.transform.SetPositionAndRotation(center, rotation);
+                    hole.transform.localScale = extent;
+                    if (quad != null && lastQuadR > 0f)
+                    {
+                        lastQuadW = lastQuadH = lastQuadR = 0f;
+                        ScreenCurvatureMesh.BuildCurvedQuad(quad, 1f, 1f, 0f, Vector3.one);
+                    }
+                }
             }
             float slab = bounds.extents.z * Mathf.Abs(scale.z) + 0.05f;
             capture.transform.SetPositionAndRotation(center - transform.forward * (slab + 0.1f), rotation);
@@ -876,10 +932,11 @@ namespace ABPlayer
             int samples = SystemInfo.GetRenderTextureSupportedMSAASampleCount(descriptor);
 #if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
             // PXR samples the resolved image via Blit in linear space. Resolve
-            // while ending the render pass instead of storing a 4x 4096x3072
-            // surface and reading it back in a separate pass on every scroll.
+            // while ending the render pass instead of storing a separate 4x MSAA
+            // surface in DRAM and resolving it in a second pass on every redraw
+            // (applies to both the main 4096x3072 UI canvas and floating popups).
             // The resolved colour must persist between dirty frames.
-            if (samples > 1 && libraryCanvas && SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan &&
+            if (samples > 1 && SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan &&
                 QualitySettings.activeColorSpace == ColorSpace.Linear)
             {
                 var tile = descriptor;
@@ -958,6 +1015,7 @@ namespace ABPlayer
             var node = Child("UI alpha mask");
             node.layer = maskLayer;
             quad = new Mesh { name = "ABPlayer compositor quad", hideFlags = HideFlags.DontSave };
+            quad.MarkDynamic();
             quad.vertices = new[] { new Vector3(-.5f,-.5f,0), new Vector3(-.5f,.5f,0), new Vector3(.5f,.5f,0), new Vector3(.5f,-.5f,0) };
             quad.uv = new[] { Vector2.zero, Vector2.up, Vector2.one, Vector2.right };
             quad.triangles = new[] { 0, 1, 2, 0, 2, 3 };
@@ -1023,6 +1081,8 @@ namespace ABPlayer
             forceImmediateRedraw = false;
             lastRenderFrame = int.MinValue;
             loggedSubmission = false;
+            capturedExtent = Vector3.zero;
+            lastQuadW = lastQuadH = lastQuadR = 0f;
             if (overlay != null) overlay.enabled = false;
             if (capture != null) capture.targetTexture = null;
             if (helpers != null) { helpers.SetActive(false); Destroy(helpers); }

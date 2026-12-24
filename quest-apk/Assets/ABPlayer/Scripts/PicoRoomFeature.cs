@@ -47,6 +47,36 @@ namespace ABPlayer
         [DllImport("vulkansurface")] static extern IntPtr PicoRoomProc(IntPtr next);
         [DllImport("vulkansurface")] static extern void PicoRoomSession(ulong session, int canTint);
         [DllImport("vulkansurface")] static extern void PicoRoomSkipPaused(int enabled);
+        [DllImport("vulkansurface")] static extern int PicoRoomVideoAlpha(int enabled);
+        static bool videoAlphaRequested, videoAlphaTimedOut;
+        static int pendingAlphaFrames;
+
+        // Keep the quad during the first submissions. A missing xrEndFrame hook
+        // or a runtime rejection falls back to scene RGB until the next visit.
+        internal static bool RequestVideoAlpha(bool wanted)
+        {
+            if (!active || !wanted)
+            {
+                if (active && videoAlphaRequested) PicoRoomVideoAlpha(0);
+                videoAlphaRequested = videoAlphaTimedOut = false;
+                pendingAlphaFrames = 0;
+                return false;
+            }
+            if (videoAlphaTimedOut) return false;
+            videoAlphaRequested = true;
+            int result = PicoRoomVideoAlpha(1);
+            if (result > 0 || (result == 0 && !OVRManager.CanSubmitVideo))
+            {
+                pendingAlphaFrames = 0;
+                return true;
+            }
+            if (result == 0 && ++pendingAlphaFrames <= 45) return true;
+            PicoRoomVideoAlpha(0);
+            videoAlphaRequested = false;
+            videoAlphaTimedOut = true;
+            Debug.LogWarning($"[PicoVideo] scene projection alpha unavailable ({result}), using mesh");
+            return false;
+        }
         static bool skipPausedRoom;
         internal static void SetSkipPausedRoom(bool enabled)
         {
@@ -83,6 +113,8 @@ namespace ABPlayer
             // colour bridge disconnected even if the SDK enables an extension.
             PicoRoomSession(session, 0);
             skipPausedRoom = false;
+            videoAlphaRequested = videoAlphaTimedOut = false;
+            pendingAlphaFrames = 0;
             active = true;
             created = false;
 #if ABPLAYER_FIELD_DEBUG

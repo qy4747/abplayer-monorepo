@@ -44,6 +44,7 @@ namespace ABPlayer
         Button closeButton;
         Button filmLinkButton;
         Button codeRainButton;
+        Button venueFreeScreenButton;
         Button optionalButton;
         RectTransform topDivider, bottomDivider;
         VirtualEnvironmentManager manager;
@@ -305,6 +306,11 @@ namespace ABPlayer
             codeRainButton.name = "EnvCodeRainToggle";
             Box((RectTransform)codeRainButton.transform, PadX + 166f, footerY, 102f, 36f);
 
+            venueFreeScreenButton = PillButton(front, "解锁自由屏", OnToggleVenueFreeScreenClicked, style, false, false, 15.5f);
+            venueFreeScreenButton.name = "EnvVenueFreeScreenToggle";
+            Box((RectTransform)venueFreeScreenButton.transform, PadX + 278f, footerY, 134f, 36f);
+            venueFreeScreenButton.gameObject.SetActive(false);
+
             footerStatus = PanelText(front, "EnvFooterStatus", "", 14.5f, muted);
             footerStatus.alignment = TextAlignmentOptions.MidlineRight;
             Box(footerStatus.rectTransform, PadX + 280f, footerY, w - PadX * 2f - 280f, 36f);
@@ -343,6 +349,8 @@ namespace ABPlayer
             Box(bottomDivider, PadX, footerY - 12f, width, 1.5f);
             Box((RectTransform)filmLinkButton.transform, PadX, footerY, 156f, 36f);
             Box((RectTransform)codeRainButton.transform, PadX + 166f, footerY, 102f, 36f);
+            if (venueFreeScreenButton)
+                Box((RectTransform)venueFreeScreenButton.transform, PadX + 278f, footerY, 134f, 36f);
             Box(footerStatus.rectTransform, PadX + 280f, footerY, width - 280f, 36f);
             RebuildCards(cachedStyle, rows);
             RefreshVisuals();
@@ -530,6 +538,16 @@ namespace ABPlayer
         }
 
 #endif
+
+        void OnToggleVenueFreeScreenClicked()
+        {
+            Haptics.Click();
+            if (!FixedVenueAdapter.IsInFixedVenue) return;
+            bool nextUnlocked = !FixedVenueAdapter.IsFreeScreenUnlocked;
+            if (!FixedVenueAdapter.SetFreeScreenUnlocked(nextUnlocked)) return;
+            topBar?.ShowFeedback(nextUnlocked ? "已解锁自由屏 · 保留氛围联动" : "已回到固定银幕", 1.8f);
+            RefreshVisuals();
+        }
         void OnQuickPassthroughClicked()
         {
             Haptics.Click();
@@ -626,6 +644,26 @@ namespace ABPlayer
             LayoutHeaderActions(inVirtualEnv, inFixedVenue);
             if (codeRainButton) SetPillSelected(codeRainButton, mgr && mgr.CodeRainEnabled);
 
+            bool showVenueUnlock = !showingOptional && inFixedVenue && FixedVenueAdapter.IsInFixedVenue;
+            if (venueFreeScreenButton)
+            {
+                venueFreeScreenButton.gameObject.SetActive(showVenueUnlock);
+                if (showVenueUnlock)
+                {
+                    bool unlocked = FixedVenueAdapter.IsFreeScreenUnlocked;
+                    var lbl = venueFreeScreenButton.GetComponentInChildren<TMP_Text>(true);
+                    if (lbl) lbl.text = unlocked ? "回到银幕" : "解锁自由屏";
+                    SetPillSelected(venueFreeScreenButton, unlocked);
+                }
+            }
+            if (footerStatus && filmLinkButton)
+            {
+                float footerY = -((RectTransform)filmLinkButton.transform).anchoredPosition.y;
+                float statusX = PadX + (showVenueUnlock ? 422f : 280f);
+                float statusW = Mathf.Max(120f, currentPanelSize.x - PadX - statusX);
+                Box(footerStatus.rectTransform, statusX, footerY, statusW, 36f);
+            }
+
             if (filmLinkButton)
             {
                 bool supportsFilm = inVirtualEnv && current.supportsFilmLink;
@@ -650,7 +688,12 @@ namespace ABPlayer
                     if (mgr && mgr.IsTransitioning)
                         footerStatus.text = "正在切换空间…";
                     else if (inFixedVenue)
-                        footerStatus.text = "固定银幕 · " + reverbPart;
+                    {
+                        string modeLabel = FixedVenueAdapter.IsFreeScreenUnlocked
+                            ? "自由屏已解锁"
+                            : FixedVenueAdapter.CurrentVenueCurveRadius > 0f ? "固定弧幕" : "固定银幕";
+                        footerStatus.text = modeLabel + " · " + reverbPart;
+                    }
                     else
                         footerStatus.text = reverbPart;
                 }

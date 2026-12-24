@@ -3,6 +3,7 @@ Shader "Hidden/ABPlayer/PicoPanorama"
     Properties
     {
         _MainTex ("Source-packed panorama", 2D) = "black" {}
+        _VideoSaturation ("Video saturation", Range(0, 2)) = 1
     }
     SubShader
     {
@@ -22,6 +23,7 @@ Shader "Hidden/ABPlayer/PicoPanorama"
             sampler2D _MainTex;
             float4 _ProjectionParamsPano; // 360, stereo layout, sphere displacement, disparity
             float4 _VideoToneGain, _VideoToneOffset;
+            float _VideoSaturation;
             float _Fade;
             struct Varyings
             {
@@ -67,6 +69,11 @@ Shader "Hidden/ABPlayer/PicoPanorama"
                 if (full) uv.x = frac(uv.x);
                 uv = ABPlayerVideoEyeUV(saturate(uv), eye, layout);
                 half3 rgb = tex2D(_MainTex, uv).rgb;
+                if (abs(_VideoSaturation - 1.0) > 0.001)
+                {
+                    half y = dot(rgb, half3(0.2126, 0.7152, 0.0722));
+                    rgb = saturate(lerp(y.xxx, rgb, (half)_VideoSaturation));
+                }
                 #ifndef UNITY_COLORSPACE_GAMMA
                     rgb = GammaToLinearSpace(rgb);
                 #endif

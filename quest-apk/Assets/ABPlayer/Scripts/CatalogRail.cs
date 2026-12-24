@@ -170,7 +170,11 @@ namespace ABPlayer
             if (Time.unscaledTime - entered < home.Style.tooltipSeconds) return;
             tooltipShownFor = hovered;
             Box(tipRoot, home.Style.railWidth + 3, currentCenters[hovered] - 13, 84, 26);
-            tip.text = entries[hovered].Name;
+            string tipLabel = entries[hovered].Route == AvmFolderBrowser.Tab &&
+                home.Repository?.Capabilities?.CanBrowsePcFolders != true
+                ? "头显本地"
+                : entries[hovered].Name;
+            tip.text = tipLabel;
             tipRoot.gameObject.SetActive(true);
         }
 
@@ -178,7 +182,8 @@ namespace ABPlayer
         {
             if (entries.Count == 0 || itemRects == null) return;
             var caps = home.Repository?.Capabilities;
-            bool showPcFolders = caps != null && caps.CanBrowsePcFolders;
+            // Folder hub hosts both PC folders and headset-local media, so keep it accessible offline too.
+            bool showPcFolders = true;
             bool showAvmLibrary = caps != null && caps.CanShowAvmLibrary;
             bool showCloudDrive = caps == null || caps.CanShowCloudDrive;
             bool showEmby = caps == null || caps.CanShowEmby;

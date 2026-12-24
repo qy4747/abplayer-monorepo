@@ -102,6 +102,10 @@ ABP_API int32_t abp_depth_submit_rgba(
 // Resets temporal normalization / discards pending frames (call on seek or session switch).
 ABP_API void abp_depth_reset_temporal(AbpDepthEngine* engine, int32_t new_generation);
 
+// Updates runtime adaptive contrast [0.0, 1.0] (default 0.50: balanced p5..p95 range EMA).
+// Thread-safe and non-blocking; takes effect on the next completed inference frame.
+ABP_API void abp_depth_set_adaptive_contrast(AbpDepthEngine* engine, float adaptive_contrast);
+
 // Non-blocking poll for the latest completed depth map (normalized [0, 1] encoded as uint16 R16 [0..65535]).
 // out_r16 must hold at least width * height uint16_t elements (out_cap_elements >= width * height).
 // Returns 1 if a new frame was copied, 0 if no new output is available yet, <0 on buffer-too-small.

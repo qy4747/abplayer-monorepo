@@ -222,6 +222,8 @@ namespace ABPlayer
         public Vec3 roomOffset = new();
         public Vec3 screenPosition; // null => keep prefab FixedScreen.localPosition
         public float? screenScale; // null => derive from prefab FixedScreen.localScale.x / Width
+        public float? screenCurveRadius; // null => use scene default (0 = flat, >0 = concave radius in metres)
+        public float? freeScreenMaxDistance; // null => use scene/host default (3.0m) when unlocking free screen
         public ComicTuning comic = new();
         public AudienceTuning audience = new();
         public WingTuning wing = new();
@@ -350,6 +352,19 @@ namespace ABPlayer
             {
                 float s = Sanitize(screenScale.Value, float.NaN);
                 screenScale = float.IsFinite(s) ? Mathf.Clamp(s, 0.25f, 12f) : (float?)null;
+            }
+            if (screenCurveRadius.HasValue)
+            {
+                float r = Sanitize(screenCurveRadius.Value, float.NaN);
+                if (!float.IsFinite(r) || r <= 0f) screenCurveRadius = 0f;
+                else screenCurveRadius = Mathf.Clamp(r, ScreenCurvatureRules.MinManifestCurveRadius, ScreenCurvatureRules.MaxCylinderRadius);
+            }
+            if (freeScreenMaxDistance.HasValue)
+            {
+                float d = Sanitize(freeScreenMaxDistance.Value, float.NaN);
+                freeScreenMaxDistance = float.IsFinite(d) && d > 0f
+                    ? Mathf.Clamp(d, ScreenCurvatureRules.MinVenueFreeScreenMaxDistance, ScreenCurvatureRules.MaxVenueFreeScreenMaxDistance)
+                    : (float?)null;
             }
             comic ??= new ComicTuning();
             comic.SanitizeAndClamp();

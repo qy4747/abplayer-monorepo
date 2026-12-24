@@ -34,8 +34,9 @@ namespace ABPlayer
         public bool IsBound;
 #if ABPLAYER_PICO && !UNITY_EDITOR
         internal float RebindAfter;
-        internal int BindingRevision;
 #endif
+        internal int BindingRevision;
+        internal bool NeedsForceRefresh;
         public string LastError = "";
     }
 
@@ -386,8 +387,9 @@ namespace ABPlayer
                         IsBound = existing?.IsBound == true,
 #if ABPLAYER_PICO && !UNITY_EDITOR
                         RebindAfter = existing?.RebindAfter ?? 0,
-                        BindingRevision = existing?.BindingRevision ?? 0,
 #endif
+                        BindingRevision = existing?.BindingRevision ?? 0,
+                        NeedsForceRefresh = existing?.NeedsForceRefresh == true,
                         LastError = existing?.LastError ?? ""
                     });
                 }
@@ -412,11 +414,60 @@ namespace ABPlayer
                     }
                 }
             }
-            // Focus returns from provider activities while an endpoint handshake may still be pending.
+            // Keep existing endpoint object instances intact when discovery output is unchanged.
             if (!changed) return;
             localEndpoints.Clear();
             localEndpoints.AddRange(next);
             RebuildEndpointList(notify);
+        }
+
+        internal void MarkLocalBindingStale(ExternalSourceEndpoint ep, int seenRevision, bool forceRefresh = true)
+        {
+            if (ep == null || ep.Kind != ExternalEndpointKind.LocalBoundService) return;
+            if (seenRevision >= 0 && ep.BindingRevision != seenRevision) return;
+            ep.IsBound = false;
+            if (forceRefresh) ep.NeedsForceRefresh = true;
+        }
+
+        internal bool SyncLocalBindingState(ExternalSourceEndpoint ep)
+        {
+            if (ep == null || ep.Kind != ExternalEndpointKind.LocalBoundService) return true;
+#if ABPLAYER_PICO && !UNITY_EDITOR
+            if (ep.RebindAfter > 0f) return false;
+#endif
+            if (!ep.IsBound || ep.NeedsForceRefresh || string.IsNullOrEmpty(ep.Origin)) return false;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            try
+            {
+                using var bridge = new AndroidJavaClass("com.abplayer.xr.ExternalProviderBridge");
+                string raw = bridge.CallStatic<string>("getBoundStateJson") ?? "{}";
+                var obj = JObject.Parse(raw);
+                string pkg = (string)obj["packageName"] ?? "";
+                string svc = (string)obj["serviceName"] ?? "";
+                string st = (string)obj["state"] ?? "";
+                string origin = (string)obj["origin"] ?? "";
+                if (pkg != ep.PackageName || svc != ep.ServiceName || st != "ready" || !ExternalSourceRules.IsLoopbackOrigin(origin))
+                {
+                    ep.IsBound = false;
+                    return false;
+                }
+                ep.Origin = origin;
+                ep.MediaOrigin = (string)obj["mediaOrigin"] ?? "";
+                ep.Dialect = ExternalSourceRules.NormalizeDialect((string)obj["dialect"]);
+                ep.AuthMode = ExternalSourceRules.NormalizeAuthMode((string)obj["authMode"]);
+                ep.Secret = (string)obj["token"] ?? "";
+                string lbl = ((string)obj["label"] ?? "").Trim();
+                if (lbl.Length > 0) ep.Name = lbl;
+                return true;
+            }
+            catch (Exception)
+            {
+                ep.IsBound = false;
+                return false;
+            }
+#else
+            return true;
+#endif
         }
 
 #if ABPLAYER_PICO && !UNITY_EDITOR
@@ -444,21 +495,30 @@ namespace ABPlayer
                 yield break;
             }
 #if UNITY_ANDROID && !UNITY_EDITOR
-#if ABPLAYER_PICO
             int revision = ep.BindingRevision;
+#if ABPLAYER_PICO
             while (ep.RebindAfter > Time.realtimeSinceStartup && ActiveEndpoint == ep)
                 yield return null;
+#endif
             if (ActiveEndpoint != ep)
             {
                 done?.Invoke(false, "已切换外部源");
                 yield break;
             }
-            // A concurrent request may already have started the replacement.
-            forceRefresh = ep.RebindAfter > 0 || (forceRefresh && revision == ep.BindingRevision);
-            ep.RebindAfter = 0;
-            if (forceRefresh) ep.BindingRevision++;
+#if ABPLAYER_PICO
+            bool rebindPending = ep.RebindAfter > 0f;
+            ep.RebindAfter = 0f;
+#else
+            const bool rebindPending = false;
 #endif
-            if (forceRefresh) ep.IsBound = false;
+            // A concurrent request may already have started a fresh bind; avoid tearing it down.
+            forceRefresh = rebindPending || ep.NeedsForceRefresh || (forceRefresh && revision == ep.BindingRevision);
+            ep.NeedsForceRefresh = false;
+            if (forceRefresh)
+            {
+                ep.IsBound = false;
+                ep.BindingRevision++;
+            }
             try
             {
                 using var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
@@ -531,6 +591,7 @@ namespace ABPlayer
                         string lbl = ((string)obj["label"] ?? "").Trim();
                         if (lbl.Length > 0) ep.Name = lbl;
                         ep.IsBound = true;
+                        ep.NeedsForceRefresh = false;
                         ep.LastError = "";
                         done?.Invoke(true, "");
                         yield break;
@@ -548,6 +609,7 @@ namespace ABPlayer
                 yield return new WaitForSecondsRealtime(0.12f);
             }
             ep.IsBound = false;
+            ep.NeedsForceRefresh = true;
             ep.LastError = "等待插件服务就绪超时";
             done?.Invoke(false, ep.LastError);
 #else
@@ -608,6 +670,8 @@ namespace ABPlayer
 #if ABPLAYER_PICO && !UNITY_EDITOR
                 localEndpoints[i].RebindAfter = 0;
 #endif
+                localEndpoints[i].NeedsForceRefresh = false;
+                localEndpoints[i].BindingRevision++;
                 localEndpoints[i].Origin = "";
                 localEndpoints[i].MediaOrigin = "";
                 localEndpoints[i].Secret = "";

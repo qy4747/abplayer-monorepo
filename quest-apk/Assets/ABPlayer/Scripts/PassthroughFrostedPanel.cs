@@ -79,6 +79,7 @@ namespace ABPlayer
         static MyVulkanSurfacePlugin.VideoProjection lastSharedPanoProjection;
         static Vector4 lastSharedPanoToneGain = Vector4.one;
         static Vector4 lastSharedPanoToneOffset = Vector4.zero;
+        static float lastSharedPanoToneSaturation = 1f;
 
         // Shared 360-degree Gaussian blur for active virtual environment frosted glass.
         static RenderTexture sharedEnvFrame;
@@ -117,8 +118,8 @@ namespace ABPlayer
         const float CameraHistoryBlendWeight = 0.28f;
 #if ABPLAYER_PICO
         static (string track, int buffer, uint updates) lastPanoFrame;
-        const float EnvEyeRepointThresholdMeters = .005f;
-        const float PanoEyeRepointThresholdMeters = .005f;
+        const float EnvEyeRepointThresholdMeters = 0.04f;
+        const float PanoEyeRepointThresholdMeters = 0.04f;
 #else
         const int EnvBlurWidth = 256;
         const int EnvBlurHeight = 128;
@@ -465,11 +466,13 @@ namespace ABPlayer
 
             Vector4 gain = player.ToneGain;
             Vector4 offset = player.ToneOffset;
+            float saturation = player.ToneSaturation;
             bool metaChanged = videoTex != lastSharedPanoSource ||
                 player.StereoLayout != lastSharedPanoLayout ||
                 player.Projection != lastSharedPanoProjection ||
                 (gain - lastSharedPanoToneGain).sqrMagnitude > 1e-5f ||
-                (offset - lastSharedPanoToneOffset).sqrMagnitude > 1e-5f;
+                (offset - lastSharedPanoToneOffset).sqrMagnitude > 1e-5f ||
+                Mathf.Abs(saturation - lastSharedPanoToneSaturation) > 1e-4f;
 
             float now = Time.unscaledTime;
             bool playing = player.IsPlaying != null && player.IsPlaying.Value;
@@ -487,12 +490,13 @@ namespace ABPlayer
             nextSharedPanoBlurAt = now + PanoBlurIntervalSeconds;
 #endif
 
-            BlurPanoEyeTexture(videoTex, sharedPanoFrame, sharedBlur, player.StereoLayout, is360, gain, offset);
+            BlurPanoEyeTexture(videoTex, sharedPanoFrame, sharedBlur, player.StereoLayout, is360, gain, offset, saturation);
             lastSharedPanoSource = videoTex;
             lastSharedPanoLayout = player.StereoLayout;
             lastSharedPanoProjection = player.Projection;
             lastSharedPanoToneGain = gain;
             lastSharedPanoToneOffset = offset;
+            lastSharedPanoToneSaturation = saturation;
             sharedPanoVersion++;
         }
 
@@ -626,7 +630,7 @@ namespace ABPlayer
             pendingRefreshMask = 0;
             sharedEyes = validEyeMask = mask;
             cameraFramesStale = false;
-            nextSharedBlurAt = now + 1f / 15f;
+            nextSharedBlurAt = now + 1f / 8f;
             sharedBlurVersion++;
 #else
             int frame = Time.frameCount;
@@ -803,9 +807,7 @@ namespace ABPlayer
             int divisor = Mathf.Clamp(profile ? profile.downsampleDivisor : 5, 1, 10);
             float extension = Mathf.Clamp(profile ? profile.edgeExtensionScale : 3.3f, 1, 10);
             bool needFresh = awaitingFreshCameraFrame || cameraFramesStale;
-#if !ABPLAYER_PICO
             if (!headMoving || !valid || switchedToCamera || needFresh || sharedEyes == 0)
-#endif
                 UpdateSharedBlur(capture, divisor, extension);
             int eyes = sharedEyes;
             if (eyes == 0) { if (valid) ReleaseBuffers(); return; }
@@ -818,11 +820,9 @@ namespace ABPlayer
                 Quaternion.Angle(rect.rotation, panelPose.rotation) > .1f ||
                 Vector3.Distance(rect.lossyScale, panelScale) > .001f ||
                 rect.rect.size != panelSize;
-#if !ABPLAYER_PICO
             // Suppress periodic camera-glass repaints while the headset is moving and the panel itself is stationary.
             // Still allow immediate updates on source switch, camera availability change, or active panel dragging.
             if (headMoving && valid && !switchedToCamera && !awaitingFreshCameraFrame && !geometryChanged && eyes == availableEyes) return;
-#endif
             if (!fresh && !switchedToCamera && !awaitingFreshCameraFrame && eyes == availableEyes && !geometryChanged) return;
             bool replacePrevious = !valid || switchedToCamera || awaitingFreshCameraFrame;
             awaitingFreshCameraFrame = false;
@@ -877,11 +877,9 @@ namespace ABPlayer
                 Quaternion.Angle(rect.rotation, panelPose.rotation) > .1f ||
                 Vector3.Distance(rect.lossyScale, panelScale) > .001f ||
                 rect.rect.size != panelSize;
-#if !ABPLAYER_PICO
             // Suppress periodic pano-glass blurs and SharedOVROverlayCanvas redraws while head is moving
             // on stationary panels; allow immediate repaints on source switch, first paint, or panel drag.
             if (headMoving && valid && !switchedSource && !geometryChanged) return;
-#endif
 
             UpdateSharedPanoBlur(player);
             if (!sharedPanoFrame)
@@ -1016,12 +1014,10 @@ namespace ABPlayer
                 Quaternion.Angle(rect.rotation, panelPose.rotation) > .1f ||
                 Vector3.Distance(rect.lossyScale, panelScale) > .001f ||
                 rect.rect.size != panelSize;
-#if !ABPLAYER_PICO
-            // Suppress periodic environment-glass blurs and SharedOVROverlayCanvas 3072x2304 redraws
-            // while the headset is moving on stationary panels; allow immediate repaints on source
-            // switch, environment change, lost GPU buffers, first paint, or panel dragging.
+            // Suppress periodic environment-glass blurs and SharedOVROverlayCanvas redraws while the
+            // headset is moving on stationary panels; allow immediate repaints on source switch,
+            // environment change, lost GPU buffers, first paint, or panel dragging.
             if (headMoving && valid && !switchedSource && !envSwitched && !geometryChanged && !buffersLost) return;
-#endif
 
             UpdateSharedEnvBlur(envEquirect, captureVersion);
             if (!sharedEnvFrame || !sharedEnvFrame.IsCreated())
@@ -1106,7 +1102,8 @@ namespace ABPlayer
             int stereoLayout,
             bool wrapHorizontal,
             Vector4 toneGain,
-            Vector4 toneOffset)
+            Vector4 toneOffset,
+            float toneSaturation = 1f)
         {
 #if ABPLAYER_PICO
             float panoSigma = AngularSigma(output == sharedEnvFrame) * (output.height / 256f);
@@ -1144,6 +1141,7 @@ namespace ABPlayer
                 filter.SetFloat("_UseSourceTone", 1f);
                 filter.SetVector("_SourceToneGain", toneGain);
                 filter.SetVector("_SourceToneOffset", toneOffset);
+                filter.SetFloat("_SourceSaturation", toneSaturation);
                 filter.SetFloat("_WrapHorizontal", wrapHorizontal ? 1f : 0f);
 #if ABPLAYER_PICO
                 filter.SetVector("_PicoTapGrid", grid);
@@ -1164,6 +1162,7 @@ namespace ABPlayer
                 RenderTexture.active = prevActive;
                 filter.SetVector("_SourceRect", new Vector4(0f, 0f, 1f, 1f));
                 filter.SetFloat("_UseSourceTone", 0f);
+                filter.SetFloat("_SourceSaturation", 1f);
                 filter.SetFloat("_WrapHorizontal", 0f);
 #if ABPLAYER_PICO
                 filter.SetVector("_PicoTapGrid", Vector4.zero);

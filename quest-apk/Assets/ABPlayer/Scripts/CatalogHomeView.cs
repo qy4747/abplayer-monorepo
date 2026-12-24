@@ -25,7 +25,8 @@ namespace ABPlayer
         public long ActiveUploaderMid => InUploaderSpace ? State.UploaderMid : 0L;
         bool InPhotos => InPcFolders && State.Tab == AvmFolderBrowser.Photos;
         bool InPcRecent => InPcFolders && State.Tab == AvmFolderBrowser.Recent;
-        bool UsesAvm => Source == "local" || Source == AvmFolderBrowser.Tab;
+        bool InDeviceFolders => InPcFolders && State.Tab == DeviceFolderRules.Tab;
+        bool UsesAvm => Source == "local" || (Source == AvmFolderBrowser.Tab && State.Tab is AvmFolderBrowser.Tab or AvmFolderBrowser.Photos);
         bool InFolderList => InPcFolders || InCloudDrive;
         public bool HasPopupOpen => popover != null;
         public int ActiveColumns => IsShortFeed ? ShortColumns : (IsExternalPortraitGrid || IsEmbyPortraitGrid || InLounge) ? 5 : IsAvmGrid ? 4 : Style.columns;
@@ -64,7 +65,7 @@ namespace ABPlayer
         TMP_Text info, toast;
         Button retryButton, serviceRetry;
         bool avmWasOffline;
-        float toastUntil;
+        float toastUntil, lastGridScrollY;
         int autoChainCount;
         int lastBiliAuthVersion = -1;
         bool lastBiliLoggedIn;
@@ -75,7 +76,7 @@ namespace ABPlayer
         RawImage uploaderHeaderAvatar;
         TMP_Text uploaderHeaderTitle;
         IDisposable viewSubscription;
-        bool visible, ready, rebuildOnReturn, pendingAutoStartShortRandom;
+        bool visible, ready, rebuildOnReturn, pendingToolbarRebuild, suppressingGridScrollTrigger, pendingAutoStartShortRandom;
         int pendingSource;
         CatalogRail rail;
         Cells cells;
@@ -95,7 +96,7 @@ namespace ABPlayer
             if(Source=="local" && !Repository.Capabilities.CanShowAvmLibrary)
                 Source=Repository.Capabilities.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
             else if(Source==AvmFolderBrowser.Tab && !Repository.Capabilities.CanBrowsePcFolders)
-                Source="bilibili";
+                tabs[AvmFolderBrowser.Tab]=DeviceFolderRules.Tab;
             else if(Source==RemoteMediaRules.CloudDriveSourceId && !Repository.Capabilities.CanShowCloudDrive)
                 Source=Repository.Capabilities.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
             else if(Source==RemoteMediaRules.EmbySourceId && !Repository.Capabilities.CanShowEmby)
@@ -163,6 +164,7 @@ namespace ABPlayer
             CleanupExternalPopupState();
             CleanupCloudDrivePopupState();
             CleanupEmbyPopupState();
+            DisposeDeviceThumbnails();
             viewSubscription?.Dispose();
             if(Network){Network.ServiceConnectionsChanged-=OnServiceConnectionsChanged; Network.ExternalSources.Changed-=OnExternalSourcesChanged; Network.CloudDrives.Changed-=OnCloudDrivesChanged; Network.EmbyServers.Changed-=OnEmbyServersChanged; Repository.Changed-=JobsChanged; Repository.CapabilitiesChanged-=OnCapabilitiesChanged; Repository.Bilibili.AuthChanged-=OnBilibiliAuthChanged;}
             foreach(var m in frames) if(m) Destroy(m);
@@ -174,12 +176,72 @@ namespace ABPlayer
             if(HoverHalo) Destroy(HoverHalo.gameObject);
             if(Instance==this) Instance=null;
         }
+        int lastGc0Count;
+        float lastSpikeLogTime;
+
         void Update()
         {
             if(!ready) return;
+            if (visible)
+            {
+                float frameMs = Time.unscaledDeltaTime * 1000f;
+                int gc0 = System.GC.CollectionCount(0);
+                int gcDelta = gc0 - lastGc0Count;
+                lastGc0Count = gc0;
+                if (frameMs > 25f && Time.unscaledTime - lastSpikeLogTime > 0.25f)
+                {
+                    lastSpikeLogTime = Time.unscaledTime;
+                    int prevFrame = Time.frameCount - 1;
+                    float winMs = OptimizedLoopVerticalScrollRect.LastFrameUpdateWindowId == prevFrame ? OptimizedLoopVerticalScrollRect.LastFrameUpdateWindowMs : 0f;
+                    float covMs = CoverTextureCache.LastFrameCoverUploadId == prevFrame ? CoverTextureCache.LastFrameCoverUploadMs : 0f;
+                    int covFb = CoverTextureCache.LastFrameCoverUploadId == prevFrame ? CoverTextureCache.LastFrameCoverFallbackCount : 0;
+                    float ovrMs = SharedOVROverlayCanvas.LastFrameOverlayRenderId == prevFrame ? SharedOVROverlayCanvas.LastFrameOverlayRenderMs : 0f;
+                    Debug.LogWarning($"[ScrollPerf] spike={frameMs:F1}ms win={winMs:F1}ms cov={covMs:F1}ms(fb={covFb}) ovr={ovrMs:F1}ms gc0={gcDelta} src={Source} items={State?.Items?.Count ?? 0}");
+                }
+            }
             if (IsPhotoOpen) TickPhoto();
             else rail.Tick();
             if(toastBox.gameObject.activeSelf && Time.unscaledTime>toastUntil) toastBox.gameObject.SetActive(false);
+            if(pendingToolbarRebuild && visible && !InTasks && header && !popover && !IsSearchEditing)
+            {
+                pendingToolbarRebuild=false;
+                Clear(header);
+                BuildToolbar();
+            }
+        }
+        bool IsSearchEditing
+        {
+            get
+            {
+                if (!search) return false;
+                if (search.isFocused) return true;
+                if (!string.Equals(search.text ?? "", State.Search ?? "", StringComparison.Ordinal)) return true;
+                var helper = search.GetComponent<QuestInputFieldKeyboardHelper>();
+                if (helper && helper.IsActivationPending) return true;
+                var es = UnityEngine.EventSystems.EventSystem.current;
+                if (es && es.currentSelectedGameObject)
+                {
+                    var sel = es.currentSelectedGameObject.transform;
+                    if (sel == search.transform || sel.IsChildOf(search.transform)) return true;
+                }
+                return false;
+            }
+        }
+        void RebuildToolbarOrDefer()
+        {
+            if (!visible || InTasks || !header) return;
+            if (IsSearchEditing)
+            {
+                pendingToolbarRebuild = true;
+                return;
+            }
+            pendingToolbarRebuild = false;
+            Clear(header);
+            BuildToolbar();
+        }
+        void OnApplicationFocus(bool hasFocus)
+        {
+            if (hasFocus && ready) OnFocusReturnedToDeviceFolders();
         }
         void EnsureState()
         {
@@ -204,7 +266,12 @@ namespace ABPlayer
             CloseComicReader(false);
             ClosePhoto(false);
             if(visible && !InTasks && Grid) State.Offset=Offset;
-            if(search && search.isFocused) search.DeactivateInputField();
+            if(search)
+            {
+                if(search.isFocused) search.DeactivateInputField(clearSelection: true);
+                var es=UnityEngine.EventSystems.EventSystem.current;
+                if(es && !es.alreadySelecting && es.currentSelectedGameObject == search.gameObject) es.SetSelectedGameObject(null);
+            }
             rail?.ClearHover();
             HoverHalo?.Clear();
             ClosePopup(); Drawer?.Close();
@@ -242,7 +309,13 @@ namespace ABPlayer
                 ExitUploaderSpace();
                 return;
             }
+            if (visible && route == ExternalSourceRules.SourceId && InExternalAuthorSpace)
+            {
+                BackFromExternalAuthor();
+                return;
+            }
             pendingAutoStartShortRandom = false;
+            if (InLounge && route != LoungeSourceId) loungeDetailVersion++;
             Remember();
             var vm=PlayerApp.GetViewModel();
             if(route=="settings"){ vm.SwitchToSettingsView(); return; }
@@ -250,7 +323,9 @@ namespace ABPlayer
             if(route=="tasks" && !caps.CanShowTasks) route="bilibili";
             if(route=="local" && !caps.CanShowAvmLibrary)
                 route=caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
-            if(route==AvmFolderBrowser.Tab && !caps.CanBrowsePcFolders) route="bilibili";
+            if(route==AvmFolderBrowser.Tab && !caps.CanBrowsePcFolders &&
+                tabs[AvmFolderBrowser.Tab] is AvmFolderBrowser.Tab or AvmFolderBrowser.Photos)
+                tabs[AvmFolderBrowser.Tab]=DeviceFolderRules.Tab;
             if(route==RemoteMediaRules.CloudDriveSourceId && !caps.CanShowCloudDrive)
                 route=caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
             if(route==RemoteMediaRules.EmbySourceId && !caps.CanShowEmby)
@@ -280,12 +355,45 @@ namespace ABPlayer
             var caps = Repository.Capabilities;
             if (!caps.CanShowTasks && ((Source == "bilibili" && tab == "cache") || (Source == "local" && tab == "converted")))
                 tab = Source == "local" ? "movies" : "recommend";
-            bool sameCollections = Source == "local" && tabs[Source] == "collections" && tab == "collections" && !string.IsNullOrEmpty(State.Collection);
+            bool sameTab = !InTasks && tabs[Source] == tab;
+            bool sameCollections = Source == "local" && sameTab && tab == "collections" && !string.IsNullOrEmpty(State.Collection);
             Remember();
             tabs[Source]=tab;
             EnsureState();
             if (sameCollections) State.Invalidate(resetCollection: true);
+            else if (sameTab && !State.Loading)
+            {
+                if (Source == "bilibili") Repository.Bilibili.ClearRegionRankCache();
+                else if (Source == "local") Facets = null;
+                if (State.Tab is "cache" or "converted" && Repository.Capabilities.IsSpatialOnline)
+                    StartCoroutine(Repository.Refresh());
+                State.Invalidate();
+            }
             Show();
+        }
+        public void RefreshCurrentCatalog()
+        {
+            if (InTasks || State.Loading) return;
+            if (Source == "bilibili")
+            {
+                Repository.Bilibili.ClearRegionRankCache();
+                if (State.Tab == "cache" && Repository.Capabilities.IsSpatialOnline)
+                    StartCoroutine(Repository.Refresh());
+                if (InUploaderSpace)
+                {
+                    var upState = State;
+                    Reload();
+                    StartCoroutine(FetchUploaderCardForState(upState));
+                    return;
+                }
+            }
+            else if (Source == "local")
+            {
+                Facets = null;
+                if (State.Tab == "converted" && Repository.Capabilities.IsSpatialOnline)
+                    StartCoroutine(Repository.Refresh());
+            }
+            Reload();
         }
         internal void InvalidateBilibiliStates(bool resetFavFolder = false)
         {
@@ -381,8 +489,9 @@ namespace ABPlayer
                 InTasks = false;
                 if (Source == "local" && !caps.CanShowAvmLibrary)
                     Source = caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
-                else if (Source == AvmFolderBrowser.Tab && !caps.CanBrowsePcFolders)
-                    Source = "bilibili";
+                else if (Source == AvmFolderBrowser.Tab && !caps.CanBrowsePcFolders &&
+                    tabs[AvmFolderBrowser.Tab] is AvmFolderBrowser.Tab or AvmFolderBrowser.Photos)
+                    tabs[AvmFolderBrowser.Tab] = DeviceFolderRules.Tab;
                 else if (Source == RemoteMediaRules.CloudDriveSourceId && !caps.CanShowCloudDrive)
                     Source = caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
                 else if (Source == RemoteMediaRules.EmbySourceId && !caps.CanShowEmby)
@@ -397,10 +506,11 @@ namespace ABPlayer
                 EnsureState();
                 viewChanged = true;
             }
-            else if (!InTasks && Source == AvmFolderBrowser.Tab && !caps.CanBrowsePcFolders)
+            else if (!InTasks && Source == AvmFolderBrowser.Tab && !caps.CanBrowsePcFolders &&
+                tabs[AvmFolderBrowser.Tab] is AvmFolderBrowser.Tab or AvmFolderBrowser.Photos)
             {
                 Drawer?.Close();
-                Source = "bilibili";
+                tabs[AvmFolderBrowser.Tab] = DeviceFolderRules.Tab;
                 EnsureState();
                 viewChanged = true;
             }
@@ -446,17 +556,14 @@ namespace ABPlayer
                 return;
             }
             if (toolbarStale)
-            {
-                Clear(header);
-                BuildToolbar();
-            }
+                RebuildToolbarOrDefer();
         }
         void BuildGrid()
         {
             var scroll=Rect(body,"Video grid"); Grid=scroll.gameObject.AddComponent<OptimizedLoopVerticalScrollRect>();
             var hitSurface=HitPlate(scroll);
             hitSurface.raycastPadding=new Vector4(-Style.gridInset,-12f,-Style.gridInset,-12f);
-            Grid.recycleCellsInPlace=true; Grid.m_Horizontal=false;
+            Grid.recycleCellsInPlace=true; Grid.reuseSiblingsInPlace=true; Grid.avoidSynchronousCanvasRebuild=true; Grid.m_Horizontal=false;
             Grid.m_MovementType=LoopScrollRectBase.MovementType.Clamped; Grid.m_ScrollSensitivity=40;
             var area=Rect(scroll,"Viewport"); Stretch(area);
             var areaClip=area.gameObject.AddComponent<RectMask2D>(); areaClip.softness=new Vector2Int(0,12);
@@ -466,21 +573,36 @@ namespace ABPlayer
             layout.padding=new RectOffset(Style.cellInset,Style.cellInset,GridTopInset,20);
             var fitter=content.gameObject.AddComponent<ContentSizeFitter>(); fitter.verticalFit=ContentSizeFitter.FitMode.PreferredSize;
             Grid.content=content; Grid.viewport=area; cells=new Cells(this); Grid.prefabSource=cells; Grid.dataSource=cells;
-            Grid.m_OnValueChanged.AddListener(p=>{ if(p.y<.14f) RequestMoreFromGrid(); });
-            Grid.onScrollPastEnd=RequestMoreFromGrid;
+            Grid.m_OnValueChanged.AddListener(_ =>
+            {
+                float curY = Offset;
+                float prevY = lastGridScrollY;
+                lastGridScrollY = curY;
+                if (!suppressingGridScrollTrigger && IsNearScrollBottom(curY, prevY))
+                    RequestMoreFromGrid();
+            });
+            Grid.onScrollPastEnd=()=>{ if(!suppressingGridScrollTrigger) RequestMoreFromGrid(); };
             HoverHalo = CardHoverHaloOverlay.Create(() =>
                 visible && !InTasks && !IsPhotoOpen && !IsComicReaderOpen && !HasPopupOpen && !suggestBar && (Drawer == null || !Drawer.IsOpen));
         }
         sealed class Cells : BaseLoopScrollDataSource
         {
             readonly CatalogHomeView home;
+            readonly Dictionary<Transform, CatalogCard> cardCache = new();
             public Cells(CatalogHomeView home) : base(home,null,home.pool) { this.home=home; }
             public override GameObject GetObject(int index) => pool.Count>0 ? base.GetObject(index) : CatalogCard.Create(parentPool,home).gameObject;
             public override void ProvideData(Transform cell,int index)
             {
                 if (index >= 0 && index < home.State.Items.Count)
-                    cell.GetComponent<CatalogCard>().Bind(home.State.Items[index],
+                {
+                    if (!cardCache.TryGetValue(cell, out var card) || !card)
+                    {
+                        card = cell.GetComponent<CatalogCard>();
+                        cardCache[cell] = card;
+                    }
+                    card.Bind(home.State.Items[index],
                         home.layout.CellHeight(index) - home.Style.captionHeight);
+                }
             }
         }
         void BuildMaterials()
@@ -554,8 +676,8 @@ namespace ABPlayer
             CloseSearchSuggestions();
             CloseComicReader(false);
             ClosePhoto(false);
-            ClosePopup(); Clear(header);
-            bool twoRowHeader = !InTasks && (UsesAvm || InExternalSource || InCloudDrive || InEmby || InLounge || (Source == "bilibili" && State.Tab is "short" or "live"));
+            ClosePopup(); pendingToolbarRebuild=false; Clear(header);
+            bool twoRowHeader = !InTasks && (UsesAvm || InPcFolders || InExternalSource || InCloudDrive || InEmby || InLounge || (Source == "bilibili" && State.Tab is "short" or "live"));
             Presentation.SetHeaderHeight(twoRowHeader ? Style.localHeader : Style.onlineHeader);
             Stretch(body);
             Box((RectTransform)Grid.transform,Style.gridInset,12,Style.panel.x-2*Style.gridInset,Style.panel.y-24);
@@ -593,7 +715,7 @@ namespace ABPlayer
             {
                 int before = state.Items.Count;
                 state.Items.Clear();
-                state.Items.AddRange(Repository.PcFolderRecentItems);
+                state.Items.AddRange(Repository.CombinedFolderRecentItems(Repository.Capabilities.CanBrowsePcFolders));
                 state.Loaded = true;
                 state.Message = "";
                 if (visible && !InTasks && InPcRecent && !popover && header && header.childCount > 0 && before != state.Items.Count)
@@ -620,7 +742,7 @@ namespace ABPlayer
             if(IsCacheTab){UpdateCached();DrawGrid(false);}
             else if (!InFolderList) foreach(var card in VisibleCards) card.Refresh();
         }
-        void DrawGrid(bool restore, int anchor = -1)
+        void DrawGrid(bool restore, int anchor = -1, bool refreshExisting = true, bool reuseWindow = false)
         {
             if(!visible || InTasks) return;
             bool waterfall = IsDoubleColumnFeed;
@@ -628,13 +750,27 @@ namespace ABPlayer
             layout.Arrange(waterfall, State.Items, Style.captionHeight, restore);
             if (anchor >= 0) State.Offset = layout.Top(anchor);
             Grid.totalCount=State.Items.Count;
-            if(restore){Canvas.ForceUpdateCanvases(); Grid.RefillCells(0,false,State.Offset);}
-            else Grid.RefreshItemCount();
+            suppressingGridScrollTrigger=true;
+            try
+            {
+                if (!restore) Grid.RefreshItemCount(refreshExisting);
+                else if (!reuseWindow || !Grid.TryReplaceWindow(State.Offset))
+                {
+                    Canvas.ForceUpdateCanvases();
+                    Grid.RefillCells(0, false, State.Offset);
+                }
+            }
+            finally
+            {
+                suppressingGridScrollTrigger=false;
+                lastGridScrollY = Offset;
+            }
             bool empty=State.Items.Count==0;
             bool hasMorePages=!empty ? false : (!State.Loading && string.IsNullOrEmpty(State.Message) && !string.IsNullOrEmpty(State.Next));
             info.rectTransform.SetAsLastSibling(); info.gameObject.SetActive(empty);
             info.text=State.Loading ? "正在载入…" : !string.IsNullOrEmpty(State.Message) ? State.Message :
-                InPcRecent ? "暂无 PC 文件夹最近播放记录\n在「视频查看」中播放 PC 视频后会自动记录在这里" :
+                InPcRecent ? "暂无文件夹最近播放记录\n在「头显本地」或「视频查看」中播放视频后会自动记录在这里" :
+                InDeviceFolders ? deviceBrowser.EmptyMessage() :
                 InPcFolders ? State.Folders.EmptyMessage :
                 InCloudDrive ? CloudDriveEmptyMessage() :
                 InEmby ? EmbyEmptyMessage() :
@@ -644,19 +780,25 @@ namespace ABPlayer
                 State.Tab=="favorites" ? "头显本地收藏为空" : State.Tab=="favorite" ? "当前 B站账号收藏夹为空" : State.Tab=="history" ? "暂无观看历史" : State.Tab=="toview" ? "稍后再看为空" : State.Tab=="uploader" ? "该 UP主暂无公开投稿" : IsCacheTab ? "暂无可用缓存" : "没有匹配内容";
             if(retryButton)
             {
+                bool needsDevicePerm = empty && !State.Loading && InDeviceFolders && deviceBrowser.PermissionState == 0;
                 bool showRetry=empty && !State.Loading && !string.IsNullOrEmpty(State.Message);
-                bool showAction=showRetry || hasMorePages;
+                bool showAction=needsDevicePerm || showRetry || hasMorePages;
                 retryButton.gameObject.SetActive(showAction);
                 if(showAction)
                 {
                     var btnLabel=retryButton.GetComponentInChildren<TMP_Text>(true);
-                    if(btnLabel) btnLabel.text=hasMorePages ? "继续查找" : "重试";
+                    if(btnLabel) btnLabel.text=needsDevicePerm ? "授权访问头显影音" : hasMorePages ? "继续查找" : "重试";
                     retryButton.transform.SetAsLastSibling();
                 }
             }
         }
         void OnEmptyActionClicked()
         {
+            if (InDeviceFolders && deviceBrowser.PermissionState == 0)
+            {
+                RequestDeviceMediaPermission();
+                return;
+            }
             if (UsesSpatialList && Repository.Capabilities.SpatialStatus == ServiceAvailability.Offline)
             {
                 RetryOfflineService();
@@ -670,9 +812,16 @@ namespace ABPlayer
             }
             Reload();
         }
+        bool IsNearScrollBottom(float curY, float prevY)
+        {
+            if (!Grid || !Grid.m_Content || !Grid.viewRect) return false;
+            float threshold = layout ? Mathf.Clamp((layout.cellSize.y + layout.spacing.y) * 1.5f, 460f, 900f) : 620f;
+            return CatalogPaginationRules.ShouldTriggerScrollAppend(
+                curY, prevY, Grid.m_Content.rect.height, Grid.viewRect.rect.height, threshold);
+        }
         void RequestMoreFromGrid()
         {
-            if (!visible || InTasks || State.Loading || string.IsNullOrEmpty(State.Next) ||
+            if (suppressingGridScrollTrigger || !visible || InTasks || State.Loading || string.IsNullOrEmpty(State.Next) ||
                 Time.unscaledTime < State.NextAppendRetryAt) return;
             autoChainCount = 0;
             Fetch(true);
@@ -693,12 +842,14 @@ namespace ABPlayer
             if(!append) autoChainCount=0;
             var source=Source; int version=++state.Version; state.Loading=true;
             string cursor=append ? state.Next : "";
-            DrawGrid(false); StartCoroutine(Load());
+            if (!append || state.Items.Count == 0) DrawGrid(false);
+            StartCoroutine(Load());
             IEnumerator Load()
             {
                 CatalogPage page=null;
                 string category=state.Tab;
-                if(source=="local" || source == AvmFolderBrowser.Tab) yield return Repository.Avm.Browse(state,cursor,p=>page=p);
+                if(source == AvmFolderBrowser.Tab && category == DeviceFolderRules.Tab) yield return BrowseDeviceFolders(state, p => page = p);
+                else if(source=="local" || source == AvmFolderBrowser.Tab) yield return Repository.Avm.Browse(state,cursor,p=>page=p);
                 else if(source == ExternalSourceRules.SourceId) yield return BrowseExternal(state,cursor,p=>page=p);
                 else if(source == RemoteMediaRules.CloudDriveSourceId) yield return BrowseCloudDrive(state,cursor,p=>page=p);
                 else if(source == RemoteMediaRules.EmbySourceId) yield return BrowseEmby(state,cursor,p=>page=p);
@@ -718,7 +869,7 @@ namespace ABPlayer
                         PlayerApp.GetVideoPlayerManager()?.OnExternalPageAppended(state, 0);
                     if(visible && !InTasks && state==State)
                     {
-                        DrawGrid(false);
+                        DrawGrid(false, refreshExisting: false);
                         Feedback(page.Message);
                     }
                     yield break;
@@ -728,36 +879,48 @@ namespace ABPlayer
                 var keys=new HashSet<string>(state.Items.Select(m=>m.CanonicalKey));
                 int added=0; foreach(var item in page.Items) if(keys.Add(item.CanonicalKey)){state.Items.Add(item); added++;}
                 bool externalAppend = append && source == ExternalSourceRules.SourceId;
-                state.Next=(!externalAppend && append && added==0 && page.Items.Count>0) ? "" : page.Next;
-                if (externalAppend)
+                bool isShortFeed = source == "bilibili" && category == "short";
+                if (append)
                 {
-                    // A filtered or overlapping page need not be the end. Bound automatic retries
-                    // and keep the cursor for the next gesture if the provider makes no progress.
-                    if (added == 0 && !string.IsNullOrEmpty(state.Next))
+                    bool deferEmpty = state.Items.Count < ActiveColumns * 2 && !isShortFeed;
+                    int maxSkips = isShortFeed ? 0 : CatalogPaginationRules.MaxSkippedEmptyPages;
+                    var resolution = CatalogPaginationRules.ResolveAppend(
+                        cursor, page.Next, page.Items.Count, added, skippedPages,
+                        keepStalledCursorForRetry: externalAppend,
+                        deferEmptyPageToUnderfilledChain: deferEmpty,
+                        maxSkippedEmptyPages: maxSkips);
+                    state.Next = resolution.NextCursor;
+                    if (resolution.Action == CatalogAppendAction.AutoSkipNext &&
+                        !InTasks && source == Source && state == State)
                     {
-                        if (state.Next != cursor && skippedPages < 2 && InExternalSource && state == State)
-                        {
-                            Fetch(true, skippedPages + 1);
-                            yield break;
-                        }
-                        state.NextAppendRetryAt = Time.unscaledTime + 2.5f;
-                        if (visible && InExternalSource && state == State)
-                            Feedback("暂未找到新视频，请稍后重试");
+                        Fetch(true, skippedPages + 1);
+                        yield break;
                     }
-                    PlayerApp.GetVideoPlayerManager()?.OnExternalPageAppended(state, added);
+                    if (resolution.Action == CatalogAppendAction.CooldownRetry ||
+                        (resolution.Action == CatalogAppendAction.AutoSkipNext && !string.IsNullOrEmpty(state.Next)))
+                    {
+                        state.NextAppendRetryAt = Time.unscaledTime + CatalogPaginationRules.EmptyPageRetryCooldownSeconds;
+                        if (visible && !InTasks && state == State && resolution.ShouldNotifyEmpty)
+                            Feedback(source == LoungeSourceId ? "暂未找到新内容，请稍后重试" : "暂未找到新视频，请稍后重试");
+                    }
                 }
+                else
+                {
+                    state.Next = page.Next;
+                }
+                if (externalAppend)
+                    PlayerApp.GetVideoPlayerManager()?.OnExternalPageAppended(state, added);
                 if (append && source == "bilibili")
                     PlayerApp.GetVideoPlayerManager()?.OnBilibiliPageAppended(state, added);
                 if(visible && !InTasks && state==State)
                 {
-                    if(!append && source=="bilibili" && category=="favorite" && Repository.Bilibili.FavoriteFolders.Count>0 && !popover && (!search || !search.isFocused))
+                    if(!append && source=="bilibili" && category=="favorite" && Repository.Bilibili.FavoriteFolders.Count>0 && !popover)
                     {
                         bool folderValid = !string.IsNullOrEmpty(state.FavFolderId) &&
                             Repository.Bilibili.FavoriteFolders.Any(f => f.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) == state.FavFolderId);
                         if(!folderValid)
                             state.FavFolderId=Repository.Bilibili.FavoriteFolders[0].Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                        Clear(header);
-                        BuildToolbar();
+                        RebuildToolbarOrDefer();
                     }
                     if (source == "bilibili" && category == "uploader")
                     {
@@ -765,23 +928,33 @@ namespace ABPlayer
                     }
                     if (source == AvmFolderBrowser.Tab || source == RemoteMediaRules.CloudDriveSourceId || source == RemoteMediaRules.EmbySourceId)
                     {
-                        Clear(header);
-                        BuildToolbar();
+                        RebuildToolbarOrDefer();
                     }
                     bool extLayoutChanged = false;
-                    if ((source == ExternalSourceRules.SourceId || source == RemoteMediaRules.EmbySourceId || source == LoungeSourceId) && !append && layout && layout.constraintCount != ActiveColumns)
+                    bool checkExtLayout = !append || (source == ExternalSourceRules.SourceId && (state.Items.Count - added) < 6);
+                    if ((source == ExternalSourceRules.SourceId || source == RemoteMediaRules.EmbySourceId || source == LoungeSourceId) && checkExtLayout && layout)
                     {
-                        ConfigureBrowserCells();
-                        extLayoutChanged = true;
+                        int expectedCols = ActiveColumns;
+                        float expectedW = ActiveCellWidth;
+                        float expectedH = ActiveCoverHeight + Style.captionHeight;
+                        if (layout.constraintCount != expectedCols ||
+                            Mathf.Abs(layout.cellSize.x - expectedW) > 0.5f ||
+                            Mathf.Abs(layout.cellSize.y - expectedH) > 0.5f)
+                        {
+                            if (append && Grid) state.Offset = Offset;
+                            ConfigureBrowserCells();
+                            extLayoutChanged = true;
+                        }
                     }
-                    DrawGrid(((InPcFolders || InCloudDrive) && state.Offset > 0) || extLayoutChanged);
+                    bool needRestore = ((InPcFolders || InCloudDrive) && state.Offset > 0) || extLayoutChanged;
+                    DrawGrid(needRestore, refreshExisting: !append);
                     if(failed && (state.Items.Count>0 || page.Message!=CatalogTransport.Error(-1)))
                         Feedback(page.Message);
                     if(pendingAutoStartShortRandom && source=="bilibili" && category=="short")
                     {
                         if(!failed && state.Items.Count>0)
                         {
-                            StartShortRandomStream();
+                            StartShortRandomStream(fromAutoContinue: true);
                             yield break;
                         }
                         if (failed || string.IsNullOrEmpty(state.Next) || autoChainCount >= 3)
@@ -961,6 +1134,11 @@ namespace ABPlayer
                 if (InPhotos && media.PhotoId > 0 && State.Items.Contains(media)) OpenPhoto(media);
                 return;
             }
+            if (media.Group == DeviceFolderRules.FolderGroup || media.Source == DeviceFolderRules.SourceId)
+            {
+                OpenDeviceFolderMedia(media);
+                return;
+            }
             if (media.Group == AvmFolderBrowser.Tab)
             {
                 if (InPcFolders && State.Folders.Enter(media, Offset)) Reload();
@@ -988,7 +1166,9 @@ namespace ABPlayer
             if(media.Source=="local" && media.MovieId>0){Drawer.Open(media); return;}
             Play(media);
         }
-        public void StartShortRandomStream()
+        public void StartShortRandomStream() => StartShortRandomStream(fromAutoContinue: false);
+
+        void StartShortRandomStream(bool fromAutoContinue)
         {
             if (Source != "bilibili") Navigate("bilibili");
             if (State.Tab != "short") SelectTab("short");
@@ -996,13 +1176,19 @@ namespace ABPlayer
             {
                 var history = Repository.Bilibili.ShortHistory;
                 var pick = history.Pick(State.Items);
-                if (!history.Seen(pick) || (string.IsNullOrEmpty(State.Next) &&
+                bool inCooldown = fromAutoContinue && Time.unscaledTime < State.NextAppendRetryAt;
+                if (!history.Seen(pick) || inCooldown || (string.IsNullOrEmpty(State.Next) &&
                     (pendingAutoStartShortRandom || State.Shorts == null)))
                 {
                     Play(pick);
                     return;
                 }
                 if (!State.Loading && string.IsNullOrEmpty(State.Next)) State.Invalidate();
+            }
+            if (fromAutoContinue && Time.unscaledTime < State.NextAppendRetryAt)
+            {
+                pendingAutoStartShortRandom = false;
+                return;
             }
             pendingAutoStartShortRandom = true;
             Feedback("正在按所选标签准备随机片单…");
@@ -1075,6 +1261,11 @@ namespace ABPlayer
             if (DismissEmbyOverlay()) return true;
             if (DismissCloudDriveOverlay()) return true;
             if(Drawer!=null && Drawer.DismissStep()) return true;
+            if (visible && InDeviceFolders && !deviceBrowser.IsRoot)
+            {
+                BackDeviceFolder();
+                return true;
+            }
             if (visible && InPcFolders && State.Folders != null && !State.Folders.IsRoot)
             {
                 BackToParentFolder();
@@ -1114,6 +1305,7 @@ namespace ABPlayer
             CleanupExternalPopupState();
             CleanupCloudDrivePopupState();
             CleanupEmbyPopupState();
+            CleanupLoungePopupState();
             popoverFade.Stop(this);
             if(popoverBackdrop){ popoverBackdrop.gameObject.SetActive(false); Destroy(popoverBackdrop.gameObject); popoverBackdrop=null; }
             if(!popover)return;

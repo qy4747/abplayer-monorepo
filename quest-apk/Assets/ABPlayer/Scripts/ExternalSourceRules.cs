@@ -72,6 +72,22 @@ namespace ABPlayer
                 ((status == 502 && code == "upstream") || (status == 504 && code == "timeout"));
         }
 
+        // A late response or retry for a superseded /api/v1/play request (or after switching
+        // the active external source) must abort without re-issuing playback or rebinding.
+        internal static bool IsRequestSuperseded(bool endpointChanged, bool isPlayRequest, int requestSeq, int latestPlaySeq) =>
+            endpointChanged || (isPlayRequest && requestSeq != latestPlaySeq);
+
+        // When a local bound request hits a disconnect or stale-token failure without an
+        // immediate auto-retry (e.g. POST /api/v1/play on status 0, or attempt 1 failure),
+        // mark the cached binding stale so the next manual retry re-handshakes for a new origin.
+        internal static bool ShouldInvalidateLocalBinding(bool local, bool connectionError, bool authError, bool retryLocal, int attempt)
+        {
+            if (!local) return false;
+            if (connectionError) return !retryLocal || attempt > 0;
+            if (authError) return retryLocal && attempt > 0;
+            return false;
+        }
+
         public static bool HasControlOrFormat(string value)
         {
             if (string.IsNullOrEmpty(value)) return false;
@@ -325,6 +341,50 @@ namespace ABPlayer
             return "";
         }
 
+        /// <summary>
+        /// Resolves the next pagination cursor for tvcore-1 feed and search responses.
+        /// Honors explicit hasMore=false as end-of-list, while accepting a non-empty nextCursor
+        /// when hasMore is true or omitted by a provider.
+        /// </summary>
+        public static string ResolveNextCursor(bool? hasMore, string nextCursor)
+        {
+            if (hasMore == false) return "";
+            return (nextCursor ?? "").Trim();
+        }
+
+        /// <summary>
+        /// Resolves the next cursor for tvcore-1 /api/v1/search responses without borrowing cursors
+        /// from unrelated modes or overriding an explicit stop from the requested mode.
+        /// </summary>
+        public static string ResolveSearchNextCursor(
+            string requestedModeId,
+            IReadOnlyList<(string modeId, bool? hasMore, string nextCursor)> sections,
+            bool? rootHasMore,
+            string rootNextCursor)
+        {
+            string targetMode = (requestedModeId ?? "").Trim();
+            bool scoped = targetMode.Length > 0;
+            bool sawMatchingSection = false;
+            if (sections != null)
+            {
+                for (int i = 0; i < sections.Count; i++)
+                {
+                    var sec = sections[i];
+                    string secMode = (sec.modeId ?? "").Trim();
+                    if (scoped)
+                    {
+                        if (!string.Equals(secMode, targetMode, StringComparison.Ordinal))
+                            continue;
+                        sawMatchingSection = true;
+                    }
+                    string nc = ResolveNextCursor(sec.hasMore, sec.nextCursor);
+                    if (nc.Length > 0) return nc;
+                }
+            }
+            if (scoped && sawMatchingSection) return "";
+            return ResolveNextCursor(rootHasMore, rootNextCursor);
+        }
+
         // tvcore-1 parses "filter" as an inner query string, including on cursor pages.
         internal static string FeedPath(string mode, string channel, string cursor,
             IEnumerable<KeyValuePair<string, string>> selections)
@@ -393,6 +453,60 @@ namespace ABPlayer
         public static bool IsLoungeMode(string group, string[] capabilities) =>
             IsComicMode(group, capabilities) || IsMusicMode(group, capabilities);
 
+        public static bool SupportsAuthorFeed(string group, string[] capabilities)
+        {
+            if (HasCapability(capabilities, "author") ||
+                HasCapability(capabilities, "creator") ||
+                HasCapability(capabilities, "profile"))
+                return true;
+            string g = (group ?? "").Trim().ToLowerInvariant();
+            return g == "short_video" || g == "video_community";
+        }
+
+        public static string AuthorChannelForId(string authorId)
+        {
+            string id = (authorId ?? "").Trim();
+            if (id.Length == 0) return "";
+            return id.StartsWith("author:", StringComparison.Ordinal) ? id : "author:" + id;
+        }
+
+        public static bool IsAuthorChannel(string channelId) =>
+            !string.IsNullOrEmpty(channelId) &&
+            channelId.StartsWith("author:", StringComparison.Ordinal) &&
+            channelId.Length > 7;
+
+        public static string TryParseAuthorCardChannel(string cardId, string authorId)
+        {
+            string id = (cardId ?? "").Trim();
+            string aid = (authorId ?? "").Trim();
+            if (aid.Length == 0) return null;
+            if (id.StartsWith("user:", StringComparison.Ordinal) && id.Length > 5 && id.Substring(5) == aid)
+                return "author:" + aid;
+            if (id.StartsWith("author:", StringComparison.Ordinal) && id.Length > 7 && id.Substring(7) == aid)
+                return "author:" + aid;
+            return null;
+        }
+
+        public static bool IsAuthorHeroCard(string cardId, string cardAuthorId, string channelId)
+        {
+            if (!IsAuthorChannel(channelId)) return false;
+            string expectedId = channelId.Substring(7).Trim();
+            if (expectedId.Length == 0) return false;
+            string parsed = TryParseAuthorCardChannel(cardId, cardAuthorId);
+            if (!string.IsNullOrEmpty(parsed))
+                return string.Equals(parsed, "author:" + expectedId, StringComparison.Ordinal);
+            string id = (cardId ?? "").Trim();
+            return id == "user:" + expectedId || id == "author:" + expectedId;
+        }
+
+        public static string FormatAuthorHeader(string name, string subtitle)
+        {
+            string n = (name ?? "").Trim();
+            string s = (subtitle ?? "").Trim();
+            if (n.Length == 0) return s.Length > 0 ? s : "作者主页";
+            return s.Length > 0 ? $"{n}  ·  {s}" : n;
+        }
+
         public static bool IsVideoMode(string group, string[] capabilities)
         {
             string g = (group ?? "").Trim().ToLowerInvariant();
@@ -410,6 +524,52 @@ namespace ABPlayer
                 if (hasReader && !hasOther) return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// Formats a JSON integer scalar (including BigInteger values outside Int64 range)
+        /// into lossless invariant decimal text without throwing on non-IConvertible types.
+        /// </summary>
+        public static string FormatIntegerTokenValue(object value)
+        {
+            if (value == null) return "";
+            if (value is string s) return s;
+            if (value is IFormattable fmt)
+            {
+                try
+                {
+                    return fmt.ToString("D", CultureInfo.InvariantCulture);
+                }
+                catch (FormatException)
+                {
+                    return fmt.ToString(null, CultureInfo.InvariantCulture);
+                }
+            }
+            return Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
+        }
+
+        public static bool? TryParseIntegerBool(string decimalText)
+        {
+            string s = (decimalText ?? "").Trim();
+            if (s.Length == 0) return null;
+            int start = s[0] == '-' || s[0] == '+' ? 1 : 0;
+            if (start >= s.Length) return null;
+            bool nonZero = false;
+            for (int i = start; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c < '0' || c > '9') return null;
+                if (c != '0') nonZero = true;
+            }
+            return nonZero;
+        }
+
+        public static int TryParseBoundedInt(string decimalText, int fallback = 0)
+        {
+            string s = (decimalText ?? "").Trim();
+            return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+                ? parsed
+                : fallback;
         }
     }
 }

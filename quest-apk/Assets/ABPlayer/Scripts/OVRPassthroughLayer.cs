@@ -65,6 +65,7 @@ public sealed class OVRPassthroughLayer : MonoBehaviour
         // opaque projection. Keep the room through MR windows and sweeps.
         PicoRoomFeature.SetSkipPausedRoom(hidden && supported && !PassthroughFeature.EnableVideoSeeThrough &&
             MyVulkanSurfacePlugin.IsSwan && ((player && player.HasPicoPanoramaMesh) ||
+                LoungeMusicStage.SuppressesPassthrough ||
                 (VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible &&
                  !VirtualEnvironmentManager.KeepPassthroughVisible)));
         if (hidden || VirtualEnvironmentManager.RequiresUnderlayHolePunch || FixedVenueAdapter.IsSeated)

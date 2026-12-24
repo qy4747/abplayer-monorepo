@@ -7,6 +7,7 @@ Shader "ABPlayer/SpatialVideoDepthTransition"
         _MainTex ("Texture", 2D) = "black" {}
         _VideoToneGain ("Video white balance", Vector) = (1,1,1,1)
         _VideoToneOffset ("Video tone offset", Vector) = (0,0,0,0)
+        _VideoSaturation ("Video saturation", Range(0, 2)) = 1
         _ResolutionPaywallAlpha ("Resolution Paywall Alpha", Range(0, 1)) = 1
         [Enum(Mono,0,SideBySide,1,TopBottom,2)] _StereoLayout ("Stereo layout", Float) = 0
 
@@ -29,6 +30,7 @@ Shader "ABPlayer/SpatialVideoDepthTransition"
         _DepthTex ("Refined Inverse Depth", 2D) = "gray" {}
         _DepthStrength ("Stereo Disparity Strength", Range(0, 0.05)) = 0.024
         _DepthConvergence ("Zero-Parallax Convergence", Range(0.1, 0.9)) = 0.58
+        _DepthContrast ("Depth Contrast", Range(0.5, 1.6)) = 1.0
         _DepthMix ("Depth Blend Mix", Range(0, 1)) = 1
         _StereoEyeOverride ("Stereo Eye Override (-1=XR, 0=L, 1=R)", Float) = -1
 
@@ -66,7 +68,15 @@ Shader "ABPlayer/SpatialVideoDepthTransition"
             sampler2D _MainTex;
             float4 _VideoToneGain;
             float4 _VideoToneOffset;
+            float _VideoSaturation;
             float _ResolutionPaywallAlpha, _StereoLayout, _FxAspect, _FixedVenue, _PhotoFeather;
+
+            fixed3 applyVideoSaturation(fixed3 rgb)
+            {
+                if (abs(_VideoSaturation - 1.0) <= 0.001) return rgb;
+                fixed y = dot(rgb, fixed3(0.2126, 0.7152, 0.0722));
+                return saturate(lerp(y.xxx, rgb, _VideoSaturation));
+            }
 
             fixed4 frag(ABPlayerVideoVaryings i) : SV_Target
             {
@@ -79,6 +89,7 @@ Shader "ABPlayer/SpatialVideoDepthTransition"
                 {
                     float2 warpedUV = ABPlayerOnDevice3DWarpUV(i.uv, eye);
                     fixed4 dCol = tex2D(_MainTex, warpedUV);
+                    dCol.rgb = applyVideoSaturation(dCol.rgb);
                     if (_SourceIsGamma > 0.5)
                         dCol.rgb = GammaToLinearSpace(dCol.rgb);
                     dCol.rgb = saturate(dCol.rgb * _VideoToneGain.rgb + _VideoToneOffset.rgb);
@@ -120,6 +131,10 @@ Shader "ABPlayer/SpatialVideoDepthTransition"
                         }
                         c = lerp(mono, c, blend);
                     }
+                }
+                c.rgb = applyVideoSaturation(c.rgb);
+                if (wave)
+                {
                     #ifdef UNITY_COLORSPACE_GAMMA
                     float3 auraTint = float3(0.40, 0.56, 1.00);
                     #else

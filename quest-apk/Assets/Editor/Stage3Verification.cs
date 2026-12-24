@@ -366,6 +366,89 @@ namespace ABPlayer.Editor
             Require(Mathf.Approximately(title.rect.width, multiWidth), "pano part toggle changed title width");
             checks["panoBar"] = new { multiWidth, overlay.maxTextureSize, centred = true, whiteAndSplit = true };
         }
+
+        static IEnumerator VerifyPanoDismiss(PanoModeController pano, MyVulkanSurfacePlugin player)
+        {
+            var common = Find<ABPlayer.Interaction.CommonData>();
+            var input = common.inputDetector;
+            var bar = pano.panoModeParentUI.GetComponent<Oculus.Interaction.RayInteractable>();
+            var group = pano.panoModeParentUI.GetComponent<CanvasGroup>();
+            var slider = pano.videoProgressSlider;
+            var trigger = slider.GetComponent<PanoModeSliderInteractingTrigger>();
+            var session = player.currentTrackedPlaySessionId;
+            int seeks = player.ManualSeekCount;
+            // Both controllers need a released sample before a new trigger press is accepted.
+            using var left = new ReplayInput(common, pano.centerEyeAnchor, useLeft: true);
+            left.Target = left.Origin + pano.centerEyeAnchor.forward * 2f;
+            left.Tick();
+            using var right = new ReplayInput(common, pano.centerEyeAnchor, useLeft: false);
+            var track = (RectTransform)slider.transform;
+            Vector3 OnTrack(float fraction) => track.TransformPoint(Rect.NormalizedToPoint(track.rect, new Vector2(fraction, .5f)));
+            bool Aimed()
+            {
+                right.Tick();
+                return right.Ray.Interactable == bar && Vector3.Angle(right.Ray.Forward, right.Target - right.AimOrigin) < .2f;
+            }
+            const int dragCount = 3;
+            for (int i = 0; i < dragCount; i++)
+            {
+                float start = .14f + i * .08f;
+                right.Target = OnTrack(start);
+                yield return Until("pano slider hover", Aimed);
+                right.Trigger(true);
+                yield return Until("pano slider press", () => pano.isDraggingSlider);
+                right.Target = OnTrack(start + .07f);
+                yield return Until("pano slider drag", () => Aimed() && slider.value > start + .03f);
+                yield return null;
+                yield return null;
+                input.OnControllerAButtonPressed.Invoke();
+                Require(pano.ControlsVisible && pano.isDraggingSlider, "A/X interrupted a held pano slider");
+                right.Trigger(false);
+                yield return Until("pano slider release", () => !pano.isDraggingSlider && Aimed());
+                Require(pano.ControlsVisible && player.ManualSeekCount == seeks + i + 1, "pano release must seek exactly once");
+            }
+
+            Click(Named(pano.panoModeParentUI.transform, "全景格式"));
+            Require(pano.topBarPanelView.FormatPopup.IsOpen, "pano format popup did not open");
+            input.OnControllerAButtonPressed.Invoke();
+            Require(!pano.topBarPanelView.FormatPopup.IsOpen && pano.ControlsVisible, "A/X must dismiss the popup first");
+            input.OnControllerAButtonPressed.Invoke();
+            Require(!pano.ControlsVisible && !bar.enabled, "hover after seeking blocked pano A/X");
+            yield return Until("pano bar faded out", () => group.alpha < .001f);
+            input.OnControllerAButtonPressed.Invoke();
+            yield return Until("pano bar reopened", () => group.alpha > .999f && Aimed());
+
+            // Leave the right ray parked on the bar while the left clicks empty space.
+            Require(left.Connected && left.Ray.State == Oculus.Interaction.InteractorState.Normal, "pano left ray not in empty space");
+            left.Trigger(true);
+            yield return Until("pano empty press", () => input.ActiveGestureRay == left.Ray &&
+                left.Ray.State == Oculus.Interaction.InteractorState.Select, 2);
+            Require(!left.Ray.HasSelectedInteractable && right.Ray.Interactable == bar, "pano empty press hit a control");
+            left.Trigger(false);
+            yield return Until("other ray hover blocked pano outside click", () => !pano.ControlsVisible, 2);
+            input.OnControllerAButtonPressed.Invoke();
+            Require(pano.ControlsVisible && bar.enabled, "pano reopen blocked after outside click");
+            yield return Until("pano controls interactive again", () => group.alpha > .999f && Aimed());
+
+            // Simulate a pointer losing capture before either Up or EndDrag is delivered.
+            var lost = new PointerEventData(EventSystem.current);
+            trigger.OnPointerDown(lost);
+            slider.value = .85f;
+            yield return null;
+            Require(pano.isDraggingSlider, "pano drag cancelled before a queued release could arrive");
+            yield return Until("pano orphaned slider recovery", () => !pano.isDraggingSlider, 2);
+            trigger.OnPointerUp(lost);
+            trigger.OnEndDrag(lost);
+            Require(player.ManualSeekCount == seeks + dragCount && slider.value < .8f,
+                "lost pano release committed or retained the abandoned preview");
+            input.OnControllerAButtonPressed.Invoke();
+            Require(!pano.ControlsVisible && player.currentTrackedPlaySessionId == session && player.IsPanoMode.Value,
+                "pano controls required a mode change to dismiss");
+            input.OnControllerAButtonPressed.Invoke();
+            yield return Until("pano restored after orphaned press", () => group.alpha > .999f);
+            checks["panoDismiss"] = true;
+        }
+
         static Button Named(Transform root, string name) =>
             root.GetComponentsInChildren<Button>(false).FirstOrDefault(b => b.name == name);
 
@@ -1182,7 +1265,25 @@ namespace ABPlayer.Editor
             var immersive=root.GetComponentsInChildren<Toggle>().Single();
             CheckToolbarHit(immersive,brightness.topbarBoxCollider);
             CheckToolbarHit(controls.videoProgressSlider,controls.videoProgressSliderBoxCollider);
+            // Replay Media3 callbacks in one tick, before the desktop decoder supplies another frame.
+            string tag = EndPayload(player);
+            player.OnTrackedUnityFrame(tag + player.PositionMs);
+            player.IsPlayStatusChangedByNative(tag + "true");
+            player.IsLoadingStatusChangedByNative(tag + "true");
+            player.IsPlayStatusChangedByNative(tag + "false");
+            player.OnTrackedUnityFrame(tag + player.PositionMs);
+            Require(manager.IsLoadingVisual && player.IsLoading && !player.IsPlaying.Value &&
+                controls.playButtonImage.sprite == controls.pause_fill, "buffering lost spinner or offered play");
+            player.IsLoadingStatusChangedByNative(tag + "false");
+            player.IsPlayStatusChangedByNative(tag + "true");
+            Require(!player.IsLoading && player.IsPlaying.Value, "buffering did not recover automatically");
+            player.IsPlayStatusChangedByNative(tag + "false");
+            player.IsLoadingStatusChangedByNative(tag + "true");
+            Require(player.IsLoading && controls.playButtonImage.sprite == controls.pause_fill, "reverse callback order");
             Click(controls.playButton);
+            player.IsLoadingStatusChangedByNative(tag + "false");
+            Require(!player.IsLoading && !player.IsPlaying.Value && controls.playButtonImage.sprite == controls.play_fill,
+                "manual pause during buffering was ignored");
             yield return Until("pause toolbar",()=>!player.IsPlaying.Value && !decoder.isPlaying);
             var ev=new PointerEventData(EventSystem.current){button=PointerEventData.InputButton.Left};
             ExecuteEvents.Execute(immersive.gameObject,ev,ExecuteEvents.pointerClickHandler);
@@ -2103,6 +2204,7 @@ namespace ABPlayer.Editor
                 return popGlass != null;
             }, 3);
             Click(panoFmtBtn);
+            yield return VerifyPanoDismiss(panoCtrl, player);
             Require(ovrMgr && !ovrMgr.shouldBoundaryVisibilityBeSuppressed, "Immersive pano mode must restore Quest boundary visibility");
             Require(!manager.CanSwitchAdjacentMedia && !manager.SwitchAdjacentMedia(1),"180 pano mode should disable adjacent video switching");
             Require(manager.PartCount>=2 && manager.CurrentPartIndex>=0,$"multi-part AVM state missing (parts={manager.PartCount}, idx={manager.CurrentPartIndex})");
@@ -4202,20 +4304,35 @@ namespace ABPlayer.Editor
             Require(depthCtrl.ActiveSyncedRgbTexture != null && screenMat.mainTexture == depthCtrl.ActiveSyncedRgbTexture,
                 $"SpatialVideo mainTexture must be paired to ActiveSyncedRgbTexture during OnDevice3D (synced={depthCtrl.ActiveSyncedRgbTexture}, mat={screenMat.mainTexture})");
 
-            // Exercise live 3D disparity adjustment controls inside FormatPopup
+            // Exercise live 3D disparity & quick preset controls inside FormatPopup
             float baseStrength = depthCtrl.StereoStrength;
             var dispPlus = Named(formatPopup.Front, "视差+");
             var dispMinus = Named(formatPopup.Front, "视差-");
             var dispReset = Named(formatPopup.Front, "视差复位");
+            var fmtStrong = Named(formatPopup.Front, "FormatDepthPreset_Strong");
+            var fmtStandard = Named(formatPopup.Front, "FormatDepthPreset_Standard");
+            var fmtAdvBtn = Named(formatPopup.Front, "高级调校");
             Require(dispPlus != null && dispMinus != null && dispReset != null, "FormatPopup missing 3D 视差 controls during OnDevice3D");
+            Require(fmtStrong != null && fmtStandard != null && fmtAdvBtn != null, "FormatPopup missing 深度预设 / 高级调校 controls during OnDevice3D");
             CheckToolbarHit(dispPlus, formatPopup.HitCollider);
             Click(dispPlus);
             Require(depthCtrl.StereoStrength > baseStrength + 0.001f, $"OnDevice3D 视差+ did not increase StereoStrength ({baseStrength} -> {depthCtrl.StereoStrength})");
             Click(dispReset);
             Require(Mathf.Abs(depthCtrl.StereoStrength - OnDeviceDepthController.DefaultStereoStrength) < 0.0005f,
                 $"OnDevice3D 视差复位 did not restore default ({depthCtrl.StereoStrength})");
-            Click(Named(formatPopup.Front, "关闭"));
-            Require(!formatPopup.IsOpen, "FormatPopup failed to close after Wave 3 check");
+            Click(fmtStrong);
+            Require(depthCtrl.MatchesPreset(OnDeviceDepthPreset.Strong), $"FormatPopup 强烈 preset did not apply (str={depthCtrl.StereoStrength}, contrast={depthCtrl.DepthContrast})");
+            Click(fmtStandard);
+            Require(depthCtrl.MatchesPreset(OnDeviceDepthPreset.Standard), $"FormatPopup 标准 preset did not restore standard");
+            Click(fmtAdvBtn);
+            yield return null;
+            var calPopup = top.DepthCalibrationPopup;
+            Require(calPopup != null && calPopup.IsOpen && !formatPopup.IsOpen,
+                "FormatPopup 高级调校 did not hand off cleanly to PlaybackDepthCalibrationPopup");
+            Require(calPopup.Front.GetComponent<PlayerOverlayCanvas>()?.Depth == -5,
+                "PlaybackDepthCalibrationPopup must render on Underlay -5");
+            Click(Named(calPopup.Front, "关闭3D调校"));
+            Require(!calPopup.IsOpen, "PlaybackDepthCalibrationPopup failed to close");
 
             // 3. Objective Unity GPU Stereo Shader & Disparity Sign / Bleed Verification + Visual Artifacts
             var stereoStats = VerifyUnityGpuOnDeviceStereo(player, depthCtrl);
@@ -4325,12 +4442,56 @@ namespace ABPlayer.Editor
             yield return closed();
             Require(!depthCtrl.IsActive && !player.OnDevice3DMeshActive, "OnDevice3D leaked after exiting playback");
 
+            // 5. Settings -> Built-in Calibration Demo Video + All 9 Depth Controls Round-Trip
+            home.Navigate("settings");
+            yield return Until("opened settings for 3D calibration demo check", () =>
+                SettingsPanelView.Instance?.versionCode != null &&
+                Named(SettingsPanelView.Instance.versionCode.transform.parent.parent, "OpenDepthCalibrationDemo")?.IsInteractable() == true, 8);
+            var settingsRoot = SettingsPanelView.Instance.versionCode.transform.parent.parent;
+            Click(Named(settingsRoot, "OpenDepthCalibrationDemo"));
+            yield return Until("built-in 3D calibration demo active with OnDevice3D and calibration popup open", () =>
+                manager.IsCalibrationDemoActive &&
+                player.HasFrame &&
+                player.OnDevice3DMeshActive &&
+                depthCtrl.IsActive && depthCtrl.HasValidDepth &&
+                top.DepthCalibrationPopup != null && top.DepthCalibrationPopup.IsOpen, 24);
+
+            var demoCal = top.DepthCalibrationPopup;
+            CaptureHandoffFrame(home, "DepthCalibrationPopup");
+            Click(Named(demoCal.Front, "DepthPreset_Comfort"));
+            Require(depthCtrl.MatchesPreset(OnDeviceDepthPreset.Comfort), "Calibration popup Comfort preset failed");
+            Click(Named(demoCal.Front, "DepthStrength+"));
+            Require(depthCtrl.StereoStrength > 0.0125f, "Calibration popup DepthStrength+ failed");
+            Click(Named(demoCal.Front, "DepthConvergence+"));
+            Require(depthCtrl.Convergence > OnDeviceDepthController.DefaultConvergence + 0.01f, "Calibration popup DepthConvergence+ failed");
+            Click(Named(demoCal.Front, "DepthContrast+"));
+            Require(depthCtrl.DepthContrast > 0.92f, "Calibration popup DepthContrast+ failed");
+            Click(Named(demoCal.Front, "DepthAdaptive+"));
+            Require(depthCtrl.AdaptiveContrast > OnDeviceDepthController.DefaultAdaptiveContrast + 0.02f, "Calibration popup DepthAdaptive+ failed");
+            Click(Named(demoCal.Front, "DepthFilterToggle"));
+            Require(!depthCtrl.DepthFilterEnabled, "Calibration popup DepthFilterToggle off failed");
+            Click(Named(demoCal.Front, "DepthSmoothToggle"));
+            Require(!depthCtrl.SmoothingEnabled, "Calibration popup DepthSmoothToggle off failed");
+            Click(Named(demoCal.Front, "DepthEdgeBlendToggle"));
+            Require(!depthCtrl.EdgeBlendEnabled, "Calibration popup DepthEdgeBlendToggle off failed");
+            Require(Mathf.Abs(screenMat.GetFloat("_DepthContrast") - depthCtrl.DepthContrast) < 0.01f,
+                "Screen material _DepthContrast did not track DepthContrast");
+            Click(Named(demoCal.Front, "恢复默认3D"));
+            Require(depthCtrl.IsAllDefaults, "Calibration popup 恢复默认3D did not restore all defaults");
+            Click(Named(demoCal.Front, "FinishDepthCalibrationDemo"));
+            yield return Until("returned to Settings after calibration demo", () =>
+                PlayerApp.GetViewModel()?.CurrentView.Value?.ViewType == ViewModel.PlayerViewType.Settings &&
+                !manager.IsCalibrationDemoActive && !depthCtrl.IsActive && !player.OnDevice3DMeshActive, 10);
+            home.Navigate("bilibili");
+            yield return Until("returned to catalog after calibration demo check", () => home.Source == "bilibili", 8);
+
             checks["wave3OnDevice3D"] = new
             {
                 selfTest = selfSummary,
                 backend = activeBackend,
                 offlineTopBarToggle = true,
                 formatPopupToggleAndStrength = true,
+                settingsCalibrationDemoAnd9Controls = true,
                 gpuStereo = stereoStats
             };
         }

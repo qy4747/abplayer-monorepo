@@ -148,7 +148,8 @@ namespace ABPlayer
                     FileId = e.FileId,
                     Title = e.Title,
                     Uri = CatalogMedia.AvmPartUri(e.FileId, e.FileId),
-                    FileBytes = e.FileBytes
+                    FileBytes = e.FileBytes,
+                    RecentPlayedAtUtcMs = e.PlayedAtUtcMs
                 });
             }
             return list;
@@ -187,6 +188,138 @@ namespace ABPlayer
             if (fileId < AvmFolderBrowser.FirstFileId) return false;
             int removed = entries.RemoveAll(e => e.FileId == fileId &&
                 (string.IsNullOrEmpty(libraryId) || string.IsNullOrEmpty(e.LibraryId) || string.Equals(e.LibraryId, libraryId, StringComparison.Ordinal)));
+            if (removed <= 0) return false;
+            Save();
+            return true;
+        }
+
+        public bool Clear()
+        {
+            if (entries.Count == 0) return false;
+            entries.Clear();
+            Save();
+            return true;
+        }
+
+        void Save()
+        {
+            if (temporary) return;
+            PlayerPrefs.SetString(key, JsonConvert.SerializeObject(entries));
+            PlayerPrefs.Save();
+        }
+    }
+
+    internal sealed class DeviceFolderRecentHistory
+    {
+        public const int MaxEntries = 40;
+
+        sealed class Entry
+        {
+            public string Uri = "";
+            public string FilePath = "";
+            public string ContentUri = "";
+            public string Title = "";
+            public string Folder = "";
+            public long FileBytes;
+            public float Duration;
+            public long PlayedAtUtcMs;
+        }
+
+        readonly List<Entry> entries = new();
+        readonly string key;
+        readonly bool temporary;
+
+        public int Count => entries.Count;
+
+        public DeviceFolderRecentHistory(bool temporary, string prefsKey = DeviceFolderRules.RecentPrefsKey)
+        {
+            this.temporary = temporary;
+            key = prefsKey;
+            if (temporary) return;
+            string raw = PlayerPrefs.HasKey(key) ? PlayerPrefs.GetString(key, "[]") : "[]";
+            try
+            {
+                foreach (var item in JsonConvert.DeserializeObject<List<Entry>>(raw) ?? new List<Entry>())
+                {
+                    if (item == null || string.IsNullOrWhiteSpace(item.Uri) || string.IsNullOrWhiteSpace(item.Title))
+                        continue;
+                    if (entries.Exists(e => string.Equals(e.Uri, item.Uri, StringComparison.OrdinalIgnoreCase)))
+                        continue;
+                    entries.Add(item);
+                    if (entries.Count >= MaxEntries) break;
+                }
+            }
+            catch (JsonException) { Debug.LogWarning("头显本地最近播放记录格式无效"); }
+        }
+
+        public List<CatalogMedia> ToMediaList()
+        {
+            var list = new List<CatalogMedia>(entries.Count);
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var e = entries[i];
+                bool vr = RemoteMediaRules.TryDetectVrAndStereoFromFilename(e.Title, out string proj, out string layout);
+                list.Add(new CatalogMedia
+                {
+                    Source = DeviceFolderRules.SourceId,
+                    Uri = e.Uri,
+                    Value = e.Uri,
+                    Title = e.Title,
+                    Author = string.IsNullOrEmpty(e.Folder) ? "头显本地" : e.Folder,
+                    FileBytes = e.FileBytes,
+                    Duration = e.Duration,
+                    Projection = vr ? proj : "flat",
+                    Layout = vr ? layout : "mono",
+                    Native = vr && (layout == "sbs" || layout == "tb"),
+                    DeviceKind = DeviceMediaKind.Video,
+                    DeviceFilePath = e.FilePath ?? "",
+                    DeviceContentUri = e.ContentUri ?? "",
+                    RecentPlayedAtUtcMs = e.PlayedAtUtcMs
+                });
+            }
+            return list;
+        }
+
+        public bool Record(CatalogMedia media)
+        {
+            if (media == null || media.Source != DeviceFolderRules.SourceId || string.IsNullOrWhiteSpace(media.Uri))
+                return false;
+            string title = (media.Title ?? "").Trim();
+            if (string.IsNullOrEmpty(title)) return false;
+            string uri = media.Uri.Trim();
+            long prevBytes = 0L;
+            float prevDur = 0f;
+            entries.RemoveAll(e =>
+            {
+                bool match = string.Equals(e.Uri, uri, StringComparison.OrdinalIgnoreCase);
+                if (match)
+                {
+                    if (e.FileBytes > prevBytes) prevBytes = e.FileBytes;
+                    if (e.Duration > prevDur) prevDur = e.Duration;
+                }
+                return match;
+            });
+            entries.Insert(0, new Entry
+            {
+                Uri = uri,
+                FilePath = media.DeviceFilePath ?? DeviceFolderRules.ExtractLocalFilePath(uri),
+                ContentUri = media.DeviceContentUri ?? (DeviceFolderRules.IsContentUri(uri) ? uri : ""),
+                Title = title,
+                Folder = string.IsNullOrWhiteSpace(media.Author) ? "头显本地" : media.Author.Trim(),
+                FileBytes = media.FileBytes > 0L ? media.FileBytes : prevBytes,
+                Duration = media.Duration > 0f ? media.Duration : prevDur,
+                PlayedAtUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            });
+            if (entries.Count > MaxEntries)
+                entries.RemoveRange(MaxEntries, entries.Count - MaxEntries);
+            Save();
+            return true;
+        }
+
+        public bool Remove(string uri)
+        {
+            if (string.IsNullOrWhiteSpace(uri)) return false;
+            int removed = entries.RemoveAll(e => string.Equals(e.Uri, uri.Trim(), StringComparison.OrdinalIgnoreCase));
             if (removed <= 0) return false;
             Save();
             return true;

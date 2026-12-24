@@ -6,6 +6,7 @@ Shader "Unlit/SpatialVideo"
         _MainTex ("Texture", 2D) = "black" {}
         _VideoToneGain ("Video white balance", Vector) = (1,1,1,1)
         _VideoToneOffset ("Video tone offset", Vector) = (0,0,0,0)
+        _VideoSaturation ("Video saturation", Range(0, 2)) = 1
         _ResolutionPaywallAlpha ("Resolution Paywall Alpha", Range(0, 1)) = 1
         [Enum(Mono,0,SideBySide,1,TopBottom,2)] _StereoLayout ("Stereo layout", Float) = 0
         _SourceIsGamma ("Source Is Gamma", Float) = 0
@@ -15,6 +16,7 @@ Shader "Unlit/SpatialVideo"
         _DepthTex ("Refined Inverse Depth", 2D) = "gray" {}
         _DepthStrength ("Stereo Disparity Strength", Range(0, 0.05)) = 0.024
         _DepthConvergence ("Zero-Parallax Convergence", Range(0.1, 0.9)) = 0.58
+        _DepthContrast ("Depth Contrast", Range(0.5, 1.6)) = 1.0
         _DepthMix ("Depth Blend Mix", Range(0, 1)) = 1
         _StereoEyeOverride ("Stereo Eye Override (-1=XR, 0=L, 1=R)", Float) = -1
 
@@ -58,6 +60,7 @@ Shader "Unlit/SpatialVideo"
             float _ResolutionPaywallAlpha, _StereoLayout, _PremultiplyAlpha, _PhotoFeather;
             float4 _VideoToneGain;
             float4 _VideoToneOffset;
+            float _VideoSaturation;
             fixed4 frag(ABPlayerVideoVaryings i) : SV_Target {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float eye = ABPlayerResolveEye(unity_StereoEyeIndex);
@@ -65,6 +68,11 @@ Shader "Unlit/SpatialVideo"
                 bool device3D = _OnDevice3D > 0.5 && _StereoLayout < 0.5;
                 float2 sampleUV = device3D ? ABPlayerOnDevice3DWarpUV(i.uv, eye) : baseUV;
                 fixed4 c = tex2Dgrad(_MainTex, sampleUV, ddx(baseUV), ddy(baseUV));
+                if (abs(_VideoSaturation - 1.0) > 0.001)
+                {
+                    fixed y = dot(c.rgb, fixed3(0.2126, 0.7152, 0.0722));
+                    c.rgb = saturate(lerp(y.xxx, c.rgb, _VideoSaturation));
+                }
                 if (_SourceIsGamma > 0.5)
                     c.rgb = GammaToLinearSpace(c.rgb);
                 c.rgb = saturate(c.rgb * _VideoToneGain.rgb + _VideoToneOffset.rgb);

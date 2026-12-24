@@ -10,10 +10,7 @@ namespace ABPlayer
     internal sealed class EnvironmentFilmSampler
     {
         const string CopyShaderResourcePath = "Shaders/ABPlayerEnvironmentFilmCopy";
-#if ABPLAYER_PICO
-        (string track, int buffer, uint updates) lastFrame;
-        Vector4 lastGain, lastOffset;
-#else
+#if !ABPLAYER_PICO
         const float SampleIntervalSeconds = 0.045f; // ~22 Hz cap matches Quest 20 Hz lighting export
 #endif
 
@@ -21,11 +18,15 @@ namespace ABPlayer
         static readonly int SourceIsGammaId = Shader.PropertyToID("_SourceIsGamma");
         static readonly int VideoToneGainId = Shader.PropertyToID("_VideoToneGain");
         static readonly int VideoToneOffsetId = Shader.PropertyToID("_VideoToneOffset");
+        static readonly int VideoSaturationId = Shader.PropertyToID("_VideoSaturation");
 
         Material copyMaterial;
         RenderTexture mirror;
         Texture lastSource;
         uint lastPhotoUpdate;
+        (string track, int buffer, uint updates) lastFrame;
+        Vector4 lastGain, lastOffset;
+        float lastSaturation = 1f;
         string lastSessionId;
         int lastStereoLayout = -1;
         float nextSampleAt;
@@ -111,20 +112,33 @@ namespace ABPlayer
 #if ABPLAYER_PICO
             var stamp = (player.CurrentTrackId, player.NativeBuffersThisSelection, src.updateCount);
             if (!sourceChanged && lastFrame == stamp && lastGain == player.ToneGain && lastOffset == player.ToneOffset &&
+                Mathf.Abs(player.ToneSaturation - lastSaturation) <= 1e-4f &&
                 (!playing || now < nextSampleAt)) return true;
             lastFrame = stamp;
             lastGain = player.ToneGain;
             lastOffset = player.ToneOffset;
+            lastSaturation = player.ToneSaturation;
             nextSampleAt = now + (player.NativeBuffersThisSelection > 0 ? .1f : 1f / 60);
 #else
-            if (!sourceChanged && (!playing || now < nextSampleAt))
-                return hasValidFrame;
+            var stamp = (player.CurrentTrackId, player.NativeBuffersThisSelection, src.updateCount);
+            bool reset = recreated || !hasValidFrame || !string.Equals(session, lastSessionId) ||
+                player.CurrentTrackId != lastFrame.track || layout != lastStereoLayout ||
+                player.ToneGain != lastGain || player.ToneOffset != lastOffset ||
+                Mathf.Abs(player.ToneSaturation - lastSaturation) > 1e-4f;
+            if (!reset)
+            {
+                // A rotating depth ring should still respect the Quest copy budget.
+                // Paused seeks, in-place frame updates and tone edits must repaint.
+                if (playing && now < nextSampleAt) return true;
+                if (src == lastSource && stamp == lastFrame && (!playing || player.NativeBuffersThisSelection > 0)) return true;
+            }
 #endif
 
             copyMaterial.SetFloat(StereoLayoutId, layout);
             copyMaterial.SetFloat(SourceIsGammaId, Application.platform == RuntimePlatform.Android ? 1f : 0f);
             copyMaterial.SetVector(VideoToneGainId, player.ToneGain);
             copyMaterial.SetVector(VideoToneOffsetId, player.ToneOffset);
+            copyMaterial.SetFloat(VideoSaturationId, player.ToneSaturation);
 
             var prevActive = RenderTexture.active;
             try
@@ -139,6 +153,12 @@ namespace ABPlayer
                 RenderTexture.active = prevActive;
             }
 
+#if !ABPLAYER_PICO
+            lastFrame = stamp;
+            lastGain = player.ToneGain;
+            lastOffset = player.ToneOffset;
+            lastSaturation = player.ToneSaturation;
+#endif
             lastSource = src;
             lastSessionId = session;
             lastStereoLayout = layout;

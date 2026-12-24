@@ -95,7 +95,7 @@ namespace ABPlayer
             panoDeadline = double.PositiveInfinity;
             panoDeadlineArmed = false;
             panoFrameReady = nativeSessionConfirmed = HasFrame = true;
-            SetPlaybackState(wantsPlay && _isPlyaingByAndroid, false);
+            RefreshNativePlaybackState();
             SyncPicoPanorama();
             picoPanorama.enabled = true;
             Debug.Log($"[PICO video] Vulkan panorama v={panoVersion} {nativeTexture.width}x{nativeTexture.height} {Projection} layout={StereoLayout}");
@@ -109,6 +109,7 @@ namespace ABPlayer
                 new Vector4(Projection == VideoProjection.Equirect360 ? 1f : 0f, StereoLayout, 1f / PanoZoom - 1f, PanoDisparity));
             picoPanoramaMaterial.SetVector("_VideoToneGain", toneGain);
             picoPanoramaMaterial.SetVector("_VideoToneOffset", toneOffset);
+            picoPanoramaMaterial.SetFloat("_VideoSaturation", toneSaturation);
             picoPanoramaMaterial.SetFloat("_Fade", picoPanoramaAlpha);
 #if ABPLAYER_FIELD_DEBUG
             if (!picoPanoramaReported && picoPanoramaAlpha >= .99f && PicoPanoramaVisible)

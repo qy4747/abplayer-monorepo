@@ -27,9 +27,10 @@ namespace ABPlayer
         private IDisposable _feedSub;
         private IDisposable _viewSub;
         PlaybackToolbar toolbar;
-        internal bool Adjusting => toolbar?.AdjustingTone==true || toolbar?.AdjustingFormat==true || toolbar?.AdjustingSubtitle==true || toolbar?.AdjustingDanmaku==true || toolbar?.AdjustingParts==true || (brightnessController && brightnessController.brightnessMode);
+        internal bool Adjusting => toolbar?.AdjustingTone==true || toolbar?.AdjustingFormat==true || toolbar?.AdjustingDepthCalibration==true || toolbar?.AdjustingSubtitle==true || toolbar?.AdjustingDanmaku==true || toolbar?.AdjustingParts==true || (brightnessController && brightnessController.brightnessMode);
         public PlaybackTonePopup TonePopup => toolbar?.TonePopup;
         public PlaybackFormatPopup FormatPopup => toolbar?.FormatPopup;
+        public PlaybackDepthCalibrationPopup DepthCalibrationPopup => toolbar?.DepthCalibrationPopup;
         public PlaybackSubtitlePopup SubtitlePopup => toolbar?.SubtitlePopup;
         public SubtitleController SubtitleController => toolbar?.SubtitleController;
         public PlaybackDanmakuPopup DanmakuPopup => toolbar?.DanmakuPopup;
@@ -38,6 +39,11 @@ namespace ABPlayer
         internal void ToggleFormatPopup(Transform customAnchor = null, bool placeAbove = false) =>
             toolbar?.SetFormatMenu(!(toolbar?.AdjustingFormat == true), customAnchor, placeAbove);
         internal void CloseFormatPopup() => toolbar?.SetFormatMenu(false);
+        internal void OpenDepthCalibrationPopup(Transform customAnchor = null, bool placeAbove = false) =>
+            toolbar?.SetDepthCalibrationMenu(true, customAnchor, placeAbove);
+        internal void ToggleDepthCalibrationPopup(Transform customAnchor = null, bool placeAbove = false) =>
+            toolbar?.SetDepthCalibrationMenu(!(toolbar?.AdjustingDepthCalibration == true), customAnchor, placeAbove);
+        internal void CloseDepthCalibrationPopup() => toolbar?.SetDepthCalibrationMenu(false);
         internal void ToggleTonePopup(Transform customAnchor = null, bool placeAbove = false) =>
             toolbar?.SetToneMenu(!(toolbar?.AdjustingTone == true), customAnchor, placeAbove);
         internal void CloseTonePopup() => toolbar?.SetToneMenu(false);
@@ -180,6 +186,7 @@ namespace ABPlayer
             {
                 toolbar?.SetToneMenu(false);
                 toolbar?.SetFormatMenu(false);
+                toolbar?.SetDepthCalibrationMenu(false);
                 toolbar?.SetSubtitleMenu(false);
                 toolbar?.SetDanmakuMenu(false);
                 toolbar?.SetPartsMenu(false);
@@ -212,6 +219,7 @@ namespace ABPlayer
             if (toolbar?.AdjustingParts==true) { toolbar.SetPartsMenu(false); return true; }
             if (toolbar?.AdjustingDanmaku==true) { toolbar.SetDanmakuMenu(false); return true; }
             if (toolbar?.AdjustingSubtitle==true) { toolbar.SetSubtitleMenu(false); return true; }
+            if (toolbar?.AdjustingDepthCalibration==true) { toolbar.SetDepthCalibrationMenu(false); return true; }
             if (toolbar?.AdjustingFormat==true) { toolbar.SetFormatMenu(false); return true; }
             if (toolbar?.AdjustingTone==true) { toolbar.SetToneMenu(false); return true; }
             if (brightnessController && brightnessController.brightnessMode) { brightnessController.ToggleBrightnessMode(); return true; }
@@ -225,6 +233,7 @@ namespace ABPlayer
             if (toolbar?.AdjustingParts == true) toolbar.SetPartsMenu(false);
             if (toolbar?.AdjustingDanmaku == true) toolbar.SetDanmakuMenu(false);
             if (toolbar?.AdjustingSubtitle == true) toolbar.SetSubtitleMenu(false);
+            if (toolbar?.AdjustingDepthCalibration == true) toolbar.SetDepthCalibrationMenu(false);
             if (toolbar?.AdjustingFormat == true) toolbar.SetFormatMenu(false);
             if (toolbar?.AdjustingTone == true) toolbar.SetToneMenu(false);
             if (brightnessController && brightnessController.brightnessMode) brightnessController.ToggleBrightnessMode();
@@ -281,6 +290,8 @@ namespace ABPlayer
                 }
             }
         }
+
+        internal void RefreshCreatorMetadata() => toolbar?.RefreshCreatorMetadata();
 
     }
 }

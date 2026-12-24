@@ -235,6 +235,7 @@ final class VideoOutput {
     private final int[] picoLayer = new int[2], picoPacking = new int[2];
     private final Surface[] picoSurfaces = new Surface[2];
     private boolean picoMode, picoMeshOutput, picoSceneVideo, picoFlatFlipY;
+    private int picoDepthSharpness = NativeDepthPipeline.PICO_SHARPNESS_SOFT;
     private int sceneRetries;
     // A paused film has no next decoder frame to recover a busy import slot.
     // Retry the held frame until it has actually reached the Vulkan queue.
@@ -256,8 +257,35 @@ final class VideoOutput {
             gl.postDelayed(this, 100);
         }
     };
-    private int hdrLocation, alphaALocation, alphaBLocation, monoHalfLocation;
+    private NativeVideoEnhancePipeline enhancePipeline;
     private String hdrSource;
+    private String flatVertexSource, flatFragSource;
+
+    private static final class FlatProgram {
+        final int id;
+        final int[] uniform = new int[NAMES.length];
+        final int position, targetY, blur, hdr, alphaA, alphaB, monoHalf;
+        final int srMode, srStrength, srLuma, saturation;
+
+        FlatProgram(int id) {
+            this.id = id;
+            for (int i = 0; i < NAMES.length; i++) uniform[i] = glGetUniformLocation(id, NAMES[i]);
+            position = glGetAttribLocation(id, "aPosition");
+            targetY = glGetUniformLocation(id, "uTargetY");
+            blur = glGetUniformLocation(id, "uBlurStrength");
+            hdr = glGetUniformLocation(id, "uHdrTransfer");
+            alphaA = glGetUniformLocation(id, "uAlphaA");
+            alphaB = glGetUniformLocation(id, "uAlphaB");
+            monoHalf = glGetUniformLocation(id, "uMonoHalf");
+            srMode = glGetUniformLocation(id, "uSrMode");
+            srStrength = glGetUniformLocation(id, "uSrStrength");
+            srLuma = glGetUniformLocation(id, "uSrLumaTex");
+            saturation = glGetUniformLocation(id, "uSaturation");
+        }
+    }
+
+    private FlatProgram mainProgram, fastFlatProgram, sgsrProgram;
+    private boolean sgsrProgramAttempted;
 
     void enablePicoMode() {
         gl.post(() -> picoMode = true);
@@ -267,8 +295,7 @@ final class VideoOutput {
         "uWarpMapTex","uCutGuardTex","uOnDevice3D","uDepthMix","uWarpScale","uWarpBias","uWarpTexSize",
         "uHeldFrame","uHeldY","uHeldUV","uSyncPulse","uSyncWave","uOutwardPad","uSharedMono","uPicoPanoWrap","uRoomTransmission",
         "uLightFootprint"};
-    private final int[] uniform = new int[NAMES.length];
-    private int program, position, blurLocation, targetYLocation;
+    private int program;
     private Input active, candidate, pendingPicoSwitch;
     // eglSwapBuffers only queues an image. A dropped fence or a busy Vulkan
     // import must not lose the one switch acknowledgement for the spare slot.
@@ -294,12 +321,14 @@ final class VideoOutput {
     private int projection;
     private float corner=.08f, feather=.084f, crop=.015f, panoDisparity=0f, panoZoom=1.0f, immersive, slider=.61146724f, relightBlend=0f, outwardPad=0f, blur, screenAspect;
     private float roomTransmission=1f;
+    private float pictureSaturation = 1.0f;
     private long transitionStart, transitionNs, requestedTransitionNs;
     private boolean unfolding;
     private float nativeEyeFlatten;
     private long foldingStart;
     private boolean forceCommitPending;
     private long lastPresentNs;
+    private long lastDecoderFrameNs;
     private long lastFlatSwapNs;
     private long lastLightingExportNs;
     private float observedFlatHz;
@@ -472,29 +501,25 @@ final class VideoOutput {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(context.getAssets().open("abplayer/FlatVideo.frag"), "UTF-8"))) {
             for (String line; (line=reader.readLine())!=null;) source.append(line).append('\n');
         }
-        int vertex = shader(GL_VERTEX_SHADER,
+        flatVertexSource =
             "attribute vec2 aPosition; varying vec2 vTexCoord; uniform float uTargetY;" +
-            "void main(){gl_Position=vec4(aPosition,0.,1.); vTexCoord=vec2(aPosition.x,-aPosition.y*uTargetY)*0.5+0.5;}");
+            "void main(){gl_Position=vec4(aPosition,0.,1.); vTexCoord=vec2(aPosition.x,-aPosition.y*uTargetY)*0.5+0.5;}";
+        flatFragSource = source.toString();
         // Share one transfer function between the flat shader, held Y/UV copies and depth input.
-        hdrSource = source.substring(source.indexOf("// BEGIN_HDR_TO_SDR"), source.indexOf("// END_HDR_TO_SDR"));
-        int fragment = shader(GL_FRAGMENT_SHADER,source.toString());
-        int linked = glCreateProgram();
-        glAttachShader(linked,vertex); glAttachShader(linked,fragment); glLinkProgram(linked);
-        glDeleteShader(vertex); glDeleteShader(fragment);
-        glGetProgramiv(linked,GL_LINK_STATUS,result,0);
-        if (result[0] == 0) throw new IllegalStateException(glGetProgramInfoLog(linked));
-        program = linked;
-        for (int i=0;i<NAMES.length;i++) uniform[i]=glGetUniformLocation(program,NAMES[i]);
-        position=glGetAttribLocation(program,"aPosition");
-        targetYLocation=glGetUniformLocation(program,"uTargetY");
-        blurLocation=glGetUniformLocation(program,"uBlurStrength");
-        hdrLocation=glGetUniformLocation(program,"uHdrTransfer");
-        alphaALocation=glGetUniformLocation(program,"uAlphaA");
-        alphaBLocation=glGetUniformLocation(program,"uAlphaB");
-        monoHalfLocation=glGetUniformLocation(program,"uMonoHalf");
+        hdrSource = flatFragSource.substring(flatFragSource.indexOf("// BEGIN_HDR_TO_SDR"), flatFragSource.indexOf("// END_HDR_TO_SDR"));
+        mainProgram = linkFlatProgram(flatFragSource);
+        program = mainProgram.id;
+        try {
+            fastFlatProgram = linkFlatProgram(injectDefine(flatFragSource, "#define ABPLAYER_FAST_FLAT"));
+        } catch (RuntimeException e) {
+            Log.w("VideoOutput", "Fast flat shader compilation failed, using main shader", e);
+            fastFlatProgram = null;
+        }
         depthPipeline = new NativeDepthPipeline(context, isEs3, quad, (state, backend, profile, detail) ->
             events.depthStateChanged(depthOwner, state, backend, profile, detail), depthWakeupBridge);
         depthPipeline.hdrSource = hdrSource;
+        depthPipeline.setPicoDepthSharpness(picoDepthSharpness);
+        enhancePipeline = new NativeVideoEnhancePipeline(isEs3, quad, hdrSource);
         refreshDisplayTiming();
         try {
             choreographer = Choreographer.getInstance();
@@ -506,6 +531,47 @@ final class VideoOutput {
         lighting = new HardwareFrames(bridge, gl);
         light = window(lighting.surface());
     }
+    private static String injectDefine(String source, String defineLine) {
+        int nl = source.indexOf('\n');
+        if (nl >= 0 && source.startsWith("#extension")) {
+            return source.substring(0, nl + 1) + defineLine + "\n" + source.substring(nl + 1);
+        }
+        return defineLine + "\n" + source;
+    }
+
+    private FlatProgram linkFlatProgram(String fragSource) {
+        int vertex = shader(GL_VERTEX_SHADER, flatVertexSource);
+        int fragment = shader(GL_FRAGMENT_SHADER, fragSource);
+        int linked = glCreateProgram();
+        glAttachShader(linked, vertex);
+        glAttachShader(linked, fragment);
+        glLinkProgram(linked);
+        glDeleteShader(vertex);
+        glDeleteShader(fragment);
+        int[] ok = new int[1];
+        glGetProgramiv(linked, GL_LINK_STATUS, ok, 0);
+        if (ok[0] == 0) {
+            String log = glGetProgramInfoLog(linked);
+            glDeleteProgram(linked);
+            throw new IllegalStateException(log);
+        }
+        return new FlatProgram(linked);
+    }
+
+    private FlatProgram ensureSgsrProgram() {
+        if (sgsrProgram != null) return sgsrProgram;
+        if (!sgsrProgramAttempted && flatFragSource != null) {
+            sgsrProgramAttempted = true;
+            try {
+                sgsrProgram = linkFlatProgram(injectDefine(flatFragSource, "#define ABPLAYER_ENABLE_INLINE_SGSR"));
+            } catch (RuntimeException e) {
+                Log.w("VideoOutput", "Inline SGSR shader compilation failed, falling back to main shader", e);
+                sgsrProgram = null;
+            }
+        }
+        return sgsrProgram != null ? sgsrProgram : mainProgram;
+    }
+
     private void refreshDisplayTiming() {
         float hz = 90f;
         try {
@@ -519,9 +585,40 @@ final class VideoOutput {
         displayRefreshHz = hz;
         vsyncPeriodNs = Math.max(6_000_000L, Math.round(1_000_000_000.0 / hz));
         // Exact integer multiple of display VSync period near ~122 ms (e.g. 11 ticks = 122.22 ms @ 90 Hz).
-        int ticks = Math.max(6, (int) Math.round(0.122 * hz));
+        int ticks = Math.max(4, (int) Math.round((DEFAULT_SYNC_DELAY_MS * 0.001) * hz));
         syncDelayNs = ticks * vsyncPeriodNs;
         syncDelayMs = (int) Math.round(syncDelayNs / 1_000_000.0);
+        if (syncActive) {
+            SpatialAudio.setSyncDelayMs(syncDelayMs + (choreographer != null ? (int) VSYNC_GPU_PHASE_OFFSET_MS : 0));
+        }
+    }
+
+    /** Called when OpenXR display refresh rate changes (e.g. Cinema Match or thermal throttling). */
+    void refreshDisplayTimingAsync() {
+        gl.post(() -> {
+            if (program == 0) return;
+            refreshDisplayTiming();
+            lastVsyncCallbackNs = 0L;
+            vsyncIntervalSumNs = 0L;
+            vsyncIntervalSamples = 0;
+            vsyncRateLogged = false;
+        });
+    }
+
+    void setVideoEnhanceConfig(int srMode, float srStrength) {
+        gl.post(() -> {
+            try {
+                initialize();
+                current(idle);
+                if (enhancePipeline == null) return;
+                enhancePipeline.configure(srMode, srStrength);
+                if (active != null && active.live && active.frameMs >= 0) {
+                    drawActive(false);
+                }
+            } catch (Exception e) {
+                Log.w("VideoOutput", "setVideoEnhanceConfig failed", e);
+            }
+        });
     }
     private void cancelHeldCallbacks() {
         if (heldPresentScheduled) {
@@ -802,6 +899,7 @@ final class VideoOutput {
         gl.post(() -> {
             outputGeneration++;
             if (syncActive) flushSyncQueues(true);
+            if (enhancePipeline != null) enhancePipeline.resetAllState();
             if (depthPipeline != null && depthPipeline.isActiveOrExiting()) {
                 depthPipeline.onDiscontinuity(outputGeneration);
                 scheduleDepthPumpIfNeeded();
@@ -880,6 +978,36 @@ final class VideoOutput {
             if (depthPipeline.isRenderingActive() && active != null && active.live && active.frameMs >= 0) {
                 scheduleGeometryDraw();
             }
+        });
+    }
+    void setOnDevice3DSharpness(int level) {
+        gl.post(() -> {
+            picoDepthSharpness = level;
+            if (depthPipeline == null) return;
+            depthPipeline.setPicoDepthSharpness(level);
+            if (depthPipeline.isRenderingActive() && active != null && active.live && active.frameMs >= 0) {
+                scheduleGeometryDraw();
+            }
+        });
+    }
+    void setOnDevice3DAdvancedParams(
+        float strength,
+        float convergence,
+        float depthContrast,
+        float adaptiveContrast,
+        boolean depthFilter,
+        boolean smoothing,
+        boolean edgeBlend
+    ) {
+        gl.post(() -> {
+            if (depthPipeline == null) return;
+            depthPipeline.setAdvancedParams(
+                strength, convergence, depthContrast, adaptiveContrast,
+                depthFilter, smoothing, edgeBlend);
+            if (depthPipeline.isRenderingActive() && active != null && active.live && active.frameMs >= 0) {
+                scheduleGeometryDraw();
+            }
+            scheduleDepthPumpIfNeeded();
         });
     }
     void notifyOnDevice3DDiscontinuity() {
@@ -1055,21 +1183,80 @@ final class VideoOutput {
             }
         });
     }
+    void setPictureSaturation(float saturation) {
+        final float clamped = (!Float.isNaN(saturation) && !Float.isInfinite(saturation))
+            ? Math.max(0.0f, Math.min(2.0f, saturation)) : 1.0f;
+        gl.post(() -> {
+            if (Math.abs(pictureSaturation - clamped) <= 0.0005f) return;
+            pictureSaturation = clamped;
+            scheduleGeometryDraw();
+        });
+    }
     void geometry(float value, int parameter) {
         gl.post(() -> {
             switch (parameter) {
-                case 0: corner=value; break;
-                case 1: feather=value; break;
-                case 2: crop=value; break;
-                case 3: immersive=value; break;
-                case 4: slider=value; break;
-                case 5: blur=value; break;
-                case 6: projection=(int)value; break;
-                case 7: screenAspect=value; break;
-                case 8: nativeEyeFlatten=value; break;
-                case 9: relightBlend=value; break;
-                case 10: outwardPad=Math.max(0f,value); break;
-                case 11: roomTransmission=picoMode ? Math.max(0f,Math.min(1f,value)) : 1f; break;
+                case 0:
+                    if (Math.abs(corner - value) <= 0.0001f) return;
+                    corner = value;
+                    break;
+                case 1:
+                    if (Math.abs(feather - value) <= 0.0001f) return;
+                    feather = value;
+                    break;
+                case 2:
+                    if (Math.abs(crop - value) <= 0.0001f) return;
+                    crop = value;
+                    break;
+                case 3:
+                    if (Math.abs(immersive - value) <= 0.0001f) return;
+                    immersive = value;
+                    break;
+                case 4:
+                    if (Math.abs(slider - value) <= 0.0001f) return;
+                    slider = value;
+                    break;
+                case 5:
+                    if (Math.abs(blur - value) <= 0.0001f) return;
+                    blur = value;
+                    break;
+                case 6: {
+                    int next = (int) value;
+                    if (projection == next) return;
+                    projection = next;
+                    break;
+                }
+                case 7:
+                    if (Math.abs(screenAspect - value) <= 0.0001f) return;
+                    screenAspect = value;
+                    break;
+                case 8:
+                    if (Math.abs(nativeEyeFlatten - value) <= 0.0001f) return;
+                    nativeEyeFlatten = value;
+                    break;
+                case 9:
+                    if (Math.abs(relightBlend - value) <= 0.0001f) return;
+                    relightBlend = value;
+                    break;
+                case 10: {
+                    float next = Math.max(0f, value);
+                    if (Math.abs(outwardPad - next) <= 0.0001f) return;
+                    outwardPad = next;
+                    break;
+                }
+                case 11: {
+                    float next = picoMode ? Math.max(0f, Math.min(1f, value)) : 1f;
+                    float delta = Math.abs(roomTransmission - next);
+                    if (delta < 0.0005f) return;
+                    roomTransmission = next;
+                    // While the decoder is actively presenting frames, small ambient
+                    // luminance drifts are picked up by the next video frame (~16-33ms)
+                    // without forcing extra 7680x2160 compositor swaps between frames.
+                    if (picoMode && delta < 0.03f && active != null && active.live &&
+                        (System.nanoTime() - lastDecoderFrameNs) < 60_000_000L) {
+                        return;
+                    }
+                    break;
+                }
                 default: throw new IllegalArgumentException("Unknown video geometry parameter");
             }
             scheduleGeometryDraw();
@@ -1078,10 +1265,21 @@ final class VideoOutput {
     void flatPresentation(float aspect, float cornerV, float featherV, float outwardPadV,
                           float immersiveV, float sliderV, float relightV, float flattenV) {
         gl.post(() -> {
+            float clampedPad = Math.max(0f, outwardPadV);
+            if (Math.abs(screenAspect - aspect) <= 0.0001f &&
+                Math.abs(corner - cornerV) <= 0.0001f &&
+                Math.abs(feather - featherV) <= 0.0001f &&
+                Math.abs(outwardPad - clampedPad) <= 0.0001f &&
+                Math.abs(immersive - immersiveV) <= 0.0001f &&
+                Math.abs(slider - sliderV) <= 0.0001f &&
+                Math.abs(relightBlend - relightV) <= 0.0001f &&
+                Math.abs(nativeEyeFlatten - flattenV) <= 0.0001f) {
+                return;
+            }
             screenAspect = aspect;
             corner = cornerV;
             feather = featherV;
-            outwardPad = Math.max(0f, outwardPadV);
+            outwardPad = clampedPad;
             immersive = immersiveV;
             slider = sliderV;
             relightBlend = relightV;
@@ -1093,7 +1291,7 @@ final class VideoOutput {
         if (active == null || !active.live || active.frameMs < 0) return;
         long now = System.nanoTime();
         long elapsed = now - lastPresentNs;
-        long interval = picoMode ? vsyncPeriodNs : GEOMETRY_REDRAW_INTERVAL_NS;
+        long interval = picoMode ? 22_000_000L : GEOMETRY_REDRAW_INTERVAL_NS;
         if (elapsed >= interval) {
             if (geometryDrawScheduled) { gl.removeCallbacks(geometryRedraw); geometryDrawScheduled = false; }
             drawActive(false);
@@ -1132,7 +1330,9 @@ final class VideoOutput {
             long mediaMs=input.takeTime(input.decoder.getTimestamp());
             if (mediaMs < 0 || input.width <= 0 || input.height <= 0) return;
             if (picoMode) input.updateTransfer();
-            input.onFrameConsumed(mediaMs, System.nanoTime());
+            long frameNowNs = System.nanoTime();
+            input.onFrameConsumed(mediaMs, frameNowNs);
+            if (input == active) lastDecoderFrameNs = frameNowNs;
             if (input != active && !input.ready && Math.abs(mediaMs-input.requestedMs) <= 250) {
                 input.ready=true;
                 events.prepared(input);
@@ -1441,71 +1641,132 @@ final class VideoOutput {
                 heldSlot.yTex, heldSlot.uvTex,
                 1f / Math.max(1, input.width), 1f / Math.max(1, input.height),
                 aspect, sceneDepth ? 0f : corner, sceneDepth ? 0f : feather, crop,
-                immersive, slider, relightBlend, outwardPad, roomTransmission, blur, syncPulse, syncWave
+                immersive, slider, relightBlend, outwardPad, roomTransmission, blur, syncPulse, syncWave,
+                sceneDepth ? 1.0f : pictureSaturation
             );
             return false;
         }
         boolean useMonoHalf = canUseFlatMonoHalf(output, input, useHeld) && w >= 4;
         int drawW = useMonoHalf ? (w / 2) : w;
+        int activeSrMode = 0;
+        float activeSrStrength = 0f;
+        boolean animeLumaReady = false;
+        if (output == 0 && enhancePipeline != null && enhancePipeline.srMode() > 0 && projection == 0 && blur <= 0.0001f) {
+            activeSrMode = enhancePipeline.srMode();
+            activeSrStrength = enhancePipeline.srStrength();
+            // On high-pixel-count targets (e.g. PICO Space Pro 7680x2160 = 16.6M px), running 12-tap OES
+            // SGSR directly per fragment costs ~199M OES YUV->RGB fetches/frame (>21ms, dropping 90->22 FPS).
+            // Run SR once at capped source/1080p resolution into an RGBA8 FBO, then sample 1 tap per pixel.
+            boolean highPixelTarget = (long) drawW * h > 6_000_000L;
+            if (useHeld) {
+                if (highPixelTarget) {
+                    activeSrMode = NativeVideoEnhancePipeline.SR_MODE_OFF;
+                } else if (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN) {
+                    activeSrMode = NativeVideoEnhancePipeline.SR_MODE_SGSR;
+                }
+            } else if (highPixelTarget) {
+                current(idle);
+                if (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN && input.layout == 0) {
+                    animeLumaReady = enhancePipeline.prepareAnimeLuma(input, outputGeneration);
+                    if (animeLumaReady && enhancePipeline.prepareAnimePrepassRgb(input, outputGeneration)) {
+                        activeSrMode = NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB;
+                    } else if (enhancePipeline.preparePrepassRgb(input, outputGeneration, activeSrStrength)) {
+                        activeSrMode = NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB;
+                    } else {
+                        activeSrMode = NativeVideoEnhancePipeline.SR_MODE_OFF;
+                    }
+                } else {
+                    activeSrMode = enhancePipeline.preparePrepassRgb(input, outputGeneration, activeSrStrength)
+                        ? NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB
+                        : NativeVideoEnhancePipeline.SR_MODE_OFF;
+                }
+            } else if (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN && input.layout == 0) {
+                current(idle);
+                animeLumaReady = enhancePipeline.prepareAnimeLuma(input, outputGeneration);
+                if (!animeLumaReady) activeSrMode = NativeVideoEnhancePipeline.SR_MODE_SGSR;
+            }
+        }
+        float t = transitionNs > 0 ? Math.min(1f, (float) (System.nanoTime() - transitionStart) / transitionNs) : 1f;
+        float flatten = foldingStart != 0 && input == active ? Math.min(1f, (float) (System.nanoTime() - foldingStart) / Math.max(1L, requestedTransitionNs)) : unfolding ? 1f - t : 0f;
+        if (t >= 1f) { transitionNs = 0; unfolding = false; }
+        float effectiveFlatten = picoPanoramaVersion != 0 ? 0f : Math.max(nativeEyeFlatten, output == 0 ? flatten : 0f);
+        boolean waveActive = output == 0 && input.layout > 0 && effectiveFlatten > 0.0005f && effectiveFlatten < 1.0f;
+        boolean useInlineSgsr = output == 0 && blur <= 0.0001f && !waveActive &&
+            (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_SGSR || activeSrMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN);
+        boolean useFastFlat = fastFlatProgram != null && output == 0 && projection == 0 && !useHeld &&
+            blur <= 0.0001f && !waveActive && syncPulse <= 0.001f && !useInlineSgsr;
+        FlatProgram prog = useFastFlat ? fastFlatProgram : (useInlineSgsr ? ensureSgsrProgram() : mainProgram);
+        int[] u = prog.uniform;
+
         current(target);
         if (picoMode) glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0,0,drawW,h); glUseProgram(program);
+        glViewport(0, 0, drawW, h);
+        glUseProgram(prog.id);
         // The same program also draws lighting and virtual scenes in this frame.
-        glUniform1f(targetYLocation, flipFlat ? -1f : 1f);
-        glActiveTexture(GL_TEXTURE0); glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,input.texture);
-        glVertexAttribPointer(position,2,GL_FLOAT,false,0,quad); glEnableVertexAttribArray(position);
-        glUniform1i(uniform[0],0);
-        float aspect=projection!=0 ? 14f/9f : input.aspect();
-        glUniform1f(uniform[1],output==0 && screenAspect>0 ? screenAspect : aspect);
-        glUniform1f(uniform[2],corner); glUniform1f(uniform[3],feather); glUniform1f(uniform[4],crop);
-        glUniform1f(uniform[5],input.layout); glUniform2f(uniform[6],1f/input.width,1f/input.height);
-        glUniformMatrix4fv(uniform[7],1,false,input.matrix,0);
-        float t=transitionNs>0 ? Math.min(1f,(float)(System.nanoTime()-transitionStart)/transitionNs) : 1f;
-        float flatten=foldingStart!=0 && input==active ? Math.min(1f,(float)(System.nanoTime()-foldingStart)/Math.max(1L,requestedTransitionNs)) : unfolding ? 1f-t : 0f;
-        glUniform1f(uniform[8],1f); if (t>=1f) { transitionNs=0; unfolding=false; }
-        glUniform1f(uniform[14],picoPanoramaVersion != 0 ? 0f : Math.max(nativeEyeFlatten,output==0 ? flatten : 0f)); glUniform2f(uniform[15],0f,0f);
-        glUniform1f(uniform[9],output); glUniform1f(uniform[10],immersive); glUniform1f(uniform[11],slider);
-        glUniform1f(uniform[12],projection); glUniform1f(uniform[13],120); glUniform1f(uniform[16],panoDisparity); glUniform1f(uniform[17],panoZoom); glUniform1f(uniform[18],relightBlend); glUniform1f(blurLocation,blur);
-        if (uniform[19] >= 0 && depthPipeline != null) {
+        glUniform1f(prog.targetY, flipFlat ? -1f : 1f);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, input.texture);
+        glVertexAttribPointer(prog.position, 2, GL_FLOAT, false, 0, quad); glEnableVertexAttribArray(prog.position);
+        if (u[0] >= 0) glUniform1i(u[0], 0);
+        float aspect = projection != 0 ? 14f / 9f : input.aspect();
+        if (u[1] >= 0) glUniform1f(u[1], output == 0 && screenAspect > 0 ? screenAspect : aspect);
+        if (u[2] >= 0) glUniform1f(u[2], corner);
+        if (u[3] >= 0) glUniform1f(u[3], feather);
+        if (u[4] >= 0) glUniform1f(u[4], crop);
+        if (u[5] >= 0) glUniform1f(u[5], input.layout);
+        if (u[6] >= 0) glUniform2f(u[6], 1f / input.width, 1f / input.height);
+        if (u[7] >= 0) glUniformMatrix4fv(u[7], 1, false, input.matrix, 0);
+        if (u[8] >= 0) glUniform1f(u[8], 1f);
+        if (u[14] >= 0) glUniform1f(u[14], effectiveFlatten);
+        if (u[15] >= 0) glUniform2f(u[15], 0f, 0f);
+        if (u[9] >= 0) glUniform1f(u[9], output);
+        if (u[10] >= 0) glUniform1f(u[10], immersive);
+        if (u[11] >= 0) glUniform1f(u[11], slider);
+        if (u[12] >= 0) glUniform1f(u[12], projection);
+        if (u[13] >= 0) glUniform1f(u[13], 120);
+        if (u[16] >= 0) glUniform1f(u[16], panoDisparity);
+        if (u[17] >= 0) glUniform1f(u[17], panoZoom);
+        if (u[18] >= 0) glUniform1f(u[18], relightBlend);
+        if (prog.blur >= 0) glUniform1f(prog.blur, blur);
+        if (u[19] >= 0 && depthPipeline != null) {
             glActiveTexture(GL_TEXTURE1);
             glBindTexture(GL_TEXTURE_2D, depthPipeline.activeWarpMapTexture());
-            glUniform1i(uniform[19], 1);
+            glUniform1i(u[19], 1);
         }
-        if (uniform[20] >= 0 && depthPipeline != null) {
+        if (u[20] >= 0 && depthPipeline != null) {
             glActiveTexture(GL_TEXTURE2);
             glBindTexture(GL_TEXTURE_2D, depthPipeline.cutGuardTexture());
-            glUniform1i(uniform[20], 2);
+            glUniform1i(u[20], 2);
         }
-        if (uniform[21] >= 0) glUniform1f(uniform[21], 0f);
-        if (uniform[22] >= 0) glUniform1f(uniform[22], 0f);
-        if (uniform[23] >= 0) glUniform1f(uniform[23], 1f);
-        if (uniform[24] >= 0) glUniform1f(uniform[24], 0f);
-        if (uniform[25] >= 0 && depthPipeline != null) glUniform2f(uniform[25], depthPipeline.warpWidth(), depthPipeline.warpHeight());
+        if (u[21] >= 0) glUniform1f(u[21], 0f);
+        if (u[22] >= 0) glUniform1f(u[22], 0f);
+        if (u[23] >= 0) glUniform1f(u[23], 1f);
+        if (u[24] >= 0) glUniform1f(u[24], 0f);
+        if (u[25] >= 0 && depthPipeline != null) glUniform2f(u[25], depthPipeline.warpWidth(), depthPipeline.warpHeight());
         int fallbackTex = depthPipeline != null ? depthPipeline.whiteGuardTexture() : 0;
-        if (uniform[26] >= 0) glUniform1f(uniform[26], useHeld ? 1f : 0f);
-        if (uniform[27] >= 0) {
+        if (u[26] >= 0) glUniform1f(u[26], useHeld ? 1f : 0f);
+        if (u[27] >= 0) {
             glActiveTexture(GL_TEXTURE3);
             glBindTexture(GL_TEXTURE_2D, useHeld ? heldSlot.yTex : fallbackTex);
-            glUniform1i(uniform[27], 3);
+            glUniform1i(u[27], 3);
         }
-        if (uniform[28] >= 0) {
+        if (u[28] >= 0) {
             glActiveTexture(GL_TEXTURE4);
             glBindTexture(GL_TEXTURE_2D, useHeld ? heldSlot.uvTex : fallbackTex);
-            glUniform1i(uniform[28], 4);
+            glUniform1i(u[28], 4);
         }
-        if (uniform[29] >= 0) glUniform1f(uniform[29], output == 0 ? syncPulse : 0f);
-        if (uniform[30] >= 0) glUniform1f(uniform[30], output == 0 ? syncWave : 0f);
-        if (uniform[31] >= 0) glUniform1f(uniform[31], output == 0 ? outwardPad : 0f);
-        if (uniform[32] >= 0) glUniform1f(uniform[32], sharedMono ? 1f : 0f);
-        if (uniform[33] >= 0) glUniform1f(uniform[33], picoMode && output == 1 && projection == 2 ? 1f : 0f);
-        if (uniform[34] >= 0) glUniform1f(uniform[34], roomTransmission);
-        if (uniform[35] >= 0) {
+        if (u[29] >= 0) glUniform1f(u[29], output == 0 ? syncPulse : 0f);
+        if (u[30] >= 0) glUniform1f(u[30], output == 0 ? syncWave : 0f);
+        if (u[31] >= 0) glUniform1f(u[31], output == 0 ? outwardPad : 0f);
+        if (u[32] >= 0) glUniform1f(u[32], sharedMono ? 1f : 0f);
+        if (u[33] >= 0) glUniform1f(u[33], picoMode && output == 1 && projection == 2 ? 1f : 0f);
+        if (u[34] >= 0) glUniform1f(u[34], roomTransmission);
+        if (u[35] >= 0) {
             boolean shrinkLight = picoMode && output == 2 && !picoMeshOutput && !picoSceneVideo && !unityRgbHighRes
-                && (input.width >= 1.5f*w || input.height >= 1.5f*h);
-            glUniform2f(uniform[35], shrinkLight ? 1f/w : 0f, shrinkLight ? 1f/h : 0f);
+                && (input.width >= 1.5f * w || input.height >= 1.5f * h);
+            glUniform2f(u[35], shrinkLight ? 1f / w : 0f, shrinkLight ? 1f / h : 0f);
         }
-        glUniform1f(hdrLocation, input.hdrTransfer);
-        if (alphaALocation >= 0 || alphaBLocation >= 0) {
+        if (prog.hdr >= 0) glUniform1f(prog.hdr, input.hdrTransfer);
+        if (prog.alphaA >= 0 || prog.alphaB >= 0) {
             float imm = Math.max(0f, Math.min(1f, immersive));
             float sl = Math.max(0f, Math.min(1f, slider));
             float rel = Math.max(0f, Math.min(1f, relightBlend));
@@ -1518,10 +1779,23 @@ final class VideoOutput {
             float alphaSep = -2f * alphaQ / (alphaK * (1f - alphaQ));
             float alphaF0 = 0.26f + (0.34f - 0.26f) * imm;
             float alphaKRel = (18f + ((6f + 6f * (1f - sl)) - 18f) * imm) * invH;
-            if (alphaALocation >= 0) glUniform4f(alphaALocation, alphaK, alphaQ, alphaFeather, alphaSep);
-            if (alphaBLocation >= 0) glUniform4f(alphaBLocation, alphaInnerRatio, alphaF0, alphaKRel, rel);
+            if (prog.alphaA >= 0) glUniform4f(prog.alphaA, alphaK, alphaQ, alphaFeather, alphaSep);
+            if (prog.alphaB >= 0) glUniform4f(prog.alphaB, alphaInnerRatio, alphaF0, alphaKRel, rel);
         }
-        if (monoHalfLocation >= 0) glUniform1f(monoHalfLocation, useMonoHalf ? 1f : 0f);
+        if (prog.monoHalf >= 0) glUniform1f(prog.monoHalf, useMonoHalf ? 1f : 0f);
+        if (prog.srMode >= 0) glUniform1f(prog.srMode, activeSrMode);
+        if (prog.srStrength >= 0) glUniform1f(prog.srStrength, activeSrStrength);
+        if (prog.srLuma >= 0) {
+            glActiveTexture(GL_TEXTURE5);
+            int srTex = (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB && enhancePipeline != null)
+                ? enhancePipeline.prepassRgbTexture()
+                : (animeLumaReady && enhancePipeline != null ? enhancePipeline.animeLumaTexture() : fallbackTex);
+            glBindTexture(GL_TEXTURE_2D, srTex);
+            glUniform1i(prog.srLuma, 5);
+        }
+        // Apply saturation only to direct compositor layers (0=flat, 1=pano); Unity RGB/lighting
+        // outputs (output >= 2) stay neutral so Unity shaders apply _VideoSaturation once without doubling.
+        if (prog.saturation >= 0) glUniform1f(prog.saturation, output < 2 ? pictureSaturation : 1.0f);
         glActiveTexture(GL_TEXTURE0);
         glDrawArrays(GL_TRIANGLE_STRIP,0,4);
         if (useMonoHalf && drawW < w) {
@@ -1574,10 +1848,15 @@ final class VideoOutput {
                 current(idle);
                 exitSyncImmediate(true);
                 if (held != null) { held.releasePrograms(); held = null; }
+                if (enhancePipeline != null) { enhancePipeline.dispose(); enhancePipeline = null; }
                 if (depthPipeline!=null) { depthPipeline.dispose(); depthPipeline=null; }
                 releaseWindow(0); releaseWindow(1); dropWindow(light);
                 if (lighting!=null) lighting.close();
-                if (program!=0) glDeleteProgram(program);
+                if (fastFlatProgram != null) { glDeleteProgram(fastFlatProgram.id); fastFlatProgram = null; }
+                if (sgsrProgram != null) { glDeleteProgram(sgsrProgram.id); sgsrProgram = null; }
+                sgsrProgramAttempted = false;
+                if (mainProgram != null) { glDeleteProgram(mainProgram.id); mainProgram = null; }
+                program = 0;
                 eglMakeCurrent(display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
                 eglDestroySurface(display,idle); eglDestroyContext(display,egl); eglTerminate(display);
                 eglReleaseThread();
@@ -1871,15 +2150,25 @@ final class VideoOutput {
                 return;
             }
             scheduleDepthPumpIfNeeded();
-            long now = System.nanoTime();
-            pulsePhase = 1;
-            pulsePeakDone = true;
-            pulseStartNs = now;
-            pulsePeakNs = now;
-            syncPulse = 1f;
-            syncWave = 0f;
-            pulseFadeStartNs = syncPlaying ? 0L : now;
-            scheduleSyncPulseTick();
+            if (picoMode && !picoSceneVideo && !picoMeshOutput) {
+                // On PICO's independent flat quad, PicoPackingVeil renders the single
+                // screen-aperture optical wave around the packing handoff; skip the
+                // underlay syncPulse wave so opening 3D does not show a double wave.
+                pulsePhase = 0;
+                pulsePeakDone = false;
+                syncPulse = 0f;
+                syncWave = 0f;
+            } else {
+                long now = System.nanoTime();
+                pulsePhase = 1;
+                pulsePeakDone = true;
+                pulseStartNs = now;
+                pulsePeakNs = now;
+                syncPulse = 1f;
+                syncWave = 0f;
+                pulseFadeStartNs = syncPlaying ? 0L : now;
+                scheduleSyncPulseTick();
+            }
         } catch (RuntimeException e) {
             Log.e("VideoOutput", "Failed to enter frame-sync 3D, rolling back to 2D", e);
             exitSyncImmediate(true);

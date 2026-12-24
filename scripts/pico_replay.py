@@ -281,7 +281,8 @@ class FixturePorts:
 
     def start(self, stack, media, counts, run, preset):
         for role, port in (("spatial", PORT), ("avm", AVM_PORT)):
-            server = stack.enter_context(serve(media, counts, run, preset, role=role))
+            server = stack.enter_context(serve(media, counts, run, preset, role=role,
+                                               output_profile="pico_space_pro"))
             self.bind_port(stack, port, f"tcp:{server.server_port}")
             threading.Thread(target=server.serve_forever, daemon=True).start()
             stack.callback(server.shutdown)
@@ -474,7 +475,7 @@ class Emulator:
                         print(" ", check_trace("\n".join(trace)), flush=True)
                     except RuntimeError as exc:
                         bad.add(str(exc))
-                    ok = result["passed"] and not bad
+                    ok = result["passed"] and not bad and not counts["wrongProfile"] and not counts["wrongPhotoSize"]
                     if preset.startswith("wave3-pico-"):
                         errors = check_pico_wave3(preset, result["steps"], counts)
                         if errors:

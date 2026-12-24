@@ -2,6 +2,10 @@ using System;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading.Tasks;
 using ABPlayer;
 using Xunit;
 
@@ -45,10 +49,84 @@ public class LoungeTests
     public void WindowAndMedian()
     {
         Assert.Equal(new[] { 4, 5, 6, 7, 8, 9 }, Enumerable.Range(0, 100).Where(i => LoungeRules.InWindow(i, 6)));
+        Assert.Equal(new[] { 4, 5, 6, 7, 8, 9 }, Enumerable.Range(0, 100).Where(i => LoungeRules.InComicWindow(i, 6, webtoon: false)));
+        Assert.Equal(new[] { 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 }, Enumerable.Range(0, 100).Where(i => LoungeRules.InComicWindow(i, 6, webtoon: true)));
         Assert.True(LoungeRules.Webtoon("auto", new[] { 0f, 2.2f, 5f, 1f }));
         Assert.False(LoungeRules.Webtoon("auto", new[] { 1.5f, 1.6f, 6f }));
         Assert.False(LoungeRules.Webtoon("page", new[] { 3f }));
         Assert.True(LoungeRules.Webtoon("webtoon", Array.Empty<float>()));
+    }
+
+    [Fact]
+    public void ChapterSwitchPreservesReadingModeAndRestoresSavedPreference()
+    {
+        // Manual webtoon (mode=2) stays webtoon across chapters of the same work even when chapter hint is auto/empty.
+        LoungeRules.ResolveChapterReadingMode(sameWork: true, currentMode: 2, currentWebtoon: true, savedMode: 0, chapterModeHint: "auto",
+            out int mode, out bool webtoon, out bool decided);
+        Assert.Equal(2, mode);
+        Assert.True(webtoon);
+        Assert.True(decided);
+
+        // Manual spread (mode=1) and single (mode=3) stay preserved across chapters.
+        LoungeRules.ResolveChapterReadingMode(true, 1, false, 0, "webtoon", out mode, out webtoon, out decided);
+        Assert.Equal(1, mode);
+        Assert.False(webtoon);
+        Assert.True(decided);
+        LoungeRules.ResolveChapterReadingMode(true, 3, false, 0, "webtoon", out mode, out webtoon, out decided);
+        Assert.Equal(3, mode);
+        Assert.False(webtoon);
+        Assert.True(decided);
+
+        // Auto-webtoon stays sticky within the same work so square chapter cover slices don't revert to auto-spread.
+        LoungeRules.ResolveChapterReadingMode(true, 0, true, 0, "auto", out mode, out webtoon, out decided);
+        Assert.Equal(0, mode);
+        Assert.True(webtoon);
+        Assert.True(decided);
+
+        // Reopening a work from catalog restores its saved manual webtoon mode.
+        LoungeRules.ResolveChapterReadingMode(false, 0, false, 2, "auto", out mode, out webtoon, out decided);
+        Assert.Equal(2, mode);
+        Assert.True(webtoon);
+        Assert.True(decided);
+
+        // Opening a fresh work with no saved mode falls back to auto detection.
+        LoungeRules.ResolveChapterReadingMode(false, 2, true, 0, "auto", out mode, out webtoon, out decided);
+        Assert.Equal(0, mode);
+        Assert.False(webtoon);
+        Assert.False(decided);
+    }
+
+    [Fact]
+    public void WebtoonScrollClampsShortTailWithoutHeightCollapseAndReportsEndOverscroll()
+    {
+        // Two slices: 800px + 450px = 1250px total, viewport = 1044px.
+        float[] heights = { 800f, 450f };
+        int page = 0;
+        float ratio = 0f;
+
+        // Scroll past the bottom: must stop at page 0 with top = 206px so bottom of slice 1 stays flush with viewport (1044px filled).
+        float over = LoungeRules.StepWebtoonScroll(heights.Length, ref page, ref ratio, 500f, 1044f, i => heights[i], out bool hitStart, out bool hitEnd);
+        Assert.False(hitStart);
+        Assert.True(hitEnd);
+        Assert.Equal(0, page);
+        Assert.Equal(206f / 800f, ratio, 4);
+        Assert.Equal(1044f, LoungeRules.ComputeWebtoonRemainingHeight(heights.Length, page, ratio, i => heights[i]), 2);
+        Assert.True(over > 200f);
+
+        // Further deliberate upward drag at chapter end keeps position clamped and reports full drag as overscroll.
+        float over2 = LoungeRules.StepWebtoonScroll(heights.Length, ref page, ref ratio, 90f, 1044f, i => heights[i], out _, out bool hitEnd2);
+        Assert.True(hitEnd2);
+        Assert.Equal(0, page);
+        Assert.Equal(206f / 800f, ratio, 4);
+        Assert.Equal(90f, over2, 2);
+
+        // Scrolling upward past start clamps cleanly at (0, 0).
+        float overTop = LoungeRules.StepWebtoonScroll(heights.Length, ref page, ref ratio, -600f, 1044f, i => heights[i], out bool hitStart2, out bool hitEnd3);
+        Assert.True(hitStart2);
+        Assert.False(hitEnd3);
+        Assert.Equal(0, page);
+        Assert.Equal(0f, ratio, 4);
+        Assert.Equal(0f, overTop, 4);
     }
 
     [Fact]
@@ -145,5 +223,135 @@ public class LoungeTests
         LoungeRules.ComputeComicChromeLayout(float.NaN, out float wNan, out float hNan, out _, out _, out _);
         Assert.Equal(w1, wNan, 3);
         Assert.Equal(h1, hNan, 3);
+    }
+
+    [Fact]
+    public void IdjPluginChannelAuthPathsAndBadgeRules()
+    {
+        Assert.True(LoungeRules.TryExtractIdjPluginId("p:com.iduanju.music.netease", out string pid));
+        Assert.Equal("com.iduanju.music.netease", pid);
+        Assert.False(LoungeRules.TryExtractIdjPluginId("c:cms1", out _));
+        Assert.False(LoungeRules.TryExtractIdjPluginId("p:", out _));
+        Assert.False(LoungeRules.TryExtractIdjPluginId("p:bad id", out _));
+
+        Assert.Equal("/api/v1/idj/plugins/com.iduanju.music.netease/auth", LoungeRules.PluginAuthPath(pid));
+        Assert.Equal("/api/v1/idj/plugins/com.iduanju.music.netease/auth?refresh=1", LoungeRules.PluginAuthPath(pid, true));
+        Assert.Equal("/api/v1/idj/plugins/com.iduanju.music.netease/auth/qr/start", LoungeRules.PluginQrStartPath(pid));
+        Assert.Equal("/api/v1/idj/plugins/com.iduanju.music.netease/auth/qr/poll?sessionId=a%2Bb", LoungeRules.PluginQrPollPath(pid, "a+b"));
+        Assert.Equal("/api/v1/idj/plugins/com.iduanju.music.netease/auth/logout", LoungeRules.PluginLogoutPath(pid));
+
+        Assert.Equal("✓ 小明·VIP", LoungeRules.FormatPluginAccountBadge("小明", "黑胶 VIP"));
+        Assert.Equal("✓ 一二三四五六…·VIP", LoungeRules.FormatPluginAccountBadge("一二三四五六七八", "黑胶 VIP"));
+        Assert.Equal("✓ 普通用户", LoungeRules.FormatPluginAccountBadge("普通用户", "已登录"));
+        Assert.Equal("✓ VIP", LoungeRules.FormatPluginAccountBadge("", "汽水 VIP"));
+        Assert.Equal("✓ 已登录", LoungeRules.FormatPluginAccountBadge("", ""));
+    }
+
+    [Fact]
+    public void StageSpectrumSmoothingPaletteAndLyricLayoutRules()
+    {
+        // Theme & lyric mode cycling (8 themes: 3 sculpture/rain + 5 worlds)
+        Assert.Equal(MusicStageTheme.Ink, LoungeStageRules.NextTheme(MusicStageTheme.Ferrofluid));
+        Assert.Equal(MusicStageTheme.Rain, LoungeStageRules.NextTheme(MusicStageTheme.Ink));
+        Assert.Equal(MusicStageTheme.EventHorizon, LoungeStageRules.NextTheme(MusicStageTheme.Rain));
+        Assert.Equal(MusicStageTheme.Bloom, LoungeStageRules.NextTheme(MusicStageTheme.WhaleSong));
+        Assert.Equal("万物有声", LoungeStageRules.ThemeDisplayName(MusicStageTheme.Bloom));
+        Assert.Equal(MusicStageTheme.Ferrofluid, LoungeStageRules.NextTheme(MusicStageTheme.Bloom));
+        Assert.Equal(MusicStageTheme.EventHorizon, LoungeStageRules.NormalizeTheme(0));
+        Assert.Equal(MusicStageTheme.EventHorizon, LoungeStageRules.NormalizeTheme(1));
+        Assert.Equal(MusicStageTheme.Ferrofluid, LoungeStageRules.NormalizeTheme((int)MusicStageTheme.Ferrofluid));
+        Assert.Equal(MusicStageLyricMode.Cinema, LoungeStageRules.NextLyricMode(MusicStageLyricMode.Stage));
+        Assert.Equal(MusicStageLyricMode.Projection, LoungeStageRules.NextLyricMode(MusicStageLyricMode.Minimal));
+        Assert.Equal(MusicStageLyricMode.Stage, LoungeStageRules.NextLyricMode(MusicStageLyricMode.Projection));
+        Assert.Equal("磁流体", LoungeStageRules.ThemeDisplayName(MusicStageTheme.Ferrofluid));
+        Assert.Equal("流光", LoungeStageRules.LyricModeDisplayName(MusicStageLyricMode.Stage));
+
+        // Preview spectrum synthesis stays in [0, 1] and smoothing attacks faster than release
+        var raw = new float[LoungeStageRules.SpectrumPacketLength];
+        var smooth = new float[LoungeStageRules.SpectrumPacketLength];
+        LoungeStageRules.SynthesizePreviewSpectrum(1.25f, raw);
+        Assert.All(raw, v => Assert.InRange(v, 0f, 1f));
+        Assert.True(raw[LoungeStageRules.BassIndex] > 0f);
+
+        raw[0] = 1f;
+        LoungeStageRules.SmoothSpectrumFrame(raw, smooth, 1f / 72f);
+        float afterAttack = smooth[0];
+        Assert.True(afterAttack > 0.25f && afterAttack < 1f);
+        raw[0] = 0f;
+        LoungeStageRules.SmoothSpectrumFrame(raw, smooth, 1f / 72f);
+        float drop = afterAttack - smooth[0];
+        Assert.True(drop > 0f && drop < afterAttack * 0.35f);
+
+        // Cover palette extraction picks vivid album color vs deterministic fallback for monochrome/null
+        var vividCover = new byte[16 * 16 * 4];
+        for (int i = 0; i < 16 * 16; i++)
+        {
+            vividCover[i * 4 + 0] = 240; // vivid red/coral cover
+            vividCover[i * 4 + 1] = 52;
+            vividCover[i * 4 + 2] = 96;
+            vividCover[i * 4 + 3] = 255;
+        }
+        LoungeStageRules.ExtractHarmoniousPalette(vividCover, 16, 16, "songA", out var pA, out var sA, out var cA);
+        Assert.True(pA.R > pA.G && pA.R > pA.B);
+        Assert.InRange(sA.R, 0f, 1f);
+        Assert.InRange(cA.B, 0f, 1f);
+
+        LoungeStageRules.ExtractHarmoniousPalette(null, 0, 0, "seedSong", out var fb1, out _, out _);
+        LoungeStageRules.ExtractHarmoniousPalette(null, 0, 0, "seedSong", out var fb2, out _, out _);
+        Assert.Equal(fb1.R, fb2.R, 4);
+        Assert.Equal(fb1.G, fb2.G, 4);
+
+        // Lyric progress & 3D depth slot layout
+        var parsed = LoungeLyrics.Parse("[00:01.00]第一句\n[00:05.00]第二句");
+        Assert.Equal(0.5f, LoungeStageRules.ComputeLyricLineProgress(parsed.Lines, 0, 3000, 10000), 2);
+        LoungeStageRules.ComputeLyricSlotLayout(0, MusicStageLyricMode.Stage, 0.8f, out float y0, out float z0, out float sc0, out float a0);
+        LoungeStageRules.ComputeLyricSlotLayout(1, MusicStageLyricMode.Stage, 0.8f, out float y1, out float z1, out float sc1, out float a1);
+        Assert.Equal(0f, y0, 3);
+        Assert.True(z0 < z1); // active line pops forward in 3D depth
+        Assert.True(sc0 > sc1 && a0 > a1);
+        Assert.True(y1 < y0); // upcoming line sits below active line
+
+        LoungeStageRules.ComputeLyricSlotLayout(2, MusicStageLyricMode.Minimal, 0f, out _, out _, out _, out float minFarAlpha);
+        Assert.Equal(0f, minFarAlpha, 3);
+    }
+
+    [Fact]
+    public void GatheringNeedsSustainedRiseAndPausesWithAudio()
+    {
+        var d = new StageDynamics();
+        for (int i=0; i<240; i++) d.Step(.17f,.19f,.1f,1f/72);
+        d.Step(1,1,1,1f/72);
+        Assert.Equal(0, d.Gather);
+        for (int i=0; i<72; i++) d.Step(.68f,.79f,.4f,1f/72);
+        Assert.True(d.Gather > .95f);
+        float paused = d.Gather;
+        d.Step(0,0,0,0);
+        Assert.Equal(paused, d.Gather);
+        for (int i=0; i<240; i++) d.Step(.68f,.79f,.4f,1f/72);
+        Assert.Equal(0, d.Gather);
+    }
+
+    [Fact]
+    public async Task MusicLoginImageNeedsPairingAndCanBeDisplayedOnce()
+    {
+        Assert.False(LoungeLoginRelay.PrivateV4(IPAddress.Any));
+        Assert.True(LoungeLoginRelay.PrivateV4(new IPAddress(new byte[] { 192, 168, 0, 1 })));
+        Assert.Throws<ArgumentException>(() => new LoungeLoginRelay(IPAddress.Any, new byte[]{1}, 5));
+        var payload = Encoding.ASCII.GetBytes("test-image");
+        using var relay = new LoungeLoginRelay(IPAddress.Loopback, payload, 15);
+        using var client = new HttpClient(new HttpClientHandler { UseProxy=false }) { Timeout=TimeSpan.FromSeconds(4) };
+        var home = await client.GetStringAsync(relay.Address);
+        Assert.DoesNotContain(Convert.ToBase64String(payload), home);
+        Assert.DoesNotContain(relay.Pin, home);
+        Task<HttpResponseMessage> Pair(string code) => client.PostAsync(relay.Address + "/show",
+            new FormUrlEncodedContent(new[] { new System.Collections.Generic.KeyValuePair<string,string>("pin", code) }));
+        using var wrong = await Pair(relay.Pin == "000000" ? "123456" : "000000");
+        Assert.Equal(HttpStatusCode.Forbidden, wrong.StatusCode);
+        Assert.False(relay.Delivered);
+        using var ok = await Pair(relay.Pin);
+        Assert.True(ok.Headers.CacheControl.NoStore);
+        Assert.Contains("data:image/png;base64," + Convert.ToBase64String(payload), await ok.Content.ReadAsStringAsync());
+        for (int i=0; i<100 && !relay.Closed; i++) await Task.Delay(10);
+        Assert.True(relay.Delivered && relay.Closed);
     }
 }

@@ -17,6 +17,13 @@ namespace ABPlayer
         PcRtx3D = 3
     }
 
+    public enum OnDeviceDepthPreset
+    {
+        Comfort = 0,
+        Standard = 1,
+        Strong = 2
+    }
+
     /// <summary>
     /// On-device monocular depth inference using LiteRT and dual-aspect ZipDepth WI8.
     ///
@@ -36,6 +43,38 @@ namespace ABPlayer
         public const int LandscapeHeight = 192;
         public const int PortraitWidth = 192;
         public const int PortraitHeight = 320;
+#if ABPLAYER_PICO
+        public const int PicoSharpnessSoft = 0;
+        public const int PicoSharpnessBalanced = 1;
+        public const int PicoSharpnessSharp = 2;
+        public const int PicoSharpnessCount = 3;
+        public const string PicoDepthSharpnessPrefsKey = "ABPlayer.Pico.DepthSharpness.v1";
+
+        public static readonly string[] PicoSharpnessShortLabels =
+        {
+            "原版柔和",
+            "清晰均衡",
+            "极限锐利"
+        };
+
+        public static readonly string[] PicoSharpnessDescriptions =
+        {
+            "原版柔和（默认平滑核，边缘过渡自然抗拉扯）",
+            "清晰均衡（收紧平滑核，保留更多前景边界细节）",
+            "极限锐利（极轻平滑，最大化边缘立体锐度）"
+        };
+
+        public static int PicoDepthSharpness
+        {
+            get => Mathf.Clamp(PlayerPrefs.GetInt(PicoDepthSharpnessPrefsKey, PicoSharpnessSoft), 0, PicoSharpnessCount - 1);
+            set
+            {
+                int clamped = Mathf.Clamp(value, 0, PicoSharpnessCount - 1);
+                PlayerPrefs.SetInt(PicoDepthSharpnessPrefsKey, clamped);
+                PlayerPrefs.Save();
+            }
+        }
+#endif
 #if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
         public const int MaxRingRgbWidth = 3840;
         public const int MaxRingRgbHeight = 2160;
@@ -49,16 +88,34 @@ namespace ABPlayer
         const int AndroidWorkers = 3;
 #endif
 
+        public const string CalibrationDemoFile = "depth_calibration_demo.mp4";
         public const float DefaultStereoStrength = 0.018f;
         public const float MinStereoStrength = 0.006f;
         public const float MaxStereoStrength = 0.030f;
         public const float DefaultConvergence = 0.50f;
+        public const float MinConvergence = 0.15f;
+        public const float MaxConvergence = 0.85f;
+        public const float DefaultDepthContrast = 1.00f;
+        public const float MinDepthContrast = 0.50f;
+        public const float MaxDepthContrast = 1.60f;
+        public const float DefaultAdaptiveContrast = 0.50f;
+        public const float MinAdaptiveContrast = 0.00f;
+        public const float MaxAdaptiveContrast = 1.00f;
+        public const bool DefaultDepthFilterEnabled = true;
+        public const bool DefaultSmoothingEnabled = true;
+        public const bool DefaultEdgeBlendEnabled = true;
 #if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
         public const float DefaultInferenceHz = 120f;
 #else
         public const float DefaultInferenceHz = 30f;
 #endif
         public const string StrengthPrefsKey = "ABPlayer.OnDevice3D.Strength.v2";
+        public const string ConvergencePrefsKey = "ABPlayer.OnDevice3D.Convergence.v1";
+        public const string DepthContrastPrefsKey = "ABPlayer.OnDevice3D.DepthContrast.v1";
+        public const string AdaptiveContrastPrefsKey = "ABPlayer.OnDevice3D.AdaptiveContrast.v1";
+        public const string DepthFilterPrefsKey = "ABPlayer.OnDevice3D.DepthFilter.v1";
+        public const string SmoothingPrefsKey = "ABPlayer.OnDevice3D.Smoothing.v1";
+        public const string EdgeBlendPrefsKey = "ABPlayer.OnDevice3D.EdgeBlend.v1";
 
         // 4 slots give clean separation across displayed / inFlight / readback / latestWrite
         // (and headroom for future overlapped readback without overwriting pinned displayed RGB).
@@ -164,6 +221,9 @@ namespace ABPlayer
             public static extern void abp_depth_reset_temporal(IntPtr engine, int newGeneration);
 
             [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+            public static extern void abp_depth_set_adaptive_contrast(IntPtr engine, float adaptiveContrast);
+
+            [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
             public static extern int abp_depth_try_acquire_r16(
                 IntPtr engine,
                 [Out] ushort[] outR16,
@@ -213,11 +273,14 @@ namespace ABPlayer
         static readonly int PropBorderTaperX = Shader.PropertyToID("_BorderTaperX");
         static readonly int PropBorderTaperY = Shader.PropertyToID("_BorderTaperY");
         static readonly int PropResetTemporal = Shader.PropertyToID("_ResetTemporal");
+        static readonly int PropFilterEnabled = Shader.PropertyToID("_FilterEnabled");
+        static readonly int PropSmoothEnabled = Shader.PropertyToID("_SmoothEnabled");
 
         static readonly int PropOnDevice3D = Shader.PropertyToID("_OnDevice3D");
         static readonly int PropDepthTex = Shader.PropertyToID("_DepthTex");
         static readonly int PropDepthStrength = Shader.PropertyToID("_DepthStrength");
         static readonly int PropDepthConvergence = Shader.PropertyToID("_DepthConvergence");
+        static readonly int PropDepthContrast = Shader.PropertyToID("_DepthContrast");
         static readonly int PropDepthMix = Shader.PropertyToID("_DepthMix");
         static readonly int PropScreenAspect = Shader.PropertyToID("_ScreenAspect");
         static readonly int PropCornerRNorm = Shader.PropertyToID("_CornerRNorm");
@@ -259,8 +322,22 @@ namespace ABPlayer
 
         public float TargetInferenceHz { get; set; } = DefaultInferenceHz;
         public float StereoStrength { get; private set; } = DefaultStereoStrength;
-        public float Convergence { get; set; } = DefaultConvergence;
+        public float Convergence { get; private set; } = DefaultConvergence;
+        public float DepthContrast { get; private set; } = DefaultDepthContrast;
+        public float AdaptiveContrast { get; private set; } = DefaultAdaptiveContrast;
+        public bool DepthFilterEnabled { get; private set; } = DefaultDepthFilterEnabled;
+        public bool SmoothingEnabled { get; private set; } = DefaultSmoothingEnabled;
+        public bool EdgeBlendEnabled { get; private set; } = DefaultEdgeBlendEnabled;
         public float DepthMix => currentDepthMix;
+
+        public bool IsAllDefaults =>
+            Mathf.Abs(StereoStrength - DefaultStereoStrength) < 0.0002f &&
+            Mathf.Abs(Convergence - DefaultConvergence) < 0.002f &&
+            Mathf.Abs(DepthContrast - DefaultDepthContrast) < 0.005f &&
+            Mathf.Abs(AdaptiveContrast - DefaultAdaptiveContrast) < 0.005f &&
+            DepthFilterEnabled == DefaultDepthFilterEnabled &&
+            SmoothingEnabled == DefaultSmoothingEnabled &&
+            EdgeBlendEnabled == DefaultEdgeBlendEnabled;
 
         public event Action StateChanged;
 
@@ -330,10 +407,10 @@ namespace ABPlayer
         void Awake()
         {
             for (int i = 0; i < RingSlotCount; i++) slots[i] = new FrameSlot();
-            LoadSavedStrength();
+            LoadSavedSettings();
         }
 
-        void LoadSavedStrength()
+        void LoadSavedSettings()
         {
             if (PlayerPrefs.HasKey(StrengthPrefsKey))
             {
@@ -341,6 +418,30 @@ namespace ABPlayer
                 if (float.IsFinite(saved))
                     StereoStrength = Mathf.Clamp(saved, MinStereoStrength, MaxStereoStrength);
             }
+            if (PlayerPrefs.HasKey(ConvergencePrefsKey))
+            {
+                float saved = PlayerPrefs.GetFloat(ConvergencePrefsKey, DefaultConvergence);
+                if (float.IsFinite(saved))
+                    Convergence = Mathf.Clamp(saved, MinConvergence, MaxConvergence);
+            }
+            if (PlayerPrefs.HasKey(DepthContrastPrefsKey))
+            {
+                float saved = PlayerPrefs.GetFloat(DepthContrastPrefsKey, DefaultDepthContrast);
+                if (float.IsFinite(saved))
+                    DepthContrast = Mathf.Clamp(saved, MinDepthContrast, MaxDepthContrast);
+            }
+            if (PlayerPrefs.HasKey(AdaptiveContrastPrefsKey))
+            {
+                float saved = PlayerPrefs.GetFloat(AdaptiveContrastPrefsKey, DefaultAdaptiveContrast);
+                if (float.IsFinite(saved))
+                    AdaptiveContrast = Mathf.Clamp(saved, MinAdaptiveContrast, MaxAdaptiveContrast);
+            }
+            if (PlayerPrefs.HasKey(DepthFilterPrefsKey))
+                DepthFilterEnabled = PlayerPrefs.GetInt(DepthFilterPrefsKey, DefaultDepthFilterEnabled ? 1 : 0) != 0;
+            if (PlayerPrefs.HasKey(SmoothingPrefsKey))
+                SmoothingEnabled = PlayerPrefs.GetInt(SmoothingPrefsKey, DefaultSmoothingEnabled ? 1 : 0) != 0;
+            if (PlayerPrefs.HasKey(EdgeBlendPrefsKey))
+                EdgeBlendEnabled = PlayerPrefs.GetInt(EdgeBlendPrefsKey, DefaultEdgeBlendEnabled ? 1 : 0) != 0;
         }
 
         bool IsMeshActive => MyVulkanSurfacePlugin.Instance != null && MyVulkanSurfacePlugin.Instance.OnDevice3DMeshActive;
@@ -388,29 +489,202 @@ namespace ABPlayer
             StateChanged?.Invoke();
         }
 
+        public static void GetPresetValues(OnDeviceDepthPreset preset, out float strength, out float contrast)
+        {
+            switch (preset)
+            {
+                case OnDeviceDepthPreset.Comfort:
+                    strength = 0.012f;
+                    contrast = 0.90f;
+                    return;
+                case OnDeviceDepthPreset.Strong:
+                    strength = 0.026f;
+                    contrast = 1.15f;
+                    return;
+                default:
+                    strength = DefaultStereoStrength;
+                    contrast = DefaultDepthContrast;
+                    return;
+            }
+        }
+
+        public static string PresetLabel(OnDeviceDepthPreset preset) => preset switch
+        {
+            OnDeviceDepthPreset.Comfort => "舒适",
+            OnDeviceDepthPreset.Strong => "强烈",
+            _ => "标准"
+        };
+
+        public bool MatchesPreset(OnDeviceDepthPreset preset)
+        {
+            GetPresetValues(preset, out float s, out float c);
+            return Mathf.Abs(StereoStrength - s) < 0.0006f && Mathf.Abs(DepthContrast - c) < 0.03f;
+        }
+
+        public string ActivePresetSummaryLabel()
+        {
+            if (MatchesPreset(OnDeviceDepthPreset.Comfort)) return "舒适";
+            if (MatchesPreset(OnDeviceDepthPreset.Standard)) return "标准";
+            if (MatchesPreset(OnDeviceDepthPreset.Strong)) return "强烈";
+            return "自定义";
+        }
+
+        public void ApplyPreset(OnDeviceDepthPreset preset, bool persist = true)
+        {
+            GetPresetValues(preset, out float targetStrength, out float targetContrast);
+            bool changed = Mathf.Abs(StereoStrength - targetStrength) >= 0.0001f ||
+                           Mathf.Abs(DepthContrast - targetContrast) >= 0.001f;
+            StereoStrength = Mathf.Clamp(targetStrength, MinStereoStrength, MaxStereoStrength);
+            DepthContrast = Mathf.Clamp(targetContrast, MinDepthContrast, MaxDepthContrast);
+            if (!changed) return;
+            PersistSettingsIfAllowed(persist);
+            PushLiveParams(reconditionDepth: false, reInferPaused: false);
+            StateChanged?.Invoke();
+        }
+
         public void SetStereoStrength(float strength, bool persist = true)
         {
             if (!float.IsFinite(strength)) return;
             float clamped = Mathf.Clamp(strength, MinStereoStrength, MaxStereoStrength);
             if (Mathf.Abs(clamped - StereoStrength) < 0.0001f) return;
             StereoStrength = clamped;
-            if (persist && MyVulkanSurfacePlugin.CanPersistPictureSettings())
-            {
-                PlayerPrefs.SetFloat(StrengthPrefsKey, StereoStrength);
-                PlayerPrefs.Save();
-            }
-            if (Application.platform == RuntimePlatform.Android && MyVulkanSurfacePlugin.Instance != null)
-            {
-                MyVulkanSurfacePlugin.Instance.SyncAndroidOnDevice3DParams(StereoStrength, Convergence);
-            }
-            else
-            {
-                ApplyMaterialState(Relighted.GetSpaitalVideoMaterial(), IsMeshActive);
-            }
+            PersistSettingsIfAllowed(persist);
+            PushLiveParams(reconditionDepth: false, reInferPaused: false);
+            StateChanged?.Invoke();
+        }
+
+        public void SetConvergence(float convergence, bool persist = true)
+        {
+            if (!float.IsFinite(convergence)) return;
+            float clamped = Mathf.Clamp(convergence, MinConvergence, MaxConvergence);
+            if (Mathf.Abs(clamped - Convergence) < 0.0005f) return;
+            Convergence = clamped;
+            PersistSettingsIfAllowed(persist);
+            PushLiveParams(reconditionDepth: true, reInferPaused: false);
+            StateChanged?.Invoke();
+        }
+
+        public void SetDepthContrast(float contrast, bool persist = true)
+        {
+            if (!float.IsFinite(contrast)) return;
+            float clamped = Mathf.Clamp(contrast, MinDepthContrast, MaxDepthContrast);
+            if (Mathf.Abs(clamped - DepthContrast) < 0.002f) return;
+            DepthContrast = clamped;
+            PersistSettingsIfAllowed(persist);
+            PushLiveParams(reconditionDepth: false, reInferPaused: false);
+            StateChanged?.Invoke();
+        }
+
+        public void SetAdaptiveContrast(float adaptive, bool persist = true)
+        {
+            if (!float.IsFinite(adaptive)) return;
+            float clamped = Mathf.Clamp(adaptive, MinAdaptiveContrast, MaxAdaptiveContrast);
+            if (Mathf.Abs(clamped - AdaptiveContrast) < 0.002f) return;
+            AdaptiveContrast = clamped;
+            PersistSettingsIfAllowed(persist);
+            PushLiveParams(reconditionDepth: false, reInferPaused: true);
+            StateChanged?.Invoke();
+        }
+
+        public void SetDepthFilterEnabled(bool enabled, bool persist = true)
+        {
+            if (DepthFilterEnabled == enabled) return;
+            DepthFilterEnabled = enabled;
+            if (!enabled) needsTemporalReset = true;
+            PersistSettingsIfAllowed(persist);
+            PushLiveParams(reconditionDepth: true, reInferPaused: false);
+            StateChanged?.Invoke();
+        }
+
+        public void SetSmoothingEnabled(bool enabled, bool persist = true)
+        {
+            if (SmoothingEnabled == enabled) return;
+            SmoothingEnabled = enabled;
+            PersistSettingsIfAllowed(persist);
+            PushLiveParams(reconditionDepth: true, reInferPaused: false);
+            StateChanged?.Invoke();
+        }
+
+        public void SetEdgeBlendEnabled(bool enabled, bool persist = true)
+        {
+            if (EdgeBlendEnabled == enabled) return;
+            EdgeBlendEnabled = enabled;
+            PersistSettingsIfAllowed(persist);
+            PushLiveParams(reconditionDepth: true, reInferPaused: false);
             StateChanged?.Invoke();
         }
 
         public void ResetStereoStrength(bool persist = true) => SetStereoStrength(DefaultStereoStrength, persist);
+
+        public void ResetAllSettings(bool persist = true)
+        {
+            StereoStrength = DefaultStereoStrength;
+            Convergence = DefaultConvergence;
+            DepthContrast = DefaultDepthContrast;
+            AdaptiveContrast = DefaultAdaptiveContrast;
+            DepthFilterEnabled = DefaultDepthFilterEnabled;
+            SmoothingEnabled = DefaultSmoothingEnabled;
+            EdgeBlendEnabled = DefaultEdgeBlendEnabled;
+            PersistSettingsIfAllowed(persist);
+            PushLiveParams(reconditionDepth: true, reInferPaused: true);
+            StateChanged?.Invoke();
+        }
+
+        void PersistSettingsIfAllowed(bool persist)
+        {
+            if (!persist || !MyVulkanSurfacePlugin.CanPersistPictureSettings()) return;
+            PlayerPrefs.SetFloat(StrengthPrefsKey, StereoStrength);
+            PlayerPrefs.SetFloat(ConvergencePrefsKey, Convergence);
+            PlayerPrefs.SetFloat(DepthContrastPrefsKey, DepthContrast);
+            PlayerPrefs.SetFloat(AdaptiveContrastPrefsKey, AdaptiveContrast);
+            PlayerPrefs.SetInt(DepthFilterPrefsKey, DepthFilterEnabled ? 1 : 0);
+            PlayerPrefs.SetInt(SmoothingPrefsKey, SmoothingEnabled ? 1 : 0);
+            PlayerPrefs.SetInt(EdgeBlendPrefsKey, EdgeBlendEnabled ? 1 : 0);
+            PlayerPrefs.Save();
+        }
+
+        void PushLiveParams(bool reconditionDepth, bool reInferPaused)
+        {
+            if (Application.platform == RuntimePlatform.Android && MyVulkanSurfacePlugin.Instance != null)
+            {
+                MyVulkanSurfacePlugin.Instance.SyncAndroidOnDevice3DParams(
+                    StereoStrength, Convergence, DepthContrast, AdaptiveContrast,
+                    DepthFilterEnabled, SmoothingEnabled, EdgeBlendEnabled);
+                if (UsingAndroidNativeOverlay) return;
+            }
+            if (engineHandle != IntPtr.Zero)
+            {
+                try { Native.abp_depth_set_adaptive_contrast(engineHandle, AdaptiveContrast); }
+                catch (EntryPointNotFoundException) { }
+            }
+            if (reInferPaused && IsActive)
+            {
+                lastSubmittedFrameSeq = -1L;
+                nextSubmitAt = 0f;
+            }
+            if (reconditionDepth && IsActive && HasValidDepth)
+            {
+                ReconditionLatestDepth();
+            }
+            ApplyMaterialState(Relighted.GetSpaitalVideoMaterial(), IsMeshActive);
+        }
+
+        internal void ReconditionLatestDepth()
+        {
+            if (!postMat || !rawDepthTex || !dilatedDepthRt || !blurTmpDepthRt || !refinedDepthRt)
+                return;
+            Texture conditionSrc = photoInput
+                ? (Texture)rawDepthTex
+                : (DepthFilterEnabled && emaDepthA && emaDepthB
+                    ? (Texture)(emaPingPong ? emaDepthB : emaDepthA)
+                    : rawDepthTex);
+            if (!conditionSrc) return;
+            ConditionDepthForDisplay(
+                postMat, conditionSrc, dilatedDepthRt, blurTmpDepthRt, refinedDepthRt,
+                activeIsPortrait, Convergence, depthCommands,
+                SmoothingEnabled, EdgeBlendEnabled);
+            currentOutputDepthRt = refinedDepthRt;
+        }
 
         public bool IsReadyForDisplay(string sessionId) =>
             IsActive && HasValidDepth && currentOutputDepthRt != null && ActiveSyncedRgbTexture != null &&
@@ -955,6 +1229,7 @@ namespace ABPlayer
                         postMat.SetTexture(PropRgbTex, slot.rgbSmall);
                         postMat.SetTexture(PropPrevRgbTex, prevSmallRgbRt);
                         postMat.SetFloat(PropResetTemporal, resetEma ? 1f : 0f);
+                        postMat.SetFloat(PropFilterEnabled, DepthFilterEnabled ? 1f : 0f);
                         DepthBlit(rawDepthTex, nextDepth, postMat, PostPassTemporalEma, depthCommands);
                         Graphics.Blit(slot.rgbSmall, prevSmallRgbRt);
                         emaPingPong = !emaPingPong;
@@ -964,7 +1239,8 @@ namespace ABPlayer
 
                     ConditionDepthForDisplay(
                         postMat, conditionSrc, dilatedDepthRt, blurTmpDepthRt, refinedDepthRt,
-                        activeIsPortrait, Convergence, depthCommands);
+                        activeIsPortrait, Convergence, depthCommands,
+                        SmoothingEnabled, EdgeBlendEnabled);
                 }
                 finally
                 {
@@ -1028,20 +1304,47 @@ namespace ABPlayer
             RenderTexture blurTmpRt,
             RenderTexture outputRt,
             bool isPortrait,
-            float convergence, CommandBuffer commands = null)
+            float convergence, CommandBuffer commands = null,
+            bool smoothingEnabled = true,
+            bool edgeBlendEnabled = true)
         {
             var prevActive = RenderTexture.active;
             try
             {
-                float sigmaX = isPortrait ? PortraitSigmaX : LandscapeSigmaX;
-                float sigmaY = isPortrait ? PortraitSigmaY : LandscapeSigmaY;
-                postMaterial.SetFloat(PropFgDilation, DefaultFgDilation);
+                float fgDil = DefaultFgDilation;
+                float sigmaX;
+                float sigmaY;
+#if ABPLAYER_PICO
+                int sharpness = PicoDepthSharpness;
+                if (sharpness == PicoSharpnessSharp)
+                {
+                    fgDil = 0.12f;
+                    sigmaX = isPortrait ? 0.75f : 0.85f;
+                    sigmaY = isPortrait ? 1.35f : 1.15f;
+                }
+                else if (sharpness == PicoSharpnessBalanced)
+                {
+                    fgDil = 0.28f;
+                    sigmaX = isPortrait ? 1.35f : 1.60f;
+                    sigmaY = isPortrait ? 3.20f : 2.40f;
+                }
+                else
+                {
+                    sigmaX = isPortrait ? PortraitSigmaX : LandscapeSigmaX;
+                    sigmaY = isPortrait ? PortraitSigmaY : LandscapeSigmaY;
+                }
+#else
+                sigmaX = isPortrait ? PortraitSigmaX : LandscapeSigmaX;
+                sigmaY = isPortrait ? PortraitSigmaY : LandscapeSigmaY;
+#endif
+                postMaterial.SetFloat(PropFgDilation, edgeBlendEnabled ? fgDil : 0f);
                 DepthBlit(sourceDepth, dilatedRt, postMaterial, PostPassDilate, commands);
+                postMaterial.SetFloat(PropSmoothEnabled, smoothingEnabled ? 1f : 0f);
                 postMaterial.SetFloat(PropInvTwoSigma2, 0.5f / (sigmaX * sigmaX));
                 DepthBlit(dilatedRt, blurTmpRt, postMaterial, PostPassBlurX, commands);
                 postMaterial.SetFloat(PropInvTwoSigma2, 0.5f / (sigmaY * sigmaY));
                 postMaterial.SetFloat(PropConvergence, convergence);
-                postMaterial.SetFloat(PropBorderTaperX, 0.04f);
+                postMaterial.SetFloat(PropBorderTaperX, edgeBlendEnabled ? 0.04f : 0f);
                 postMaterial.SetFloat(PropBorderTaperY, 0.0f);
                 DepthBlit(blurTmpRt, outputRt, postMaterial, PostPassBlurYAndTaper, commands);
             }
@@ -1085,6 +1388,7 @@ namespace ABPlayer
             if (screenMat.HasProperty(PropDepthTex)) screenMat.SetTexture(PropDepthTex, currentOutputDepthRt);
             if (screenMat.HasProperty(PropDepthStrength)) screenMat.SetFloat(PropDepthStrength, StereoStrength);
             if (screenMat.HasProperty(PropDepthConvergence)) screenMat.SetFloat(PropDepthConvergence, Convergence);
+            if (screenMat.HasProperty(PropDepthContrast)) screenMat.SetFloat(PropDepthContrast, DepthContrast);
             if (screenMat.HasProperty(PropDepthMix)) screenMat.SetFloat(PropDepthMix, currentDepthMix);
             if (screenMat.HasProperty(PropSourceIsGamma))
                 screenMat.SetFloat(PropSourceIsGamma, Application.platform == RuntimePlatform.Android ? 1f : 0f);
@@ -1278,6 +1582,8 @@ namespace ABPlayer
                 error = "abp_depth_create_async returned null for " + modelFile;
                 return false;
             }
+            try { Native.abp_depth_set_adaptive_contrast(engineHandle, AdaptiveContrast); }
+            catch (EntryPointNotFoundException) { }
             engineState = Native.StateInitializing;
             ActiveBackendName = "Initializing";
             return true;

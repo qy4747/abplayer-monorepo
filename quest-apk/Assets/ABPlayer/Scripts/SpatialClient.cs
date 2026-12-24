@@ -6,6 +6,16 @@ namespace ABPlayer
 {
     public sealed class SpatialClient
     {
+#if ABPLAYER_PICO
+        internal const string OutputProfile = "pico_space_pro";
+        private const string ProfileQuery = "?output_profile=" + OutputProfile;
+        private const string ProfileSuffix = "&output_profile=" + OutputProfile;
+#else
+        internal const string OutputProfile = "quest";
+        private const string ProfileQuery = "";
+        private const string ProfileSuffix = "";
+#endif
+        internal const string ItemsPath = "/api/spatial/items" + ProfileQuery;
         readonly NetworkManager network;
         readonly CatalogTransport http;
         internal SpatialClient(NetworkManager network, CatalogTransport http) { this.network = network; this.http = http; }
@@ -55,6 +65,9 @@ namespace ABPlayer
                 ["stereo_mode"] = media.Layout == "tb" ? "ou" : "sbs",
                 ["quality_preset"] = preset
             };
+#if ABPLAYER_PICO
+            body["output_profile"] = OutputProfile;
+#endif
             if (focus) body["focus"] = true;
             if (!string.IsNullOrEmpty(media.LibraryId)) body["library_id"] = media.LibraryId;
             return http.Request(false, "/api/spatial/jobs", callback, "POST", body);
@@ -70,7 +83,7 @@ namespace ABPlayer
 
         public string Stream2DUrl(string source, string uri) => string.IsNullOrWhiteSpace(uri) ? "" :
             CatalogTransport.Url(network.spatialOrigin, "/api/spatial/stream2d?source=" +
-                CatalogTransport.Q(source) + "&uri=" + CatalogTransport.Q(uri));
+                CatalogTransport.Q(source) + "&uri=" + CatalogTransport.Q(uri) + ProfileSuffix);
 
         public Func<Action<JObject, long>, IEnumerator> TaskAction(SpatialCacheItem item, string action) =>
             callback => action == "delete" ? http.Request(false, ItemPath(item), callback, "DELETE") :
@@ -87,7 +100,7 @@ namespace ABPlayer
         }
 
         public Func<Action<JObject, long>, IEnumerator> Clear() =>
-            callback => http.Request(false, "/api/spatial/cache/clear-unretained", callback, "POST", new JObject());
+            callback => http.Request(false, "/api/spatial/cache/clear-unretained" + ProfileQuery, callback, "POST", new JObject());
 
         public IEnumerator ResolveSubtitles(string uri, string[] preferredLanguages, Action<JObject, long> done)
         {
@@ -123,5 +136,40 @@ namespace ABPlayer
         public IEnumerator TranslateSubtitleTrack(string trackId, string targetLanguage, Action<JObject, long> done) =>
             http.Request(false, "/api/spatial/subtitles/tracks/" + CatalogTransport.Q(trackId ?? "") + "/translations",
                 done, "POST", new JObject { ["target_language"] = targetLanguage ?? "zh-Hans" });
+
+        // Decoupling Hook #3: Target resolution and FPS are supplied dynamically by the headset client.
+        public IEnumerator StartEnhanceSession(
+            string uri,
+            string srMode,
+            string vfiMode,
+            int targetHeight,
+            float targetFps,
+            double startSec,
+            Action<JObject, long> done)
+        {
+            var body = new JObject
+            {
+                ["uri"] = uri ?? "",
+                ["sr_mode"] = string.IsNullOrEmpty(srMode) ? "off" : srMode,
+                ["vfi_mode"] = string.IsNullOrEmpty(vfiMode) ? "off" : vfiMode,
+                ["start_sec"] = Math.Max(0d, startSec),
+                ["segment_seconds"] = 0.5
+            };
+            if (targetHeight > 0) body["target_height"] = targetHeight;
+            if (targetFps > 0f) body["target_fps"] = Math.Round(targetFps, 2);
+            return http.Request(false, "/api/spatial/enhance/sessions", done, "POST", body);
+        }
+
+        public IEnumerator SeekEnhanceSession(string sessionId, double positionSec, Action<JObject, long> done) =>
+            http.Request(false, "/api/spatial/enhance/sessions/" + CatalogTransport.Q(sessionId ?? "") + "/seek",
+                done, "POST", new JObject { ["position_sec"] = Math.Max(0d, positionSec) });
+
+        public IEnumerator DeleteEnhanceSession(string sessionId, Action<JObject, long> done = null) =>
+            http.Request(false, "/api/spatial/enhance/sessions/" + CatalogTransport.Q(sessionId ?? ""),
+                done ?? ((_, __) => { }), "DELETE");
+
+        public string EnhanceStreamUrl(string relativePath) => string.IsNullOrWhiteSpace(relativePath)
+            ? ""
+            : CatalogTransport.Url(network.spatialOrigin, relativePath);
     }
 }

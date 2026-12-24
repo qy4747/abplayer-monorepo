@@ -10,6 +10,7 @@ sampler2D _DepthTex;
 float _OnDevice3D;
 float _DepthStrength;
 float _DepthConvergence;
+float _DepthContrast;
 float _DepthMix;
 float _SourceIsGamma;
 float _StereoEyeOverride;
@@ -26,6 +27,13 @@ float _VirtualEnvFeather;
 float ABPlayerResolveEye(float stereoEyeIndex)
 {
     return _StereoEyeOverride >= -0.5 ? step(0.5, _StereoEyeOverride) : stereoEyeIndex;
+}
+
+float ABPlayerSampleDepth(float2 uv)
+{
+    float d = tex2Dlod(_DepthTex, float4(uv, 0.0, 0.0)).r;
+    float contrast = _DepthContrast > 0.01 ? clamp(_DepthContrast, 0.5, 1.6) : 1.0;
+    return saturate(0.5 + (d - 0.5) * contrast);
 }
 
 // Visibility-ordered 1D epipolar relief search along [u_out + offLo, u_out + offHi].
@@ -49,7 +57,7 @@ float2 ABPlayerOnDevice3DWarpUV(float2 uv, float eye)
     float hitTol = 0.55 * stepDu;
 
     float prevUs = saturate(uv.x + offLo);
-    float prevD = tex2Dlod(_DepthTex, float4(prevUs, uv.y, 0.0, 0.0)).r;
+    float prevD = ABPlayerSampleDepth(float2(prevUs, uv.y));
     float prevF = (prevUs - eyeSign * halfStr * (prevD - conv)) - uv.x;
 
     float currUs = prevUs;
@@ -74,7 +82,7 @@ float2 ABPlayerOnDevice3DWarpUV(float2 uv, float eye)
         {
             float tNext = float(i + 1) / 16.0;
             nextUs = saturate(uv.x + offLo + (offHi - offLo) * tNext);
-            nextD = tex2Dlod(_DepthTex, float4(nextUs, uv.y, 0.0, 0.0)).r;
+            nextD = ABPlayerSampleDepth(float2(nextUs, uv.y));
             nextF = (nextUs - eyeSign * halfStr * (nextD - conv)) - uv.x;
         }
 

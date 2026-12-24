@@ -17,7 +17,14 @@ namespace ABPlayer
         string extChannelId = "";
         readonly Dictionary<string, string> extSelections = new(StringComparer.Ordinal);
         List<ExternalFilterGroup> extFilters = new();
-        string extAuthorChannel = "", extAuthorName = "";
+        string extAuthorChannel = "", extAuthorName = "", extAuthorAvatar = "", extAuthorSubtitle = "";
+        RawImage extAuthorHeaderAvatar;
+        TMP_Text extAuthorHeaderTitle;
+        bool extAuthorHasReturnSnapshot;
+        int extAuthorReturnEndpointVersion = -1;
+        string extAuthorReturnModeId = "", extAuthorReturnChannelId = "", extAuthorReturnSearch = "", extAuthorReturnNext = "";
+        float extAuthorReturnOffset;
+        readonly List<CatalogMedia> extAuthorReturnItems = new();
         bool extModesLoaded;
         bool extChannelsLoaded;
         int extEndpointVersion = -1;
@@ -37,6 +44,8 @@ namespace ABPlayer
         bool IsDoubleColumnFeed => IsShortFeed && ShortColumns == 2;
 
         public bool InExternalSource => Source == ExternalSourceRules.SourceId && !InTasks;
+        public bool InExternalAuthorSpace => InExternalSource && extAuthorChannel.Length > 0;
+        public string ActiveExternalAuthorChannel => InExternalAuthorSpace ? extAuthorChannel : "";
 
         public bool IsExternalPortraitGrid
         {
@@ -70,6 +79,136 @@ namespace ABPlayer
             for (int i = 0; i < extModes.Count; i++)
                 if (extModes[i].Id == extModeId) return extModes[i];
             return extModes.Count > 0 ? extModes[0] : null;
+        }
+
+        ExternalModeInfo FindExternalMode(string modeId)
+        {
+            if (string.IsNullOrEmpty(modeId)) return CurrentExternalMode();
+            for (int i = 0; i < extModes.Count; i++)
+                if (extModes[i].Id == modeId) return extModes[i];
+            return null;
+        }
+
+        string ResolveExternalModeId(CatalogMedia media)
+        {
+            if (media != null)
+            {
+                if (!string.IsNullOrEmpty(media.ExternalModeId)) return media.ExternalModeId;
+                var meta = Network?.ExternalClient?.GetMeta(media);
+                if (!string.IsNullOrEmpty(meta?.ModeId)) return meta.ModeId;
+                if (ExternalSourceRules.TryParseItemUri(media.Uri, out var parsedMode, out _, out _, out _) &&
+                    !string.IsNullOrEmpty(parsedMode))
+                    return parsedMode;
+            }
+            return extModeId;
+        }
+
+        string ResolveExternalAuthorChannel(CatalogMedia media)
+        {
+            if (media == null) return "";
+            if (!string.IsNullOrEmpty(media.ExternalAuthorChannel)) return media.ExternalAuthorChannel;
+            if (!string.IsNullOrEmpty(media.ExternalAuthorId))
+                return ExternalSourceRules.AuthorChannelForId(media.ExternalAuthorId);
+            var meta = Network?.ExternalClient?.GetMeta(media);
+            return ExternalSourceRules.AuthorChannelForId(meta?.AuthorId);
+        }
+
+        public bool CanOpenExternalAuthor(CatalogMedia media, bool allowCurrentAuthor = false)
+        {
+            if (media == null || media.Group != null ||
+                !string.Equals(media.Source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (Network?.ExternalSources?.HasAnyEndpoint != true) return false;
+            string channel = ResolveExternalAuthorChannel(media);
+            if (!ExternalSourceRules.IsAuthorChannel(channel)) return false;
+            if (!allowCurrentAuthor && InExternalAuthorSpace &&
+                string.Equals(extAuthorChannel, channel, StringComparison.Ordinal))
+                return false;
+            if (!string.IsNullOrEmpty(media.ExternalAuthorChannel)) return true;
+            string modeId = ResolveExternalModeId(media);
+            var mode = FindExternalMode(modeId);
+            return mode != null && ExternalSourceRules.SupportsAuthorFeed(mode.Group, mode.Capabilities);
+        }
+
+        public void OpenExternalAuthor(CatalogMedia media)
+        {
+            if (!CanOpenExternalAuthor(media, allowCurrentAuthor: true)) return;
+            string channel = ResolveExternalAuthorChannel(media);
+            string modeId = ResolveExternalModeId(media);
+            bool isUserCard = !string.IsNullOrEmpty(media.ExternalAuthorChannel);
+            string displayName = isUserCard
+                ? (media.Title ?? "")
+                : (!string.IsNullOrEmpty(media.ExternalRawAuthor) ? media.ExternalRawAuthor : (media.Author ?? ""));
+            string avatarUrl = isUserCard
+                ? (!string.IsNullOrEmpty(media.Cover) ? media.Cover : (media.Avatar ?? ""))
+                : (media.Avatar ?? "");
+
+            bool enteringFromBrowse = !InExternalAuthorSpace && Source == ExternalSourceRules.SourceId && !InTasks;
+            if (enteringFromBrowse && State != null)
+            {
+                extAuthorReturnEndpointVersion = Network.ExternalSources.StateVersion;
+                extAuthorReturnModeId = extModeId;
+                extAuthorReturnChannelId = extChannelId;
+                extAuthorReturnSearch = State.Search ?? "";
+                extAuthorReturnNext = State.Next ?? "";
+                extAuthorReturnOffset = visible && Grid ? Offset : State.Offset;
+                extAuthorReturnItems.Clear();
+                extAuthorReturnItems.AddRange(State.Items);
+                extAuthorHasReturnSnapshot = State.Loaded && State.Items.Count > 0;
+            }
+            else if (!InExternalAuthorSpace)
+            {
+                extAuthorHasReturnSnapshot = false;
+                extAuthorReturnItems.Clear();
+            }
+
+            Remember();
+            InTasks = false;
+            Source = ExternalSourceRules.SourceId;
+            EnsureState();
+            bool sameAuthorLoaded = InExternalAuthorSpace &&
+                string.Equals(extAuthorChannel, channel, StringComparison.Ordinal) &&
+                (string.IsNullOrEmpty(modeId) || string.Equals(extModeId, modeId, StringComparison.Ordinal)) &&
+                State != null && State.Loaded && State.Items.Count > 0;
+            if (!sameAuthorLoaded)
+            {
+                if (!string.IsNullOrEmpty(modeId) && modeId != extModeId)
+                {
+                    extModeId = modeId;
+                    extChannelId = "";
+                    extChannels.Clear();
+                    extChannelsLoaded = false;
+                    extSelections.Clear();
+                    extFilters.Clear();
+                }
+
+                extAuthorChannel = channel;
+                extAuthorName = displayName.Trim();
+                extAuthorAvatar = avatarUrl.Trim();
+                extAuthorSubtitle = "";
+                State.Search = "";
+                State.Invalidate();
+            }
+
+            var vm = PlayerApp.GetViewModel();
+            if (vm != null && vm.CurrentView.Value?.ViewType != ViewModel.PlayerViewType.Search)
+            {
+                rebuildOnReturn = true;
+                if (vm.CurrentView.Value?.IsFeedStream == true)
+                {
+                    vm.NavigateBack();
+                    if (vm.CurrentView.Value?.ViewType != ViewModel.PlayerViewType.Search)
+                        vm.SwitchToSearchView();
+                }
+                else
+                {
+                    vm.SwitchToSearchView();
+                }
+            }
+            else
+            {
+                Show();
+            }
         }
 
         ExternalChannelTab CurrentExternalChannel()
@@ -177,11 +316,35 @@ namespace ABPlayer
             }
         }
 
+        void ClearExternalAuthorState(bool clearReturnSnapshot)
+        {
+            extAuthorChannel = extAuthorName = extAuthorAvatar = extAuthorSubtitle = "";
+            extAuthorHeaderAvatar = null;
+            extAuthorHeaderTitle = null;
+            if (clearReturnSnapshot)
+            {
+                extAuthorHasReturnSnapshot = false;
+                extAuthorReturnEndpointVersion = -1;
+                extAuthorReturnModeId = extAuthorReturnChannelId = extAuthorReturnSearch = extAuthorReturnNext = "";
+                extAuthorReturnOffset = 0f;
+                extAuthorReturnItems.Clear();
+            }
+        }
+
+        void UpdateExternalAuthorToolbarHeader()
+        {
+            if (!InExternalAuthorSpace) return;
+            if (extAuthorHeaderTitle)
+                extAuthorHeaderTitle.text = ExternalSourceRules.FormatAuthorHeader(extAuthorName, extAuthorSubtitle);
+            if (extAuthorHeaderAvatar && !string.IsNullOrEmpty(extAuthorAvatar))
+                Network.BindCover(extAuthorHeaderAvatar, extAuthorAvatar, Style.cardTemplate ? Style.cardTemplate.Avatar.texture as Texture2D : null);
+        }
+
         void ResetExternalFilters()
         {
             extSelections.Clear();
             extFilters.Clear();
-            extAuthorChannel = extAuthorName = "";
+            ClearExternalAuthorState(clearReturnSnapshot: true);
         }
 
         void SelectExternalFilter(string key, string id)
@@ -230,7 +393,32 @@ namespace ABPlayer
 
         void BackFromExternalAuthor()
         {
-            extAuthorChannel = extAuthorName = "";
+            bool canRestore = extAuthorHasReturnSnapshot &&
+                extAuthorReturnEndpointVersion == Network.ExternalSources.StateVersion &&
+                extAuthorReturnItems.Count > 0 &&
+                (string.IsNullOrEmpty(extAuthorReturnModeId) || extAuthorReturnModeId == extModeId);
+            if (canRestore)
+            {
+                extModeId = extAuthorReturnModeId;
+                extChannelId = extAuthorReturnChannelId;
+                State.Search = extAuthorReturnSearch;
+                State.Next = extAuthorReturnNext;
+                State.Offset = extAuthorReturnOffset;
+                State.Message = "";
+                State.Loading = false;
+                State.Loaded = true;
+                State.Version++;
+                State.Items.Clear();
+                State.Items.AddRange(extAuthorReturnItems);
+                ClearExternalAuthorState(clearReturnSnapshot: true);
+                Show();
+                return;
+            }
+            string restoreSearch = extAuthorHasReturnSnapshot && extAuthorReturnEndpointVersion == Network.ExternalSources.StateVersion
+                ? extAuthorReturnSearch
+                : "";
+            ClearExternalAuthorState(clearReturnSnapshot: true);
+            State.Search = restoreSearch;
             Reload();
         }
 
@@ -245,6 +433,8 @@ namespace ABPlayer
 
         void BuildExternalToolbar(float y, float height, float reserve)
         {
+            extAuthorHeaderAvatar = null;
+            extAuthorHeaderTitle = null;
             var store = Network.ExternalSources;
             var ep = store.ActiveEndpoint;
             float left = Style.inset;
@@ -267,14 +457,16 @@ namespace ABPlayer
             float searchX = right - searchW;
             search = Input(header, State.Search, "搜索当前第三方源", Style, OnSearchSubmitted);
             Box((RectTransform)search.transform, searchX, Style.toolbarCenterY - Style.searchSize.y * 0.5f, searchW, Style.searchSize.y);
+            if (search.targetGraphic) search.targetGraphic.raycastPadding = new Vector4(0f, -6f, 0f, -6f);
             if (!string.IsNullOrEmpty(State.Search))
             {
                 var clearBtn = PillButton(search.transform, "×", () => { State.Search = ""; Reload(); }, Style, false, true, 20f);
                 clearBtn.name = "清除搜索";
                 var cr = (RectTransform)clearBtn.transform;
                 cr.anchorMin = cr.anchorMax = cr.pivot = new Vector2(1f, 0.5f);
-                cr.anchoredPosition = new Vector2(-64f, 0f);
+                cr.anchoredPosition = new Vector2(-72f, 0f);
                 cr.sizeDelta = new Vector2(40f, 40f);
+                if (search.textViewport) search.textViewport.offsetMax = new Vector2(-118f, search.textViewport.offsetMax.y);
             }
             Presentation.SetCancelPosition((RectTransform)search.transform);
 
@@ -311,7 +503,8 @@ namespace ABPlayer
 
             // Row 2: Channel tabs (or search indicator) + right-side login / refresh buttons.
             float r2Right = right;
-            At(header, "刷新", () => RefreshExternal(forceMetadata: true), r2Right - 96f, row2Y, 96f, height);
+            var extRefreshBtn = At(header, "刷新", () => RefreshExternal(forceMetadata: extAuthorChannel.Length == 0), r2Right - 96f, row2Y, 96f, height);
+            extRefreshBtn.name = "刷新";
             r2Right -= 108f;
 
             var activeMode = CurrentExternalMode();
@@ -339,8 +532,23 @@ namespace ABPlayer
             if (extAuthorChannel.Length > 0)
             {
                 At(header, "← 返回", BackFromExternalAuthor, r2Left, row2Y, 120f, height);
-                var author = PanelText(header, "Creator", extAuthorName, Style.labelSize, Style.ink);
-                Box(author.rectTransform, r2Left + 136f, row2Y, r2Right - r2Left - 136f, height);
+                float ax = r2Left + 134f;
+                const float avatarSize = 38f;
+                var avatarRect = Rect(header, "Creator avatar");
+                Box(avatarRect, ax, row2Y + (height - avatarSize) * 0.5f, avatarSize, avatarSize);
+                extAuthorHeaderAvatar = avatarRect.gameObject.AddComponent<RawImage>();
+                extAuthorHeaderAvatar.raycastTarget = false;
+                if (Style.cardTemplate && Style.cardTemplate.Avatar)
+                    extAuthorHeaderAvatar.material = Style.cardTemplate.Avatar.material;
+                Network.BindCover(extAuthorHeaderAvatar, extAuthorAvatar, Style.cardTemplate ? Style.cardTemplate.Avatar.texture as Texture2D : null);
+                ax += avatarSize + 12f;
+                extAuthorHeaderTitle = PanelText(header, "Creator",
+                    ExternalSourceRules.FormatAuthorHeader(extAuthorName, extAuthorSubtitle), Style.labelSize, Style.ink);
+                if (Style.cardTemplate && Style.cardTemplate.Title)
+                    extAuthorHeaderTitle.font = Style.cardTemplate.Title.font;
+                extAuthorHeaderTitle.textWrappingMode = TextWrappingModes.NoWrap;
+                extAuthorHeaderTitle.overflowMode = SafeEllipsis(extAuthorHeaderTitle.font);
+                Box(extAuthorHeaderTitle.rectTransform, ax, row2Y, Mathf.Max(120f, r2Right - ax - 12f), height);
                 return;
             }
             if (IsShortFeed)
@@ -428,7 +636,12 @@ namespace ABPlayer
 
         void SelectExternalChannel(string channelId)
         {
-            if (channelId == extChannelId) return;
+            if (channelId == extChannelId)
+            {
+                if (!State.Loading && extAuthorChannel.Length == 0)
+                    RefreshExternal(forceMetadata: false);
+                return;
+            }
             ResetExternalFilters();
             extChannelId = channelId ?? "";
             State.Invalidate();
@@ -541,8 +754,7 @@ namespace ABPlayer
                 if (needToolbarRebuild && visible && InExternalSource && header)
                 {
                     ConfigureBrowserCells();
-                    Clear(header);
-                    BuildToolbar();
+                    RebuildToolbarOrDefer();
                 }
                 done?.Invoke(sp ?? new CatalogPage { Message = "搜索失败" });
                 yield break;
@@ -565,7 +777,8 @@ namespace ABPlayer
                     extChannels.AddRange(chs);
                     if (extChannels.Count > 0 && !extChannels.Any(c => c.Id == extChannelId))
                     {
-                        ResetExternalFilters();
+                        if (extAuthorChannel.Length == 0) ResetExternalFilters();
+                        else { extSelections.Clear(); extFilters.Clear(); }
                         extChannelId = extChannels[0].Id;
                     }
                 }
@@ -575,10 +788,27 @@ namespace ABPlayer
 
             CatalogPage fp = null;
             List<ExternalFilterGroup> filters = null;
+            ExternalAuthorProfile authorProfile = null;
             bool author = extAuthorChannel.Length > 0;
             yield return client.FetchFeed(extModeId, author ? extAuthorChannel : extChannelId, cursor,
-                author ? null : extSelections, (p, groups) => { fp = p; filters = groups; });
+                author ? null : extSelections, (p, groups) => { fp = p; filters = groups; },
+                author ? (Action<ExternalAuthorProfile>)(prof => authorProfile = prof) : null);
             if (state.Version != version) yield break;
+            if (author && authorProfile != null)
+            {
+                if (!string.IsNullOrEmpty(authorProfile.Name)) extAuthorName = authorProfile.Name;
+                if (!string.IsNullOrEmpty(authorProfile.Avatar)) extAuthorAvatar = authorProfile.Avatar;
+                string summary = !string.IsNullOrEmpty(authorProfile.Subtitle) ? authorProfile.Subtitle : authorProfile.Signature;
+                if (!string.IsNullOrEmpty(summary)) extAuthorSubtitle = summary;
+                if (fp != null && !string.IsNullOrEmpty(extAuthorAvatar))
+                {
+                    for (int i = 0; i < fp.Items.Count; i++)
+                        if (fp.Items[i] != null && string.IsNullOrEmpty(fp.Items[i].Avatar))
+                            fp.Items[i].Avatar = extAuthorAvatar;
+                }
+                if (visible && InExternalAuthorSpace && !popover)
+                    UpdateExternalAuthorToolbarHeader();
+            }
             if (!appending && !author && filters != null)
             {
                 needToolbarRebuild |= filters.Count > 0 || extFilters.Count > 0;
@@ -595,8 +825,7 @@ namespace ABPlayer
             }
             if (visible && InExternalSource && !appending && header && !popover && needToolbarRebuild)
             {
-                Clear(header);
-                BuildToolbar();
+                RebuildToolbarOrDefer();
             }
             done?.Invoke(fp ?? new CatalogPage { Message = "加载失败" });
         }
@@ -615,10 +844,7 @@ namespace ABPlayer
             if (media == null) return;
             if (!string.IsNullOrEmpty(media.ExternalAuthorChannel))
             {
-                extAuthorChannel = media.ExternalAuthorChannel;
-                extAuthorName = media.Title;
-                State.Search = "";
-                Reload();
+                OpenExternalAuthor(media);
                 return;
             }
             var meta = Network.ExternalClient.GetMeta(media);

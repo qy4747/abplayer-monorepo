@@ -179,6 +179,8 @@ namespace ABPlayer
             OrdinaryFlat && HasCurrentFrame && !resolving && !switching &&
             !stereoFromConvertedTrack && plugin.StereoLayout == 0 && !IsOnDevice3DBlockedByResolution;
         public bool IsNativeStereoMedia => IsCurrentMediaNative && manualFormat != ManualFormat.Mono;
+        public bool IsCalibrationDemoActive => inFeed && CurrentPlayingFeed != null && CurrentPlayingFeed.isCalibrationDemo;
+        Coroutine calibrationAutoEnable;
         public bool SetOnDevice3DEnabled(bool enabled)
         {
             if (!OrdinaryFlat || (enabled ? !CanUseOnDevice3DForCurrentFeed || IsOnDevice3DActive : !IsOnDevice3DActive))
@@ -616,7 +618,7 @@ namespace ABPlayer
             var feed = CurrentPlayingFeed;
             long remaining = plugin.currentTrackedDurationMs - plugin.PositionMs;
             bool nearEnd = plugin.currentTrackedDurationMs > 0 && remaining >= 0 && remaining <= 15_000 * plugin.PlaybackSpeed;
-            if (nearEnd && SupportsEndMode(feed) && feed.catalogMedia.Source == "bilibili" &&
+            if (nearEnd && SupportsEndMode(feed) && feed.catalogMedia?.Source == "bilibili" &&
                 EndMode != PlaybackEndMode.Repeat && (HasNextOnlinePart || EndMode == PlaybackEndMode.Next))
             {
                 if (HasNextOnlinePart)
@@ -821,12 +823,12 @@ namespace ABPlayer
 
         // The end preview and the actual handoff must agree. Keep the original
         // indices (including live rooms) for manual swipes in both directions.
-        bool TryPeekContinuation(out CatalogMedia target, out int index)
+        bool TryPeekContinuation(out CatalogMedia target, out int index, bool allowPanoramic = false)
         {
             target = null;
             index = randomStreamActive ? randomHistoryCursor : activePlaylistIndex;
             var source = CurrentPlayingFeed?.catalogMedia?.Source;
-            if (!inFeed || IsPanoramicPlayback || source == null || index < 0) return false;
+            if (!inFeed || (!allowPanoramic && IsPanoramicPlayback) || source == null || index < 0) return false;
             var items = randomStreamActive ? randomHistory : activePlaylist;
             for (++index; index < items.Count; index++)
             {
@@ -848,7 +850,7 @@ namespace ABPlayer
         {
             pendingNext = false;
             if (randomStreamActive) RememberDisplayedShort();
-            if (TryPeekContinuation(out var next, out int index))
+            if (TryPeekContinuation(out var next, out int index, allowPanoramic: true))
             {
                 SwitchToAdjacent(next, 1, index, automatic: true);
                 yield break;
@@ -864,7 +866,7 @@ namespace ABPlayer
             {
                 int before = activePlaylist.Count;
                 string cursor = state.Next;
-                if (!(CurrentPlayingFeed.catalogMedia.Source == "bilibili"
+                if (!(CurrentPlayingFeed.catalogMedia?.Source == "bilibili"
                     ? home.RequestMoreBilibili(state)
                     : home.RequestMoreExternal(state))) break;
                 topBar?.ShowFeedback("正在加载下一条…", 1.8f);
@@ -878,7 +880,7 @@ namespace ABPlayer
                     yield break;
                 }
                 if (EndMode != PlaybackEndMode.Next || state.Generation != sequentialGeneration || activePlaylist.Count <= before) break;
-                if (TryPeekContinuation(out next, out index))
+                if (TryPeekContinuation(out next, out index, allowPanoramic: true))
                 {
                     SwitchToAdjacent(next, 1, index, automatic: true);
                     yield break;
@@ -1110,6 +1112,7 @@ namespace ABPlayer
         public void PlayExternalLaunch(ExternalLaunchRequest request)
         {
             if (request == null || string.IsNullOrWhiteSpace(request.VideoUrl)) return;
+            StopCalibrationDemoCoroutine();
             PreferFlatPreviewForCurrentFeed = false;
             pendingExplicitForce2D = false;
             var desc = request.ToDescriptor();
@@ -1152,6 +1155,117 @@ namespace ABPlayer
             PlayerApp.GetUIController()?.BeginVideo(hideControls: false, fromLibrary: false);
             PlayFeed(feed, 0);
             PlayerApp.GetAppModel()?.SetCurrentFeed(feed);
+        }
+
+        public bool PlayDepthCalibrationDemo()
+        {
+            string url;
+            if (Application.platform == RuntimePlatform.Android)
+            {
+                url = "asset:///Depth/" + OnDeviceDepthController.CalibrationDemoFile;
+            }
+            else
+            {
+                string localPath = System.IO.Path.Combine(
+                    Application.streamingAssetsPath, "Depth", OnDeviceDepthController.CalibrationDemoFile);
+                if (!System.IO.File.Exists(localPath))
+                {
+                    Debug.LogWarning("[OnDeviceDepth] Missing calibration demo clip: " + localPath);
+                    return false;
+                }
+                url = new Uri(localPath).AbsoluteUri;
+            }
+
+            StopCalibrationDemoCoroutine();
+            PreferFlatPreviewForCurrentFeed = false;
+            pendingExplicitForce2D = false;
+
+            var desc = PlaybackSourceDescriptor.FromSingleUrl(
+                contentKey: "abplayer:depth-calibration-demo",
+                source: "local",
+                url: url,
+                seekable: true,
+                bypassCache: true);
+            desc.Title = "端侧 3D 视觉调校示例";
+            desc.ViewType = "flat";
+            desc.StereoMode = "mono";
+            desc.AllowPcRtx3D = false;
+            desc.IsExternalLaunch = true;
+            desc.DurationSeconds = 12.25d;
+
+            var feed = new Feed
+            {
+                uuid = desc.ContentKey,
+                title = desc.Title,
+                author = "3D 调校示例",
+                user_name = "3D 调校示例",
+                video_url = url,
+                seekable = true,
+                duration = 12.25f,
+                view_type = "flat",
+                stereo_mode = "mono",
+                sourceDescriptor = desc,
+                isExternalLaunch = true,
+                isCalibrationDemo = true,
+                startStereo = false
+            };
+
+            ResetRandomStreamState();
+            ClearAdjacentPreload();
+            ClearActivePlaylist();
+            var vm = PlayerApp.GetViewModel();
+            if (vm != null)
+            {
+                vm.SettingsOverlayOpen.Value = false;
+                vm.SwitchToFeedStreamView();
+            }
+            PlayerApp.GetUIController()?.BeginVideo(hideControls: false, fromLibrary: false);
+            PlayFeed(feed, 0);
+            PlayerApp.GetAppModel()?.SetCurrentFeed(feed);
+            calibrationAutoEnable = StartCoroutine(AutoActivateCalibrationDemo(PlaybackSessionGeneration));
+            return true;
+        }
+
+        public void ExitDepthCalibrationDemo()
+        {
+            StopCalibrationDemoCoroutine();
+            topBar?.CloseDepthCalibrationPopup();
+            if (IsCalibrationDemoActive)
+            {
+                PlayerApp.GetViewModel()?.NavigateBack();
+            }
+        }
+
+        void StopCalibrationDemoCoroutine()
+        {
+            if (calibrationAutoEnable != null)
+            {
+                StopCoroutine(calibrationAutoEnable);
+                calibrationAutoEnable = null;
+            }
+        }
+
+        System.Collections.IEnumerator AutoActivateCalibrationDemo(int sessionGen)
+        {
+            float deadline = Time.realtimeSinceStartup + 12f;
+            while (Time.realtimeSinceStartup < deadline)
+            {
+                if (!inFeed || PlaybackSessionGeneration != sessionGen || CurrentPlayingFeed == null || !CurrentPlayingFeed.isCalibrationDemo)
+                {
+                    calibrationAutoEnable = null;
+                    yield break;
+                }
+                if (plugin && plugin.HasFrame && !resolving && !plugin.resumeTransitionActive)
+                {
+                    if (!IsOnDevice3DActive && CanUseOnDevice3DForCurrentFeed)
+                        SetOnDevice3DEnabled(true);
+                    topBar?.OpenDepthCalibrationPopup();
+                    calibrationAutoEnable = null;
+                    yield break;
+                }
+                yield return null;
+            }
+            calibrationAutoEnable = null;
         }
 
         public void PlaySingleMedia(
@@ -1285,6 +1399,9 @@ namespace ABPlayer
                 plugin.SetSeekAvailable(false);
             }
         }
+        internal void ReturnToOriginal2DFromEnhance(double resumeAtSec, string feedbackMessage = null) =>
+            SwitchDirectlyTo2D(resumeAtSec, feedbackMessage);
+
         void SwitchDirectlyTo2D(double resumeAtSec, string feedbackMessage = null, SpatialCacheItem continueWatching = null, bool skipStaleCheck = false)
         {
             if (CurrentPlayingFeed == null || !HasOriginal2DSource) return;

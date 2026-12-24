@@ -25,6 +25,8 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     public bool left;
     public bool Active { get; private set; }
     public bool Pressed { get; private set; }
+    internal float TipGap { get; private set; } = float.NaN;
+    internal bool HasContactSample => missingSince < 0;
     public bool GazeTracked { get; private set; }
     public Pose Wrist { get; private set; }
     internal bool TryWavePose(out Vector3 wrist, out Vector3 index, out Vector3 middle, out Vector3 ring)
@@ -113,7 +115,9 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     enum Contact { Open, Between, Closed }
     PressSource pressSource;
     PressSource? lastReportedSource;
-    bool systemAim;
+    bool systemAim, assistReady;
+    int releasedFrame = -1;
+    float missingSince = -1;
 #if ABPLAYER_FIELD_DEBUG
     internal int DebugSource => (int)pressSource;
     internal bool DebugSystemAim => systemAim;
@@ -276,7 +280,10 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 
     private void ResetHand()
     {
-        Active = armed = GazeTracked = false;
+        Active = armed = GazeTracked = assistReady = false;
+        TipGap = float.NaN;
+        missingSince = -1;
+        releasedFrame = -1;
         ShowHandBeam(false);
         lastEyeTime = float.NegativeInfinity;
         gazeAim.Reset();
@@ -302,29 +309,46 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     static Contact Fingertips(float gap) => PinchState(gap, false) ? Contact.Closed :
         PinchState(gap, true) ? Contact.Between : Contact.Open;
 
-    bool TryContact(XRCommonHandGestures gestures, bool useGaze, float gap, out Contact contact)
+    bool TryContact(float activate, float pinch, float gap, bool useGaze, out Contact contact)
     {
-        PressSource source;
-        if (!useGaze && gestures != null && gestures.TryGetAimActivateValue(out float ui) && ui is >= 0 and <= 1)
+        TipGap = gap;
+        bool hasAim = !useGaze && activate is >= 0 and <= 1;
+        bool hasPinch = pinch is >= 0 and <= 1;
+        // Only the measurement that started a press can release it.
+        if (!Pressed)
         {
-            source = PressSource.AimActivate;
-            contact = Strength(ui, handRay: true);
+            if (hasPinch && pinch <= .7f) assistReady = true;
+            pressSource = hasAim ? PressSource.AimActivate : hasPinch ? PressSource.Pinch : PressSource.Joints;
         }
-        else if (gestures != null && gestures.TryGetPinchValue(out float pinch) && pinch is >= 0 and <= 1)
+        switch (pressSource)
         {
-            source = PressSource.Pinch;
-            contact = Strength(pinch, handRay: !useGaze);
+            case PressSource.AimActivate:
+                contact = Strength(activate, handRay: true);
+                if (!hasAim) return false;
+                // A weak aim signal needs both a fresh pinch and closed fingertips.
+                if (assistReady && activate >= .8f && pinch is >= .9f and <= 1 && PinchState(gap, false))
+                    contact = Contact.Closed;
+                return true;
+            case PressSource.Pinch:
+                contact = Strength(pinch, handRay: !useGaze);
+                return hasPinch;
+            default:
+                contact = Fingertips(gap);
+                return float.IsFinite(gap);
         }
-        else
+    }
+
+    bool AcceptSample(bool complete, float now)
+    {
+        // A tracked hand can briefly lose an OpenXR action. Freeze the ray, never synthesize an up.
+        if (!complete && missingSince < 0) missingSince = now;
+        if (missingSince >= 0 && (!Pressed || now - missingSince >= .06f))
         {
-            source = PressSource.Joints;
-            contact = Fingertips(gap);
-            if (!float.IsFinite(gap)) return false;
+            ResetHand();
+            return false;
         }
-        // Losing the active measurement must not generate a release-click.
-        if (Pressed && source != pressSource) return false;
-        pressSource = source;
-        return true;
+        if (complete) missingSince = -1;
+        return complete;
     }
 
     private static bool AimValid(bool allowed, InputTrackingState state, Quaternion aim) =>
@@ -334,6 +358,8 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     {
         if (Pressed == down) return;
         Pressed = down;
+        if (down) assistReady = false;
+        else releasedFrame = Time.frameCount;
 #if ABPLAYER_FIELD_DEBUG
         ABPlayer.FieldDebug.PicoFieldTrace.Current?.Pinch(this, down ? "pinch_down" : "pinch_up");
 #endif
@@ -411,6 +437,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         var state = eyeAllowed ? (InputTrackingState)tracking.ReadValue<int>() : InputTrackingState.None;
         bool valid = AimValid(eyeAllowed && eyeTracked.IsPressed(), state, gaze);
         var gestures = left ? hands.leftHandCommonGestures : hands.rightHandCommonGestures;
+        if (!Pressed && !valid && GazeTracked && Time.unscaledTime - lastEyeTime < .09f) return;
         bool useGaze = Pressed ? GazeTracked : valid;
         var midpoint = Wrist.position;
         float gap = float.NaN;
@@ -420,17 +447,23 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
             gap = Vector3.Distance(finger.position, thumb.position);
             if (float.IsFinite(gap)) midpoint = space.TransformPoint((finger.position + thumb.position) * .5f);
         }
+        float activate = gestures != null && gestures.TryGetAimActivateValue(out float a) ? a : -1;
+        float pinchValue = gestures != null && gestures.TryGetPinchValue(out float p) ? p : -1;
 #if ABPLAYER_FIELD_DEBUG
         if (ABPlayer.FieldDebug.PicoFieldTrace.Current != null)
         {
-            DebugActivate = gestures != null && gestures.TryGetAimActivateValue(out float a) ? a : -1;
-            DebugPinch = gestures != null && gestures.TryGetPinchValue(out float p) ? p : -1;
+            DebugActivate = activate;
+            DebugPinch = pinchValue;
             DebugGap = gap;
         }
 #endif
-        if (!TryContact(gestures, useGaze, gap, out var contact)) { ResetHand(); return; }
+        Pose? pointerPose = useGaze ? null : HandPointer(hand, gestures, space);
+        bool measured = TryContact(activate, pinchValue, gap, useGaze, out var contact);
+        if (!AcceptSample(measured && (useGaze || pointerPose.HasValue), Time.unscaledTime)) return;
         bool fistSuppress = Time.unscaledTime < fistSuppressUntil;
-        if (!fistSuppress && !Pressed && ABPlayer.GlobalHandGestures.Enabled &&
+        var vm = ABPlayer.PlayerApp.GetViewModel();
+        if (!fistSuppress && !Pressed && vm?.CurrentView.Value?.IsFeedStream == true &&
+            !vm.SettingsOverlayOpen.Value && ABPlayer.GlobalHandGestures.Enabled &&
             ReadFistPose(hand, space, out var fw, out var fi1, out var fm1, out var fr1,
                 out var fiTip, out var fmTip, out var frTip))
         {
@@ -439,28 +472,26 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         }
         if (fistSuppress)
         {
-            contact = Contact.Open;
+            contact = Contact.Between;
             armed = false;
         }
         if (useGaze && gestures != null && gestures.TryGetPinchPose(out var pinch) &&
             (pinch.position - hand.rootPose.position).sqrMagnitude < .09f)
             midpoint = space.TransformPoint(pinch.position);
-        bool previousAim = systemAim;
-        Pose? pointerPose = useGaze ? null : HandPointer(hand, gestures, space);
-        if (Pressed && !useGaze && previousAim != systemAim) { ResetHand(); return; }
         AimAndPinch(contact, midpoint, eye, valid, space.rotation * gaze.normalized, pointerPose);
     }
 
     Pose? HandPointer(XRHand hand, XRCommonHandGestures gestures, Transform space)
     {
-        systemAim = false;
-        if (gestures != null && gestures.TryGetAimPose(out var aim) &&
+        if ((!Pressed || systemAim) && gestures != null && gestures.TryGetAimPose(out var aim) &&
             (aim.position - hand.rootPose.position).sqrMagnitude < .09f &&
             Quaternion.Dot(aim.rotation, aim.rotation) is > .5f and < 1.5f)
         {
             systemAim = true;
             return new Pose(space.TransformPoint(aim.position), space.rotation * aim.rotation.normalized);
         }
+        if (Pressed && systemAim) return null;
+        systemAim = false;
 
         // Some runtimes provide joints without XR_EXT_hand_interaction. Use
         // knuckles, not closing fingertips, so pinching does not steer the ray.
@@ -480,14 +511,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 
     private void AimAndPinch(Contact contact, Vector3 midpoint, Transform eye, bool valid, Quaternion gaze, Pose? pointer)
     {
-        float now = Time.unscaledTime;
-        if (valid) lastEyeTime = now;
-        // Ignore brief blinks. Never start a new pinch on a stale sample.
-        if (!valid && GazeTracked && now - lastEyeTime < .09f && !Pressed)
-        {
-            if (contact == Contact.Closed) armed = false;
-            return;
-        }
+        if (valid) lastEyeTime = Time.unscaledTime;
         // The source that began a drag owns it through release.
         if (!Pressed && GazeTracked != valid)
         {
@@ -530,10 +554,26 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 
     private void ApplyPinch(Contact contact, Vector3 midpoint, Vector3 origin, Quaternion aim)
     {
-        Active = true;
-        ShowHandBeam(!GazeTracked);
         if (contact == Contact.Open) armed = true;
         bool down = armed && (contact == Contact.Closed || (Pressed && contact == Contact.Between));
+        var other = rig ? (left ? rig.rightPinch : rig.leftPinch) : null;
+        if (!Pressed && other && other.Active && (GazeTracked || other.GazeTracked))
+        {
+            // Keep a single gaze hover. Either hand can take its snapped target on pinch.
+            if (other.Pressed || other.releasedFrame == Time.frameCount || !GazeTracked ||
+                (other.GazeTracked && !down))
+            {
+                if (contact == Contact.Closed) armed = false;
+                Active = false;
+                ShowHandBeam(false);
+                return;
+            }
+            if (other.GazeTracked) aim = other.transform.rotation;
+            other.Active = false;
+            other.ShowHandBeam(false);
+        }
+        Active = true;
+        ShowHandBeam(!GazeTracked);
         if (!Pressed)
         {
             transform.SetPositionAndRotation(origin, aim);
@@ -545,7 +585,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
                 handDragging = false;
             }
         }
-        else if (GazeTracked)
+        else if (GazeTracked && down)
         {
             // Maintain the ray across saccades. Move it with the pinch until release.
             transform.SetPositionAndRotation(lockedOrigin + (midpoint - startPinch), lockedAim);
@@ -567,6 +607,81 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     }
 
 #if UNITY_EDITOR
+    void CheckHandContact()
+    {
+        void Step(float aim, float pinch, float gap, float now)
+        {
+            if (AcceptSample(TryContact(aim, pinch, gap, false, out var contact), now))
+                ApplyHand(contact, Pose.identity, 1f / 90);
+        }
+        Step(0, 0, .05f, 0);
+        Step(.86f, .98f, .04f, .01f);
+        if (Pressed) throw new InvalidOperationException("Weak aim ignored open fingertips.");
+        Step(.86f, .98f, .012f, .02f);
+        if (!Pressed) throw new InvalidOperationException("Confirmed pinch missed.");
+        Step(-1, 0, .05f, .03f);
+        if (!Pressed || !Active) throw new InvalidOperationException("Missing aim generated a release.");
+        Step(.94f, .98f, .012f, .05f);
+        Step(.65f, .98f, .012f, .06f);
+        Step(.86f, .98f, .012f, .07f);
+        if (Pressed) throw new InvalidOperationException("Partial release re-grabbed.");
+        Step(.95f, 1, .01f, .08f);
+        Step(-1, 1, .01f, .09f);
+        Step(-1, 1, .01f, .16f);
+        if (Active || Pressed) throw new InvalidOperationException("Missing aim did not cancel.");
+        Step(-1, 0, .05f, .17f);
+        Step(-1, 1, .01f, .18f);
+        Step(0, 1, .01f, .19f);
+        if (!Pressed || pressSource != PressSource.Pinch)
+            throw new InvalidOperationException("Returning aim stole a held pinch.");
+        ResetHand();
+    }
+
+    void CheckGazeHands()
+    {
+        var node = new GameObject("Other hand");
+        node.SetActive(false);
+        try
+        {
+            var other = node.AddComponent<PicoGazePinch>();
+            rig = other.rig = gameObject.AddComponent<OVRCameraRig>();
+            rig.leftPinch = this;
+            rig.rightPinch = other;
+            left = true;
+            var target = Quaternion.Euler(0, 6, 0);
+            void Step(PicoGazePinch h, Contact c) =>
+                h.ApplyPinch(c, Vector3.zero, Vector3.zero, h.left ? target : Quaternion.identity);
+            GazeTracked = other.GazeTracked = true;
+            Step(this, Contact.Open);
+            Step(other, Contact.Open);
+            if (!Active || other.Active) throw new InvalidOperationException("Duplicate gaze hover.");
+            Step(other, Contact.Closed);
+            if (Active || !other.Active || !other.Pressed || other.transform.rotation != target)
+                throw new InvalidOperationException("Gaze pinch lost its hovered target during handoff.");
+            GazeTracked = false;
+            Step(this, Contact.Closed);
+            if (Active || Pressed || !other.Pressed) throw new InvalidOperationException("Hand fallback stole gaze.");
+            Step(other, Contact.Open);
+            other.releasedFrame = -1;
+            GazeTracked = true;
+            Step(this, Contact.Closed);
+            if (Active || Pressed) throw new InvalidOperationException("Suppressed pinch leaked on release.");
+            Step(this, Contact.Open);
+            Step(this, Contact.Closed);
+            if (!Pressed || other.Active) throw new InvalidOperationException("Opposite hand did not rearm.");
+            Step(this, Contact.Open);
+            GazeTracked = other.GazeTracked = false;
+            Step(other, Contact.Open);
+            if (!Active || !other.Active) throw new InvalidOperationException("Hand-only pointing was restricted.");
+        }
+        finally
+        {
+            rig = null;
+            DestroyImmediate(node);
+            ResetHand();
+        }
+    }
+
     void CheckSingleHandWave()
     {
         foreach (var side in new[] { Handedness.Left, Handedness.Right })
@@ -647,6 +762,8 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         try
         {
             var pinch = go.AddComponent<PicoGazePinch>();
+            pinch.CheckHandContact();
+            pinch.CheckGazeHands();
             pinch.CheckSingleHandWave();
             pinch.GazeTracked = true;
             int downs = 0, ups = 0;

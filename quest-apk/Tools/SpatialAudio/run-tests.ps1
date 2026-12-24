@@ -23,9 +23,17 @@ try {
     (Join-Path $root 'Assets\Plugins\Android\SpatialDsp.java') `
     (Join-Path $PSScriptRoot 'SpatialDspTest.java') `
     (Join-Path $root 'Assets\Plugins\Android\FilmDynamics.java') `
-    (Join-Path $PSScriptRoot 'FilmDynamicsTest.java')
+    (Join-Path $PSScriptRoot 'FilmDynamicsTest.java') `
+    (Join-Path $root 'Assets\Plugins\Android\MusicSpectrumTap.java') `
+    (Join-Path $PSScriptRoot 'MusicSpectrumTapTest.java') `
+    (Join-Path $root 'Assets\Plugins\Android\MusicScoreAnalyzer.java') `
+    (Join-Path $PSScriptRoot 'MusicScoreAnalyzerTest.java')
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $Jdk 'bin\java.exe') -cp $out com.abplayer.xr.FilmDynamicsTest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp $out com.abplayer.xr.MusicSpectrumTapTest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $Jdk 'bin\java.exe') -cp $out com.abplayer.xr.MusicScoreAnalyzerTest
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $vectors = ''

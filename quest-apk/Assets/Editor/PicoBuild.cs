@@ -1,7 +1,9 @@
 #if ABPLAYER_PICO
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using UnityEngine;
 using UnityEditor;
 using UnityEditor.Build;
@@ -97,6 +99,72 @@ namespace ABPlayer.Editor
                 throw new BuildFailedException("Room windows and passthrough should be quiet");
         }
 
+        static void CheckMusicStageStraightAlpha()
+        {
+            var offscreen = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "LyricPlate.shader", "CutLightMask.shader", "CutLightShafts.shader", "ABPlayerDyeFlow.shader",
+                "EventHorizonNebulaBake.shader"
+            };
+            var shaderPaths = new List<string>();
+            shaderPaths.AddRange(Directory.GetFiles("Assets/Resources/Shaders/MusicWorlds", "*.shader"));
+            foreach (string pattern in new[]
+            {
+                "ABPlayerRain.shader", "ABPlayerFerrofluid*.shader", "ABPlayerInk*.shader",
+                "ABPlayerMusicStage*.shader", "ABPlayerProjection.shader",
+                "ABPlayerGlyphFlight.shader", "ABPlayerLyricVeil.shader"
+            })
+                shaderPaths.AddRange(Directory.GetFiles("Assets/Resources/Shaders", pattern));
+
+            var bareAdditive = new Regex(@"^\s*Blend\s+One\s+One\s*(?://.*)?$", RegexOptions.Multiline);
+            var returnVec4 = new Regex(@"return\s+(?:half4|fixed4|float4)\s*\([^;]*\)\s*;", RegexOptions.Singleline);
+            var returnZeroAlpha = new Regex(@"return\s+(?:half4|fixed4|float4)\s*\([^;]*,\s*0(?:\.0+)?h?\s*\)\s*;", RegexOptions.Singleline);
+            int checkedCount = 0;
+
+            foreach (string rawPath in shaderPaths.Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            {
+                string file = Path.GetFileName(rawPath);
+                string assetPath = rawPath.Replace('\\', '/');
+                var shader = AssetDatabase.LoadAssetAtPath<Shader>(assetPath);
+                if (!shader || ShaderUtil.ShaderHasError(shader))
+                {
+                    string detail = shader
+                        ? string.Join("; ", ShaderUtil.GetShaderMessages(shader)
+                            .Where(m => m.severity == UnityEditor.Rendering.ShaderCompilerMessageSeverity.Error)
+                            .Select(m => $"L{m.line}: {m.message}"))
+                        : "asset failed to load";
+                    throw new BuildFailedException($"Music stage shader failed to compile: {assetPath} ({detail})");
+                }
+                if (offscreen.Contains(file)) continue;
+
+                string src = File.ReadAllText(rawPath);
+                bool handlesStraightAlpha = src.Contains("mwAdditive(", StringComparison.Ordinal)
+                    || src.Contains("_ABP_StraightAlpha", StringComparison.Ordinal);
+
+                if (bareAdditive.IsMatch(src))
+                {
+                    bool skipsInMr = src.Contains("_ABP_StraightAlpha", StringComparison.Ordinal)
+                        && Regex.IsMatch(src, @"if\s*\([^)]*_ABP_StraightAlpha[^)]*\)\s*return\s+0\s*;");
+                    if (!skipsInMr)
+                        throw new BuildFailedException(
+                            $"Music stage shader uses bare 'Blend One One' without separate alpha blending (invisible in PICO straight-alpha MR): {assetPath}");
+                }
+
+                var returns = returnVec4.Matches(src);
+                if (returns.Count > 0 && !handlesStraightAlpha)
+                {
+                    int zeroAlphaCount = returnZeroAlpha.Matches(src).Count;
+                    if (zeroAlphaCount == returns.Count)
+                        throw new BuildFailedException(
+                            $"Music stage shader only returns alpha=0 without PICO straight-alpha MR handling: {assetPath}");
+                }
+                checkedCount++;
+            }
+            if (checkedCount < 15)
+                throw new BuildFailedException($"Expected at least 15 music stage shaders to check, found {checkedCount}");
+            Debug.Log($"[ABPlayerPICO] Music stage straight-alpha check passed ({checkedCount} shaders)");
+        }
+
         public static void Check()
         {
             var contract = JObject.Parse(File.ReadAllText(Environment.GetEnvironmentVariable("ABPLAYER_PICO_CONTRACT")));
@@ -125,6 +193,7 @@ namespace ABPlayer.Editor
             var scene = EditorSceneManager.OpenScene(Scene);
             ABPlayerPicoRig.Configure(scene);
             CheckAmbience();
+            CheckMusicStageStraightAlpha();
             if (scene.GetRootGameObjects().SelectMany(root => root.GetComponentsInChildren<AudioListener>())
                 .Count(listener => listener.enabled) != 1)
                 throw new BuildFailedException("Expected one active audio listener on the PICO rig");

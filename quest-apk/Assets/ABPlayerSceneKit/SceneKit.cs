@@ -28,6 +28,10 @@ namespace ABPlayer.SceneKit
         public Color accent;
         public float reverbSeconds;
         public bool filmLink, mirror;
+        // Optional fixed curved screen radius in metres (0 = flat). Concave towards viewer.
+        public float screenCurveRadius;
+        // Optional max distance (metres) when user unlocks free screen inside this venue (0 = host default 3.0m).
+        public float freeScreenMaxDistance;
         // Derived from the file, never from user-supplied JSON.
         [NonSerialized] public long bundleOffset;
         [NonSerialized] public string bundleFile;
@@ -49,6 +53,8 @@ namespace ABPlayer.SceneKit
                 Regex.IsMatch(title+subtitle,@"[<>\p{Cc}\p{Cf}]") || !Enum.IsDefined(typeof(CommentPlacement),comments) ||
                 (!fixedScreen && comments!=CommentPlacement.Standard) || (mirror && !filmLink) ||
                 !float.IsFinite(reverbSeconds) || reverbSeconds<0 || reverbSeconds>3 ||
+                !float.IsFinite(screenCurveRadius) || (screenCurveRadius!=0 && (!fixedScreen || screenCurveRadius<.8f || screenCurveRadius>200f)) ||
+                !float.IsFinite(freeScreenMaxDistance) || freeScreenMaxDistance<0 || freeScreenMaxDistance>5f ||
                 !Valid(accent.r) || !Valid(accent.g) || !Valid(accent.b))
                 throw new InvalidDataException("Incompatible scene manifest " + fileId);
         }
@@ -95,6 +101,12 @@ namespace ABPlayer.SceneKit
                 !(pos.z>=1 && pos.z<=100 && Mathf.Abs(pos.x)<.001f && Mathf.Abs(pos.y)<100) ||
                 !(scale.x>=.54f && scale.x<=108 && Mathf.Abs(scale.x*9/16-scale.y)<.003f && scale.z==1))
                 throw new InvalidDataException("Expected a centred 16:9 FixedScreen quad and a room mesh");
+            if (screenCurveRadius > 0f)
+            {
+                float arcDeg = (scale.x / screenCurveRadius) * Mathf.Rad2Deg;
+                if (arcDeg <= 0f || arcDeg > 160f)
+                    throw new InvalidDataException("FixedScreen curve radius produces an invalid arc angle (" + arcDeg.ToString("0.0") + " deg)");
+            }
             if (comments==CommentPlacement.Audience)
             {
                 var row = root.transform.Find(Speakers);

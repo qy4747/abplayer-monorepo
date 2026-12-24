@@ -13,11 +13,11 @@ namespace ABPlayer
     {
         const string ConvertShaderPath = "Shaders/ABPlayerEnvCubemapToEquirect";
 #if ABPLAYER_PICO
-        const int CubemapResolution = 512;
-        const int EquirectWidth = 2048;
-        const int EquirectHeight = 1024;
-        const float SteadyFaceIntervalActiveSeconds = 1f / 60;
-        const float SteadyFaceIntervalIdleSeconds = .1f;
+        const int CubemapResolution = 256;
+        const int EquirectWidth = 1024;
+        const int EquirectHeight = 512;
+        const float SteadyFaceIntervalActiveSeconds = 0.12f;
+        const float SteadyFaceIntervalIdleSeconds = 0.35f;
 #else
         const int CubemapResolution = 128;
         const int EquirectWidth = 512;

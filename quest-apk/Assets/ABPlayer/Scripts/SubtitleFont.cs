@@ -11,7 +11,25 @@ namespace ABPlayer
         public Font korean;
 
         static readonly List<TMP_FontAsset> runtimeFaces = new();
+        static readonly List<Material> runtimeMaterials = new();
+        static readonly Dictionary<TMP_FontAsset, TMP_FontAsset> loungeFaces = new();
+        static TMP_FontAsset loungeFallback;
         static List<TMP_FontAsset> authoredFallbacks;
+
+        // Keep the card's original Latin and 64pt CJK faces ahead of the extra baked glyphs.
+        internal static TMP_FontAsset ForLoungeList(TMP_FontAsset original)
+        {
+            if (!original || !loungeFallback || original.atlasPopulationMode != AtlasPopulationMode.Static) return original;
+            if (loungeFaces.TryGetValue(original, out var face)) return face;
+            face = Instantiate(original);
+            face.hideFlags = HideFlags.DontSave;
+            face.fallbackFontAssetTable ??= new List<TMP_FontAsset>();
+            face.fallbackFontAssetTable.Add(loungeFallback);
+            face.ReadFontAssetDefinition();
+            loungeFaces.Add(original, face);
+            runtimeFaces.Add(face);
+            return face;
+        }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         static void Install()
@@ -21,8 +39,34 @@ namespace ABPlayer
             if (!config) return;
             authoredFallbacks = TMP_Settings.fallbackFontAssets;
             var runtime = authoredFallbacks != null ? new List<TMP_FontAsset>(authoredFallbacks) : new List<TMP_FontAsset>();
-            // Dynamic 64pt SDFAA fallback uses CatalogChinese.otf (Noto Sans SC Regular: full SC/TC/JP/punctuation)
-            // for any characters outside baked NotoSansSC-Regular.asset.
+
+            // The 30pt atlas is for scrolling titles only. Keep it out of global subtitle fallback.
+            var bakedCjk = Resources.Load<TMP_FontAsset>("DanmakuFont");
+            if (bakedCjk && bakedCjk.material)
+            {
+                var staticUi = Object.Instantiate(bakedCjk);
+                staticUi.name = "DanmakuFont (UI static fallback)";
+                staticUi.hideFlags = HideFlags.DontSave;
+                staticUi.atlasPopulationMode = AtlasPopulationMode.Static;
+                staticUi.boldStyle = 0.55f;
+                var cleanMat = new Material(bakedCjk.material)
+                {
+                    name = "DanmakuFont UI Clean Material",
+                    hideFlags = HideFlags.DontSave
+                };
+                cleanMat.DisableKeyword("OUTLINE_ON");
+                cleanMat.DisableKeyword("UNDERLAY_ON");
+                cleanMat.SetFloat("_OutlineWidth", 0f);
+                cleanMat.SetFloat("_OutlineSoftness", 0f);
+                cleanMat.SetFloat("_FaceDilate", 0f);
+                cleanMat.SetFloat("_WeightBold", 0.55f);
+                staticUi.material = cleanMat;
+                staticUi.ReadFontAssetDefinition();
+                loungeFallback = staticUi;
+                runtimeFaces.Add(staticUi);
+                runtimeMaterials.Add(cleanMat);
+            }
+
             var primaryFace = Resources.Load<Font>("CatalogChinese");
             foreach (var face in new[] { primaryFace, config.source != primaryFace ? config.source : null })
             {
@@ -65,14 +109,23 @@ namespace ABPlayer
                 TMP_Settings.fallbackFontAssets = authoredFallbacks;
                 authoredFallbacks = null;
             }
+            foreach (var mat in runtimeMaterials)
+            {
+                if (mat) DestroyTemp(mat);
+            }
+            runtimeMaterials.Clear();
+            loungeFaces.Clear();
+            loungeFallback = null;
             foreach (var face in runtimeFaces)
             {
                 if (!face) continue;
-                if (face.atlasTextures != null)
+                // Only destroy dynamically created atlas textures (never DanmakuFont's shared baked asset atlas).
+                if (face.atlasPopulationMode == AtlasPopulationMode.Dynamic && face.atlasTextures != null)
                 {
                     foreach (var tex in face.atlasTextures) DestroyTemp(tex);
                 }
-                DestroyTemp(face.material);
+                if (face.atlasPopulationMode == AtlasPopulationMode.Dynamic)
+                    DestroyTemp(face.material);
                 DestroyTemp(face);
             }
             runtimeFaces.Clear();

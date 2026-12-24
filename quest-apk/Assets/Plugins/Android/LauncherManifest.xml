@@ -5,6 +5,11 @@
     <supports-screens android:smallScreens="true" android:normalScreens="true"
                       android:largeScreens="true" android:xlargeScreens="true" android:anyDensity="true"/>
     <uses-permission android:name="com.oculus.permission.BOUNDARY_VISIBILITY"/>
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage"/>
     <!-- OpenXR 1.15 adds both entries whenever Quest Pro is in the device list. -->
     <uses-feature android:name="oculus.software.eye_tracking" tools:node="remove"/>
     <uses-permission android:name="com.oculus.permission.EYE_TRACKING" tools:node="remove"/>

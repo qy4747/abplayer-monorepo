@@ -265,6 +265,16 @@ public static class ABPlayerPicoRig
         pinch.ray = ray;
         pinch.left = left;
         BindRay(ray, pinch);
+        // Disable only the visuals. Disabling the component unsubscribes it before a gaze handoff.
+        var tracker = new SerializedObject(ray.GetComponent<ActiveStateTracker>());
+        var dependents = tracker.FindProperty("_monoBehaviours");
+        if (dependents.arraySize == 1 && dependents.GetArrayElementAtIndex(0).objectReferenceValue == ray)
+        {
+            dependents.ClearArray();
+            tracker.ApplyModifiedPropertiesWithoutUndo();
+        }
+        else if (dependents.arraySize != 0)
+            throw new InvalidOperationException("Unexpected PICO hand ray dependents: " + ray.name);
         Assign(ray, "_rayOrigin", node);
         EditorUtility.SetDirty(pinch);
         return pinch;

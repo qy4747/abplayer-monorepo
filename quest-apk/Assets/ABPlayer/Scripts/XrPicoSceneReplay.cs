@@ -110,7 +110,7 @@ namespace ABPlayer
                         var position = player.PositionMs;
                         manager.Play();
                         yield return Until("scene-meadow-playing", () => player.IsPlaying.Value &&
-                            player.PicoSceneLayout == 0 && player.FlatVideoVisible &&
+                            (player.FlatOverlayVisible || player.PicoSceneLayout == 0) && player.FlatVideoVisible &&
                             player.NativeBuffersThisSelection >= buffers + 3 && player.PositionMs > position + 100);
                         manager.Pause();
                         yield return Until("scene-meadow-paused", () => !player.IsPlaying.Value && player.FlatVideoVisible);
@@ -519,7 +519,8 @@ namespace ABPlayer
         IEnumerator SceneChange(Env env, MyVulkanSurfacePlugin player, string button, string id, bool seated)
         {
             int epoch = Env.CurrentGlassCaptureEpoch;
-            bool sceneToScene = player.PicoScenePanel && id != "passthrough";
+            bool sceneToScene = Env.IsVirtualEnvironmentEffectivelyVisible && id != "passthrough";
+            bool expectQuad = MyVulkanSurfacePlugin.PreferSceneQuad && !player.IsPicoEmulator();
             yield return SceneClick(button);
             Require(env.IsTransitioning && env.TargetDescriptor.id == id, "scene request ignored " + id);
             bool swept = false, masked = false;
@@ -529,7 +530,7 @@ namespace ABPlayer
                 masked |= Env.ScreenHiddenForTransition;
                 Require(!masked, "movie masked during scene change " + id);
                 if (sceneToScene && env.TransitionProgress > 0)
-                    Require(player.FlatVideoVisible && player.PicoSceneLayout >= 0,
+                    Require(player.FlatVideoVisible && (expectQuad ? player.FlatOverlayVisible : player.PicoSceneLayout >= 0),
                         "lost live scene video during transition " + id);
                 return !env.IsTransitioning;
             }, 25);
@@ -538,6 +539,8 @@ namespace ABPlayer
             yield return Until("scene-visible-" + id, () => player.FlatVideoVisible &&
                 !EnvironmentDockButton.Instance.IsPopupOpen &&
                 (env.ActiveDescriptor.isPassthrough ? !player.PicoScenePanel && player.PicoSceneLayout < 0 :
+                    expectQuad ? player.FlatOverlayVisible && player.FlatOverlay.HasSwappedFrame &&
+                        !player.PicoScenePanel && !player.UsingMeshVideoOutput && env.ScreenHolePunchingActive :
                     player.PicoScenePanel && player.PicoSceneLayout >= 0 && player.UsingMeshVideoOutput &&
                     !player.FlatOverlayVisible && !env.ScreenHolePunchingActive));
             if (env.ActiveDescriptor.isPassthrough) yield break;

@@ -48,6 +48,15 @@ namespace ABPlayer
         internal bool SwitchingSeats { get; set; }
         internal float SteadyExposure { get; private set; }
         public static bool IsSeated => Current && Current.seated;
+        public static bool IsInFixedVenue => Current != null;
+        public static bool IsFreeScreenUnlocked => Current != null && Current.freeScreenUnlocked;
+        public static float ActiveCurveRadius => IsSeated ? Current.activeCurveRadius : 0f;
+        public static float CurrentVenueCurveRadius => Current ? Current.activeCurveRadius : 0f;
+        public static float EffectiveFreeScreenMaxDistance => ScreenCurvatureRules.ResolveMaxFreeScreenDistance(
+            IsInFixedVenue,
+            IsFreeScreenUnlocked,
+            Current ? Current.activeFreeScreenMaxDistance : 0f,
+            ScreenSpatialLimits.MaxDistance);
         public static string ActiveVenueId => IsSeated ? Current.descriptorId : "";
         internal static bool IsConcertSeat => IsSeated && Current.concert;
         public static AudienceHall Audience => IsSeated && !Current.seatedPhoto ? Current.audience : null;
@@ -56,6 +65,7 @@ namespace ABPlayer
         InkFrame ink;
         internal static float ActiveScreenScale => IsSeated ? Current.screenScale : 1f;
         internal static bool ProtectUI => Current && !Current.paused && Current.isActiveAndEnabled;
+        internal static Transform ActiveBottomBarTransform => IsSeated && Current.controls ? Current.controls.transform : null;
         public static VenueTuning ActiveTuning => IsSeated && Current.tuning != null ? Current.tuning : VenueTuning.Identity;
         public static Transform Screen => IsSeated ? Current.panel.transform : null;
         public Vector3 RoomOffset => roomOffset;
@@ -78,6 +88,12 @@ namespace ABPlayer
         Renderer floating;
         FixedVenueControls controls;
         bool seated, seatedPhoto, paused, feed, photo, wasHidden, studio, concert, camp, skyline;
+        bool freeScreenUnlocked;
+        float baseCurveRadius, activeCurveRadius;
+        float baseFreeScreenMaxDistance, activeFreeScreenMaxDistance;
+        MeshFilter panelMeshFilter;
+        Mesh authoredPanelMesh, curvedPanelMesh;
+        float lastPanelCurveW = -1f, lastPanelCurveH = -1f, lastPanelCurveR = -1f;
         float cinemaProgress, skyTime;
         bool skylineStarted;
         internal LastBell Rooftop { get; private set; }
@@ -108,8 +124,16 @@ namespace ABPlayer
             Current = this;
             descriptorId = context.Descriptor.id;
             isCreatorScene = context.Descriptor.Creator != null;
+            freeScreenUnlocked = false;
+            baseCurveRadius = Mathf.Max(0f, context.Descriptor.EffectiveFixedScreenCurveRadius);
+            baseFreeScreenMaxDistance = Mathf.Max(0f, context.Descriptor.EffectiveFreeScreenMaxDistance);
             basePanelLocalPos = panel ? panel.transform.localPosition : Vector3.zero;
             basePanelLocalScale = panel ? panel.transform.localScale : new Vector3(Width, Height, 1f);
+            if (panel && !panelMeshFilter)
+            {
+                panel.TryGetComponent(out panelMeshFilter);
+                if (panelMeshFilter) authoredPanelMesh = panelMeshFilter.sharedMesh;
+            }
             hasSpeakers = transform.Find(SceneKit.SceneManifest.Speakers) is Transform speakerRow;
             baseSpeakersLocalPos = hasSpeakers ? transform.Find(SceneKit.SceneManifest.Speakers).localPosition : Vector3.forward * AudienceHall.RowZ;
             roomOffset = Vector3.zero;
@@ -163,6 +187,8 @@ namespace ABPlayer
                 ? basePanelLocalScale.x / Width
                 : (isCreatorScene ? 1f : ScreenScaleFor(descriptorId));
             screenScale = tuning.screenScale ?? prefabScale;
+            activeCurveRadius = tuning.screenCurveRadius ?? baseCurveRadius;
+            activeFreeScreenMaxDistance = tuning.freeScreenMaxDistance ?? baseFreeScreenMaxDistance;
 
             if (panel)
             {
@@ -171,6 +197,7 @@ namespace ABPlayer
                     : basePanelLocalPos;
                 if (!seated)
                     panel.transform.localScale = new Vector3(Width * screenScale, Height * screenScale, 1f);
+                SyncPanelCurveMesh();
             }
 
             if (audience != null)
@@ -245,9 +272,24 @@ namespace ABPlayer
             photoMaterial = null;
         }
 
+        public static bool SetFreeScreenUnlocked(bool unlocked)
+        {
+            if (!Current) return false;
+            if (Current.freeScreenUnlocked == unlocked) return true;
+            Current.freeScreenUnlocked = unlocked;
+            Current.Bind();
+            if (unlocked) Current.ClampUnlockedFreeScreenPlacement();
+            if (Current.player) Current.player.HandleScreenTransformUpdated();
+            SeatChanged?.Invoke();
+            EnvironmentDockButton.Instance?.SyncPosition();
+            return true;
+        }
+
+        public static bool ToggleFreeScreenUnlocked() => Current && SetFreeScreenUnlocked(!Current.freeScreenUnlocked);
+
         void Bind()
         {
-            bool wantSeated = MediaActive && !paused;
+            bool wantSeated = MediaActive && !paused && !freeScreenUnlocked;
             bool wantPhoto = photo && !feed;
             if (seated == wantSeated && (!seated || seatedPhoto == wantPhoto)) return;
             if (!wantSeated) { Release(); return; }
@@ -329,8 +371,80 @@ namespace ABPlayer
         internal static void Fit(float aspect)
         {
             if (!IsSeated || !(aspect > 0) || !float.IsFinite(aspect)) return;
-            float height = Mathf.Min(Height, Width / aspect) * Current.screenScale;
-            Screen.localScale = new Vector3(height * aspect, height, 1f);
+            ScreenCurvatureRules.FitFixedVenueDimensions(aspect, Width, Height, Current.screenScale, out float w, out float h);
+            Screen.localScale = new Vector3(w, h, 1f);
+            Current.SyncPanelCurveMesh();
+            Current.player?.SyncFlatTransform();
+        }
+
+        void SyncPanelCurveMesh()
+        {
+            if (!panel) return;
+            if (!panelMeshFilter)
+            {
+                panel.TryGetComponent(out panelMeshFilter);
+                if (panelMeshFilter) authoredPanelMesh = panelMeshFilter.sharedMesh;
+            }
+            if (!panelMeshFilter) return;
+
+            Vector3 lossy = panel.transform.lossyScale;
+            float w = Mathf.Abs(lossy.x);
+            float h = Mathf.Abs(lossy.y);
+            float resolvedR = ScreenCurvatureRules.ResolveFixedVenueRadius(activeCurveRadius, w);
+            if (resolvedR <= 0f)
+            {
+                if (authoredPanelMesh && panelMeshFilter.sharedMesh != authoredPanelMesh)
+                    panelMeshFilter.sharedMesh = authoredPanelMesh;
+                lastPanelCurveR = 0f;
+                return;
+            }
+            if (!curvedPanelMesh)
+            {
+                curvedPanelMesh = new Mesh { name = "ABPlayer Curved Fixed Venue Panel", hideFlags = HideFlags.DontSave };
+                curvedPanelMesh.MarkDynamic();
+            }
+            const float eps = 0.001f;
+            if (Mathf.Abs(w - lastPanelCurveW) > eps ||
+                Mathf.Abs(h - lastPanelCurveH) > eps ||
+                Mathf.Abs(resolvedR - lastPanelCurveR) > eps ||
+                panelMeshFilter.sharedMesh != curvedPanelMesh)
+            {
+                lastPanelCurveW = w;
+                lastPanelCurveH = h;
+                lastPanelCurveR = resolvedR;
+                ScreenCurvatureMesh.BuildCurvedQuad(curvedPanelMesh, w, h, resolvedR, lossy);
+                panelMeshFilter.sharedMesh = curvedPanelMesh;
+            }
+        }
+
+        void ClampUnlockedFreeScreenPlacement()
+        {
+            var scene = Relighted.Instance;
+            var uiParent = parent ? parent : (scene ? scene.uIParentTransform : null);
+            if (!uiParent) return;
+            var eye = ScreenCurvature.ResolveEyeTransform();
+            if (!eye) return;
+
+            float maxDist = EffectiveFreeScreenMaxDistance;
+            Vector3 eyeToPanel = uiParent.position - eye.position;
+            float dist = eyeToPanel.magnitude;
+            bool invalidOrBehind = dist < 0.05f || Vector3.Dot(eye.forward, eyeToPanel / dist) < 0.25f;
+            if (invalidOrBehind)
+            {
+                float targetDist = Mathf.Min(ScreenSpatialLimits.DefaultDistance, maxDist);
+                Vector3 pos = ScreenSpatialLimits.ComputePlacementPosition(eye, targetDist);
+                uiParent.SetPositionAndRotation(pos, PlaceOnStart.FacingRotation(eye, pos));
+                uiParent.localScale = Vector3.one * ScreenSpatialLimits.ScaleAtDistance(targetDist, ScreenSpatialLimits.DefaultScaleFraction);
+                return;
+            }
+
+            float clampedDist = ScreenSpatialLimits.ClampDistance(dist, maxDist);
+            if (Mathf.Abs(clampedDist - dist) > 0.005f)
+            {
+                float fraction = ScreenSpatialLimits.ScaleFraction(dist, uiParent.localScale.x);
+                uiParent.position = eye.position + (eyeToPanel / dist) * clampedDist;
+                uiParent.localScale = Vector3.one * ScreenSpatialLimits.ScaleAtDistance(clampedDist, fraction);
+            }
         }
 
         void Release()
@@ -370,8 +484,9 @@ namespace ABPlayer
 
         public override void OnEnvironmentFrame(in EnvironmentFilmFrame frame)
         {
-            if (MediaActive && !seated && !paused) Bind();
-            bool hasPhoto = seatedPhoto && CatalogHomeView.Instance?.HasPhotoDisplayed == true;
+            if (MediaActive && !seated && !paused && !freeScreenUnlocked) Bind();
+            bool hasPhoto = (seatedPhoto || (freeScreenUnlocked && photo && !feed)) && CatalogHomeView.Instance?.HasPhotoDisplayed == true;
+            bool venueActive = seated || (freeScreenUnlocked && MediaActive && !paused);
             if (seated)
             {
                 if (seatedPhoto)
@@ -397,7 +512,7 @@ namespace ABPlayer
                 // Keep the first frame, transport and underlay in sync. Only the
                 // house lighting ramps. Pausing with a frame stays in cinema mode.
                 skylineStarted = feed && (skylineStarted || frame.HasVideo);
-                cinemaProgress = AdvanceHouseLights(cinemaProgress, seated && (skylineStarted || hasPhoto), Time.unscaledDeltaTime);
+                cinemaProgress = AdvanceHouseLights(cinemaProgress, venueActive && (skylineStarted || hasPhoto), Time.unscaledDeltaTime);
                 var lights = SkylineLights(cinemaProgress);
                 lighting.SetVector(HouseLights, lights);
                 // Freeze all sky motion once the glass is fully dimmed.
@@ -406,7 +521,7 @@ namespace ABPlayer
                 level = 1f;
             }
             else if (frame.UsePlaybackLighting) level = PlaybackLevel(frame.PlaybackBlend);
-            else level = Mathf.Lerp(level, hasMedia && seated ? .61f : 1f, k);
+            else level = Mathf.Lerp(level, hasMedia && venueActive ? .61f : 1f, k);
             Color target = frame.HasVideo && frame.FilmLinkEnabled
                 ? frame.AmbientColor * Mathf.Clamp01(frame.Luminance) : Color.black;
             tint = camp || skyline ? FilterCampLight(tint, target, Time.unscaledDeltaTime) : Color.Lerp(tint, target, k);
@@ -414,13 +529,13 @@ namespace ABPlayer
             if (!frame.HasVideo || !frame.FilmLinkEnabled) tint = Color.black;
             float exposure = RoomExposure(frame.EnvironmentBrightness);
             var sync = Relighted.GetSyncShaderVariable();
-            float photoImmersiveDim = seatedPhoto && sync ? Mathf.Lerp(1f, .52f, Mathf.Clamp01(sync.CurrentImmersive)) : 1f;
+            float photoImmersiveDim = (seatedPhoto || (freeScreenUnlocked && photo && !feed)) && sync ? Mathf.Lerp(1f, .52f, Mathf.Clamp01(sync.CurrentImmersive)) : 1f;
             SteadyExposure = level * exposure * (1f - .16f * frame.HouseDimming) * photoImmersiveDim;
             if (houseDimmer)
             {
-                if (seated && feed && player && player.IsPlaying.Value) lastPlaying = Time.unscaledTime;
+                if (venueActive && feed && player && player.IsPlaying.Value) lastPlaying = Time.unscaledTime;
                 bool rolling = feed && Time.unscaledTime - lastPlaying < .7f;
-                HouseLight = ScreeningRoom.Fade(HouseLight, seated && (hasMedia || rolling), rolling, Time.unscaledDeltaTime);
+                HouseLight = ScreeningRoom.Fade(HouseLight, venueActive && (hasMedia || rolling), rolling, Time.unscaledDeltaTime);
                 lighting.SetFloat(House, HouseLight);
                 // The room has separate circuits for the screen and the house.
                 // Do not apply the generic venue's automatic dimmer a second time.
@@ -433,11 +548,11 @@ namespace ABPlayer
             lighting.SetVector(Lighting, new Vector4(tint.r, tint.g, tint.b, intensity));
             if (skyline) ApplySkylineLayers(lighting, skyTime, cinemaProgress);
             if (studio)
-                lighting.SetFloat(BroadcastLive, seated && ((frame.HasVideo && player && player.IsPlaying.Value) || hasPhoto) ? 1f : 0f);
+                lighting.SetFloat(BroadcastLive, venueActive && ((frame.HasVideo && player && player.IsPlaying.Value) || hasPhoto) ? 1f : 0f);
             if (concert || camp || audience != null)
-                lighting.SetFloat(BroadcastLive, seated && (camp || hasMedia) ? 1f : 0f);
+                lighting.SetFloat(BroadcastLive, venueActive && (camp || hasMedia) ? 1f : 0f);
             audience?.Apply(lighting);
-            Rooftop?.Tick(lighting, player, feed && !paused, seatedPhoto);
+            Rooftop?.Tick(lighting, player, feed && !paused, seatedPhoto || (freeScreenUnlocked && photo && !feed));
             ink?.Tick(lighting, player, seated && feed && !paused && !seatedPhoto, in frame, tuning?.comic);
             room.SetPropertyBlock(lighting);
         }
@@ -527,6 +642,15 @@ namespace ABPlayer
             Rooftop = null;
             ink?.Reset();
             ink = null;
+            if (curvedPanelMesh)
+            {
+                if (panelMeshFilter && authoredPanelMesh && panelMeshFilter.sharedMesh == curvedPanelMesh)
+                    panelMeshFilter.sharedMesh = authoredPanelMesh;
+                if (Application.isPlaying) Destroy(curvedPanelMesh);
+                else DestroyImmediate(curvedPanelMesh);
+                curvedPanelMesh = null;
+            }
+            freeScreenUnlocked = false;
             if (Current != this) return;
             Release();
             Current = null;

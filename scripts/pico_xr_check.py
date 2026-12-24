@@ -124,7 +124,7 @@ def visual_tour(adb, shell, focus):
                     return 1, "visual tour failed at " + result["stage"]
                 if PACKAGE + "/" not in foreground:
                     return 2, "player left the foreground"
-                if not (counts["bili_rcmd"] or counts["bili_popular"]):
+                if counts["wrongProfile"] or not (counts["bili_rcmd"] or counts["bili_popular"]):
                     return 1, "fixture service mismatch"
                 for step in steps:
                     d = step["details"]

@@ -42,6 +42,8 @@ namespace ABPlayer
                 pendingPostSubmitSuggestQuery = "";
 
             if (normalized == (State.Search ?? "")) return;
+            if (InExternalSource && extAuthorChannel.Length > 0)
+                ClearExternalAuthorState(clearReturnSnapshot: true);
             State.Search = normalized;
             Reload();
         }

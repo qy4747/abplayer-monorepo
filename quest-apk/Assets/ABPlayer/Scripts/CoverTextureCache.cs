@@ -9,9 +9,10 @@ namespace ABPlayer
 {
     public sealed class CoverTextureCache
     {
-        const int Limit = 96;
-        const long MaxBytes = 64L * 1024L * 1024L;
+        const int Limit = 180;
+        const long MaxBytes = 112L * 1024L * 1024L;
         const int MaxConcurrentLoads = 6;
+        const int AndroidCoverMaxEdge = 384;
         const float FailureRetryDelaySeconds = 60f;
         readonly NetworkManager network;
         readonly Dictionary<string, Texture2D> textures = new();
@@ -32,6 +33,9 @@ namespace ABPlayer
         readonly List<RawImage> deadTargets = new();
         long totalBytes;
         int generation, trimEpoch, activeLoads, bindCounter;
+#if UNITY_EDITOR
+        internal int ActiveLoads => activeLoads;
+#endif
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
         internal int DebugQueue => queue.Count;
         internal int DebugLoads => activeLoads;
@@ -134,6 +138,18 @@ namespace ABPlayer
                 return url;
             if (!System.Uri.TryCreate(url, System.UriKind.Absolute, out var uri)) return url;
             string host = (uri.Host ?? "").ToLowerInvariant();
+            if (host == "music.126.net" || host.EndsWith(".music.126.net", System.StringComparison.Ordinal))
+            {
+                string mPath = uri.AbsolutePath ?? "";
+                int mDot = mPath.LastIndexOf('.');
+                if (mDot > 0 && mDot < mPath.Length - 1)
+                {
+                    string mExt = mPath.Substring(mDot).ToLowerInvariant();
+                    if (mExt == ".jpg" || mExt == ".jpeg" || mExt == ".png" || mExt == ".webp")
+                        return url + "?param=" + AndroidCoverMaxEdge + "y" + AndroidCoverMaxEdge;
+                }
+                return url;
+            }
             if (host != "hdslb.com" && !host.EndsWith(".hdslb.com", System.StringComparison.Ordinal))
                 return url;
             string path = uri.AbsolutePath ?? "";
@@ -149,7 +165,11 @@ namespace ABPlayer
 
         static string TryDeriveRawBilibiliUrl(string cacheUrl)
         {
-            if (string.IsNullOrEmpty(cacheUrl) || !IsBilibiliImageHost(cacheUrl)) return null;
+            if (string.IsNullOrEmpty(cacheUrl)) return null;
+            string paramSuffix = "?param=" + AndroidCoverMaxEdge + "y" + AndroidCoverMaxEdge;
+            if (cacheUrl.EndsWith(paramSuffix, System.StringComparison.OrdinalIgnoreCase))
+                return cacheUrl.Substring(0, cacheUrl.Length - paramSuffix.Length);
+            if (!IsBilibiliImageHost(cacheUrl)) return null;
             int at = cacheUrl.LastIndexOf('@');
             if (at <= 0) return null;
             string suffix = cacheUrl.Substring(at);
@@ -208,41 +228,42 @@ namespace ABPlayer
             Set(target, ph ? ph : Texture2D.grayTexture);
         }
 
-#if ABPLAYER_PICO
         int pacedGeneration = -1, lastTextureFrame = -1;
-
-        // A recycled row can bind six images at once. Start work outside its
-        // layout pass, checking demand again before each request.
-        IEnumerator PumpScrolling(int version)
+        static bool Scrolling
         {
-            // Let a short flick finish first. Bound the wait for a continuous drag.
-            float deadline = Time.unscaledTime + .16f;
-            while (queue.Count > 0)
+            get
             {
-                yield return null;
-                if (version != generation) yield break;
-                if (!network || !network.isActiveAndEnabled) break;
-                if (Time.unscaledTime < deadline && CatalogHomeView.Instance?.Grid?.HandScrolling == true) continue;
-                StartQueued(1);
+                var home = CatalogHomeView.Instance;
+                return home && home.Grid && home.Grid.PaceCovers;
             }
-            pacedGeneration = -1;
         }
-#endif
+
+        // Recycled cards or freshly opened playlists can request dozens of covers in one layout pass.
+        // Pace request dispatch smoothly across frames so main-thread UI and VR frame times stay flat.
+        IEnumerator PumpPaced(int version)
+        {
+            try
+            {
+                while (queue.Count > 0 && activeLoads < MaxConcurrentLoads)
+                {
+                    yield return null;
+                    if (generation != version || !network || !network.isActiveAndEnabled) yield break;
+                    StartQueued(Scrolling ? 2 : 3);
+                }
+            }
+            finally
+            {
+                if (pacedGeneration == version) pacedGeneration = -1;
+            }
+        }
 
         void PumpQueue()
         {
-            if (!network || !network.isActiveAndEnabled) return;
-#if ABPLAYER_PICO
-            if (queue.Count == 0 || pacedGeneration == generation) return;
-            var home = CatalogHomeView.Instance;
-            if (home && home.Grid && home.Grid.PaceCovers)
-            {
-                pacedGeneration = generation;
-                network.StartCoroutine(PumpScrolling(generation));
-                return;
-            }
-#endif
-            StartQueued(MaxConcurrentLoads);
+            if (!network || !network.isActiveAndEnabled || queue.Count == 0 ||
+                activeLoads >= MaxConcurrentLoads || pacedGeneration == generation) return;
+            // Bind runs once per card. Wait for the whole layout pass before spending a frame's budget.
+            pacedGeneration = generation;
+            network.StartCoroutine(PumpPaced(generation));
         }
 
         void StartQueued(int budget)
@@ -267,20 +288,46 @@ namespace ABPlayer
             }
         }
 
-        static void Set(RawImage target, Texture texture)
+        internal static float LastFrameCoverUploadMs;
+        internal static int LastFrameCoverUploadId;
+        internal static int LastFrameCoverFallbackCount;
+
+        static void RecordCoverUploadMs(long startTicks, bool usedFallback)
         {
-            target.texture = texture;
-            if (target.TryGetComponent<AspectRatioFitter>(out var fit) && texture.height > 0)
-                fit.aspectRatio = (float)texture.width / texture.height;
-            target.GetComponent<AutoRawImageCropper>()?.UpdateCrop();
-            target.GetComponent<RoundedCoverCropper>()?.Sync();
+            float ms = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - startTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            if (LastFrameCoverUploadId != Time.frameCount)
+            {
+                LastFrameCoverUploadId = Time.frameCount;
+                LastFrameCoverUploadMs = 0f;
+                LastFrameCoverFallbackCount = 0;
+            }
+            LastFrameCoverUploadMs += ms;
+            if (usedFallback) LastFrameCoverFallbackCount++;
         }
 
-        UnityWebRequest CreateRequest(string url, bool includeBiliReferer, out bool isBiliImage)
+        static void Set(RawImage target, Texture texture)
         {
-            var options = DownloadedTextureParams.Default;
-            options.readable = false; options.mipmapChain = true;
-            var request = UnityWebRequestTexture.GetTexture(url, options);
+            if (ReferenceEquals(target.texture, texture)) return;
+            target.texture = texture;
+            if (target.TryGetComponent<AspectRatioFitter>(out var fit) && texture && texture.height > 0)
+                fit.aspectRatio = (float)texture.width / texture.height;
+            if (target.TryGetComponent<AutoRawImageCropper>(out var autoCrop)) autoCrop.UpdateCrop();
+            if (target.TryGetComponent<RoundedCoverCropper>(out var roundCrop)) roundCrop.Sync();
+        }
+
+        UnityWebRequest CreateRequest(string url, bool includeBiliReferer, bool rawBytes, out bool isBiliImage)
+        {
+            UnityWebRequest request;
+            if (rawBytes)
+            {
+                request = UnityWebRequest.Get(url);
+            }
+            else
+            {
+                var options = DownloadedTextureParams.Default;
+                options.readable = false; options.mipmapChain = true;
+                request = UnityWebRequestTexture.GetTexture(url, options);
+            }
             try
             {
                 string token = network.Connections.TokenForRequest(network.avmOrigin, url);
@@ -296,7 +343,7 @@ namespace ABPlayer
                 else if (network.ExternalSources.TryGetImageRequestAuth(url, out string extHdr, out string extVal, out bool isExt) || isExt)
                 {
                     request.redirectLimit = 0;
-                    request.SetRequestHeader("Accept", "image/jpeg, image/png");
+                    request.SetRequestHeader("Accept", "image/jpeg, image/png, image/webp");
                     if (extHdr.Length > 0 && extVal.Length > 0)
                         request.SetRequestHeader(extHdr, extVal);
                 }
@@ -317,11 +364,65 @@ namespace ABPlayer
             }
         }
 
+#if UNITY_ANDROID && !UNITY_EDITOR
+        // Must resolve via AndroidJavaClass on the Unity main thread so Unity uses the app
+        // ClassLoader (raw AndroidJNI.FindClass uses BootClassLoader even on UnityMain and
+        // returns null for app classes like com.abplayer.xr.LoungeMedia!).
+        static AndroidJavaClass loungeMediaClass;
+        static System.IntPtr loungeMediaClassGlobal = System.IntPtr.Zero;
+        static System.IntPtr decodeRgbaMethodId = System.IntPtr.Zero;
+        static bool androidDecodeInitAttempted;
+        static bool loggedOffThreadFailure;
+
+        internal static bool TryGetLoungeMediaDecodeRgba(out System.IntPtr cls, out System.IntPtr mid)
+        {
+            EnsureAndroidDecodeRefsOnMainThread();
+            cls = loungeMediaClassGlobal;
+            mid = decodeRgbaMethodId;
+            return cls != System.IntPtr.Zero && mid != System.IntPtr.Zero;
+        }
+
+        static void EnsureAndroidDecodeRefsOnMainThread()
+        {
+            if (androidDecodeInitAttempted) return;
+            androidDecodeInitAttempted = true;
+            try
+            {
+                loungeMediaClass = new AndroidJavaClass("com.abplayer.xr.LoungeMedia");
+                System.IntPtr rawCls = loungeMediaClass.GetRawClass();
+                if (rawCls == System.IntPtr.Zero)
+                {
+                    Debug.LogWarning("[CoverCache] AndroidJavaClass(LoungeMedia).GetRawClass() returned null");
+                    return;
+                }
+                System.IntPtr mid = AndroidJNI.GetStaticMethodID(rawCls, "decodeRgba", "([BI)[B");
+                System.IntPtr exc = AndroidJNI.ExceptionOccurred();
+                if (exc != System.IntPtr.Zero)
+                {
+                    AndroidJNI.ExceptionClear();
+                    AndroidJNI.DeleteLocalRef(exc);
+                    Debug.LogWarning("[CoverCache] GetStaticMethodID(decodeRgba) threw JNI exception");
+                    return;
+                }
+                if (mid == System.IntPtr.Zero)
+                {
+                    Debug.LogWarning("[CoverCache] GetStaticMethodID(decodeRgba) returned null");
+                    return;
+                }
+                loungeMediaClassGlobal = rawCls;
+                decodeRgbaMethodId = mid;
+                Debug.Log("[CoverCache] Off-thread LoungeMedia.decodeRgba ready (AndroidJavaClass)");
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning("[CoverCache] Failed to cache LoungeMedia.decodeRgba JNI refs: " + ex.Message);
+            }
+        }
+
+#endif
+
         IEnumerator Load(string url, string rawFallbackUrl, int version, int loadTrimEpoch)
         {
-#if ABPLAYER_PICO
-            bool paced = pacedGeneration == version;
-#endif
             Texture2D image = null;
             bool ok = false;
             bool canceledRetry = false;
@@ -329,15 +430,26 @@ namespace ABPlayer
             bool includeReferer = false;
             bool triedRawFallback = false;
             bool triedReferer = false;
+            bool unityFallback = false;
             try
             {
                 for (int attempt = 0; attempt < 3; attempt++)
                 {
+#if UNITY_ANDROID && !UNITY_EDITOR
+                    bool useOffThreadDecode = !unityFallback && !IsBilibiliImageHost(requestUrl);
+                    if (useOffThreadDecode && !TryGetLoungeMediaDecodeRgba(out _, out _))
+                    {
+                        unityFallback = true;
+                        useOffThreadDecode = false;
+                    }
+#else
+                    bool useOffThreadDecode = false;
+#endif
                     UnityWebRequest request;
                     bool isBiliImage;
                     try
                     {
-                        request = CreateRequest(requestUrl, includeBiliReferer: includeReferer, out isBiliImage);
+                        request = CreateRequest(requestUrl, includeBiliReferer: includeReferer, rawBytes: useOffThreadDecode, out isBiliImage);
                     }
                     catch (System.Exception)
                     {
@@ -345,29 +457,38 @@ namespace ABPlayer
                     }
 
                     long responseCode = 0;
+                    byte[] rawData = null;
                     try
                     {
                         yield return request.SendWebRequest();
                         responseCode = request.responseCode;
-#if ABPLAYER_PICO
-                        // Downloads can complete together even if they started on different frames.
-                        while (paced && version == generation && lastTextureFrame == Time.frameCount)
-                            yield return null;
-#endif
                         if (version == generation && request.result == UnityWebRequest.Result.Success)
                         {
-#if ABPLAYER_PICO
-                            lastTextureFrame = Time.frameCount;
-#endif
+                            if (!HasDemand(url)) { canceledRetry = true; break; }
+                            if (useOffThreadDecode)
+                            {
+                                rawData = request.downloadHandler?.data;
+                            }
+                            else
+                            {
+                                // Always cap main-thread texture handoff to 1 per frame (both static open and scroll).
+                                while (version == generation && lastTextureFrame == Time.frameCount)
+                                    yield return null;
+                                if (version != generation) break;
+                                if (!HasDemand(url)) { canceledRetry = true; break; }
+                                lastTextureFrame = Time.frameCount;
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
-                            var trace = FieldDebug.PicoFieldTrace.Current;
-                            double start = trace != null ? Time.realtimeSinceStartupAsDouble : 0;
+                                var trace = FieldDebug.PicoFieldTrace.Current;
+                                double traceStart = trace != null ? Time.realtimeSinceStartupAsDouble : 0;
 #endif
-                            image = DownloadHandlerTexture.GetContent(request);
-                            ok = image != null;
+                                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                                image = DownloadHandlerTexture.GetContent(request);
+                                ok = image != null;
+                                RecordCoverUploadMs(start, unityFallback);
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
-                            if (ok) trace?.CoverReady(start, image.width, image.height);
+                                if (ok) trace?.CoverReady(traceStart, image.width, image.height);
 #endif
+                            }
                         }
                     }
                     finally
@@ -375,21 +496,76 @@ namespace ABPlayer
                         request.Dispose();
                     }
 
-                    if (ok || version != generation || !isBiliImage)
-                        break;
-                    if (responseCode == 403 && !triedReferer)
+#if UNITY_ANDROID && !UNITY_EDITOR
+                    if (useOffThreadDecode && rawData != null && rawData.Length > 0 && version == generation)
                     {
+                        sbyte[] decoded = null;
+                        yield return LoungeIO.Run(
+                            () => LoungeTextures.DecodeRgbaOnWorker(rawData, AndroidCoverMaxEdge, loungeMediaClassGlobal, decodeRgbaMethodId),
+                            (packet, _) => decoded = packet);
+                        if (version != generation) break;
                         if (!HasDemand(url)) { canceledRetry = true; break; }
-                        triedReferer = true;
-                        includeReferer = true;
-                        continue;
+
+                        if (LoungeRules.TryParseRawRgbaHeader(decoded, AndroidCoverMaxEdge, out int w, out int h))
+                        {
+                            while (version == generation && lastTextureFrame == Time.frameCount)
+                                yield return null;
+                            if (version != generation) break;
+                            if (!HasDemand(url)) { canceledRetry = true; break; }
+                            lastTextureFrame = Time.frameCount;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                            var trace = FieldDebug.PicoFieldTrace.Current;
+                            double traceStart = trace != null ? Time.realtimeSinceStartupAsDouble : 0;
+#endif
+                            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                            try
+                            {
+                                image = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false, linear: false);
+                                image.SetPixelData(decoded, 0, 8);
+                                image.Apply(false, true);
+                                ok = true;
+                            }
+                            catch (System.Exception)
+                            {
+                                if (image) Object.Destroy(image);
+                                image = null;
+                            }
+                            RecordCoverUploadMs(start, false);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                            if (ok) trace?.CoverReady(traceStart, image.width, image.height);
+#endif
+                        }
+                        if (!ok)
+                        {
+                            // Retry via Unity's threaded texture decoder. LoadImage blocks the XR thread.
+                            unityFallback = true;
+                            if (!loggedOffThreadFailure)
+                            {
+                                loggedOffThreadFailure = true;
+                                Debug.LogWarning("[CoverCache] Retrying cover via DownloadHandlerTexture");
+                            }
+                            continue;
+                        }
                     }
+#endif
+
+                    if (ok || version != generation)
+                        break;
                     if ((responseCode == 400 || responseCode == 404) && !triedRawFallback &&
                         !string.IsNullOrEmpty(rawFallbackUrl) && rawFallbackUrl != requestUrl)
                     {
                         if (!HasDemand(url)) { canceledRetry = true; break; }
                         triedRawFallback = true;
                         requestUrl = rawFallbackUrl;
+                        continue;
+                    }
+                    if (!isBiliImage)
+                        break;
+                    if (responseCode == 403 && !triedReferer)
+                    {
+                        if (!HasDemand(url)) { canceledRetry = true; break; }
+                        triedReferer = true;
+                        includeReferer = true;
                         continue;
                     }
                     break;

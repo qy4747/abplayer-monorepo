@@ -43,6 +43,8 @@ namespace ABPlayer
 
         public static MyVulkanSurfacePlugin Instance { get; private set; }
 
+        // Controls toggle the request to play. The decoder can stop temporarily while buffering.
+        internal ReactiveProperty<bool> PlayIntent { get; } = new(false);
         public ABPlayer.ReactiveProperty<bool> IsPlaying { get; } = new ABPlayer.ReactiveProperty<bool>(false);
         public ABPlayer.ReactiveProperty<float> AspectRatio { get; } = new ABPlayer.ReactiveProperty<float>(1.7777778f);
         public ABPlayer.ReactiveProperty<int> HighestBitrate { get; } = new ABPlayer.ReactiveProperty<int>(0);
@@ -82,7 +84,7 @@ namespace ABPlayer
 #endif
 #if ABPLAYER_PICO
         internal long BoundVideoPtsMs { get; private set; } = -1L;
-        internal bool PlaybackRequestedByUser => wantsPlay;
+        internal bool PlaybackRequestedByUser => PlayIntent.Value;
 #endif
 #if DEVELOPMENT_BUILD || UNITY_EDITOR
         public int NativeCreates { get; private set; }
@@ -113,7 +115,22 @@ namespace ABPlayer
         private bool picoSceneRequested, picoWaitForQuad;
         private int picoSceneLayout = -1, incomingSceneLayout = -1;
         internal bool PicoScenePanel => !panoRequested && (picoSceneRequested || picoWaitForQuad);
+        internal Transform PicoVideoPlane => _flatOverlay ? _flatOverlay.transform : null;
+        internal int PicoFlatPacking => _flatOverlay ? _flatOverlay.Packing : 0;
         internal int PicoSceneLayout => picoSceneLayout;
+        private VideoLayer _pendingFlatOverlay;
+        private GameObject _pendingFlatOverlayGameObject;
+        private OVROverlay.OverlayShape pendingFlatOverlayShape = OVROverlay.OverlayShape.Quad;
+        private int pendingFlatOverlayTier;
+        private bool pendingFlatOverlayBoundRequested;
+        private bool pendingFlatOverlayEglBound;
+        private PicoPackingVeil picoPackingVeil;
+#if ABPLAYER_FIELD_DEBUG
+        // A diagnostic override lasts only for this process, never across builds.
+        internal static bool PreferSceneQuad { get; set; } = true;
+#else
+        internal const bool PreferSceneQuad = true;
+#endif
         private double picoVisibilityReportAt;
 #else
         public const int FlatOverlaySurfaceWidth = 5120;
@@ -122,7 +139,11 @@ namespace ABPlayer
         public const int FlatOverlayFallbackWidth = 3840;
         public const int FlatOverlayFallbackHeight = 2160;
         private bool flatOverlayFallbackTo3840;
+        private bool flat5120Confirmed;
+        private OVROverlay.OverlayShape flatOverlayActiveShape = OVROverlay.OverlayShape.Quad;
+        private bool rebuildingFlatOverlayShape;
         private double flatSurfaceFallbackDeadline = double.PositiveInfinity;
+        public float ActiveFlatCurveRadius { get; private set; }
 #if !ABPLAYER_PICO
         private bool flatUsesMonoHalfRects;
         private bool flatMonoHalfSentAllowed;
@@ -240,6 +261,7 @@ namespace ABPlayer
         }
         internal Vector4 ToneGain => toneGain;
         internal Vector4 ToneOffset => toneOffset;
+        internal float ToneSaturation => toneSaturation;
         public event Action PanoramaOrientationChanged;
         public bool FlatOverlayVisible { get; private set; }
 #if DEVELOPMENT_BUILD || UNITY_EDITOR || ABPLAYER_PICO
@@ -265,6 +287,9 @@ namespace ABPlayer
             || (panoOverlay && panoOverlay.externalSurfaceObject != IntPtr.Zero && panoOverlay.colorScale.w >= .99f);
 #endif
         public VideoLayer FlatOverlay => _flatOverlay ? _flatOverlay : flatOverlayPreset;
+        public Transform FlatScreenAnchorTransform => FixedVenueAdapter.IsSeated
+            ? FixedVenueAdapter.Screen
+            : (flatOverlayPreset ? flatOverlayPreset.transform : Relighted.GetScreenTransform());
         public int StereoLayout { get; private set; } = 1;
         public enum PlaybackQualityTier
         {
@@ -411,21 +436,20 @@ namespace ABPlayer
 
         public enum PictureTone { Original, Warm, Cool }
         public PictureTone Tone { get; private set; }
-        public const int PictureMin = -50, PictureMax = 50;
+        public const int PictureChannelCount = PictureToneRules.ChannelCount;
+        public const int PictureMin = PictureToneRules.MinValue, PictureMax = PictureToneRules.MaxValue;
         public const string PicturePrefsKey = "ABPlayer.Picture.Settings";
-        readonly int[] pictureValues = new int[4]; // [0]=Brightness, [1]=Contrast, [2]=Temp, [3]=Tint
+        readonly int[] pictureValues = new int[PictureChannelCount]; // [0]=Brightness, [1]=Contrast, [2]=Temp, [3]=Tint, [4]=Saturation
         Vector4 toneGain = Vector4.one;
         Vector4 toneOffset = Vector4.zero;
+        float toneSaturation = 1f;
+        bool hasSentNativeSaturation;
+        float lastSentNativeSaturation = 1f;
         public event Action PictureSettingsChanged;
 
-        public int GetPictureValue(int channel) => (uint)channel < 4 ? pictureValues[channel] : 0;
-        public bool IsPictureNeutral => pictureValues[0] == 0 && pictureValues[1] == 0 && pictureValues[2] == 0 && pictureValues[3] == 0;
-        public bool MatchesTonePreset(PictureTone preset) => preset switch
-        {
-            PictureTone.Warm => pictureValues[0] == 0 && pictureValues[1] == 0 && pictureValues[2] == 40 && pictureValues[3] == 0,
-            PictureTone.Cool => pictureValues[0] == 0 && pictureValues[1] == 0 && pictureValues[2] == -40 && pictureValues[3] == 0,
-            _ => IsPictureNeutral
-        };
+        public int GetPictureValue(int channel) => (uint)channel < PictureChannelCount ? pictureValues[channel] : 0;
+        public bool IsPictureNeutral => PictureToneRules.IsNeutral(pictureValues);
+        public bool MatchesTonePreset(PictureTone preset) => PictureToneRules.MatchesPreset(pictureValues, (int)preset);
 
         internal static bool CanPersistPictureSettings()
         {
@@ -443,24 +467,19 @@ namespace ABPlayer
         {
             if (!CanPersistPictureSettings()) return;
             string saved = PlayerPrefs.GetString(PicturePrefsKey, "");
-            if (string.IsNullOrEmpty(saved)) return;
-            string[] parts = saved.Split(',');
-            if (parts.Length != 4) return;
-            for (int i = 0; i < 4; i++)
-                if (int.TryParse(parts[i], out int val))
-                    pictureValues[i] = Mathf.Clamp(val, PictureMin, PictureMax);
+            PictureToneRules.TryParseSerialized(saved, pictureValues);
         }
 
         void SavePictureSettings()
         {
             if (!CanPersistPictureSettings()) return;
-            PlayerPrefs.SetString(PicturePrefsKey, $"{pictureValues[0]},{pictureValues[1]},{pictureValues[2]},{pictureValues[3]}");
+            PlayerPrefs.SetString(PicturePrefsKey, PictureToneRules.Serialize(pictureValues));
         }
 
         public void SetPictureValue(int channel, int value, bool persist = true)
         {
-            if ((uint)channel >= 4) return;
-            int clamped = Mathf.Clamp(value, PictureMin, PictureMax);
+            if ((uint)channel >= PictureChannelCount) return;
+            int clamped = PictureToneRules.ClampValue(value);
             if (pictureValues[channel] == clamped) return;
             pictureValues[channel] = clamped;
             SyncToneEnum();
@@ -469,12 +488,16 @@ namespace ABPlayer
             PictureSettingsChanged?.Invoke();
         }
 
-        public void SetPictureSettings(int brightness, int contrast, int temperature, int tint, bool persist = true)
+        public void SetPictureSettings(int brightness, int contrast, int temperature, int tint, bool persist = true) =>
+            SetPictureSettings(brightness, contrast, temperature, tint, 0, persist);
+
+        public void SetPictureSettings(int brightness, int contrast, int temperature, int tint, int saturation, bool persist = true)
         {
-            pictureValues[0] = Mathf.Clamp(brightness, PictureMin, PictureMax);
-            pictureValues[1] = Mathf.Clamp(contrast, PictureMin, PictureMax);
-            pictureValues[2] = Mathf.Clamp(temperature, PictureMin, PictureMax);
-            pictureValues[3] = Mathf.Clamp(tint, PictureMin, PictureMax);
+            pictureValues[0] = PictureToneRules.ClampValue(brightness);
+            pictureValues[1] = PictureToneRules.ClampValue(contrast);
+            pictureValues[2] = PictureToneRules.ClampValue(temperature);
+            pictureValues[3] = PictureToneRules.ClampValue(tint);
+            pictureValues[4] = PictureToneRules.ClampValue(saturation);
             SyncToneEnum();
             ApplyPictureTone();
             if (persist) SavePictureSettings();
@@ -488,13 +511,13 @@ namespace ABPlayer
             switch (value)
             {
                 case PictureTone.Warm:
-                    SetPictureSettings(0, 0, 40, 0);
+                    SetPictureSettings(0, 0, 40, 0, 0);
                     break;
                 case PictureTone.Cool:
-                    SetPictureSettings(0, 0, -40, 0);
+                    SetPictureSettings(0, 0, -40, 0, 0);
                     break;
                 default:
-                    SetPictureSettings(0, 0, 0, 0);
+                    SetPictureSettings(0, 0, 0, 0, 0);
                     break;
             }
         }
@@ -512,26 +535,39 @@ namespace ABPlayer
             if (!material) return;
             if (material.HasProperty("_VideoToneGain")) material.SetVector("_VideoToneGain", toneGain);
             if (material.HasProperty("_VideoToneOffset")) material.SetVector("_VideoToneOffset", toneOffset);
+            if (material.HasProperty("_VideoSaturation")) material.SetFloat("_VideoSaturation", toneSaturation);
+        }
+
+        void SyncNativePictureSaturation(bool force = false)
+        {
+            if (!IsAndroidPlayer) return;
+            if (!force && hasSentNativeSaturation && Mathf.Abs(toneSaturation - lastSentNativeSaturation) <= 0.0005f)
+                return;
+            if (CallPlayerApi("SetPictureSaturation", toneSaturation))
+            {
+                hasSentNativeSaturation = true;
+                lastSentNativeSaturation = toneSaturation;
+            }
         }
 
         void ApplyPictureTone()
         {
-            float b = pictureValues[0] / 10f;
-            float c = pictureValues[1] / 10f;
-            float t = pictureValues[2] / 10f;
-            float g = pictureValues[3] / 10f;
-            float contrast = 1f + 0.07f * c;
-            float rMul = t >= 0f ? 1f + 0.015f * t : 1f + 0.055f * t;
-            float bMul = t >= 0f ? 1f - 0.055f * t : 1f - 0.015f * t;
-            float gMul = 1f - 0.035f * g;
-            toneGain = new Vector4(
-                Mathf.Max(0.2f, contrast * rMul),
-                Mathf.Max(0.2f, contrast * gMul),
-                Mathf.Max(0.2f, contrast * bMul),
-                1f);
-            float off = 0.5f * (1f - contrast) + 0.035f * b;
+            PictureToneRules.ComputeToneVectors(
+                pictureValues[0],
+                pictureValues[1],
+                pictureValues[2],
+                pictureValues[3],
+                pictureValues[4],
+                out float gainR,
+                out float gainG,
+                out float gainB,
+                out float off,
+                out float satMul);
+            toneGain = new Vector4(gainR, gainG, gainB, 1f);
             toneOffset = new Vector4(off, off, off, 0f);
+            toneSaturation = satMul;
             ApplyToneToVideoMaterial();
+            SyncNativePictureSaturation();
             ApplyResolutionPaywallFlatAlpha();
             if (panoOverlay)
             {
@@ -609,6 +645,7 @@ namespace ABPlayer
             SyncStereoLayoutToMaterials();
             ApplyPictureTone();
 #if ABPLAYER_PICO
+            if (IsAndroidPlayer) CallPlayerApi("SetOnDevice3DSharpness", OnDeviceDepthController.PicoDepthSharpness);
             if (IsAndroidPlayer && (IsPicoEmulator() || !flatOverlayPreset)) EnablePicoMeshOutput();
             else
 #endif
@@ -618,8 +655,19 @@ namespace ABPlayer
         private void Update()
         {
 #if ABPLAYER_PICO
+            if (panoRequested && _pendingFlatOverlay && !pendingFlatOverlayBoundRequested)
+                CancelPendingPicoFlatOverlay();
+            else if (_pendingFlatOverlay && pendingFlatOverlayEglBound && (!FlatOverlayVisible || !HasFrame || panoRequested))
+                PromotePendingPicoFlatOverlay();
             PicoVideoLayer.DrainRetiredWindows();
-            bool scene = !panoRequested && VirtualEnvironmentManager.RequiresUnderlayHolePunch;
+            // Keep the same decoder surface through passthrough, sweeps and
+            // venues. The eye pass owns only the aperture and lighting. On
+            // mesh-only devices the lighting buffer must still become full RGB.
+            bool environment = !panoRequested && VirtualEnvironmentManager.RequiresUnderlayHolePunch;
+            bool quad = environment && IsAndroidPlayer && !picoMeshOutput && _flatOverlay &&
+                PreferSceneQuad && VirtualEnvironmentManager.Instance.ScreenHole is { SupportsVideoAperture: true };
+            bool alpha = PicoRoomFeature.RequestVideoAlpha(quad && HasFrame && !picoSuspended);
+            bool scene = environment && (!quad || (HasFrame && !picoSuspended && !alpha));
             if (IsAndroidPlayer && scene != picoSceneRequested && CallPlayerApi("SetPicoSceneVideo",scene))
             {
                 // Keep the last scene frame until the external window really
@@ -695,7 +743,7 @@ namespace ABPlayer
                 TickOnDevice3DMesh();
             }
             if (surfaceCommands != null) TickNativeSurface();
-            if (IsAndroidPlayer && wantsPlay && HighestResolutionWidth.Value == 0 && Time.unscaledTime >= nextResolutionReport)
+            if (IsAndroidPlayer && PlayIntent.Value && HighestResolutionWidth.Value == 0 && Time.unscaledTime >= nextResolutionReport)
             {
                 nextResolutionReport = Time.unscaledTime + 1f;
                 CallPlayerApi("ReportVideoHighestResolution");
@@ -737,6 +785,7 @@ namespace ABPlayer
 #endif
             if (Mathf.Abs(PlaybackSpeed - 1f) >= 0.005f)
                 CallPlayerApi("SetPlaybackSpeed", PlaybackSpeed);
+            SyncNativePictureSaturation(force: true);
         }
 
 #if ABPLAYER_PICO
@@ -746,16 +795,20 @@ namespace ABPlayer
         public void Play()
         {
             if (string.IsNullOrEmpty(currentTrackedPlaySessionId) || PlaybackError != null) return;
-            if (!wantsPlay && resumeTransitionActive) resumeDeadline = Time.realtimeSinceStartupAsDouble + (resumeGoal >= 0 ? 12 : 25);
-            wantsPlay = true;
+            if (!PlayIntent.Value && resumeTransitionActive) resumeDeadline = Time.realtimeSinceStartupAsDouble + (resumeGoal >= 0 ? 12 : 25);
+            PlayIntent.Value = true;
             deadline = Time.realtimeSinceStartupAsDouble + 25;
-            if (IsAndroidPlayer) CallPlayerApi("Play");
+            if (IsAndroidPlayer)
+            {
+                CallPlayerApi("Play");
+                RefreshNativePlaybackState();
+            }
             else { primaryDesktop?.SetPlaying(true); if (switchPending) secondaryDesktop?.SetPlaying(true); }
         }
 
         public void Pause()
         {
-            wantsPlay = false;
+            PlayIntent.Value = false;
             if (IsAndroidPlayer && !string.IsNullOrEmpty(currentTrackedPlaySessionId)) CallPlayerApi("Pause");
             else { primaryDesktop?.SetPlaying(false); secondaryDesktop?.SetPlaying(false); retiringDesktop?.SetPlaying(false); }
             _isPlyaingByAndroid = false;
@@ -764,9 +817,9 @@ namespace ABPlayer
 
         public void TogglePlayPause()
         {
-            if (wantsPlay) Pause();
+            if (PlayIntent.Value) Pause();
             else Play();
-            PlayerApp.GetUIController()?.OnUserPauseChanged(!wantsPlay);
+            PlayerApp.GetUIController()?.OnUserPauseChanged(!PlayIntent.Value);
         }
 
         public void StopAndReleaseDecoder() => StopSession();
@@ -889,6 +942,7 @@ namespace ABPlayer
                 pendingSeekTargetMs = (long)Math.Round((double)clamped * currentTrackedDurationMs);
                 lastSeekAt = Time.realtimeSinceStartupAsDouble;
                 NotifySecondaryOfPrimarySeek(pendingSeekTargetMs);
+                PrimarySeekRequested?.Invoke(pendingSeekTargetMs);
                 // Preview the requested time. PositionMs stays on the decoder clock until the seek lands.
                 _videoProgressController?.UpdateTimeDisplay(pendingSeekTargetMs,currentTrackedDurationMs);
                 _panoModeController?.UpdateTimeDisplay(pendingSeekTargetMs,currentTrackedDurationMs);
@@ -938,6 +992,7 @@ namespace ABPlayer
             pendingSeekTargetMs = clampedMs;
             lastSeekAt = Time.realtimeSinceStartupAsDouble;
             NotifySecondaryOfPrimarySeek(pendingSeekTargetMs);
+            PrimarySeekRequested?.Invoke(pendingSeekTargetMs);
             if (currentTrackedDurationMs > 0)
             {
                 _videoProgressController?.UpdateTimeDisplay(clampedMs, currentTrackedDurationMs);
@@ -1230,17 +1285,26 @@ namespace ABPlayer
             if (!flatOverlayPreset || _flatOverlay) return;
             // MainContentRoot is deactivated on navigation. Its transform is a placement template.
             // The decoder must keep the same native window across Search -> Feed.
+            var source = FixedVenueAdapter.IsSeated ? FixedVenueAdapter.Screen : flatOverlayPreset.transform;
+            float initRadius = ScreenCurvature.ResolveEffectiveRadius(source);
+            var desiredShape = initRadius > 0f ? OVROverlay.OverlayShape.Cylinder : OVROverlay.OverlayShape.Quad;
             _flatOverlayGameObject = Instantiate(flatOverlayPreset.gameObject);
             _flatOverlayGameObject.name = "ABPlayer Flat Video Surface";
             _flatOverlay = _flatOverlayGameObject.GetComponent<VideoLayer>();
 #if ABPLAYER_PICO
             _flatOverlay.Failed += RejectPicoLayer;
+            _flatOverlay.Cylinder = initRadius > 0f;
+            flatOverlayActiveShape = desiredShape;
+            ActiveFlatCurveRadius = initRadius;
             _flatOverlay.externalSurfaceWidth = picoFlatTier <= 0 ? FlatOverlaySurfaceWidth :
                 picoFlatTier == 1 ? 5120 : FlatOverlayFallbackWidth;
             _flatOverlay.externalSurfaceHeight = picoFlatTier < 0 ? 4320 : FlatOverlaySurfaceHeight;
             _flatOverlay.compositionDepth = -1;
 #else
             _flatOverlay.isDynamic = false;
+            _flatOverlay.currentOverlayShape = desiredShape;
+            flatOverlayActiveShape = desiredShape;
+            ActiveFlatCurveRadius = initRadius;
             _flatOverlay.externalSurfaceWidth = flatOverlayFallbackTo3840 ? FlatOverlayFallbackWidth : FlatOverlaySurfaceWidth;
             _flatOverlay.externalSurfaceHeight = flatOverlayFallbackTo3840 ? FlatOverlayFallbackHeight : FlatOverlaySurfaceHeight;
             _flatOverlay.useAutomaticFiltering = false;
@@ -1260,7 +1324,7 @@ namespace ABPlayer
             _flatOverlay.enabled = true;
             if (_flatOverlay.externalSurfaceObject != IntPtr.Zero) BindFlat();
 #if !ABPLAYER_PICO
-            if (IsAndroidPlayer && !flatBound && !flatOverlayFallbackTo3840)
+            if (IsAndroidPlayer && !flatBound && !flatOverlayFallbackTo3840 && !flat5120Confirmed)
                 flatSurfaceFallbackDeadline = Time.realtimeSinceStartupAsDouble + 2.0;
 #endif
             ApplyResolutionPaywallFlatAlpha();
@@ -1293,12 +1357,137 @@ namespace ABPlayer
 #endif
         }
 
+        internal float ResolveDisplayedFlatCurveRadius(Transform screen, Transform eye = null)
+        {
+            float desired = ScreenCurvature.ResolveEffectiveRadius(screen, eye);
+#if ABPLAYER_PICO
+            return ScreenCurvatureRules.ResolveDisplayedOverlayRadius(
+                desired,
+                flatOverlayActiveShape == OVROverlay.OverlayShape.Cylinder,
+                _pendingFlatOverlay != null && _flatOverlay != null,
+                ActiveFlatCurveRadius);
+#else
+            return desired;
+#endif
+        }
+
         internal void SyncFlatTransform()
         {
             if (!_flatOverlay || !flatOverlayPreset) return;
             var source = FixedVenueAdapter.IsSeated ? FixedVenueAdapter.Screen : flatOverlayPreset.transform;
-            _flatOverlay.transform.SetPositionAndRotation(source.position, source.rotation);
-            _flatOverlay.transform.localScale = source.lossyScale;
+            if (!source) return;
+            float radius = ScreenCurvature.ResolveEffectiveRadius(source);
+            var desiredShape = radius > 0f ? OVROverlay.OverlayShape.Cylinder : OVROverlay.OverlayShape.Quad;
+            if (desiredShape != flatOverlayActiveShape && !rebuildingFlatOverlayShape)
+            {
+                if (IsAndroidPlayer)
+                {
+#if ABPLAYER_PICO
+                    if (CanStagePicoFlatHandoff())
+                    {
+                        BeginPicoFlatSurfaceHandoff(picoFlatTier, desiredShape, source, radius);
+                    }
+                    else
+                    {
+                        RebuildFlatOverlayForShape();
+                        return;
+                    }
+#else
+                    RebuildFlatOverlayForShape();
+                    return;
+#endif
+                }
+                else
+                {
+#if ABPLAYER_PICO
+                    _flatOverlay.Cylinder = radius > 0f;
+#else
+                    _flatOverlay.currentOverlayShape = desiredShape;
+#endif
+                    flatOverlayActiveShape = desiredShape;
+                }
+            }
+#if ABPLAYER_PICO
+            else if (_pendingFlatOverlay != null &&
+                     pendingFlatOverlayShape != desiredShape &&
+                     !pendingFlatOverlayBoundRequested)
+            {
+                CancelPendingPicoFlatOverlay();
+            }
+
+            if (_pendingFlatOverlay != null && pendingFlatOverlayShape == desiredShape)
+            {
+                float pendingRadius = pendingFlatOverlayShape == OVROverlay.OverlayShape.Cylinder ? radius : 0f;
+                ScreenCurvature.ComputeOverlayPose(source, pendingRadius, out Vector3 pPos, out Quaternion pRot, out Vector3 pScale);
+                _pendingFlatOverlay.transform.SetPositionAndRotation(pPos, pRot);
+                _pendingFlatOverlay.transform.localScale = pScale;
+            }
+
+            float displayedRadius = ScreenCurvatureRules.ResolveDisplayedOverlayRadius(
+                radius,
+                flatOverlayActiveShape == OVROverlay.OverlayShape.Cylinder,
+                _pendingFlatOverlay != null,
+                ActiveFlatCurveRadius);
+            ActiveFlatCurveRadius = displayedRadius;
+            ScreenCurvature.ComputeOverlayPose(source, displayedRadius, out Vector3 pos, out Quaternion rot, out Vector3 scale);
+#else
+            ActiveFlatCurveRadius = radius;
+            ScreenCurvature.ComputeOverlayPose(source, radius, out Vector3 pos, out Quaternion rot, out Vector3 scale);
+#endif
+            _flatOverlay.transform.SetPositionAndRotation(pos, rot);
+            _flatOverlay.transform.localScale = scale;
+        }
+
+        void RebuildFlatOverlayForShape()
+        {
+#if ABPLAYER_PICO
+            if (rebuildingFlatOverlayShape || !IsAndroidPlayer || !flatOverlayPreset || picoMeshOutput || !_flatOverlay) return;
+            rebuildingFlatOverlayShape = true;
+            try
+            {
+                RebuildPicoFlatSurface(picoFlatTier);
+            }
+            finally
+            {
+                rebuildingFlatOverlayShape = false;
+            }
+#else
+            if (rebuildingFlatOverlayShape || !IsAndroidPlayer || !flatOverlayPreset) return;
+            rebuildingFlatOverlayShape = true;
+            try
+            {
+                bool wasVisible = FlatOverlayVisible;
+                flatUsesMonoHalfRects = false;
+                flatMonoHalfSentAllowed = false;
+                waitingForFlatStereoPackingAck = false;
+                flatStereoPackingAckDeadline = double.PositiveInfinity;
+                CallPlayerApi("ClearFlatOVRSurface");
+                if (_flatOverlay)
+                {
+                    _flatOverlay.externalSurfaceObjectCreated -= BindFlat;
+                    _flatOverlay.enabled = false;
+                }
+                if (_flatOverlayGameObject)
+                {
+                    _flatOverlayGameObject.SetActive(false);
+                    Destroy(_flatOverlayGameObject);
+                    _flatOverlayGameObject = null;
+                }
+                _flatOverlay = null;
+                flatBound = false;
+                flatFrameReady = false;
+                flatSurfaceFallbackDeadline = double.PositiveInfinity;
+                InitFlatOverlay();
+                if (wasVisible)
+                    SetFlatOverlayVisible(true);
+                if (wasVisible && isFlatOverlayModeActive)
+                    ConfigureFlatSampling();
+            }
+            finally
+            {
+                rebuildingFlatOverlayShape = false;
+            }
+#endif
         }
 
         void SyncStereoLayoutToMaterials()
@@ -1313,11 +1502,29 @@ namespace ABPlayer
         public void SetStereoLayout(int mode)
         {
             mode = Mathf.Clamp(mode, 0, 2);
-            bool changed = StereoLayout != mode;
+            int prevMode = StereoLayout;
+            bool changed = prevMode != mode;
             StereoLayout = mode;
             if (mode != 0 && (onDevice3DRequested || OnDevice3DActive))
                 RequestOnDevice3D(false, immediateExit: true);
-            if (changed && IsAndroidPlayer && !string.IsNullOrEmpty(CurrentTrackId)) CallPlayerApi("SetStereoLayout", CurrentTrackId, mode);
+            if (changed && IsAndroidPlayer && !string.IsNullOrEmpty(CurrentTrackId))
+            {
+#if ABPLAYER_PICO
+                int targetPacking = mode == 0 ? 1 : 2;
+                if ((prevMode == 0) != (mode == 0) && ShouldUsePicoPackingVeil(targetPacking))
+                {
+                    string track = CurrentTrackId;
+                    int targetMode = mode;
+                    EnsurePicoPackingVeil().BeginTransition(targetPacking, () =>
+                    {
+                        if (CurrentTrackId == track && StereoLayout == targetMode)
+                            CallPlayerApi("SetStereoLayout", track, targetMode);
+                    });
+                }
+                else
+#endif
+                CallPlayerApi("SetStereoLayout", CurrentTrackId, mode);
+            }
             if (changed && !IsAndroidPlayer && VideoTexture && VideoTexture.height > 0)
             {
                 lastNativeAspect = (float)VideoTexture.width / VideoTexture.height * (mode == 1 ? .5f : mode == 2 ? 2f : 1f);
@@ -1448,8 +1655,10 @@ namespace ABPlayer
             if (paused)
             {
                 // A new OpenXR session must not keep the previous session's JNI windows.
+                CancelPendingPicoFlatOverlay();
                 if (_flatOverlay)
                 {
+                    picoPackingVeil?.CancelPendingAndHide(invokePending: true);
                     flatBound = flatFrameReady = false;
                     _flatOverlay.enabled = false;
                 }
@@ -1499,7 +1708,139 @@ namespace ABPlayer
                     ApplyResolutionPaywallFlatAlpha();
                 }
             }
+            else if (_pendingFlatOverlay && id == _pendingFlatOverlay.LayerId)
+            {
+                _pendingFlatOverlay.Acknowledge(state);
+                if (state == 0) pendingFlatOverlayEglBound = true;
+                if (state > 0 || (state == 0 && (!FlatOverlayVisible || !HasFrame || panoRequested)))
+                    PromotePendingPicoFlatOverlay();
+            }
             else if (panoOverlay && id == panoOverlay.LayerId) panoOverlay.Acknowledge(state);
+        }
+
+        bool CanStagePicoFlatHandoff() =>
+            IsAndroidPlayer && flatOverlayPreset && !picoMeshOutput &&
+            _flatOverlay && _flatOverlay.HasSwappedFrame &&
+            FlatOverlayVisible && HasFrame && isFlatOverlayModeActive &&
+            !panoRequested && !picoSceneRequested && !resumeTransitionActive;
+
+        static void ConfigurePicoFlatLayer(VideoLayer layer, bool cylinder, int tier)
+        {
+            layer.Cylinder = cylinder;
+            layer.externalSurfaceWidth = tier <= 0 ? FlatOverlaySurfaceWidth :
+                tier == 1 ? 5120 : FlatOverlayFallbackWidth;
+            layer.externalSurfaceHeight = tier < 0 ? 4320 : FlatOverlaySurfaceHeight;
+            layer.compositionDepth = -1;
+        }
+
+        void CancelPendingPicoFlatOverlay()
+        {
+            if (_pendingFlatOverlay)
+            {
+                _pendingFlatOverlay.Failed -= RejectPicoLayer;
+                _pendingFlatOverlay.externalSurfaceObjectCreated -= BindPendingFlat;
+                _pendingFlatOverlay.enabled = false;
+            }
+            if (_pendingFlatOverlayGameObject)
+            {
+                _pendingFlatOverlayGameObject.SetActive(false);
+                Destroy(_pendingFlatOverlayGameObject);
+            }
+            _pendingFlatOverlay = null;
+            _pendingFlatOverlayGameObject = null;
+            pendingFlatOverlayBoundRequested = false;
+            pendingFlatOverlayEglBound = false;
+        }
+
+        void BeginPicoFlatSurfaceHandoff(int tier, OVROverlay.OverlayShape desiredShape, Transform source, float desiredRadius)
+        {
+            if (!flatOverlayPreset) return;
+            if (_pendingFlatOverlay)
+            {
+                if (pendingFlatOverlayShape == desiredShape && pendingFlatOverlayTier == tier) return;
+                // Once EGL has moved onto the staging layer, let its 1-frame promotion finish before re-staging.
+                if (pendingFlatOverlayBoundRequested) return;
+                CancelPendingPicoFlatOverlay();
+            }
+
+            _pendingFlatOverlayGameObject = Instantiate(flatOverlayPreset.gameObject);
+            _pendingFlatOverlayGameObject.name = "ABPlayer Flat Video Surface (Staging)";
+            _pendingFlatOverlay = _pendingFlatOverlayGameObject.GetComponent<VideoLayer>();
+            _pendingFlatOverlay.Failed += RejectPicoLayer;
+            ConfigurePicoFlatLayer(_pendingFlatOverlay, desiredShape == OVROverlay.OverlayShape.Cylinder, tier);
+            pendingFlatOverlayShape = desiredShape;
+            pendingFlatOverlayTier = tier;
+            pendingFlatOverlayBoundRequested = false;
+            pendingFlatOverlayEglBound = false;
+
+            SetEyeRects(_pendingFlatOverlay, new Rect(0, 0, 1, 1));
+            _pendingFlatOverlay.hidden = true;
+            _pendingFlatOverlay.colorScale = Vector4.zero;
+            _pendingFlatOverlay.colorOffset = Vector4.zero;
+            _pendingFlatOverlay.externalSurfaceObjectCreated += BindPendingFlat;
+
+            float pendingRadius = desiredShape == OVROverlay.OverlayShape.Cylinder ? desiredRadius : 0f;
+            ScreenCurvature.ComputeOverlayPose(source, pendingRadius, out Vector3 pPos, out Quaternion pRot, out Vector3 pScale);
+            _pendingFlatOverlay.transform.SetPositionAndRotation(pPos, pRot);
+            _pendingFlatOverlay.transform.localScale = pScale;
+
+            _pendingFlatOverlayGameObject.SetActive(true);
+            _pendingFlatOverlay.enabled = true;
+            if (_pendingFlatOverlay.externalSurfaceObject != IntPtr.Zero) BindPendingFlat();
+        }
+
+        void BindPendingFlat()
+        {
+            if (!_pendingFlatOverlay || _pendingFlatOverlay.externalSurfaceObject == IntPtr.Zero) return;
+            if (pendingFlatOverlayBoundRequested) return;
+            if (panoRequested || picoMeshOutput || !IsAndroidPlayer)
+            {
+                CancelPendingPicoFlatOverlay();
+                return;
+            }
+            pendingFlatOverlayBoundRequested = true;
+            using var surface = new AndroidJavaObject(_pendingFlatOverlay.externalSurfaceObject);
+            BindPicoSurface(_pendingFlatOverlay, surface);
+        }
+
+        void PromotePendingPicoFlatOverlay()
+        {
+            if (!_pendingFlatOverlay) return;
+            var oldLayer = _flatOverlay;
+            var oldGo = _flatOverlayGameObject;
+
+            _pendingFlatOverlay.externalSurfaceObjectCreated -= BindPendingFlat;
+            _pendingFlatOverlay.externalSurfaceObjectCreated += BindFlat;
+            _flatOverlay = _pendingFlatOverlay;
+            _flatOverlayGameObject = _pendingFlatOverlayGameObject;
+            _flatOverlayGameObject.name = "ABPlayer Flat Video Surface";
+            flatOverlayActiveShape = pendingFlatOverlayShape;
+            picoFlatTier = pendingFlatOverlayTier;
+
+            _pendingFlatOverlay = null;
+            _pendingFlatOverlayGameObject = null;
+            pendingFlatOverlayBoundRequested = false;
+            pendingFlatOverlayEglBound = false;
+
+            flatBound = true;
+            flatFrameReady = true;
+            if (!picoSceneRequested) picoWaitForQuad = false;
+            if (!panoRequested && !isFlatOverlayModeActive) EnableFlatOverlayMode();
+
+            SyncFlatTransform();
+            ApplyResolutionPaywallFlatAlpha();
+
+            if (oldLayer)
+            {
+                oldLayer.Failed -= RejectPicoLayer;
+                oldLayer.externalSurfaceObjectCreated -= BindFlat;
+                oldLayer.enabled = false;
+            }
+            if (oldGo)
+            {
+                oldGo.SetActive(false);
+                Destroy(oldGo);
+            }
         }
 
         void RejectPicoLayer(PicoVideoLayer layer)
@@ -1525,6 +1866,20 @@ namespace ABPlayer
                 StartPicoPanorama();
                 return;
             }
+            if (layer == _pendingFlatOverlay)
+            {
+                int failedTier = pendingFlatOverlayTier;
+                bool wasBound = pendingFlatOverlayBoundRequested;
+                CancelPendingPicoFlatOverlay();
+                if (failedTier < 0)
+                {
+                    pico8KRejected = true;
+                    if (wasBound && _flatOverlay) RebuildPicoFlatSurface(0);
+                    return;
+                }
+                RebuildPicoFlatSurface(failedTier + 1);
+                return;
+            }
             if (layer != _flatOverlay) return;
             if (picoFlatTier < 0) pico8KRejected = true;
             RebuildPicoFlatSurface(picoFlatTier + 1);
@@ -1538,11 +1893,21 @@ namespace ABPlayer
                 !int.TryParse(value, out int eyeHeight) || eyeHeight <= FlatOverlaySurfaceHeight) return;
             // Grow once for high-resolution input. Keep the upgraded window across track switches.
             Debug.Log($"[PicoVideo] sourceEyeHeight={eyeHeight} requesting flat 7680x4320");
+            var source = FixedVenueAdapter.IsSeated ? FixedVenueAdapter.Screen : (flatOverlayPreset ? flatOverlayPreset.transform : null);
+            if (source && CanStagePicoFlatHandoff())
+            {
+                float radius = ScreenCurvature.ResolveEffectiveRadius(source);
+                var shape = radius > 0f ? OVROverlay.OverlayShape.Cylinder : OVROverlay.OverlayShape.Quad;
+                BeginPicoFlatSurfaceHandoff(-1, shape, source, radius);
+                return;
+            }
             RebuildPicoFlatSurface(-1);
         }
 
         void RebuildPicoFlatSurface(int tier)
         {
+            CancelPendingPicoFlatOverlay();
+            picoPackingVeil?.CancelPendingAndHide(invokePending: true);
             SetFlatOverlayVisible(false);
             _flatOverlay.enabled = false;
             _flatOverlay.externalSurfaceObjectCreated -= BindFlat;
@@ -1563,6 +1928,7 @@ namespace ABPlayer
 
         void EnablePicoMeshOutput()
         {
+            CancelPendingPicoFlatOverlay();
             Debug.LogWarning("[PICO video] Using source-packed Unity Vulkan output");
             picoWaitForQuad = false;
             picoMeshOutput = true;
@@ -1616,7 +1982,11 @@ namespace ABPlayer
             BindPicoSurface(_flatOverlay, surface);
 #else
             flatBound = CallPlayerApi("SetFlatOVRSurface", surface);
-            if (flatBound) flatSurfaceFallbackDeadline = double.PositiveInfinity;
+            if (flatBound)
+            {
+                flatSurfaceFallbackDeadline = double.PositiveInfinity;
+                if (!flatOverlayFallbackTo3840) flat5120Confirmed = true;
+            }
             if (flatBound && isFlatOverlayModeActive) EnableFlatOverlayMode();
             SyncFlatMonoHalfState(true);
 #endif
@@ -1863,7 +2233,7 @@ namespace ABPlayer
         internal void SyncRoomTransmission(float value)
         {
             if (!isFlatOverlayModeActive) { picoTransmission = -1; return; }
-            if (Mathf.Abs(value-picoTransmission) < 1f/1024f && (value == picoTransmission || (value > 0 && value < 1))) return;
+            if (Mathf.Abs(value - picoTransmission) < 1f / 256f && (value == picoTransmission || (value > 0f && value < 1f))) return;
             picoTransmission = value;
             CallPlayerApi("SetFlatRoomTransmission", value);
         }
@@ -1875,10 +2245,56 @@ namespace ABPlayer
             surfaceCommands.IssuePluginEventAndData(renderUpdate, drain ? surfaceEvent + 1 : surfaceEvent, new IntPtr(retireId));
             Graphics.ExecuteCommandBuffer(surfaceCommands);
         }
+        public int ActiveOverlayEyeWidth =>
+            _flatOverlay ? Math.Max(1, _flatOverlay.externalSurfaceWidth / 2)
+                         : (flatOverlayFallbackTo3840 ? FlatOverlayFallbackWidth / 2 : FlatOverlaySurfaceWidth / 2);
+        public int ActiveOverlayEyeHeight =>
+            _flatOverlay ? Math.Max(1, _flatOverlay.externalSurfaceHeight)
+                         : (flatOverlayFallbackTo3840 ? FlatOverlayFallbackHeight : FlatOverlaySurfaceHeight);
+
+        public event Action<long> PrimarySeekRequested;
+
+        public void ApplyVideoEnhanceConfig(OnDeviceSrShaderMode srMode, float srStrength)
+        {
+            if (!IsAndroidPlayer) return;
+            CallPlayerApi("SetVideoEnhanceConfig", (int)srMode, srStrength);
+        }
+
+        public void RefreshNativeDisplayTiming()
+        {
+            if (!IsAndroidPlayer) return;
+            CallPlayerApi("RefreshDisplayTiming");
+        }
+
+        public int GetNativeThermalStatus()
+        {
+            if (!IsAndroidPlayer || PlayerAPI == null) return 0;
+            try { return PlayerAPI.Call<int>("GetThermalStatus"); }
+            catch { return 0; }
+        }
+
         internal void SyncAndroidOnDevice3DParams(float strength, float convergence)
         {
             if (IsAndroidPlayer && (onDevice3DRequested || OnDevice3DOverlayActive))
                 CallPlayerApi("SetOnDevice3DParams", strength, convergence);
+        }
+
+        internal void SyncAndroidOnDevice3DParams(
+            float strength,
+            float convergence,
+            float depthContrast,
+            float adaptiveContrast,
+            bool depthFilter,
+            bool smoothing,
+            bool edgeBlend)
+        {
+            if (!IsAndroidPlayer || (!onDevice3DRequested && !OnDevice3DOverlayActive)) return;
+            if (!CallPlayerApi("SetOnDevice3DAdvancedParams",
+                    strength, convergence, depthContrast, adaptiveContrast,
+                    depthFilter, smoothing, edgeBlend))
+            {
+                CallPlayerApi("SetOnDevice3DParams", strength, convergence);
+            }
         }
 
         void UpdateQuestGpuBoostForOnDevice3D(bool boost)
@@ -1931,11 +2347,36 @@ namespace ABPlayer
                     UpdateQuestGpuBoostForOnDevice3D(true);
                     if (flatBound && !isFlatOverlayModeActive) EnableFlatOverlayMode();
                     SyncFlatMonoHalfState(false);
+#if ABPLAYER_PICO
+                    CallPlayerApi("SetOnDevice3DSharpness", OnDeviceDepthController.PicoDepthSharpness);
+                    if (ShouldUsePicoPackingVeil(targetPacking: 2))
+                    {
+                        EnsurePicoPackingVeil().BeginTransition(2, () =>
+                        {
+                            if (!onDevice3DRequested || !UsesNativeDepthOverlay || !onDeviceDepth) return;
+                            CallPlayerApi("SetOnDevice3DSharpness", OnDeviceDepthController.PicoDepthSharpness);
+                            if (!CallPlayerApi("SetOnDevice3DEnabled", true, false, onDeviceDepth.StereoStrength, onDeviceDepth.Convergence))
+                                ForceAbortOnDevice3D();
+                            else
+                                SyncAndroidOnDevice3DParams(
+                                    onDeviceDepth.StereoStrength, onDeviceDepth.Convergence,
+                                    onDeviceDepth.DepthContrast, onDeviceDepth.AdaptiveContrast,
+                                    onDeviceDepth.DepthFilterEnabled, onDeviceDepth.SmoothingEnabled,
+                                    onDeviceDepth.EdgeBlendEnabled);
+                        });
+                    }
+                    else
+#endif
                     if (!CallPlayerApi("SetOnDevice3DEnabled", true, false, onDeviceDepth.StereoStrength, onDeviceDepth.Convergence))
                     {
                         ForceAbortOnDevice3D();
                         return false;
                     }
+                    SyncAndroidOnDevice3DParams(
+                        onDeviceDepth.StereoStrength, onDeviceDepth.Convergence,
+                        onDeviceDepth.DepthContrast, onDeviceDepth.AdaptiveContrast,
+                        onDeviceDepth.DepthFilterEnabled, onDeviceDepth.SmoothingEnabled,
+                        onDeviceDepth.EdgeBlendEnabled);
                     onDeviceDepth.SyncAndroidNativeState(true, OnDevice3DOverlayActive,
                         OnDevice3DOverlayActive ? onDeviceDepth.ActiveBackendName : "Initializing",
                         OnDevice3DOverlayActive ? onDeviceDepth.ActiveModelProfile : "NativeOverlay", "");
@@ -1987,9 +2428,32 @@ namespace ABPlayer
                 onDevice3DExitDeadline = onDevice3DExiting
                     ? Time.realtimeSinceStartupAsDouble + 0.6
                     : double.PositiveInfinity;
+#if ABPLAYER_PICO
+                if (!immediateExit && ShouldUsePicoPackingVeil(targetPacking: 1))
+                {
+                    onDevice3DExiting = true;
+                    onDevice3DExitDeadline = Time.realtimeSinceStartupAsDouble + 0.6;
+                    EnsurePicoPackingVeil().BeginTransition(1, () =>
+                    {
+                        if (onDevice3DRequested || !UsesNativeDepthOverlay) return;
+                        CallPlayerApi("SetOnDevice3DEnabled", false, true,
+                            onDeviceDepth ? onDeviceDepth.StereoStrength : OnDeviceDepthController.DefaultStereoStrength,
+                            onDeviceDepth ? onDeviceDepth.Convergence : OnDeviceDepthController.DefaultConvergence);
+                    });
+                }
+                else
+                {
+                    if (immediateExit) picoPackingVeil?.CancelPendingAndHide(invokePending: false);
+                    else picoPackingVeil?.ReleaseToFadeOut();
+                    CallPlayerApi("SetOnDevice3DEnabled", false, immediateExit,
+                        onDeviceDepth ? onDeviceDepth.StereoStrength : OnDeviceDepthController.DefaultStereoStrength,
+                        onDeviceDepth ? onDeviceDepth.Convergence : OnDeviceDepthController.DefaultConvergence);
+                }
+#else
                 CallPlayerApi("SetOnDevice3DEnabled", false, immediateExit,
                     onDeviceDepth ? onDeviceDepth.StereoStrength : OnDeviceDepthController.DefaultStereoStrength,
                     onDeviceDepth ? onDeviceDepth.Convergence : OnDeviceDepthController.DefaultConvergence);
+#endif
                 UpdateQuestGpuBoostForOnDevice3D(false);
                 onDeviceDepth?.SyncAndroidNativeState(false, false, "None", "None", "");
                 SyncFlatOverlayGeometryParameters(false);
@@ -2013,6 +2477,35 @@ namespace ABPlayer
             CompleteOnDevice3DExit();
             return true;
         }
+
+#if ABPLAYER_PICO
+        bool ShouldUsePicoPackingVeil(int targetPacking) =>
+            IsAndroidPlayer && UsesNativeDepthOverlay && flatBound && HasFrame &&
+            FlatOverlayVisible && !UsingMeshVideoOutput && !panoRequested &&
+            Projection == VideoProjection.Flat && _flatOverlay && _flatOverlay.HasSwappedFrame &&
+            _flatOverlay.Packing != targetPacking && !VirtualEnvironmentManager.ScreenHiddenForTransition;
+
+        PicoPackingVeil EnsurePicoPackingVeil()
+        {
+            if (picoPackingVeil) return picoPackingVeil;
+            var go = new GameObject("PicoPackingVeil");
+            go.layer = 0;
+            picoPackingVeil = go.AddComponent<PicoPackingVeil>();
+            picoPackingVeil.Initialize(this);
+            return picoPackingVeil;
+        }
+
+        public void SetPicoDepthSharpness(int level)
+        {
+            int clamped = Mathf.Clamp(level, 0, OnDeviceDepthController.PicoSharpnessCount - 1);
+            OnDeviceDepthController.PicoDepthSharpness = clamped;
+            if (IsAndroidPlayer)
+                CallPlayerApi("SetOnDevice3DSharpness", clamped);
+            if (OnDevice3DMeshActive && onDeviceDepth && onDeviceDepth.HasValidDepth)
+                onDeviceDepth.ReconditionLatestDepth();
+            OnDevice3DStateChanged?.Invoke();
+        }
+#endif
 
         void TickOnDevice3DAndroid()
         {
@@ -2364,17 +2857,16 @@ namespace ABPlayer
         public void IsPlayStatusChangedByNative(string isPlayingStr)
         {
             if (!TryReadUpdate(isPlayingStr, out isPlayingStr)) return;
-            bool playing = string.Equals(isPlayingStr, "true", StringComparison.OrdinalIgnoreCase) || isPlayingStr == "1";
-            _isPlyaingByAndroid = playing;
-            if (wantsPlay && nativeSessionConfirmed) SetPlaybackState(playing && HasFrame, !HasFrame);
+            _isPlyaingByAndroid = string.Equals(isPlayingStr, "true", StringComparison.OrdinalIgnoreCase) || isPlayingStr == "1";
+            if (nativeSessionConfirmed) RefreshNativePlaybackState();
         }
 
         [UnityEngine.Scripting.Preserve]
         public void IsLoadingStatusChangedByNative(string isLoadingStr)
         {
             if (!TryReadUpdate(isLoadingStr, out isLoadingStr)) return;
-            bool loading = string.Equals(isLoadingStr, "true", StringComparison.OrdinalIgnoreCase) || isLoadingStr == "1";
-            if (wantsPlay && nativeSessionConfirmed) SetPlaybackState(HasFrame && _isPlyaingByAndroid && !loading, loading || !HasFrame);
+            nativeBuffering = string.Equals(isLoadingStr, "true", StringComparison.OrdinalIgnoreCase) || isLoadingStr == "1";
+            if (nativeSessionConfirmed) RefreshNativePlaybackState();
         }
 
         [UnityEngine.Scripting.Preserve]
@@ -2451,7 +2943,8 @@ namespace ABPlayer
         public void OnPlaybackEnded(string payload)
         {
             if (PlaybackError != null || !IsCurrentEvent(payload)) return;
-            wantsPlay = false;
+            nativeBuffering = false;
+            PlayIntent.Value = false;
             SetPlaybackState(false, false);
             OnPlaybackEndedEvent?.Invoke();
         }
@@ -2464,7 +2957,7 @@ namespace ABPlayer
             panoFrameReady = true;
             nativeSessionConfirmed = true;
             HasFrame = true;
-            SetPlaybackState(wantsPlay && _isPlyaingByAndroid, false);
+            RefreshNativePlaybackState();
             panoOverlay.transform.SetPositionAndRotation(panoAnchorPosition, panoOrientation);
             ApplyPanoEyeRects();
             var layer = panoOverlay;

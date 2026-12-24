@@ -19,6 +19,27 @@ namespace ABPlayer
             RegisterExternalPreset("pico-input-switch", (host, home, player) => host.PicoInputSwitch(home, player));
         }
 
+        static void CheckPicoShortDrag(PicoGazePinch hand)
+        {
+            var viewport = new GameObject("PICO short drag", typeof(RectTransform), typeof(LoopVerticalScrollRect));
+            try
+            {
+                var grid = viewport.GetComponent<LoopVerticalScrollRect>();
+                grid.content = new GameObject("Content", typeof(RectTransform)).GetComponent<RectTransform>();
+                grid.content.SetParent(grid.viewRect, false);
+                grid.content.sizeDelta = new Vector2(100, 1000);
+                var e = new PointerEventData(EventSystem.current) {
+                    pointerId = hand.ray.Identifier, pressPosition = new Vector2(100, 100), position = new Vector2(100, 162)
+                };
+                grid.OnBeginDrag(e);
+                grid.OnDrag(e);
+                grid.OnEndDrag(e);
+                if (Mathf.Abs(grid.content.anchoredPosition.y - 62) > .01f || grid.velocity != Vector2.zero)
+                    throw new System.InvalidOperationException("PICO short drag lost its first movement or seeded a fling.");
+            }
+            finally { Destroy(viewport); }
+        }
+
         // Feed directions into the production gaze filter and exercise the real
         // canvas, ray selectors and pinch lock, without eye hardware.
         IEnumerator CheckGazeTargets(RectTransform panel)
@@ -91,9 +112,27 @@ namespace ABPlayer
                 Require(a.clicks == 1 && b.downs == 1, "hand-only click leaked to the gaze target");
                 Require(!hand.handBeam.enabled && !hand.handBeamRenderer.enabled, "stale beam after gaze recovery");
                 Record("hand-aim", new { handClicks = b.clicks, gazeClicks = a.clicks, systemSwitch = true });
+                CheckPicoShortDrag(hand);
+                using var second = new ReplayInput(CommonData.Instance, eye, true);
+                var left = rig.leftPinch;
+                left.ReplayGazeTarget = hand.ReplayGazeTarget = a.transform.position;
+                second.SetMode(true);
+                yield return Until("gaze-both", () => left.GazeTracked && !left.Active && hand.Active && Error(a.transform) < .08f);
+                second.Trigger(true);
+                yield return Until("gaze-left-down", () => a.downs == 2 && left.Pressed && !hand.Active);
+                hand.ReplayGazeTarget = left.ReplayGazeTarget = b.transform.position;
+                input.Trigger(true);
+                yield return Frames(5);
+                Require(!hand.Active && !hand.Pressed && left.Pressed && b.downs == 1, "other hand stole gaze");
+                second.Trigger(false);
+                yield return Until("gaze-left-up", () => a.clicks == 2);
+                input.Trigger(false);
+                yield return Frames(4);
+                Require(b.clicks == 1 && b.downs == 1, "second pinch leaked after release");
             }
             finally
             {
+                rig.leftPinch.ReplayGazeTarget = null;
                 hand.ReplayGazeTarget = null;
                 hand.ReplayMode = 3;
                 input.SetMode(false);

@@ -199,6 +199,9 @@ internal static class AssetVerifier
             Require(File.Exists(modelPath) && new FileInfo(modelPath).Length > 4_000_000L,
                 "Missing or truncated ZipDepth TFLite model: " + modelPath);
         }
+        string demoPath = Path.Combine("Assets/StreamingAssets/Depth", OnDeviceDepthController.CalibrationDemoFile);
+        Require(File.Exists(demoPath) && new FileInfo(demoPath).Length > 100_000L,
+            "Missing or truncated 3D calibration demo clip: " + demoPath);
         foreach (string androidLib in new[] {
             "Assets/Plugins/Android/libLiteRt.so",
             "Assets/Plugins/Android/libLiteRtClGlAccelerator.so",

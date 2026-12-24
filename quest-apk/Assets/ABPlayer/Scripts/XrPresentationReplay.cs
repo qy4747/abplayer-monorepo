@@ -201,6 +201,28 @@ namespace ABPlayer
             }
             finally { SharedOVROverlayCanvas.PicoWorldReplay = false; }
             yield return Until("pano-bar-quad-restored", BarSubmitted, 6);
+            var top = Find<TopBarPanelView>();
+            if (top && top.FormatPopup)
+            {
+                top.ToggleFormatPopup(pano.panoModeParentUI.transform, placeAbove: true);
+                try
+                {
+                    bool PopupSubmitted()
+                    {
+                        var popupCanvas = top.FormatPopup.Front
+                            ? top.FormatPopup.Front.GetComponent<SharedOVROverlayCanvas>() : null;
+                        return top.FormatPopup.IsOpen && popupCanvas && !popupCanvas.DrawsInWorld &&
+                            popupCanvas.Overlay && popupCanvas.Overlay.isOverlayVisible &&
+                            popupCanvas.Overlay.ReplayFrame >= Time.frameCount - 1 &&
+                            popupCanvas.Overlay.currentOverlayType == OVROverlay.OverlayType.Overlay &&
+                            popupCanvas.CapturedUI &&
+                            Mathf.Max(popupCanvas.CapturedUI.width, popupCanvas.CapturedUI.height) == 2048;
+                    }
+                    yield return Until("pano-format-popup-quad", PopupSubmitted, 6);
+                }
+                finally { top.CloseFormatPopup(); }
+                yield return Until("pano-format-popup-closed", () => !top.FormatPopup.IsOpen, 4);
+            }
 #endif
             Require(!pano.playButtonImage || pano.playButtonImage.sprite == pano.pause_fill, "pano play button icon should show pause while playing");
             yield return CaptureStep("pano-controls");

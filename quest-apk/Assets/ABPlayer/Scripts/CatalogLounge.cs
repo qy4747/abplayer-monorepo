@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -23,7 +24,9 @@ namespace ABPlayer
         readonly List<ExternalModeInfo> loungeModes = new();
         readonly List<ExternalChannelTab> loungeChannels = new();
         readonly Dictionary<string, string> loungeSelections = new(StringComparer.Ordinal);
-        readonly Dictionary<string, LoungeItem> loungeItemMap = new(StringComparer.Ordinal);
+        Dictionary<string, LoungeItem> loungeItemMap = new(StringComparer.Ordinal);
+        readonly Dictionary<string, IdjPluginAuthProfile> loungePluginAuth = new(StringComparer.Ordinal);
+        readonly HashSet<string> loungePluginAuthFetching = new(StringComparer.Ordinal);
         readonly Stack<(string folder, string name)> loungeLocalStack = new();
         List<ExternalFilterGroup> loungeFilters = new();
 
@@ -31,16 +34,29 @@ namespace ABPlayer
         bool loungeLocalMode;
         bool loungeModesLoaded;
         bool loungeChannelsLoaded;
+        bool loungeForceMetadataRefresh;
         bool loungePendingAuthRefresh;
         int loungeEndpointVersion = -1;
         int loungeDetailVersion;
         int loungeDetailRouteIdx;
         int loungeDetailPage;
+        int loungeAuthVersion;
         string loungeChannelId = "";
         string loungeLocalFolder = "";
         string loungeLocalName = "";
+        bool loungePlaylistActive;
+        string loungePlaylistTitle = "";
+        LoungeItem loungePlaylistSourceItem;
+        List<LoungeItem> loungePlaylistTracks = new();
+        List<CatalogMedia> loungePlaylistReturnItems;
+        Dictionary<string, LoungeItem> loungePlaylistReturnMap;
+        string loungePlaylistReturnNext = "";
+        float loungePlaylistReturnOffset;
         LoungeFiles loungeLocalSource;
         LoungeComicReader comicReader;
+        Coroutine loungeQrCoroutine;
+        LoungeLoginRelay loungeLoginRelay;
+        LoungeAudioController loungeBoundAudio;
 
         public bool InLounge => Source == LoungeSourceId && !InTasks;
         public bool IsLoungeComicGrid => InLounge && !loungeMusicMode && !loungeLocalMode;
@@ -105,6 +121,8 @@ namespace ABPlayer
             CloseSearchSuggestions();
             ClosePopup();
             Drawer?.Close();
+            EnvironmentDockButton.Instance?.ClosePopup();
+            LoungeMusicDockButton.Instance?.ClosePopup();
             var reader = EnsureComicReader();
             reader.OpenChapter(chapters, chapter, resume, end, explicitStartPage);
         }
@@ -122,11 +140,13 @@ namespace ABPlayer
 
         public void OpenLoungeMusic()
         {
+            bool switchingKind = !loungeMusicMode || loungeLocalMode;
             loungeMusicMode = true;
             loungeLocalMode = false;
-            ResetLoungeChannelsAndFilters();
+            if (switchingKind) ResetLoungeChannelsAndFilters();
             if (Source != LoungeSourceId || InTasks) Navigate(LoungeSourceId);
-            else Reload();
+            else if (switchingKind || State.Items.Count == 0) Reload();
+            else Show();
         }
 
         public void OpenLoungeComic()
@@ -138,10 +158,81 @@ namespace ABPlayer
             else Reload();
         }
 
+        void CleanupLoungePopupState()
+        {
+            if (loungeQrCoroutine != null)
+            {
+                StopCoroutine(loungeQrCoroutine);
+                loungeQrCoroutine = null;
+            }
+            loungeLoginRelay?.Dispose();
+            loungeLoginRelay = null;
+        }
+
+        void EnsureLoungeAudioBound()
+        {
+            var ctrl = LoungeAudioController.Instance;
+            if (ctrl == loungeBoundAudio) return;
+            if (loungeBoundAudio) loungeBoundAudio.TrackChanged -= OnLoungeAudioTrackChanged;
+            loungeBoundAudio = ctrl;
+            if (loungeBoundAudio) loungeBoundAudio.TrackChanged += OnLoungeAudioTrackChanged;
+        }
+
+        void OnLoungeAudioTrackChanged()
+        {
+            if (visible && InLounge && loungeMusicMode && header && !popover)
+                RebuildToolbarOrDefer();
+        }
+
         void CleanupLoungeState()
         {
             loungeDetailVersion++;
+            loungeAuthVersion++;
+            CleanupLoungePopupState();
+            if (loungeBoundAudio)
+            {
+                loungeBoundAudio.TrackChanged -= OnLoungeAudioTrackChanged;
+                loungeBoundAudio = null;
+            }
             if (comicReader) comicReader.ToolbarChanged -= OnComicReaderToolbarChanged;
+        }
+
+        string CurrentLoungePluginId() =>
+            !loungeLocalMode && loungeMusicMode && LoungeRules.TryExtractIdjPluginId(loungeChannelId, out var pid)
+                ? pid
+                : "";
+
+        void ClearLoungePluginAuthCache()
+        {
+            CleanupLoungePopupState();
+            loungeAuthVersion++;
+            loungePluginAuth.Clear();
+            loungePluginAuthFetching.Clear();
+        }
+
+        void EnsureLoungePluginAuthLoaded(string pluginId, bool forceRefresh = false)
+        {
+            if (string.IsNullOrEmpty(pluginId) || !loungeMusicMode || loungeLocalMode || !Network.ExternalSources.HasAnyEndpoint)
+                return;
+            if (!forceRefresh && (loungePluginAuth.ContainsKey(pluginId) || loungePluginAuthFetching.Contains(pluginId)))
+                return;
+            loungePluginAuthFetching.Add(pluginId);
+            StartCoroutine(FetchLoungePluginAuthRoutine(pluginId, forceRefresh, loungeAuthVersion));
+        }
+
+        IEnumerator FetchLoungePluginAuthRoutine(string pluginId, bool forceRefresh, int authVer)
+        {
+            IdjPluginAuthProfile prof = null;
+            string err = "";
+            yield return Network.LoungeExternalClient.FetchIdjPluginAuth(pluginId, forceRefresh, (p, e) => { prof = p; err = e; });
+            loungePluginAuthFetching.Remove(pluginId);
+            if (authVer != loungeAuthVersion) yield break;
+            loungePluginAuth[pluginId] = prof ?? new IdjPluginAuthProfile { PluginId = pluginId, Supported = false };
+            if (visible && InLounge && loungeMusicMode && !loungeLocalMode && header && !popover &&
+                CurrentLoungePluginId() == pluginId)
+            {
+                RebuildToolbarOrDefer();
+            }
         }
 
         void OnLoungeExternalSourcesChanged()
@@ -172,8 +263,44 @@ namespace ABPlayer
             }
         }
 
+        void ClearLoungePlaylistDrill(bool restoreParent)
+        {
+            if (!loungePlaylistActive) return;
+            loungePlaylistActive = false;
+            loungePlaylistTitle = "";
+            loungePlaylistSourceItem = null;
+            loungePlaylistTracks.Clear();
+            if (restoreParent && loungePlaylistReturnItems != null)
+            {
+                State.Items.Clear();
+                State.Items.AddRange(loungePlaylistReturnItems);
+                State.Next = loungePlaylistReturnNext ?? "";
+                State.Loaded = true;
+                State.Offset = loungePlaylistReturnOffset;
+                loungeItemMap = loungePlaylistReturnMap;
+            }
+            loungePlaylistReturnItems = null;
+            loungePlaylistReturnMap = null;
+            loungePlaylistReturnNext = "";
+            loungePlaylistReturnOffset = 0f;
+        }
+
+        void ExitLoungePlaylist()
+        {
+            if (!loungePlaylistActive) return;
+            loungeDetailVersion++;
+            ClearLoungePlaylistDrill(restoreParent: true);
+            if (visible && InLounge && header)
+            {
+                Clear(header);
+                BuildToolbar();
+                DrawGrid(restore: true, reuseWindow: true);
+            }
+        }
+
         void ResetLoungeChannelsAndFilters()
         {
+            ClearLoungePlaylistDrill(restoreParent: false);
             loungeChannels.Clear();
             loungeChannelId = "";
             loungeChannelsLoaded = false;
@@ -184,6 +311,7 @@ namespace ABPlayer
         void ResetLoungeBrowseState()
         {
             loungeDetailVersion++;
+            ClearLoungePluginAuthCache();
             loungeModes.Clear();
             loungeModesLoaded = false;
             ResetLoungeChannelsAndFilters();
@@ -197,10 +325,18 @@ namespace ABPlayer
 
         void RefreshLounge(bool forceMetadata)
         {
+            if (loungePlaylistActive && loungePlaylistSourceItem != null && !forceMetadata)
+            {
+                OpenLoungePlaylistInline(loungePlaylistSourceItem, isRefresh: true);
+                return;
+            }
+            ClearLoungePlaylistDrill(restoreParent: false);
             if (forceMetadata)
             {
+                ClearLoungePluginAuthCache();
                 loungeModesLoaded = false;
                 loungeChannelsLoaded = false;
+                loungeForceMetadataRefresh = true;
                 loungeChannels.Clear();
                 loungeFilters.Clear();
                 Network?.LoungeExternalClient?.ClearCache();
@@ -210,7 +346,8 @@ namespace ABPlayer
 
         void SelectLoungeCategory(bool musicMode)
         {
-            if (loungeMusicMode == musicMode && !loungeLocalMode) return;
+            if (loungeMusicMode == musicMode && !loungeLocalMode && !loungePlaylistActive) return;
+            ClearLoungePlaylistDrill(restoreParent: false);
             loungeMusicMode = musicMode;
             loungeLocalMode = false;
             ResetLoungeChannelsAndFilters();
@@ -222,7 +359,8 @@ namespace ABPlayer
 
         void ToggleLoungeLocalMode(bool enableLocal)
         {
-            if (loungeLocalMode == enableLocal) return;
+            if (loungeLocalMode == enableLocal && !loungePlaylistActive) return;
+            ClearLoungePlaylistDrill(restoreParent: false);
             loungeLocalMode = enableLocal;
             loungeLocalStack.Clear();
             loungeLocalFolder = "";
@@ -235,18 +373,25 @@ namespace ABPlayer
 
         void SelectLoungeChannel(string channelId)
         {
-            if (string.IsNullOrEmpty(channelId) || channelId == loungeChannelId) return;
+            if (string.IsNullOrEmpty(channelId)) return;
+            bool leavingLocal = loungeLocalMode;
+            if (!leavingLocal && !loungePlaylistActive && channelId == loungeChannelId) return;
+            ClearLoungePlaylistDrill(restoreParent: false);
+            loungeLocalMode = false;
             loungeChannelId = channelId;
             loungeFilters.Clear();
             loungeSelections.Clear();
             State.Search = "";
             State.Invalidate();
+            ConfigureBrowserCells();
+            EnsureLoungePluginAuthLoaded(CurrentLoungePluginId());
             Show();
         }
 
         void SelectLoungeFilter(string key, string value)
         {
             ClosePopup();
+            ClearLoungePlaylistDrill(restoreParent: false);
             loungeSelections[key] = value;
             State.Invalidate();
             Show();
@@ -255,6 +400,11 @@ namespace ABPlayer
         bool DismissLoungeOverlay()
         {
             if (!visible || !InLounge) return false;
+            if (loungePlaylistActive)
+            {
+                ExitLoungePlaylist();
+                return true;
+            }
             if (!string.IsNullOrEmpty(State.Search))
             {
                 State.Search = "";
@@ -294,7 +444,7 @@ namespace ABPlayer
             At(header, "下一页", () => comicReader.TurnPage(1), r - 96f, y, 96f, height); r -= 96f + gap;
 
             string chapName = comicReader.ActiveChapter?.Label ?? "";
-            string titleStr = $"{comicReader.CurrentPage + 1} / {Math.Max(1, comicReader.TotalPages)}" +
+            string titleStr = $"{comicReader.DisplayPage} / {Math.Max(1, comicReader.TotalPages)}" +
                 (string.IsNullOrEmpty(chapName) ? "" : "  ·  " + chapName);
             var infoTxt = PanelText(header, "ComicPageInfo", titleStr, Style.labelSize, Style.ink, true);
             infoTxt.textWrappingMode = TextWrappingModes.NoWrap;
@@ -302,77 +452,148 @@ namespace ABPlayer
             Box(infoTxt.rectTransform, left, y, Mathf.Max(100f, r - left), height);
         }
 
+        void OpenLoungeSourcePicker()
+        {
+            var opts = new List<(string id, string label)>();
+            if (loungeChannels.Count > 0)
+            {
+                for (int i = 0; i < loungeChannels.Count; i++)
+                    opts.Add((loungeChannels[i].Id, loungeChannels[i].DisplayName));
+            }
+            else if (Network.ExternalSources.HasAnyEndpoint)
+            {
+                string epName = Network.ExternalSources.ActiveEndpoint?.Name ?? "在线来源";
+                opts.Add(("__online__", epName + "（在线）"));
+            }
+            opts.Add(("__local__", "本机目录"));
+            var store = Network.ExternalSources;
+            if (store.Endpoints.Count > 1)
+                opts.Add(("__endpoint__", "切换插件端点…"));
+
+            string currentId = loungeLocalMode ? "__local__" : (loungeChannels.Count > 0 ? loungeChannelId : "__online__");
+            Choose(loungeMusicMode ? "选择音乐源" : "选择漫画源", opts.ToArray(), currentId, id =>
+            {
+                ClosePopup();
+                if (id == "__local__") ToggleLoungeLocalMode(true);
+                else if (id == "__online__") ToggleLoungeLocalMode(false);
+                else if (id == "__endpoint__") OpenExternalEndpointMenu();
+                else SelectLoungeChannel(id);
+            });
+        }
+
         void BuildLoungeToolbar(float y, float height, float reserve)
         {
+            EnsureLoungeAudioBound();
             var store = Network.ExternalSources;
             var ep = store.ActiveEndpoint;
             float left = Style.inset;
             float right = Style.panel.x - Style.inset - reserve;
             float gap = 12f;
             float row2Y = 105f;
-            bool showFilters = !loungeLocalMode && loungeFilters.Count > 0 && string.IsNullOrEmpty(State.Search);
-            Presentation.SetHeaderHeight(Style.localHeader + (showFilters ? height + 14f : 0f));
+            // Always clean 2-row hierarchy (never a 3rd flat pill row eating the grid).
+            Presentation.SetHeaderHeight(Style.localHeader);
 
-            // Row 1: 漫画 / 音乐 + endpoint picker + 本机目录 + search box.
-            At(header, "漫画", () => SelectLoungeCategory(false), left, y, 102f, height, !loungeMusicMode);
-            left += 102f + gap;
-            At(header, "音乐", () => SelectLoungeCategory(true), left, y, 102f, height, loungeMusicMode);
-            left += 102f + gap;
+            // Row 1: [漫画][音乐] + Unified Source Dropdown (music/comic plugins + 本机目录) + Source Account + Search.
+            At(header, "漫画", () => SelectLoungeCategory(false), left, y, 96f, height, !loungeMusicMode);
+            left += 96f + gap;
+            At(header, "音乐", () => SelectLoungeCategory(true), left, y, 96f, height, loungeMusicMode);
+            left += 96f + gap;
 
-            if (store.HasAnyEndpoint && ep != null)
+            string srcLabel = loungeLocalMode
+                ? "本机目录"
+                : (CurrentLoungeChannel()?.DisplayName ?? (ep != null ? ep.Name : "本机目录"));
+            float srcW = Mathf.Clamp(srcLabel.Length * Style.labelSize * 0.95f + 56f, 134f, 238f);
+            var srcBtn = At(header, srcLabel, OpenLoungeSourcePicker, left, y, srcW, height, true);
+            if (Style.dropdownChevron) AddDropdownChevron(srcBtn, srcW);
+            left += srcW + gap;
+
+            string activePluginId = CurrentLoungePluginId();
+            if (!string.IsNullOrEmpty(activePluginId) &&
+                loungePluginAuth.TryGetValue(activePluginId, out var pluginAuth) &&
+                pluginAuth != null && pluginAuth.Supported && (pluginAuth.CanQr || pluginAuth.LoggedIn))
             {
-                bool multiEp = store.Endpoints.Count > 1;
-                string epLabel = ep.Name;
-                float epW = Mathf.Clamp(epLabel.Length * Style.labelSize * 0.9f + (multiEp ? 52f : 36f), 118f, 220f);
-                var epBtn = At(header, epLabel, () =>
+                string authCaption = pluginAuth.LoggedIn
+                    ? LoungeRules.FormatPluginAccountBadge(pluginAuth.Nickname, pluginAuth.Subtitle)
+                    : "跨屏登录";
+                float authW = Mathf.Clamp(authCaption.Length * Style.labelSize + 32f, 114f, 198f);
+                if (left + authW + 250f <= right)
                 {
-                    if (loungeLocalMode) ToggleLoungeLocalMode(false);
-                    else if (multiEp) OpenExternalEndpointMenu();
-                }, left, y, epW, height, !loungeLocalMode);
-                if (multiEp && Style.dropdownChevron) AddDropdownChevron(epBtn, epW);
-                left += epW + gap;
+                    At(header, authCaption, () =>
+                    {
+                        if (pluginAuth.LoggedIn) OpenLoungePluginAccountPopup(pluginAuth);
+                        else OpenLoungePluginQrPopup(pluginAuth.PluginId, pluginAuth.PluginName);
+                    }, left, y, authW, height, pluginAuth.LoggedIn);
+                    left += authW + gap;
+                }
             }
 
-            At(header, "本机目录", () => ToggleLoungeLocalMode(!loungeLocalMode), left, y, 124f, height, loungeLocalMode);
-            left += 124f + gap;
-
-            float searchW = Mathf.Min(430f, Mathf.Max(260f, right - left - 12f));
+            float searchW = Mathf.Min(420f, Mathf.Max(230f, right - left - 8f));
             float searchX = right - searchW;
             search = Input(header, State.Search,
                 loungeMusicMode ? "搜索音乐、歌手或歌单" : "搜索漫画关键词", Style, OnSearchSubmitted);
             Box((RectTransform)search.transform, searchX, Style.toolbarCenterY - Style.searchSize.y * 0.5f, searchW, Style.searchSize.y);
+            if (search.targetGraphic) search.targetGraphic.raycastPadding = new Vector4(0f, -6f, 0f, -6f);
             if (!string.IsNullOrEmpty(State.Search))
             {
                 var clearBtn = PillButton(search.transform, "×", () => { State.Search = ""; Reload(); }, Style, false, true, 20f);
                 clearBtn.name = "清除搜索";
                 var cr = (RectTransform)clearBtn.transform;
                 cr.anchorMin = cr.anchorMax = cr.pivot = new Vector2(1f, 0.5f);
-                cr.anchoredPosition = new Vector2(-64f, 0f);
+                cr.anchoredPosition = new Vector2(-72f, 0f);
                 cr.sizeDelta = new Vector2(40f, 40f);
+                if (search.textViewport) search.textViewport.offsetMax = new Vector2(-118f, search.textViewport.offsetMax.y);
             }
             Presentation.SetCancelPosition((RectTransform)search.transform);
 
-            // Row 2: Right-side Refresh & Plugin Subscription/Login buttons.
+            // Row 2 Right: Context action buttons (刷新 / 插件 / 进入舞台 / 播放全部).
             float r2Right = right;
-            At(header, "刷新", () => RefreshLounge(forceMetadata: true), r2Right - 96f, row2Y, 96f, height);
-            r2Right -= 108f;
+            At(header, "刷新", () => RefreshLounge(forceMetadata: !loungePlaylistActive), r2Right - 88f, row2Y, 88f, height);
+            r2Right -= 100f;
 
-            if (!loungeLocalMode && ep != null && ep.HasAuthUi)
+            if (!loungePlaylistActive && !loungeLocalMode && ep != null && ep.HasAuthUi)
             {
                 var activeMode = CurrentLoungeMode();
-                At(header, "订阅 / 插件", () =>
+                At(header, "插件", () =>
                 {
                     if (Network.ExternalSources.LaunchLocalAuth(ep, activeMode?.Id ?? ""))
                     {
                         loungePendingAuthRefresh = true;
                         Feedback("正在打开插件管理，返回后将自动刷新源列表…");
                     }
-                }, r2Right - 138f, row2Y, 138f, height);
-                r2Right -= 150f;
+                }, r2Right - 88f, row2Y, 88f, height);
+                r2Right -= 100f;
             }
 
-            // Row 2 Left: Search banner / Local breadcrumb / Explicit multi-source channel tabs.
+            var audioCtrl = LoungeAudioController.Instance;
+            if (loungeMusicMode && audioCtrl != null && audioCtrl.HasSong)
+            {
+                At(header, "进入舞台", () => LoungeMusicStage.EnterOrRecenter(false), r2Right - 118f, row2Y, 118f, height, true);
+                r2Right -= 130f;
+            }
+
+            // Row 2 Left: Playlist drill-in header / Search banner / Local breadcrumb / Active source sub-tabs.
             float r2Left = Style.inset;
+            if (loungePlaylistActive)
+            {
+                At(header, "← 返回", ExitLoungePlaylist, r2Left, row2Y, 108f, height);
+                r2Left += 120f;
+                if (loungePlaylistTracks.Count > 0)
+                {
+                    At(header, "▶ 播放全部", () =>
+                    {
+                        LoungeAudioController.Ensure(Network).PlayQueue(loungePlaylistTracks, loungePlaylistTracks[0]);
+                        Feedback("开始播放歌单：" + loungePlaylistTitle);
+                    }, r2Right - 134f, row2Y, 134f, height, true);
+                    r2Right -= 146f;
+                }
+                string plHeader = $"{loungePlaylistTitle}  ·  共 {loungePlaylistTracks.Count} 首";
+                var plTxt = PanelText(header, "LoungePlaylistTitle", plHeader, Style.labelSize, Style.ink);
+                plTxt.textWrappingMode = TextWrappingModes.NoWrap;
+                plTxt.overflowMode = SafeEllipsis(plTxt.font);
+                Box(plTxt.rectTransform, r2Left, row2Y, Mathf.Max(120f, r2Right - r2Left), height);
+                return;
+            }
+
             if (!string.IsNullOrEmpty(State.Search))
             {
                 At(header, "← 清除搜索", () => { State.Search = ""; Reload(); }, r2Left, row2Y, 146f, height, true);
@@ -386,22 +607,38 @@ namespace ABPlayer
             {
                 if (loungeLocalStack.Count > 0)
                 {
-                    At(header, "上一级", () =>
+                    At(header, "← 上一级", () =>
                     {
                         var prev = loungeLocalStack.Pop();
                         loungeLocalFolder = prev.folder;
                         loungeLocalName = prev.name;
                         Reload();
-                    }, r2Left, row2Y, 108f, height);
-                    r2Left += 120f;
+                    }, r2Left, row2Y, 118f, height);
+                    r2Left += 130f;
                     At(header, "根目录", () =>
                     {
                         loungeLocalStack.Clear();
                         loungeLocalFolder = "";
                         loungeLocalName = "";
                         Reload();
-                    }, r2Left, row2Y, 108f, height);
-                    r2Left += 120f;
+                    }, r2Left, row2Y, 98f, height);
+                    r2Left += 110f;
+                }
+                if (loungeMusicMode && State.Items.Count > 0)
+                {
+                    var localTracks = new List<LoungeItem>();
+                    foreach (var m in State.Items)
+                        if (m != null && loungeItemMap.TryGetValue(m.CanonicalKey, out var li) && li.Kind == LoungeKind.Track)
+                            localTracks.Add(li);
+                    if (localTracks.Count > 0)
+                    {
+                        At(header, "▶ 播放全部", () =>
+                        {
+                            LoungeAudioController.Ensure(Network).PlayQueue(localTracks, localTracks[0]);
+                            Feedback($"开始播放本机目录（共 {localTracks.Count} 首）");
+                        }, r2Right - 134f, row2Y, 134f, height, true);
+                        r2Right -= 146f;
+                    }
                 }
                 string locCaption = string.IsNullOrEmpty(loungeLocalName)
                     ? "Quest/" + LoungeFiles.PublicRelativePath
@@ -413,51 +650,31 @@ namespace ABPlayer
                 return;
             }
 
-            // Explicit horizontal source/channel tabs (identical UX to CatalogExternal!).
-            if (loungeChannels.Count > 0)
+            if (loungeFilters.Count > 0)
             {
-                float moreReserve = 136f + 12f;
-                int shown = 0;
-                for (int i = 0; i < loungeChannels.Count; i++)
-                {
-                    var ch = loungeChannels[i];
-                    string lbl = ch.DisplayName;
-                    float w = Mathf.Clamp(lbl.Length * Style.labelSize + 32f, 84f, 210f);
-                    bool needMore = i < loungeChannels.Count - 1 && r2Left + w + moreReserve > r2Right;
-                    if (needMore || r2Left + w > r2Right) break;
-                    string captured = ch.Id;
-                    At(header, lbl, () => SelectLoungeChannel(captured), r2Left, row2Y, w, height, captured == loungeChannelId);
-                    r2Left += w + 12f;
-                    shown++;
-                }
-                if (shown < loungeChannels.Count)
-                {
-                    var opts = loungeChannels.Select(c => (c.Id, c.DisplayName)).ToArray();
-                    bool selectedHidden = loungeChannels.FindIndex(c => c.Id == loungeChannelId) >= shown;
-                    string moreLbl = selectedHidden ? (CurrentLoungeChannel()?.DisplayName ?? "更多源") : $"更多源({loungeChannels.Count})";
-                    float mw = Mathf.Clamp(moreLbl.Length * Style.labelSize + 44f, 118f, 186f);
-                    var moreBtn = At(header, moreLbl, () => Choose(
-                        loungeMusicMode ? "切换音乐源" : "切换漫画源", opts, loungeChannelId,
-                        id => { ClosePopup(); SelectLoungeChannel(id); }), r2Left, row2Y, mw, height, selectedHidden);
-                    if (Style.dropdownChevron) AddDropdownChevron(moreBtn, mw);
-                }
+                BuildLoungeFilters(row2Y, height, r2Right);
+                return;
             }
-            else if (State.Loading)
+
+            if (State.Loading)
             {
-                var ltxt = PanelText(header, "LoungeLoading", "正在读取来源列表…", Style.labelSize, Style.muted);
+                var ltxt = PanelText(header, "LoungeLoading", "正在读取目录…", Style.labelSize, Style.muted);
                 Box(ltxt.rectTransform, r2Left, row2Y, Mathf.Max(140f, r2Right - r2Left), height);
+            }
+            else if (loungeChannels.Count > 0)
+            {
+                string chName = CurrentLoungeChannel()?.DisplayName ?? "";
+                var ctxt = PanelText(header, "LoungeSourceCaption", $"{chName}  ·  全部推荐", Style.labelSize, Style.muted);
+                Box(ctxt.rectTransform, r2Left, row2Y, Mathf.Max(140f, r2Right - r2Left), height);
             }
             else
             {
                 string hint = ep == null
-                    ? "未检测到外部插件，请安装 i短剧插件或切换到「本机目录」"
-                    : (loungeMusicMode ? "当前插件暂无音乐源，请点右侧「订阅 / 插件」导入或启用" : "当前插件暂无漫画源，请点右侧「订阅 / 插件」导入或启用");
+                    ? "未检测到外部插件，可点击上方切换「本机目录」"
+                    : (loungeMusicMode ? "当前插件暂无音乐源，请点右侧「插件」导入或启用" : "当前插件暂无漫画源，请点右侧「插件」导入或启用");
                 var htxt = PanelText(header, "LoungeHint", hint, Style.smallSize, Style.muted);
                 Box(htxt.rectTransform, r2Left, row2Y, Mathf.Max(140f, r2Right - r2Left), height);
             }
-
-            // Row 3: Direct clickable filter pills (e.g., 推荐歌单 / 官方榜单 / 每日推荐 / 私人 FM).
-            if (showFilters) BuildLoungeFilters(row2Y + height + 14f, height, right);
         }
 
         void BuildLoungeFilters(float y, float height, float right)
@@ -507,7 +724,11 @@ namespace ABPlayer
         {
             int version = state.Version;
             bool appending = !string.IsNullOrEmpty(cursor);
-            if (!appending) loungeItemMap.Clear();
+            if (!appending)
+            {
+                ClearLoungePlaylistDrill(restoreParent: false);
+                loungeItemMap.Clear();
+            }
 
             // Local device storage mode (Quest/Download/ABPlayer/Lounge).
             if (loungeLocalMode)
@@ -530,7 +751,7 @@ namespace ABPlayer
                 }
                 var localPage = new CatalogPage();
                 foreach (var item in localList.Items)
-                    localPage.Items.Add(WrapLoungeItem(item));
+                    localPage.Items.Add(WrapLoungeItem(loungeItemMap, item));
                 done?.Invoke(localPage);
                 yield break;
             }
@@ -544,11 +765,14 @@ namespace ABPlayer
             var client = Network.LoungeExternalClient;
             bool needToolbarRebuild = false;
 
+            bool forceMeta = loungeForceMetadataRefresh;
+            loungeForceMetadataRefresh = false;
+
             if (!loungeModesLoaded)
             {
                 List<ExternalModeInfo> modes = null;
                 string mErr = "";
-                yield return client.FetchModes(forceRefresh: true, (list, e) => { modes = list; mErr = e; });
+                yield return client.FetchModes(forceRefresh: forceMeta, (list, e) => { modes = list; mErr = e; });
                 if (state.Version != version) yield break;
                 if (!string.IsNullOrEmpty(mErr))
                 {
@@ -564,13 +788,13 @@ namespace ABPlayer
             var activeMode = CurrentLoungeMode();
             if (activeMode == null)
             {
-                if (needToolbarRebuild && visible && InLounge && header) { Clear(header); BuildToolbar(); }
+                if (needToolbarRebuild && visible && InLounge && header) RebuildToolbarOrDefer();
                 done?.Invoke(new CatalogPage { Message = loungeMusicMode ? "当前插件未提供音乐模式，请点「订阅 / 插件」导入音乐源" : "当前插件未提供漫画模式，请点「订阅 / 插件」导入漫画源" });
                 yield break;
             }
             if (!activeMode.Ready)
             {
-                if (needToolbarRebuild && visible && InLounge && header) { Clear(header); BuildToolbar(); }
+                if (needToolbarRebuild && visible && InLounge && header) RebuildToolbarOrDefer();
                 done?.Invoke(new CatalogPage { Message = activeMode.NeedsLogin ? "请点击「订阅 / 插件」导入或启用源后刷新" : "来源尚未就绪，请点刷新重试" });
                 yield break;
             }
@@ -582,7 +806,7 @@ namespace ABPlayer
             {
                 List<ExternalChannelTab> chs = null;
                 string cErr = "";
-                yield return client.FetchChannels(activeMode.Id, forceRefresh: true, (list, e) => { chs = list; cErr = e; });
+                yield return client.FetchChannels(activeMode.Id, forceRefresh: forceMeta, (list, e) => { chs = list; cErr = e; });
                 if (state.Version != version) yield break;
                 if (!string.IsNullOrEmpty(cErr))
                 {
@@ -599,6 +823,11 @@ namespace ABPlayer
                 }
                 loungeChannelsLoaded = true;
                 needToolbarRebuild = true;
+                EnsureLoungePluginAuthLoaded(CurrentLoungePluginId());
+            }
+            else if (!appending)
+            {
+                EnsureLoungePluginAuthLoaded(CurrentLoungePluginId());
             }
 
             CatalogPage rawPage = null;
@@ -611,7 +840,7 @@ namespace ABPlayer
             {
                 if (loungeChannels.Count == 0)
                 {
-                    if (needToolbarRebuild && visible && InLounge && header) { Clear(header); BuildToolbar(); }
+                    if (needToolbarRebuild && visible && InLounge && header) RebuildToolbarOrDefer();
                     done?.Invoke(new CatalogPage());
                     yield break;
                 }
@@ -652,20 +881,22 @@ namespace ABPlayer
                     Seconds = (int)card.Duration,
                     Extra = meta.ExtraJson
                 };
-                outPage.Items.Add(WrapLoungeItem(item, card.Cover));
+                outPage.Items.Add(WrapLoungeItem(loungeItemMap, item, card.Cover));
             }
 
-            if (visible && InLounge && !appending && header && !popover && (!search || !search.isFocused) && (needToolbarRebuild || loungeChannels.Count == 0))
+            if (visible && InLounge && !appending && header && !popover && (needToolbarRebuild || loungeChannels.Count == 0))
             {
-                Clear(header);
-                BuildToolbar();
+                RebuildToolbarOrDefer();
             }
             done?.Invoke(outPage);
         }
 
-        CatalogMedia WrapLoungeItem(LoungeItem item, string rawCoverUrl = null)
+        static CatalogMedia WrapLoungeItem(Dictionary<string, LoungeItem> map, LoungeItem item, string rawCoverUrl = null)
         {
-            string uri = "lounge:" + item.Kind + ":" + (item.Source?.Key ?? "local") + ":" + (item.Id ?? item.Title ?? Guid.NewGuid().ToString("N"));
+            string itemKey = !string.IsNullOrEmpty(item.Episode)
+                ? $"{item.Id}:{item.Episode}:{item.Index}"
+                : (item.Id ?? item.Title ?? Guid.NewGuid().ToString("N"));
+            string uri = "lounge:" + item.Kind + ":" + (item.Source?.Key ?? "local") + ":" + itemKey;
             string subtitle = item.Entitlement == "preview" ? "试听" : item.Kind switch
             {
                 LoungeKind.Folder => item.Artist ?? "文件夹",
@@ -685,7 +916,7 @@ namespace ABPlayer
                 Layout = "mono",
                 Projection = "flat"
             };
-            loungeItemMap[media.CanonicalKey] = item;
+            map[media.CanonicalKey] = item;
             return media;
         }
 
@@ -703,12 +934,21 @@ namespace ABPlayer
             }
             if (item.Kind == LoungeKind.Track)
             {
-                var tracks = new List<LoungeItem>();
-                foreach (var m in State.Items)
-                    if (m != null && loungeItemMap.TryGetValue(m.CanonicalKey, out var li) && li.Kind == LoungeKind.Track)
-                        tracks.Add(li);
-                if (tracks.Count == 0) tracks.Add(item);
+                List<LoungeItem> tracks;
+                if (loungePlaylistActive && loungePlaylistTracks.Count > 0)
+                {
+                    tracks = new List<LoungeItem>(loungePlaylistTracks);
+                }
+                else
+                {
+                    tracks = new List<LoungeItem>();
+                    foreach (var m in State.Items)
+                        if (m != null && loungeItemMap.TryGetValue(m.CanonicalKey, out var li) && li.Kind == LoungeKind.Track)
+                            tracks.Add(li);
+                    if (tracks.Count == 0) tracks.Add(item);
+                }
                 LoungeAudioController.Ensure(Network).PlayQueue(tracks, item);
+                EnsureLoungeAudioBound();
                 Feedback("正在播放：" + item.Label);
                 return;
             }
@@ -717,15 +957,86 @@ namespace ABPlayer
                 OpenComicChapter(new List<LoungeItem> { item }, item);
                 return;
             }
+            if (item.Kind == LoungeKind.Album)
+            {
+                OpenLoungePlaylistInline(item, isRefresh: false);
+                return;
+            }
 
-            // Comic or Music Playlist/Album -> load detail inside main-panel Popup!
+            // Comic detail -> chapter selector Popup.
             var panel = Popup(item.Label, 140f);
             int ver = ++loungeDetailVersion;
             var loading = PanelText(panel, "Loading",
-                item.Kind == LoungeKind.Album ? $"正在读取「{item.Label}」曲目列表…" : $"正在读取「{item.Label}」章节目录…",
+                $"正在读取「{item.Label}」章节目录…",
                 Style.labelSize, Style.muted);
             Box(loading.rectTransform, 24f, 20f, panel.rect.width - 180f, 50f);
             StartCoroutine(LoadLoungeDetailRoutine(item, ver));
+        }
+
+        void OpenLoungePlaylistInline(LoungeItem item, bool isRefresh)
+        {
+            if (item == null || item.Source == null) return;
+            ClosePopup();
+            int ver = ++loungeDetailVersion;
+            Feedback($"正在读取「{item.Label}」曲目列表…");
+            StartCoroutine(LoadLoungePlaylistInlineRoutine(item, ver, isRefresh));
+        }
+
+        IEnumerator LoadLoungePlaylistInlineRoutine(LoungeItem item, int ver, bool isRefresh)
+        {
+            var state = State;
+            int generation = state.Generation;
+            bool Stale() => ver != loungeDetailVersion || !InLounge || State != state || state.Generation != generation;
+            LoungeDetail detail = null;
+            string err = "";
+            yield return item.Source.Detail(item, (d, e) => { detail = d; err = e; });
+            if (Stale()) yield break;
+            if (detail == null || detail.Routes.Count == 0 || detail.Routes[0].items.Count == 0)
+            {
+                Feedback(string.IsNullOrEmpty(err) ? "歌单为空或加载失败" : err);
+                yield break;
+            }
+
+            var tracks = detail.Routes[0].items;
+            // Keep the visible page and its click targets together until all tracks are ready.
+            var rows = new List<CatalogMedia>(tracks.Count);
+            var map = new Dictionary<string, LoungeItem>(tracks.Count, StringComparer.Ordinal);
+            for (int i = 0; i < tracks.Count; i++)
+            {
+                var tr = tracks[i];
+                var media = WrapLoungeItem(map, tr, tr.Cover?.Url ?? item.Cover?.Url ?? "");
+                media.Title = $"{i + 1:00}  {tr.Label}";
+                rows.Add(media);
+                if ((i + 1) % 64 == 0 && i + 1 < tracks.Count)
+                {
+                    yield return null;
+                    if (Stale()) yield break;
+                }
+            }
+            if (!loungePlaylistActive && !isRefresh)
+            {
+                loungePlaylistReturnItems = new List<CatalogMedia>(state.Items);
+                loungePlaylistReturnMap = loungeItemMap;
+                loungePlaylistReturnNext = state.Next;
+                loungePlaylistReturnOffset = Offset;
+            }
+
+            // Invalidate any pending parent-page append before it can mix into this playlist.
+            state.Invalidate();
+            state.Items.AddRange(rows);
+            state.Loaded = true;
+            loungeItemMap = map;
+            loungePlaylistActive = true;
+            loungePlaylistSourceItem = item;
+            loungePlaylistTitle = !string.IsNullOrEmpty(detail.Title) ? detail.Title : item.Label;
+            loungePlaylistTracks = new List<LoungeItem>(tracks);
+
+            if (visible && InLounge && header)
+            {
+                Clear(header);
+                BuildToolbar();
+                DrawGrid(restore: true, reuseWindow: true);
+            }
         }
 
         IEnumerator LoadLoungeDetailRoutine(LoungeItem item, int ver)
@@ -749,17 +1060,9 @@ namespace ABPlayer
                 int ri = detail.Routes.FindIndex(r => r.id == targetRoute);
                 if (ri >= 0) loungeDetailRouteIdx = ri;
             }
-            if (item.Kind == LoungeKind.Album)
-            {
-                loungeDetailPage = 0;
-                RenderLoungePlaylistPopup(detail, item.Label);
-            }
-            else
-            {
-                int resumeIdx = ResolveComicResumeIndex(detail, loungeDetailRouteIdx, saved);
-                loungeDetailPage = Mathf.Max(0, resumeIdx / 32);
-                RenderLoungeComicDetailPopup(detail, item.Label, saved);
-            }
+            int resumeIdx = ResolveComicResumeIndex(detail, loungeDetailRouteIdx, saved);
+            loungeDetailPage = Mathf.Max(0, resumeIdx / 32);
+            RenderLoungeComicDetailPopup(detail, item.Label, saved);
         }
 
         static int ResolveComicResumeIndex(LoungeDetail detail, int routeIndex, (string route, string episode, int page, float ratio)? saved)
@@ -855,73 +1158,210 @@ namespace ABPlayer
             }
         }
 
-        void RenderLoungePlaylistPopup(LoungeDetail detail, string fallbackTitle)
+        void OpenLoungePluginAccountPopup(IdjPluginAuthProfile auth)
         {
-            const int perPage = 16;
-            const int cols = 2;
-            var items = detail.Routes[0].items;
-            int total = items.Count;
-            int totalPages = Math.Max(1, Mathf.CeilToInt(total / (float)perPage));
-            loungeDetailPage = Mathf.Clamp(loungeDetailPage, 0, totalPages - 1);
-            int start = loungeDetailPage * perPage;
-            int count = Mathf.Min(perPage, total - start);
-            int rows = Mathf.Max(1, Mathf.CeilToInt(count / (float)cols));
-
-            float y = 78f;
-            float gridH = rows * 58f;
-            float footH = 68f;
-            float totalH = y + gridH + footH + 16f;
-
-            string heading = !string.IsNullOrEmpty(detail.Title) ? detail.Title : fallbackTitle;
-            var panel = Popup(heading, totalH);
+            if (auth == null || string.IsNullOrEmpty(auth.PluginId)) return;
+            string title = string.IsNullOrEmpty(auth.PluginName) ? "音乐插件" : auth.PluginName;
+            var panel = Popup($"{title} · 账号管理", 220f);
             float innerW = panel.rect.width - 48f;
-            var titleTxt = PanelText(panel, "Title", $"{heading}   ·   共 {total} 首曲目", Style.headingSize, Style.ink);
-            titleTxt.font = Style.cardTemplate.Title.font;
-            Box(titleTxt.rectTransform, 24f, 12f, innerW - 140f, 52f);
+            string nick = string.IsNullOrEmpty(auth.Nickname) ? "已登录用户" : auth.Nickname;
+            string statusLine = string.IsNullOrEmpty(auth.Subtitle) ? $"当前账号：{nick}" : $"当前账号：{nick}  ·  {auth.Subtitle}";
+            var info = PanelText(panel, "AccountInfo", statusLine, Style.headingSize, Style.ink);
+            Box(info.rectTransform, 24f, 18f, innerW - 140f, 48f);
 
-            var audioCtrl = LoungeAudioController.Ensure(Network);
-            float cellPitch = innerW / cols;
-            float cellW = cellPitch - 14f;
-            for (int i = 0; i < count; i++)
+            var tip = PanelText(panel, "AccountTip", "登录状态由当前音乐插件管理。可用歌单和音质取决于账号权益。", Style.smallSize, Style.muted);
+            tip.textWrappingMode = TextWrappingModes.Normal;
+            Box(tip.rectTransform, 24f, 70f, innerW, 48f);
+
+            float bx = 24f;
+            float by = 136f;
+            At(panel, "刷新账号状态", () =>
             {
-                int idx = start + i;
-                var tr = items[idx];
-                bool isPlaying = audioCtrl && ReferenceEquals(audioCtrl.Track, tr);
-                string tag = tr.Entitlement == "preview" ? " [试听]" : "";
-                string artist = string.IsNullOrWhiteSpace(tr.Artist) ? "" : " · " + tr.Artist;
-                string lbl = $"{idx + 1:00}  {tr.Label}{artist}{tag}";
-                var btn = At(panel, lbl, () =>
+                ClosePopup();
+                Feedback($"正在刷新 {title} 账号状态…");
+                EnsureLoungePluginAuthLoaded(auth.PluginId, forceRefresh: true);
+            }, bx, by, 170f, 48f);
+            bx += 184f;
+
+            if (auth.CanQr)
+            {
+                At(panel, "跨屏切换账号", () => OpenLoungePluginQrPopup(auth.PluginId, title), bx, by, 170f, 48f, true);
+                bx += 184f;
+            }
+
+            At(panel, "退出登录", () =>
+            {
+                ClosePopup();
+                StartCoroutine(LogoutLoungePluginRoutine(auth.PluginId, title));
+            }, bx, by, 140f, 48f);
+        }
+
+        void OpenLoungePluginQrPopup(string pluginId, string pluginName)
+        {
+            if (string.IsNullOrEmpty(pluginId)) return;
+            string title = string.IsNullOrEmpty(pluginName) ? "音乐插件" : pluginName;
+            var panel = Popup($"{title} · 跨屏登录", 396f);
+            float w = panel.rect.width - 64f;
+            var heading = PanelText(panel, "Title", "在同一 Wi-Fi 下，用电脑浏览器打开下方地址", Style.headingSize, Style.ink);
+            Box(heading.rectTransform, 32f, 18f, w - 116f, 54f);
+            var code = PanelText(panel, "Pairing", "正在获取登录信息…", 36f, Style.ink);
+            code.enableAutoSizing = true;
+            code.fontSizeMin = 22f;
+            code.fontSizeMax = 36f;
+            Box(code.rectTransform, 32f, 84f, w, 76f);
+            var statusTxt = PanelText(panel, "Status", "", Style.labelSize, Style.ink);
+            statusTxt.textWrappingMode = TextWrappingModes.Normal;
+            Box(statusTxt.rectTransform, 32f, 162f, w, 76f);
+            var tip = PanelText(panel, "Privacy", "仅限可信的家庭网络。临时网页通过 HTTP 显示一次二维码，关闭窗口即停止配对。", Style.smallSize, Style.muted);
+            tip.textWrappingMode = TextWrappingModes.Normal;
+            Box(tip.rectTransform, 32f, 242f, w, 52f);
+            At(panel, "重新配对", () => OpenLoungePluginQrPopup(pluginId, title), 32f, 318f, 164f, 52f, true);
+            CleanupLoungePopupState();
+            loungeQrCoroutine = StartCoroutine(LoungePluginQrLoginRoutine(pluginId, title, code, statusTxt));
+        }
+
+        static IPAddress HeadsetWifi()
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            try
+            {
+                using var network = new AndroidJavaClass("java.net.NetworkInterface");
+                using var wifi = network.CallStatic<AndroidJavaObject>("getByName", "wlan0");
+                using var addresses = wifi?.Call<AndroidJavaObject>("getInetAddresses");
+                while (addresses != null && addresses.Call<bool>("hasMoreElements"))
                 {
-                    audioCtrl.PlayQueue(items, tr);
-                    ClosePopup();
-                    Feedback("正在播放：" + tr.Label);
-                }, 24f + (i % cols) * cellPitch, y + (i / cols) * 58f, cellW, 48f, isPlaying);
-                var txt = btn.GetComponentInChildren<TMP_Text>(true);
-                if (txt)
-                {
-                    txt.alignment = TextAlignmentOptions.MidlineLeft;
-                    txt.rectTransform.offsetMin = new Vector2(16f, 0f);
-                    txt.rectTransform.offsetMax = new Vector2(-16f, 0f);
+                    using var entry = addresses.Call<AndroidJavaObject>("nextElement");
+                    if (IPAddress.TryParse(entry.Call<string>("getHostAddress"), out var ip)
+                        && LoungeLoginRelay.PrivateV4(ip)) return ip;
                 }
             }
+            catch (AndroidJavaException) { }
+            return null;
+#else
+            return IPAddress.Loopback;
+#endif
+        }
 
-            float footY = totalH - 66f;
-            if (total > 0)
-                At(panel, "▶ 播放全部", () =>
-                {
-                    audioCtrl.PlayQueue(items, items[0]);
-                    ClosePopup();
-                    Feedback("开始播放歌单：" + heading);
-                }, 24f, footY, 180f, 48f, true);
-            if (totalPages > 1)
+        IEnumerator LoungePluginQrLoginRoutine(string pluginId, string title, TMP_Text code, TMP_Text statusTxt)
+        {
+            var bind = HeadsetWifi();
+            if (bind == null)
             {
-                if (loungeDetailPage > 0)
-                    At(panel, "上一页", () => { loungeDetailPage--; RenderLoungePlaylistPopup(detail, fallbackTitle); }, panel.rect.width - 372f, footY, 112f, 48f);
-                var pg = PanelText(panel, "TrPage", $"{start + 1}-{start + count} / {total}", Style.smallSize, Style.muted, true);
-                Box(pg.rectTransform, panel.rect.width - 256f, footY, 116f, 48f);
-                if (loungeDetailPage + 1 < totalPages)
-                    At(panel, "下一页", () => { loungeDetailPage++; RenderLoungePlaylistPopup(detail, fallbackTitle); }, panel.rect.width - 136f, footY, 112f, 48f);
+                code.text = "未找到可配对的 Wi-Fi 地址";
+                statusTxt.text = "请连接家庭 Wi-Fi 后重新配对。";
+                yield break;
             }
+            IdjPluginQrStart started = null;
+            yield return Network.LoungeExternalClient.StartIdjPluginQrLogin(pluginId, r => started = r);
+            if (!code || !statusTxt) yield break;
+            code.text = "";
+            if (started == null || !started.Ok)
+            {
+                statusTxt.text = $"获取二维码失败：{started?.Error ?? "未知错误"}";
+                yield break;
+            }
+            Texture2D qr = null;
+            try
+            {
+                qr = BilibiliLoginCode.Render(started.QrUrl);
+                if (qr) loungeLoginRelay = new LoungeLoginRelay(bind, qr.EncodeToPNG(), started.ExpiresInSec);
+            }
+            catch (Exception) { /* Never log provider URLs or pairing secrets. */ }
+            finally { if (qr) Destroy(qr); }
+            var relay = loungeLoginRelay;
+            if (relay == null)
+            {
+                statusTxt.text = "无法开启配对，请检查 Wi-Fi 或重新配对。";
+                yield break;
+            }
+            float deadline = Time.realtimeSinceStartup + started.ExpiresInSec;
+            float expires = Mathf.Min(deadline, Time.realtimeSinceStartup + 180);
+            code.text = $"{relay.Address}     配对码  {relay.Pin}";
+            while (!relay.Delivered && !relay.Closed && code && statusTxt && Time.realtimeSinceStartup < expires)
+            {
+                statusTxt.text = $"输入六位配对码，再用手机 {title} App 扫电脑上的二维码。   {Mathf.CeilToInt(expires - Time.realtimeSinceStartup)} 秒";
+                yield return new WaitForSecondsRealtime(.5f);
+            }
+            relay.Dispose();
+            if (!code || !statusTxt) yield break;
+            code.text = "";
+            if (!relay.Delivered)
+            {
+                statusTxt.text = "配对已关闭，请重新配对。";
+                yield break;
+            }
+            statusTxt.text = $"请用 {title} App 扫电脑上的二维码并确认登录。";
+            while (Time.realtimeSinceStartup < deadline && statusTxt)
+            {
+                yield return new WaitForSecondsRealtime(started.PollIntervalSec);
+                if (!statusTxt) yield break;
+                IdjPluginQrPoll polled = null;
+                yield return Network.LoungeExternalClient.PollIdjPluginQrLogin(pluginId, started.SessionId, r => polled = r);
+                if (!statusTxt) yield break;
+                if (polled == null || !polled.Ok) continue;
+
+                if (polled.Status == "scanned")
+                {
+                    statusTxt.text = string.IsNullOrEmpty(polled.Message) ? "已扫码，请在手机端确认登录…" : polled.Message;
+                }
+                else if (polled.Status == "confirmed")
+                {
+                    if (polled.Profile != null)
+                        loungePluginAuth[pluginId] = polled.Profile;
+                    else
+                        loungePluginAuth.Remove(pluginId);
+
+                    string acct = string.IsNullOrEmpty(polled.Account) ? "已登录" : polled.Account;
+                    string sub = string.IsNullOrEmpty(polled.Subtitle) ? "" : $"（{polled.Subtitle}）";
+                    loungeQrCoroutine = null;
+                    ClosePopup();
+                    Feedback($"已登录 {title}：{acct}{sub}");
+                    Network?.LoungeExternalClient?.ClearCache();
+                    State.Invalidate();
+                    if (visible && InLounge && header) { Clear(header); BuildToolbar(); }
+                    if (polled.Profile == null) EnsureLoungePluginAuthLoaded(pluginId, forceRefresh: true);
+                    Reload();
+                    yield break;
+                }
+                else if (polled.Status == "expired")
+                {
+                    statusTxt.text = string.IsNullOrEmpty(polled.Message) ? "二维码已过期，请点击「重新配对」" : polled.Message;
+                    yield break;
+                }
+                else if (polled.Status == "failed")
+                {
+                    statusTxt.text = string.IsNullOrEmpty(polled.Message) ? "登录已取消或失败，请点击「重新配对」" : polled.Message;
+                    yield break;
+                }
+            }
+            if (statusTxt) statusTxt.text = "二维码已过期，请点击「重新配对」";
+        }
+
+        IEnumerator LogoutLoungePluginRoutine(string pluginId, string title)
+        {
+            bool ok = false;
+            string err = "";
+            yield return Network.LoungeExternalClient.LogoutIdjPlugin(pluginId, (s, e) => { ok = s; err = e; });
+            if (!ok)
+            {
+                Feedback(string.IsNullOrEmpty(err) ? $"退出 {title} 失败" : err);
+                yield break;
+            }
+            bool hadCanQr = loungePluginAuth.TryGetValue(pluginId, out var prev) && prev != null && prev.CanQr;
+            loungePluginAuth[pluginId] = new IdjPluginAuthProfile
+            {
+                PluginId = pluginId,
+                PluginName = title,
+                Supported = hadCanQr,
+                CanQr = hadCanQr,
+                LoggedIn = false
+            };
+            Network?.LoungeExternalClient?.ClearCache();
+            State.Invalidate();
+            EnsureLoungePluginAuthLoaded(pluginId, forceRefresh: true);
+            if (visible && InLounge && header) { Clear(header); BuildToolbar(); }
+            Reload();
+            Feedback($"已退出 {title} 账号");
         }
 
         // ---------------- CloudDrive Direct Comic & Music Bridge ----------------
@@ -1123,6 +1563,203 @@ namespace ABPlayer
                 };
                 tracks.Add(tr);
                 if (ReferenceEquals(m, clicked) || m.Value == clicked.Value) target = tr;
+            }
+            if (target != null)
+            {
+                LoungeAudioController.Ensure(Network).PlayQueue(tracks, target);
+                Feedback("正在播放：" + target.Label);
+            }
+        }
+
+        sealed class DeviceDirectLoungeSource : ILoungeComicSource, ILoungeMusicSource
+        {
+            readonly List<LoungeFile> directPages;
+            public string Key => "device_folder";
+            public string Title => "头显本地";
+            public DeviceDirectLoungeSource(List<LoungeFile> pages = null) => directPages = pages;
+
+            public IEnumerator Browse(LoungeQuery query, Action<LoungeListing, string> done) { done(new LoungeListing(), ""); yield break; }
+            public IEnumerator Detail(LoungeItem item, Action<LoungeDetail, string> done) { done(new LoungeDetail { Title = item?.Title ?? "" }, ""); yield break; }
+
+            public IEnumerator Open(LoungeItem chapter, Action<LoungeChapter, string> done)
+            {
+                if (directPages != null)
+                {
+                    var ch = new LoungeChapter { Mode = "auto" };
+                    ch.Pages.AddRange(directPages);
+                    done(ch, "");
+                    yield break;
+                }
+                var result = new LoungeChapter { Mode = "auto" };
+                string error = "";
+                if (chapter?.File != null)
+                {
+                    yield return LoungeIO.Run(() => LoungeRules.ListPages(LoungeIO.OpenArchive(chapter.File)),
+                        (names, e) =>
+                        {
+                            error = e;
+                            if (names != null)
+                                foreach (string name in names) result.Pages.Add(chapter.File.WithEntry(name));
+                        });
+                }
+                done(result.Pages.Count > 0 ? result : null, result.Pages.Count > 0 ? "" : (string.IsNullOrEmpty(error) ? "这个漫画包里没有可读取的图片" : error));
+            }
+
+            public IEnumerator Save(LoungeItem chapter, int page, float ratio, bool finished) { yield break; }
+
+            public IEnumerator Play(LoungeItem track, string quality, Action<LoungeSong, string> done)
+            {
+                if (track?.File == null || string.IsNullOrEmpty(track.File.Url)) { done(null, "音频地址无效"); yield break; }
+                done(new LoungeSong
+                {
+                    Audio = track.File,
+                    Title = track.Title,
+                    Artist = track.Artist,
+                    Album = track.Album,
+                    Cover = track.Cover
+                }, "");
+                yield break;
+            }
+
+            public IEnumerator Lyrics(LoungeItem track, LoungeSong song, Action<LoungeLyrics> done)
+            {
+                if (track?.Lrc == null || string.IsNullOrEmpty(track.Lrc.Url)) { done(null); yield break; }
+                yield return LoungeIO.Run(() =>
+                {
+                    using var reader = new StreamReader(new MemoryStream(LoungeIO.Bytes(track.Lrc, false)), true);
+                    return LoungeLyrics.Parse(reader.ReadToEnd());
+                }, (lrc, _) => done(lrc));
+            }
+        }
+
+        static LoungeFile BuildDeviceLoungeFile(CatalogMedia media)
+        {
+            string url = !string.IsNullOrEmpty(media.DeviceFilePath)
+                ? media.DeviceFilePath
+                : (!string.IsNullOrEmpty(media.DeviceContentUri) ? media.DeviceContentUri : (media.Uri ?? ""));
+            return new LoungeFile { Name = media.Title, Id = media.Uri, Url = url, Size = media.FileBytes };
+        }
+
+        internal void OpenDeviceComicArchive(CatalogMedia clicked, IReadOnlyList<CatalogMedia> siblings)
+        {
+            if (clicked == null) return;
+            var source = new DeviceDirectLoungeSource();
+            var archives = new List<CatalogMedia>();
+            if (siblings != null)
+                foreach (var s in siblings)
+                    if (s != null && string.IsNullOrEmpty(s.Group) && LoungeRules.IsArchive(s.Title))
+                        archives.Add(s);
+            if (!archives.Exists(a => a.Key == clicked.Key)) archives.Add(clicked);
+            archives.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
+
+            var chapters = new List<LoungeItem>(archives.Count);
+            LoungeItem target = null;
+            for (int i = 0; i < archives.Count; i++)
+            {
+                var m = archives[i];
+                var ch = new LoungeItem
+                {
+                    Kind = LoungeKind.Chapter,
+                    Source = source,
+                    Id = "device:" + (m.Author ?? ""),
+                    Route = "device_archive",
+                    Episode = m.Uri,
+                    Index = i,
+                    Title = Path.GetFileNameWithoutExtension(m.Title ?? ""),
+                    File = BuildDeviceLoungeFile(m)
+                };
+                chapters.Add(ch);
+                if (ReferenceEquals(m, clicked) || m.Key == clicked.Key) target = ch;
+            }
+            if (target != null) OpenComicChapter(chapters, target);
+        }
+
+        internal void OpenDeviceComicImages(IReadOnlyList<CatalogMedia> images, string folderTitle, string folderKey, CatalogMedia clicked = null)
+        {
+            if (images == null || images.Count == 0) return;
+            var sorted = new List<CatalogMedia>(images);
+            sorted.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
+
+            var pageFiles = new List<LoungeFile>(sorted.Count);
+            int startPage = -1;
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                var m = sorted[i];
+                pageFiles.Add(BuildDeviceLoungeFile(m));
+                if (clicked != null && (ReferenceEquals(m, clicked) || m.Key == clicked.Key))
+                    startPage = i;
+            }
+            var source = new DeviceDirectLoungeSource(pageFiles);
+            var chapter = new LoungeItem
+            {
+                Kind = LoungeKind.Chapter,
+                Source = source,
+                Id = "device_images:" + (folderKey ?? "root"),
+                Route = "device_images",
+                Episode = folderKey ?? "root",
+                Index = 0,
+                Title = string.IsNullOrWhiteSpace(folderTitle) ? "头显本地" : folderTitle
+            };
+            OpenComicChapter(new List<LoungeItem> { chapter }, chapter, resume: startPage < 0, end: false, explicitStartPage: startPage);
+        }
+
+        internal void PlayDeviceAudio(CatalogMedia clicked, IReadOnlyList<CatalogMedia> siblings, string albumTitle)
+        {
+            if (clicked == null) return;
+            var source = new DeviceDirectLoungeSource();
+            var audios = new List<CatalogMedia>();
+            if (siblings != null)
+                foreach (var s in siblings)
+                    if (s != null && string.IsNullOrEmpty(s.Group) && LoungeRules.IsMusic(s.Title))
+                        audios.Add(s);
+            if (!audios.Exists(a => a.Key == clicked.Key)) audios.Add(clicked);
+            audios.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
+
+            LoungeFile folderCover = null;
+            var folderPhotos = deviceBrowser.GetAllCurrentFolderMediaByKind(DeviceMediaKind.Photo);
+            for (int i = 0; i < folderPhotos.Count; i++)
+            {
+                string n = (folderPhotos[i].Title ?? "").Trim();
+                if (n.Equals("cover.jpg", StringComparison.OrdinalIgnoreCase) ||
+                    n.Equals("folder.jpg", StringComparison.OrdinalIgnoreCase) ||
+                    n.Equals("cover.png", StringComparison.OrdinalIgnoreCase))
+                {
+                    folderCover = BuildDeviceLoungeFile(folderPhotos[i]);
+                    break;
+                }
+            }
+
+            var tracks = new List<LoungeItem>(audios.Count);
+            LoungeItem target = null;
+            for (int i = 0; i < audios.Count; i++)
+            {
+                var m = audios[i];
+                LoungeFile lrc = null;
+                if (!string.IsNullOrEmpty(m.DeviceLrcPath))
+                {
+                    lrc = new LoungeFile { Name = Path.GetFileName(m.DeviceLrcPath), Id = m.DeviceLrcPath, Url = m.DeviceLrcPath };
+                }
+                else if (!string.IsNullOrEmpty(m.DeviceFilePath))
+                {
+                    string candidate = Path.ChangeExtension(m.DeviceFilePath, ".lrc");
+                    if (!string.IsNullOrEmpty(candidate) && File.Exists(candidate))
+                        lrc = new LoungeFile { Name = Path.GetFileName(candidate), Id = candidate, Url = candidate };
+                }
+                var tr = new LoungeItem
+                {
+                    Kind = LoungeKind.Track,
+                    Source = source,
+                    Id = m.Uri,
+                    Index = i,
+                    Title = Path.GetFileNameWithoutExtension(m.Title ?? ""),
+                    Artist = "头显本地",
+                    Album = string.IsNullOrWhiteSpace(albumTitle) ? "头显本地" : albumTitle,
+                    File = BuildDeviceLoungeFile(m),
+                    Cover = folderCover,
+                    Lrc = lrc
+                };
+                tracks.Add(tr);
+                if (ReferenceEquals(m, clicked) || m.Key == clicked.Key) target = tr;
             }
             if (target != null)
             {

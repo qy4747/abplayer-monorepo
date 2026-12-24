@@ -31,6 +31,7 @@ namespace ABPlayer
 
         public bool BilingualTranslate;
         public string TranslatorReason = "";
+        public PcEnhanceCapabilities Enhance = PcEnhanceCapabilities.Unavailable();
         // Navigation describes configured pages. Network actions additionally require availability.
         public bool CanBrowseAvm => IsAvmConfigured;
         public bool CanBrowsePcFolders => IsAvmConfigured;
@@ -41,6 +42,7 @@ namespace ABPlayer
         public string ConversionError = "";
         public bool IsSpatialOnline => IsSpatialConfigured && SpatialStatus == ServiceAvailability.Online;
         public bool CanUseRtx3D => IsSpatialOnline && string.IsNullOrEmpty(ConversionError);
+        public bool CanUsePcEnhance => IsSpatialOnline && Enhance != null && Enhance.Available;
         public bool CanShowTasks => IsSpatialConfigured;
         public bool CanTranslate => IsSpatialOnline && BilingualTranslate;
     }
@@ -181,9 +183,12 @@ namespace ABPlayer
         public string PartLabel = "";
         public int AvmMovieId;
         public int AvmFileId;
+        internal PcHdrRoute PcHdr;
         public string Title = "";
         public string Author = "";
         public long AuthorMid;
+        public string ExternalAuthorId = "";
+        public string ExternalModeId = "";
         public string AuthorAvatarUrl = "";
         public string CoverUrl = "";
         public string ViewType = "";
@@ -333,6 +338,7 @@ namespace ABPlayer
                 ["authVersion"] = AuthVersion,
                 ["activeQuality"] = ActiveQuality ?? ""
             };
+            if (PcHdr == PcHdrRoute.Original) root["picoHdrOriginal"] = true;
             if (IsBilibiliDash && (BilibiliTrialRevision.HasValue || BilibiliPlaybackSettings.OverseasCompatibility))
                 root["bilibiliRangeCompat"] = true;
             if (VideoTrack != null) root["videoTrack"] = VideoTrack.ToJson();

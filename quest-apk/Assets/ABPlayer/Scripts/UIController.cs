@@ -23,6 +23,9 @@ namespace ABPlayer
         CanvasGroup[] groups;
         RayInteractable[][] surfaces;
         Vector3[] standard;
+        Quaternion[] standardRot;
+        float swipeCylinderRadius;
+        float lastHandleW = -1f, lastHandleH = -1f, lastHandleLocalR = -1f;
         readonly Tween fade = new();
         bool inFeed, photoViewing, comicViewing, comicTopBarVisible, pressedOnUI, pressedOnScreen, suppressNextPinchClick;
         bool settingsOverlay, restoreChrome, hideOnFirstFrame, swipeHidden;
@@ -78,12 +81,14 @@ namespace ABPlayer
             chrome = new[] { LeftTabPanelTransform, SizeControllerTransform, LeftSizeControllerTransform, TopbarTransform, PositionControllerTransform };
             topbarHoverSurface = TopbarTransform ? TopbarTransform.GetComponent<RayInteractable>() : null;
             standard = new Vector3[chrome.Length];
+            standardRot = new Quaternion[chrome.Length];
             groups = new CanvasGroup[chrome.Length];
             surfaces = new RayInteractable[chrome.Length][];
             for (int i = 0; i < chrome.Length; i++)
             {
                 if (!chrome[i]) continue;
                 standard[i] = chrome[i].localPosition;
+                standardRot[i] = chrome[i].localRotation;
                 groups[i] = chrome[i].GetComponent<CanvasGroup>();
                 if (groups[i] && (chrome[i] == SizeControllerTransform || chrome[i] == LeftSizeControllerTransform || chrome[i] == PositionControllerTransform))
                     handleFades[groups[i]] = new Tween();
@@ -105,6 +110,7 @@ namespace ABPlayer
             }
             viewSubscription = PlayerApp.GetViewModel()?.CurrentView.Subscribe(OnViewChanged);
             if (myVulkanSurfacePlugin) aspectSubscription = myVulkanSurfacePlugin.AspectRatio.Subscribe(ApplyAspect);
+            ScreenCurvature.Changed += OnScreenCurvatureChanged;
             EnvironmentDockButton.EnsureCreated(this);
             LoungeMusicDockButton.EnsureCreated(this);
         }
@@ -114,6 +120,7 @@ namespace ABPlayer
             ResetTiltImmediate();
             viewSubscription?.Dispose();
             aspectSubscription?.Dispose();
+            ScreenCurvature.Changed -= OnScreenCurvatureChanged;
             if (detector)
             {
                 detector.OnPinchStart.RemoveListener(RememberTarget);
@@ -129,8 +136,21 @@ namespace ABPlayer
         public void OnViewChanged(ViewModel.PlayerView view)
         {
             if (view == null) return;
+            bool wasInFeed = inFeed;
             inFeed = view.IsFeedStream;
-            if (inFeed) { photoViewing = false; comicViewing = false; comicTopBarVisible = false; }
+            if (inFeed)
+            {
+                photoViewing = false;
+                comicViewing = false;
+                comicTopBarVisible = false;
+                if (!wasInFeed)
+                {
+                    if (!topBar) topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
+                    topBar?.CloseAllAdjustments();
+                    EnvironmentDockButton.Instance?.ClosePopup();
+                    LoungeMusicDockButton.Instance?.ClosePopup();
+                }
+            }
             FixedVenueAdapter.OnFeed(inFeed);
             if (inFeed)
             {
@@ -144,7 +164,12 @@ namespace ABPlayer
                 resumeControls = ResumeControls.KeepVisible;
                 isImmersiveUIMode = false;
                 for (int i = 0; i < chrome.Length; ++i)
-                    if (chrome[i] && (chrome[i]!=TopbarTransform || !CatalogHomeView.Instance)) chrome[i].localPosition = standard[i];
+                {
+                    if (!chrome[i] || (chrome[i]==TopbarTransform && CatalogHomeView.Instance)) continue;
+                    chrome[i].localPosition = standard[i];
+                    if (standardRot != null && i < standardRot.Length) chrome[i].localRotation = standardRot[i];
+                }
+                lastHandleLocalR = -1f;
                 NotifyControllerPositionsUpdated();
             }
             ShowChrome(!InMediaView || !isImmersiveUIMode, 0f);
@@ -158,8 +183,14 @@ namespace ABPlayer
                 if (active && !inFeed && !photoViewing) ApplyComicScale(readerScale);
                 return;
             }
+            bool enteringComic = !comicViewing && active;
             comicViewing = active;
             comicTopBarVisible = nextTop;
+            if (enteringComic)
+            {
+                EnvironmentDockButton.Instance?.ClosePopup();
+                LoungeMusicDockButton.Instance?.ClosePopup();
+            }
             if (!inFeed && !photoViewing)
             {
                 if (active)
@@ -190,6 +221,7 @@ namespace ABPlayer
                 out float sizeHandleX,
                 out float sizeHandleY,
                 out float positionBarY);
+            ResetFlatCornerHandles();
             SetXY(SizeControllerTransform, sizeHandleX, sizeHandleY);
             SetXY(LeftSizeControllerTransform, -sizeHandleX, sizeHandleY);
             var presentation = CatalogHomeView.Instance?.Presentation;
@@ -209,7 +241,13 @@ namespace ABPlayer
             CancelScreenSwipe();
             ResetTiltImmediate();
             hasRestScreenPose = false;
+            bool enteringPhoto = !photoViewing && active;
             photoViewing = active;
+            if (enteringPhoto)
+            {
+                EnvironmentDockButton.Instance?.ClosePopup();
+                LoungeMusicDockButton.Instance?.ClosePopup();
+            }
             FixedVenueAdapter.OnPhoto(active);
             if (active)
             {
@@ -242,6 +280,7 @@ namespace ABPlayer
             PhotoViewerRules.ComputePhotoDisplaySize(aspect, out float w, out float h);
             CatalogHomeView.Instance?.ApplyPhotoScreenScale(w, h);
             PhotoViewerRules.ComputePhotoHandleHalfExtents(w, h, out float handleHalfW, out float handleHalfH);
+            ResetFlatCornerHandles();
             SetXY(SizeControllerTransform, handleHalfW - PhotoViewerRules.HandleCornerInsetX, -handleHalfH - .031f);
             SetXY(LeftSizeControllerTransform, -handleHalfW + PhotoViewerRules.HandleCornerInsetX, -handleHalfH - .031f);
             var presentation = CatalogHomeView.Instance?.Presentation;
@@ -300,8 +339,7 @@ namespace ABPlayer
             float ratio = Mathf.Clamp(aspect, .2f, 5f);
             float h = 2.232f / (1f + .6f * ratio), w = ratio * h;
             screen.localScale = new Vector3(w, h, screen.localScale.z);
-            SetXY(SizeControllerTransform, .5f * w - .05f, -.5f * h - .031f);
-            SetXY(LeftSizeControllerTransform, -.5f * w + .05f, -.5f * h - .031f);
+            ApplyCornerHandleCurveLayout(screen, w, h, force: true);
             var presentation=CatalogHomeView.Instance?.Presentation;
             if (FixedVenueAdapter.IsSeated) h = 1.08f;
             if(presentation) presentation.SetVideoHeight(h);
@@ -311,14 +349,92 @@ namespace ABPlayer
             NotifyControllerPositionsUpdated();
         }
 
+        void OnScreenCurvatureChanged()
+        {
+            if (inFeed && !photoViewing && !comicViewing)
+            {
+                var screen = Relighted.Instance ? Relighted.Instance.screenTransform : null;
+                if (screen) ApplyCornerHandleCurveLayout(screen, screen.localScale.x, screen.localScale.y, force: true);
+            }
+            myVulkanSurfacePlugin?.HandleScreenTransformUpdated();
+        }
+
+        bool ApplyCornerHandleCurveLayout(Transform screen, float w, float h, bool force)
+        {
+            if (!screen || FixedVenueAdapter.IsSeated || photoViewing || comicViewing) return false;
+            float localR = ScreenCurvature.ResolveEffectiveLocalRadius(screen);
+            const float eps = 0.001f;
+            if (!force &&
+                Mathf.Abs(w - lastHandleW) <= eps &&
+                Mathf.Abs(h - lastHandleH) <= eps &&
+                Mathf.Abs(localR - lastHandleLocalR) <= eps)
+                return false;
+
+            lastHandleW = w;
+            lastHandleH = h;
+            lastHandleLocalR = localR;
+
+            float y = -.5f * h - .031f;
+            float halfW = .5f * w;
+            // Keep corner handles strictly in UIParent's flat plane (z = restZ, rot = restRot)
+            // while tracking the projected horizontal wing span of the curved screen so
+            // UIParent's flat SharedOVROverlayCanvas never shifts bounds.center.z forward off z=0
+            // and dock collider clearance calculations remain coplanar.
+            if (SizeControllerTransform)
+            {
+                float restZ = standard != null && standard.Length > 1 ? standard[1].z : SizeControllerTransform.localPosition.z;
+                Quaternion restRot = standardRot != null && standardRot.Length > 1 ? standardRot[1] : Quaternion.identity;
+                ScreenCurvatureRules.EvaluateCylinderCornerHandle(halfW, y, localR, 1f, .05f, restZ,
+                    out float rx, out float ry, out _, out _);
+                SizeControllerTransform.localPosition = new Vector3(rx, ry, restZ);
+                SizeControllerTransform.localRotation = restRot;
+            }
+            if (LeftSizeControllerTransform)
+            {
+                float restZ = standard != null && standard.Length > 2 ? standard[2].z : LeftSizeControllerTransform.localPosition.z;
+                Quaternion restRot = standardRot != null && standardRot.Length > 2 ? standardRot[2] : Quaternion.identity;
+                ScreenCurvatureRules.EvaluateCylinderCornerHandle(halfW, y, localR, -1f, .05f, restZ,
+                    out float lx, out float ly, out _, out _);
+                LeftSizeControllerTransform.localPosition = new Vector3(lx, ly, restZ);
+                LeftSizeControllerTransform.localRotation = restRot;
+            }
+            return true;
+        }
+
+        void ResetFlatCornerHandles()
+        {
+            lastHandleLocalR = -1f;
+            if (SizeControllerTransform && standard != null && standard.Length > 1)
+            {
+                var p = SizeControllerTransform.localPosition;
+                SizeControllerTransform.localPosition = new Vector3(p.x, p.y, standard[1].z);
+                if (standardRot != null && standardRot.Length > 1) SizeControllerTransform.localRotation = standardRot[1];
+            }
+            if (LeftSizeControllerTransform && standard != null && standard.Length > 2)
+            {
+                var p = LeftSizeControllerTransform.localPosition;
+                LeftSizeControllerTransform.localPosition = new Vector3(p.x, p.y, standard[2].z);
+                if (standardRot != null && standardRot.Length > 2) LeftSizeControllerTransform.localRotation = standardRot[2];
+            }
+        }
+
         static void SetXY(Transform target, float x, float y)
         {
             if (target) target.localPosition = new Vector3(x, y, target.localPosition.z);
         }
 
+        static bool CanPoint(RayInteractor ray)
+        {
+#if ABPLAYER_PICO
+            // An idle gaze selector remains subscribed and may retain its previous candidate.
+            if (ray && ray.State == InteractorState.Disabled) return false;
+#endif
+            return ray && ray.isActiveAndEnabled;
+        }
+
         public bool PointingAtUI()
         {
-            static bool OnUI(RayInteractor ray) => ray && ray.isActiveAndEnabled && ray.HasCandidate;
+            static bool OnUI(RayInteractor ray) => CanPoint(ray) && ray.HasCandidate;
             var common = ABPlayer.Interaction.CommonData.Instance;
             return OnUI(leftRayInteractor) || OnUI(rightRayInteractor) ||
                    (common && (OnUI(common.leftHandRayInteractor) || OnUI(common.rightHandRayInteractor)));
@@ -335,12 +451,12 @@ namespace ABPlayer
         {
             var screen = ResolveActiveMediaScreen();
             if (!screen || !screen.gameObject.activeInHierarchy) return false;
-            if (preferredRay && preferredRay.isActiveAndEnabled) return RayHitsScreen(preferredRay.Ray, screen);
+            if (CanPoint(preferredRay)) return RayHitsScreen(preferredRay.Ray, screen);
             var common = ABPlayer.Interaction.CommonData.Instance;
-            if (rightRayInteractor && rightRayInteractor.isActiveAndEnabled && RayHitsScreen(rightRayInteractor.Ray, screen)) return true;
-            if (leftRayInteractor && leftRayInteractor.isActiveAndEnabled && RayHitsScreen(leftRayInteractor.Ray, screen)) return true;
-            if (common && common.rightHandRayInteractor && common.rightHandRayInteractor.isActiveAndEnabled && RayHitsScreen(common.rightHandRayInteractor.Ray, screen)) return true;
-            if (common && common.leftHandRayInteractor && common.leftHandRayInteractor.isActiveAndEnabled && RayHitsScreen(common.leftHandRayInteractor.Ray, screen)) return true;
+            if (CanPoint(rightRayInteractor) && RayHitsScreen(rightRayInteractor.Ray, screen)) return true;
+            if (CanPoint(leftRayInteractor) && RayHitsScreen(leftRayInteractor.Ray, screen)) return true;
+            if (common && CanPoint(common.rightHandRayInteractor) && RayHitsScreen(common.rightHandRayInteractor.Ray, screen)) return true;
+            if (common && CanPoint(common.leftHandRayInteractor) && RayHitsScreen(common.leftHandRayInteractor.Ray, screen)) return true;
             return false;
         }
 
@@ -356,6 +472,26 @@ namespace ABPlayer
             if (!screen) return false;
             Vector3 dir = ray.direction;
             if (dir.sqrMagnitude < 1e-6f) return false;
+            float w = Mathf.Abs(screen.lossyScale.x);
+            float h = Mathf.Abs(screen.lossyScale.y);
+            float radius = screen == Relighted.GetScreenTransform()
+                ? ScreenCurvature.ResolveEffectiveRadius(screen)
+                : 0f;
+            if (radius > 0f && w > 1e-4f && h > 1e-4f)
+            {
+                Quaternion invRot = Quaternion.Inverse(screen.rotation);
+                Vector3 ro = invRot * (ray.origin - screen.position);
+                Vector3 rd = invRot * dir;
+                if (ScreenCurvatureRules.TryIntersectRayCylinderScreen(
+                    ro.x, ro.y, ro.z, rd.x, rd.y, rd.z,
+                    w, h, radius, 0.05f, 25f, requireBounds: false,
+                    out float nx, out float ny, out _))
+                {
+                    localXY = new Vector2(nx, ny);
+                    return true;
+                }
+                return false;
+            }
             Vector3 normal = screen.forward;
             float denom = Vector3.Dot(dir, normal);
             if (Mathf.Abs(denom) < 1e-4f) return false;
@@ -519,6 +655,13 @@ namespace ABPlayer
 
         void Update()
         {
+            if (inFeed && !photoViewing && !comicViewing && !FixedVenueAdapter.IsSeated &&
+                myVulkanSurfacePlugin && !myVulkanSurfacePlugin.IsPanoMode.Value)
+            {
+                var liveScreen = Relighted.Instance ? Relighted.Instance.screenTransform : null;
+                if (liveScreen && ApplyCornerHandleCurveLayout(liveScreen, liveScreen.localScale.x, liveScreen.localScale.y, force: false))
+                    NotifyControllerPositionsUpdated();
+            }
             if (inFeed && !settingsOverlay && myVulkanSurfacePlugin && (hideOnFirstFrame || swipeHidden))
             {
                 if (myVulkanSurfacePlugin.PlaybackError != null &&
@@ -558,6 +701,26 @@ namespace ABPlayer
             normLocalXY = Vector2.zero;
             Vector3 dir = ray.direction;
             if (dir.sqrMagnitude < 1e-6f) return false;
+            if (swipeCylinderRadius > 0f)
+            {
+                Vector3 relOrigin = ray.origin - swipePlaneOrigin;
+                float roX = Vector3.Dot(relOrigin, swipePlaneRight);
+                float roY = Vector3.Dot(relOrigin, swipePlaneUp);
+                float roZ = Vector3.Dot(relOrigin, swipePlaneNormal);
+                float rdX = Vector3.Dot(dir, swipePlaneRight);
+                float rdY = Vector3.Dot(dir, swipePlaneUp);
+                float rdZ = Vector3.Dot(dir, swipePlaneNormal);
+                if (ScreenCurvatureRules.TryIntersectRayCylinderScreen(
+                    roX, roY, roZ, rdX, rdY, rdZ,
+                    Mathf.Max(0.2f, swipePlaneScale.x), Mathf.Max(0.2f, swipePlaneScale.y),
+                    swipeCylinderRadius, 0.05f, 25f, requireBounds: false,
+                    out float nx, out float ny, out _))
+                {
+                    normLocalXY = new Vector2(nx, ny);
+                    return true;
+                }
+                return false;
+            }
             float denom = Vector3.Dot(dir, swipePlaneNormal);
             if (Mathf.Abs(denom) < 1e-4f) return false;
             float t = Vector3.Dot(swipePlaneOrigin - ray.origin, swipePlaneNormal) / denom;
@@ -621,6 +784,7 @@ namespace ABPlayer
             swipePlaneScale = new Vector2(
                 Mathf.Max(0.2f, Mathf.Abs(screen.lossyScale.x)),
                 Mathf.Max(0.2f, Mathf.Abs(screen.lossyScale.y)));
+            swipeCylinderRadius = photoViewing ? 0f : ScreenCurvature.ResolveEffectiveRadius(screen);
 
             if (detector && detector.HasActiveGestureWorldPosition)
             {
@@ -876,6 +1040,7 @@ namespace ABPlayer
             }
             if (pressedOnScreen && PointingAtScreen(detector ? detector.ActiveGestureRay : null))
             {
+                if (detector && !detector.ConfirmedScreenClick) return;
                 var vpm = PlayerApp.GetVideoPlayerManager();
                 if (vpm != null) vpm.TogglePlayPause();
                 else myVulkanSurfacePlugin.TogglePlayPause();

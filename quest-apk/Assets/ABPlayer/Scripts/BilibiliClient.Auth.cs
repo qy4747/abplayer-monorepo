@@ -203,6 +203,9 @@ namespace ABPlayer
             favFoldersAuthVersion = -1;
             viewCache.Clear();
             dashCache.Clear();
+            regionRankCache.Clear();
+            recommendFreshIdx = 0;
+            regionFeedDisplayId = 0;
             AuthChanged?.Invoke();
             return persistCleared;
         }
@@ -531,6 +534,9 @@ namespace ABPlayer
             favFoldersAuthVersion = -1;
             viewCache.Clear();
             dashCache.Clear();
+            regionRankCache.Clear();
+            recommendFreshIdx = 0;
+            regionFeedDisplayId = 0;
             AuthChanged?.Invoke();
 
             res.Status = "confirmed";

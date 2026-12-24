@@ -263,6 +263,68 @@ namespace ABPlayer
             static readonly int Chat = Shader.PropertyToID("_ABPSceneChat");
             readonly List<(Animator target, int name)> links = new();
 
+
+            static readonly int Focus = Animator.StringToHash("ABPFocus");
+            static readonly int Pet = Animator.StringToHash("ABPPet");
+            static readonly int Choice = Animator.StringToHash("ABPChoice");
+            static readonly int Dark = Animator.StringToHash("ABPDark");
+            static readonly int Flash = Animator.StringToHash("ABPFlash");
+            readonly List<(Transform point, int number)> targets = new();
+            readonly bool look, touch;
+            readonly System.Random random;
+            int focus, pet, choice;
+            float nextRoll, nextSample, heldUntil, lastLuma, darkTime, nextFlash, flashUntil;
+            bool hasLuma;
+
+            static bool HandPoint(bool left, out Vector3 point)
+            {
+                point = default;
+#if ABPLAYER_PICO
+                var rig = Interaction.CommonData.GetOVRCameraRig();
+                if (!rig) return false;
+                var hand = left ? rig.leftPinch : rig.rightPinch;
+                if (!hand || !hand.TryWavePose(out _, out _, out point, out _)) return false;
+#else
+                var hand = left ? Interaction.CommonData.getLeftHand() : Interaction.CommonData.getRightHand();
+                if (!hand || !hand.isActiveAndEnabled || !hand.IsConnected || !hand.IsHighConfidence ||
+                    hand.GetFingerIsPinching(Oculus.Interaction.Input.HandFinger.Index) ||
+                    !hand.GetJointPose(Oculus.Interaction.Input.HandJointId.HandMiddleTip, out var tip)) return false;
+                point = tip.position;
+#endif
+                return true;
+            }
+
+            void SampleTargets(float now)
+            {
+                if (targets.Count==0 || now<nextSample) return;
+                nextSample=now+.045f;
+                focus=0;
+                if (now>=heldUntil) pet=0;
+                var rig=Interaction.CommonData.GetOVRCameraRig();
+                if (!rig || !rig.centerEyeAnchor) { pet=0; return; }
+                var eye=rig.centerEyeAnchor;
+                Vector3 left=default, right=default;
+                bool hands=touch && !Interaction.CommonData.IsPanelGrabActive;
+                bool l=hands && HandPoint(true,out left), r=hands && HandPoint(false,out right);
+                float best=.991f, nearest=.16f;
+                foreach (var (point,number) in targets)
+                {
+                    if (!point || !point.gameObject.activeInHierarchy) continue;
+                    var d=point.position-eye.position;
+                    float align=Vector3.Dot(eye.forward,d.normalized);
+                    if (align>best) { best=align; focus=number; }
+                    if (!l && !r) continue;
+                    var head=point.position+Vector3.up*.05f;
+                    float distance=Mathf.Min(l ? Vector3.Distance(left,head) : 10, r ? Vector3.Distance(right,head) : 10);
+                    if (distance<nearest)
+                    {
+                        nearest=distance;
+                        pet=number;
+                        heldUntil=now+.65f;
+                    }
+                }
+            }
+
             public Motion(GameObject root)
             {
                 foreach (var a in root.GetComponentsInChildren<Animator>(true))
@@ -271,22 +333,57 @@ namespace ABPlayer
                     foreach (var p in a.parameters)
                     {
                         int id=p.nameHash;
-                        if ((p.type==AnimatorControllerParameterType.Bool && (id==Playing || id==Video || id==Photo)) ||
+                        if ((p.type==AnimatorControllerParameterType.Bool && (id==Playing || id==Video || id==Photo || id==Dark || id==Flash)) ||
                             (p.type==AnimatorControllerParameterType.Float && id==Seconds) ||
-                            (p.type==AnimatorControllerParameterType.Int && (id==Reaction || id==Comments)))
+                            (p.type==AnimatorControllerParameterType.Int && (id==Reaction || id==Comments || id==Focus || id==Pet || id==Choice)))
+                        {
                             links.Add((a,id));
+                            if (id==Focus) look=true;
+                            if (id==Pet) touch=true;
+                            if (id==Choice) random ??= new System.Random();
+                        }
                     }
                 }
+                if (look || touch)
+                    foreach (var t in root.GetComponentsInChildren<Transform>(true))
+                    {
+                        var name=t.name;
+                        if (name.StartsWith("ABPFocus",StringComparison.Ordinal) &&
+                            int.TryParse(name.AsSpan(8),out int n) && n>0 && n<=32)
+                            targets.Add((t,n));
+                    }
             }
 
             public void Tick(in EnvironmentFilmFrame frame, bool playing, float seconds)
             {
                 if (links.Count==0) return;
+                float now=Time.unscaledTime;
+                if (random!=null && now>=nextRoll)
+                {
+                    choice=(choice+random.Next(1,7))%7;
+                    nextRoll=now+3.7f;
+                }
+                SampleTargets(now);
+                bool linked=playing && frame.HasVideo && frame.HasLinkedImage;
+                float dt=Mathf.Min(Time.unscaledDeltaTime,.12f);
+                darkTime=linked && frame.Luminance<.13f ? Mathf.Min(6,darkTime+dt) : Mathf.Max(0,darkTime-4*dt);
+                if (linked && hasLuma && now>=nextFlash && frame.Luminance-lastLuma>.29f)
+                {
+                    flashUntil=now+.34f;
+                    nextFlash=now+16f;
+                }
+                lastLuma=linked && hasLuma ? Mathf.Lerp(lastLuma,frame.Luminance,dt*3f) : frame.Luminance;
+                hasLuma=linked;
                 var chat=Shader.GetGlobalVector(Chat);
                 foreach (var (target,id) in links)
                 {
                     if (!target || !target.isActiveAndEnabled || !target.isInitialized) continue;
-                    if (id==Seconds) target.SetFloat(id,seconds);
+                    if (id==Focus) target.SetInteger(id,focus);
+                    else if (id==Pet) target.SetInteger(id,pet);
+                    else if (id==Choice) target.SetInteger(id,choice);
+                    else if (id==Dark) target.SetBool(id,linked && darkTime>=4.5f);
+                    else if (id==Flash) target.SetBool(id,linked && now<flashUntil);
+                    else if (id==Seconds) target.SetFloat(id,seconds);
                     else if (id==Comments || id==Reaction) target.SetInteger(id,(int)(id==Comments ? chat.x : chat.y));
                     else target.SetBool(id,id==Playing ? playing : id==Video ? frame.HasVideo : frame.PhotoSource);
                 }

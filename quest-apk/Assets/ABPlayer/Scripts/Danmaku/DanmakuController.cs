@@ -116,6 +116,8 @@ namespace ABPlayer
         float smoothedOverlayPullMeters;
         bool overlayPullInitialized;
         bool lastCurvedMode;
+        float lastOverlayCylinderRadiusMeters;
+        float lastWingExtraCantDeg;
         float lastPanoRadiusMeters = PanoRadiusMeters;
         float lastPanoHalfAzimuthDeg = PanoOverlayHalfAzimuthDeg;
         float lastPanoMinElevDeg = PanoMinElevDeg;
@@ -1105,14 +1107,15 @@ namespace ABPlayer
                     lastPanoRadiusMeters,
                     lastPanoHalfAzimuthDeg,
                     lastPanoMinElevDeg,
-                    lastPanoMaxElevDeg);
+                    lastPanoMaxElevDeg,
+                    lastCurvedMode ? 0f : lastOverlayCylinderRadiusMeters);
             }
             else
             {
                 var venueTuning = FixedVenueAdapter.ActiveTuning;
                 var comic = layoutEngine.SpeechPanels ? venueTuning.comic : null;
                 float fontScale = layoutEngine.FontSizeScale * (comic != null ? comic.fontScale : 1f);
-                float? cantDeg = layoutEngine.SpeechPanels ? (float?)null : venueTuning.wing.cantDeg;
+                float? cantDeg = layoutEngine.SpeechPanels ? (float?)null : (venueTuning.wing.cantDeg + lastWingExtraCantDeg);
                 meshRenderer.RebuildMesh(
                     active,
                     layoutEngine.LaneCount,
@@ -1161,8 +1164,8 @@ namespace ABPlayer
 
         Transform ResolveFlatScreen()
         {
-            if (player && player.FlatOverlay && player.FlatOverlayVisible)
-                return player.FlatOverlay.transform;
+            if (player && player.FlatOverlayVisible && player.FlatScreenAnchorTransform)
+                return player.FlatScreenAnchorTransform;
             return Relighted.GetScreenTransform();
         }
 
@@ -1238,6 +1241,17 @@ namespace ABPlayer
             float screenW = Mathf.Max(0.4f, Mathf.Abs(screen.lossyScale.x));
             float screenH = Mathf.Max(0.25f, Mathf.Abs(screen.lossyScale.y));
 
+            float curveR = ScreenCurvature.ResolveEffectiveRadius(screen, ResolveHead());
+            float wingAnchorHalfX = screenW * 0.5f;
+            float wingExtraCant = 0f;
+            if (curveR > 0f)
+            {
+                ScreenCurvatureRules.EvaluateCylinderSurfaceLocal(wingAnchorHalfX, 0f, curveR, out float edgeX, out _, out float edgeZ);
+                wingAnchorHalfX = edgeX;
+                origin += screen.forward * (edgeZ * scale);
+                wingExtraCant = Mathf.Clamp((screenW * 0.5f / curveR) * Mathf.Rad2Deg, 0f, 35f);
+            }
+
             float venueScale = FixedVenueAdapter.ActiveScreenScale;
             float wingGap = Mathf.Clamp(screenW * 0.042f, 0.042f * venueScale, 0.10f * venueScale) * wingTuning.gapScale;
             float wingW = Mathf.Clamp(screenW * 0.44f, 0.36f * venueScale, 0.80f * venueScale) * wingTuning.widthScale;
@@ -1248,11 +1262,13 @@ namespace ABPlayer
 
             meshTx.SetPositionAndRotation(origin, screen.rotation);
 
-            lastInnerEdgeOffsetMeters = (screenW * 0.5f + wingGap) * scale;
+            lastInnerEdgeOffsetMeters = (wingAnchorHalfX + wingGap) * scale;
             lastWingBottomOffsetMeters = wingBottomY * scale;
             lastBandWidthMeters = wingW * scale;
             lastLaneHeightMeters = baseRowH * scale;
             lastOverlayPullMeters = 0f;
+            lastOverlayCylinderRadiusMeters = 0f;
+            lastWingExtraCantDeg = wingExtraCant;
             lastCurvedMode = false;
             lastWingEdgeClearanceMeters = wingGap * scale;
             layoutEngine.LaneCount = laneCountPref;
@@ -1299,6 +1315,14 @@ namespace ABPlayer
             // Keep the fade outside the projected screen at both 2D and 3D viewing depths.
             float frustumScale = Mathf.Clamp((eyeDist - smoothedOverlayPullMeters) / Mathf.Max(0.45f, eyeDist), 0.65f, 1.0f);
             float effectiveW = screenW * frustumScale * FlatOverlayWidthScale;
+            float screenCurveR = ScreenCurvature.ResolveEffectiveRadius(screen, head);
+            float overlayCurveR = ScreenCurvatureRules.ComputeDanmakuOverlayCurveRadius(screenCurveR, smoothedOverlayPullMeters);
+            if (overlayCurveR > 0f)
+            {
+                // Keep curved scrolling overscan strictly within a comfortable forward arc (< 156 deg).
+                float maxCurvedBand = overlayCurveR * (156f * Mathf.Deg2Rad);
+                effectiveW = Mathf.Min(effectiveW, maxCurvedBand);
+            }
             float effectiveH = screenH * frustumScale;
             float topInset = effectiveH * 0.03f;
             float areaHeight = Mathf.Max(0.08f, (effectiveH - topInset) * GetOverlayAreaFraction(laneCountPref));
@@ -1316,6 +1340,8 @@ namespace ABPlayer
             lastOverlayLanePitchMeters = lanePitch;
             lastOverlayTopYOffsetMeters = effectiveH * 0.5f - topInset;
             lastOverlayPullMeters = smoothedOverlayPullMeters;
+            lastOverlayCylinderRadiusMeters = overlayCurveR;
+            lastWingExtraCantDeg = 0f;
             lastCurvedMode = false;
             lastWingEdgeClearanceMeters = 0f;
             layoutEngine.LaneCount = computedLanes;

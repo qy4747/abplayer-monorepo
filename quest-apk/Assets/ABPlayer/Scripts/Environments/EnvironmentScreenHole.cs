@@ -29,11 +29,18 @@ namespace ABPlayer
         static readonly int PortalMaskId = Shader.PropertyToID("_PortalMask");
         static readonly int PortalCompId = Shader.PropertyToID("_PortalComp");
 
-        Mesh quadMesh;
+        Mesh holeMesh;
+        Mesh depthMesh;
+        float lastHoleScreenW = -1f, lastHoleW = -1f, lastHoleH = -1f, lastHoleR = -1f;
+        Vector3 lastHoleScale = Vector3.zero;
+        float lastDepthW = -1f, lastDepthH = -1f, lastDepthR = -1f;
+        Vector3 lastDepthScale = Vector3.zero;
         Material holeMaterial, hardMaterial;
 #if ABPLAYER_PICO
         Material meshSkirt;
         internal bool MeshSkirtVisible => meshSkirt && holeRenderer && holeRenderer.enabled && holeRenderer.sharedMaterial == meshSkirt;
+        internal bool SupportsVideoAperture => isActiveAndEnabled && holeRenderer && holeMaterial &&
+            holeMaterial.shader && holeMaterial.shader.isSupported && (!FixedVenueAdapter.IsSeated || FixedAperture());
 #endif
         MeshRenderer holeRenderer;
         MyVulkanSurfacePlugin player;
@@ -121,9 +128,15 @@ namespace ABPlayer
                 return;
             }
 
-            quadMesh = CreateQuad("ABPlayer Environment Screen Hole");
+            holeMesh = new Mesh { name = "ABPlayer Environment Screen Hole", hideFlags = HideFlags.DontSave };
+            holeMesh.MarkDynamic();
+            ScreenCurvatureMesh.BuildCurvedQuad(holeMesh, 1f, 1f, 0f, Vector3.one);
+
+            depthMesh = new Mesh { name = "ABPlayer Environment Screen Depth", hideFlags = HideFlags.DontSave };
+            depthMesh.MarkDynamic();
+            ScreenCurvatureMesh.BuildCurvedQuad(depthMesh, 1f, 1f, 0f, Vector3.one);
             var filter = gameObject.AddComponent<MeshFilter>();
-            filter.sharedMesh = quadMesh;
+            filter.sharedMesh = holeMesh;
 
             holeMaterial = new Material(shader) { hideFlags = HideFlags.DontSave };
             var depthShader = Resources.Load<Shader>("Shaders/ABPlayerScreenDepth");
@@ -239,12 +252,73 @@ namespace ABPlayer
             }
             Vector2 scale = ComputeOpaqueInterior(aspect, corner, feather);
             if (scale == Vector2.zero) return;
+            float radius = player ? player.ResolveDisplayedFlatCurveRadius(screen, eye.transform) : ScreenCurvature.ResolveEffectiveRadius(screen, eye.transform);
+            float interiorW = Mathf.Abs(size.x) * scale.x;
+            float interiorH = Mathf.Abs(size.y) * scale.y;
+            SyncDepthMesh(interiorW, interiorH, radius, size);
             // Submit for this eye camera and this frame only. Glass cubemaps
             // and transition captures must still see the complete environment.
             var rp = new RenderParams(screenDepth) { camera = eye, layer = gameObject.layer,
                 shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false,
                 lightProbeUsage = LightProbeUsage.Off, reflectionProbeUsage = ReflectionProbeUsage.Off };
-            Graphics.RenderMesh(rp, quadMesh, 0, matrix * Matrix4x4.Scale(new Vector3(scale.x, scale.y, 1f)));
+            Graphics.RenderMesh(rp, depthMesh, 0, matrix);
+        }
+
+        void SyncHoleMesh(float screenArcW, float arcW, float height, float radius, Vector3 lossyScale)
+        {
+            if (!holeMesh) return;
+            const float eps = 0.001f;
+            if (Mathf.Abs(screenArcW - lastHoleScreenW) <= eps &&
+                Mathf.Abs(arcW - lastHoleW) <= eps &&
+                Mathf.Abs(height - lastHoleH) <= eps &&
+                Mathf.Abs(radius - lastHoleR) <= eps &&
+                (lossyScale - lastHoleScale).sqrMagnitude <= eps * eps)
+                return;
+            lastHoleScreenW = screenArcW;
+            lastHoleW = arcW;
+            lastHoleH = height;
+            lastHoleR = radius;
+            lastHoleScale = lossyScale;
+            ScreenCurvatureMesh.BuildCurvedHoleQuad(holeMesh, screenArcW, arcW, height, radius, lossyScale);
+        }
+
+        void SyncDepthMesh(float arcW, float height, float radius, Vector3 lossyScale)
+        {
+            if (!depthMesh) return;
+            const float eps = 0.001f;
+            if (Mathf.Abs(arcW - lastDepthW) <= eps &&
+                Mathf.Abs(height - lastDepthH) <= eps &&
+                Mathf.Abs(radius - lastDepthR) <= eps &&
+                (lossyScale - lastDepthScale).sqrMagnitude <= eps * eps)
+                return;
+            lastDepthW = arcW;
+            lastDepthH = height;
+            lastDepthR = radius;
+            lastDepthScale = lossyScale;
+            ScreenCurvatureMesh.BuildCurvedQuad(depthMesh, arcW, height, radius, lossyScale, 32);
+        }
+
+        bool FixedAperture()
+        {
+            if (hardMaterial) return true;
+            var shader = Resources.Load<Shader>("Shaders/ABPlayerFixedScreenHole");
+            if (!shader || !shader.isSupported) return false;
+            hardMaterial = new Material(shader) { hideFlags = HideFlags.DontSave };
+            return true;
+        }
+
+        // Both targets use world units. Only the aperture's outer feather/halo
+        // extends beyond the screen; the video itself must stay unpadded.
+        internal static void AlignScreen(Transform screen, Transform aperture, Transform video,
+            float padX = 1f, float padY = 1f, float curveRadius = 0f)
+        {
+            var scale = screen.lossyScale;
+            aperture.SetPositionAndRotation(screen.position, screen.rotation);
+            aperture.localScale = new Vector3(scale.x * padX, scale.y * padY, scale.z);
+            if (!video) return;
+            ScreenCurvature.ComputeOverlayPose(screen, curveRadius, out Vector3 pos, out Quaternion rot, out Vector3 videoScale);
+            video.SetPositionAndRotation(pos, rot);
+            video.localScale = videoScale;
         }
 
         void LateUpdate()
@@ -259,7 +333,9 @@ namespace ABPlayer
             bool flatOverlayShown = flat && player.FlatOverlayVisible && !player.UsingMeshVideoOutput;
             if (envBlocksUnderlay && flat && screen) DrawScreenDepth(screen, flatOverlayShown);
             bool drawSkirt = false;
+            Transform video = null;
 #if ABPLAYER_PICO
+            if (flatOverlayShown) video = player.PicoVideoPlane;
             drawSkirt = envBlocksUnderlay && flat && player.UsingMeshVideoOutput && !player.FlatOverlayVisible &&
                 player.VideoTexture && Relighted.IsVideoFeatherEnabled() &&
                 (Relighted.GetOutwardFeatherMode() || VirtualEnvironmentManager.Instance.FilmLinkEnabled);
@@ -272,13 +348,14 @@ namespace ABPlayer
             }
 
             Vector3 lossy = screen.lossyScale;
+            float curveRadius = player ? player.ResolveDisplayedFlatCurveRadius(screen) : ScreenCurvature.ResolveEffectiveRadius(screen);
             if (FixedVenueAdapter.IsSeated)
             {
-                if (!hardMaterial)
-                    hardMaterial = new Material(Resources.Load<Shader>("Shaders/ABPlayerFixedScreenHole")) { hideFlags = HideFlags.DontSave };
+                if (!FixedAperture()) { holeRenderer.enabled = false; return; }
                 if (holeRenderer.sharedMaterial != hardMaterial) holeRenderer.sharedMaterial = hardMaterial;
-                transform.SetPositionAndRotation(screen.position, screen.rotation);
-                transform.localScale = lossy;
+                AlignScreen(screen, transform, video, 1f, 1f, curveRadius);
+                float seatedW = Mathf.Abs(lossy.x);
+                SyncHoleMesh(seatedW, seatedW, Mathf.Abs(lossy.y), curveRadius, lossy);
                 hardMaterial.SetFloat(AlphaId, Relighted.GetCurrentFlatVideoVisualAlpha());
                 holeRenderer.enabled = true;
                 return;
@@ -329,9 +406,8 @@ namespace ABPlayer
             float padScaleX = (w + 2f * pad) / w;
             float padScaleY = (h + 2f * pad) / h;
 
-            Transform tr = transform;
-            tr.SetPositionAndRotation(screen.position, screen.rotation);
-            tr.localScale = new Vector3(lossy.x * padScaleX, lossy.y * padScaleY, lossy.z);
+            AlignScreen(screen, transform, video, padScaleX, padScaleY, curveRadius);
+            SyncHoleMesh(w, w * padScaleX, h * padScaleY, curveRadius, transform.localScale);
 
             material.SetFloat(AspectId, aspect);
             material.SetVector(QuadScaleId, new Vector4(padScaleX, padScaleY, 0f, 0f));
@@ -375,11 +451,17 @@ namespace ABPlayer
                 else DestroyImmediate(holeMaterial);
                 holeMaterial = null;
             }
-            if (quadMesh)
+            if (holeMesh)
             {
-                if (Application.isPlaying) Destroy(quadMesh);
-                else DestroyImmediate(quadMesh);
-                quadMesh = null;
+                if (Application.isPlaying) Destroy(holeMesh);
+                else DestroyImmediate(holeMesh);
+                holeMesh = null;
+            }
+            if (depthMesh)
+            {
+                if (Application.isPlaying) Destroy(depthMesh);
+                else DestroyImmediate(depthMesh);
+                depthMesh = null;
             }
         }
     }

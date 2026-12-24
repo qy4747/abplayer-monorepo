@@ -698,9 +698,11 @@ struct LiteRtSession {
     bool infer_rgba_to_r16(
         const uint8_t* rgba,
         int32_t flip_y,
+        float adaptive_contrast,
         bool& has_prev_stats,
         float& ema_lo,
         float& ema_hi,
+        float& ema_gain,
         float prev_luma_grid[12],
         bool& has_prev_grid,
         std::vector<uint16_t>& out_r16,
@@ -826,6 +828,8 @@ struct LiteRtSession {
             return true;
         }
 
+        const float ac = std::isfinite(adaptive_contrast) ? std::clamp(adaptive_contrast, 0.0f, 1.0f) : 0.5f;
+        // Confidence is always evaluated on fixed p5/p50/p95 so dark/flat-frame gating is invariant to ac.
         const size_t idx5 = std::min(finite_n - 1, (finite_n * 5u) / 100u);
         const size_t idx50 = std::min(finite_n - 1, finite_n / 2u);
         const size_t idx95 = std::min(finite_n - 1, (finite_n * 95u) / 100u);
@@ -836,9 +840,22 @@ struct LiteRtSession {
         std::nth_element(quantile_scratch.begin() + static_cast<ptrdiff_t>(idx50), quantile_scratch.begin() + static_cast<ptrdiff_t>(idx95), quantile_scratch.end());
         const float p95 = quantile_scratch[idx95];
 
-        const float lo = p5;
-        const float hi = p95;
-        const float raw_span = std::max(0.0f, hi - lo);
+        // At default ac=0.50: exact p5..p95 window, 0.10 range EMA, and 1.0x gain (V14 identity).
+        float lo = p5;
+        float hi = p95;
+        if (std::fabs(ac - 0.5f) > 1e-4f) {
+            const float q_pct = (ac <= 0.5f)
+                ? (0.01f + (ac * 2.0f) * 0.04f)
+                : (0.05f + ((ac - 0.5f) * 2.0f) * 0.05f);
+            const size_t idx_lo = std::min(finite_n - 1, static_cast<size_t>(static_cast<double>(finite_n) * q_pct));
+            const size_t idx_hi = std::min(finite_n - 1, static_cast<size_t>(static_cast<double>(finite_n) * (1.0 - q_pct)));
+            std::nth_element(quantile_scratch.begin(), quantile_scratch.begin() + static_cast<ptrdiff_t>(idx_lo), quantile_scratch.end());
+            lo = quantile_scratch[idx_lo];
+            std::nth_element(quantile_scratch.begin() + static_cast<ptrdiff_t>(idx_lo), quantile_scratch.begin() + static_cast<ptrdiff_t>(idx_hi), quantile_scratch.end());
+            hi = quantile_scratch[idx_hi];
+        }
+
+        const float raw_span = std::max(0.0f, p95 - p5);
         const float rel_span = raw_span / std::max(std::fabs(p50), 1e-4f);
 
         const float rgb_conf = std::clamp((rgb_std - 0.015f) / 0.055f, 0.0f, 1.0f);
@@ -847,20 +864,31 @@ struct LiteRtSession {
         const float abs_span_ok = std::clamp((raw_span - 0.0015f) / 0.006f, 0.0f, 1.0f);
         conf = rgb_conf * span_conf * abs_span_ok;
 
+        const float ema_alpha = (ac <= 0.5f)
+            ? (0.03f + (ac * 2.0f) * 0.07f)
+            : (0.10f + ((ac - 0.5f) * 2.0f) * 0.12f);
+        const float flat_boost_factor = 1.0f - std::clamp((rel_span - 0.35f) / 1.0f, 0.0f, 1.0f);
+        const float target_gain = (ac <= 0.5f)
+            ? (1.0f - (0.5f - ac) * 0.36f)
+            : (1.0f + (ac - 0.5f) * 0.60f * flat_boost_factor);
+
         if (scene_cut || !has_prev_stats || conf < 0.05f) {
             ema_lo = lo;
             ema_hi = hi;
+            ema_gain = target_gain;
             has_prev_stats = (conf >= 0.05f);
             has_prev_anchor = false;
         } else {
             // Smooth dynamic range across consecutive video frames to prevent global depth pumping.
-            ema_lo = ema_lo * 0.90f + lo * 0.10f;
-            ema_hi = ema_hi * 0.90f + hi * 0.10f;
+            ema_lo = ema_lo * (1.0f - ema_alpha) + lo * ema_alpha;
+            ema_hi = ema_hi * (1.0f - ema_alpha) + hi * ema_alpha;
+            ema_gain = ema_gain * 0.92f + target_gain * 0.08f;
         }
 
         const float use_lo = ema_lo;
         const float use_span = std::max(ema_hi - ema_lo, 1e-5f);
         const float inv_span = 1.0f / use_span;
+        const float eff_scale = conf * ema_gain;
 
         // Unbiased static-pixel median shift-lock (shift-only, zero 3D contrast decay):
         // Prevents moving foreground objects (hands/cards) from pumping the global depth offset
@@ -890,7 +918,7 @@ struct LiteRtSession {
                     if (dr * dr + dg * dg + db * db < 122) {
                         const float v = d_row[x];
                         const float norm = std::isfinite(v) ? std::clamp((v - use_lo) * inv_span, 0.0f, 1.0f) : 0.5f;
-                        const float gated = 0.5f + (norm - 0.5f) * conf;
+                        const float gated = std::clamp(0.5f + (norm - 0.5f) * eff_scale, 0.0f, 1.0f);
                         anchor_deltas_scratch.push_back(prev_anchor_depth[aidx] - gated);
                     }
                 }
@@ -913,7 +941,7 @@ struct LiteRtSession {
             for (int32_t x = 0; x < out_w; ++x) {
                 float v = srow[x];
                 float norm = std::isfinite(v) ? std::clamp((v - use_lo) * inv_span, 0.0f, 1.0f) : 0.5f;
-                float gated = std::clamp(0.5f + (norm - 0.5f) * conf + static_shift, 0.0f, 1.0f);
+                float gated = std::clamp(0.5f + (norm - 0.5f) * eff_scale + static_shift, 0.0f, 1.0f);
                 int q = static_cast<int>(gated * 65535.0f + 0.5f);
                 drow[x] = static_cast<uint16_t>(std::clamp(q, 0, 65535));
             }
@@ -940,7 +968,7 @@ struct LiteRtSession {
                     dst_rgb[2] = rgb_row[x * 4 + 2];
                     const float v = d_row[x];
                     const float norm = std::isfinite(v) ? std::clamp((v - use_lo) * inv_span, 0.0f, 1.0f) : 0.5f;
-                    prev_anchor_depth[aidx] = std::clamp(0.5f + (norm - 0.5f) * conf + static_shift, 0.0f, 1.0f);
+                    prev_anchor_depth[aidx] = std::clamp(0.5f + (norm - 0.5f) * eff_scale + static_shift, 0.0f, 1.0f);
                 }
             }
             has_prev_anchor = true;
@@ -1004,6 +1032,7 @@ struct AbpDepthEngineImpl {
     int32_t state = ABP_DEPTH_STATE_INITIALIZING;
     int32_t active_generation = 0;
     bool temporal_reset_pending = true;
+    float adaptive_contrast = 0.5f;
     AbpDepthEngineInfo info{};
     std::string backend_name = "Initializing";
     std::string last_error;
@@ -1180,6 +1209,7 @@ struct AbpDepthEngineImpl {
         bool has_prev_stats = false;
         float ema_lo = 0.0f;
         float ema_hi = 1.0f;
+        float ema_gain = 1.0f;
         float prev_grid[12]{};
         bool has_prev_grid = false;
         int32_t last_gen = -1;
@@ -1188,6 +1218,7 @@ struct AbpDepthEngineImpl {
         while (ok && !cancelled_after_init) {
             PendingInput job;
             bool need_reset = false;
+            float job_adaptive_contrast = 0.5f;
             {
                 std::unique_lock<std::mutex> lock(mu);
                 cv.wait(lock, [this]() { return stop_requested || pending.valid; });
@@ -1203,6 +1234,7 @@ struct AbpDepthEngineImpl {
                 pending.valid = false;
                 need_reset = temporal_reset_pending;
                 temporal_reset_pending = false;
+                job_adaptive_contrast = adaptive_contrast;
                 busy_in_infer = true;
             }
 
@@ -1226,8 +1258,8 @@ struct AbpDepthEngineImpl {
             meta.generation = job.generation;
             std::string run_err;
             bool infer_ok = session.infer_rgba_to_r16(
-                job.rgba.data(), job.flip_y,
-                has_prev_stats, ema_lo, ema_hi,
+                job.rgba.data(), job.flip_y, job_adaptive_contrast,
+                has_prev_stats, ema_lo, ema_hi, ema_gain,
                 prev_grid, has_prev_grid,
                 scratch_r16, meta, run_err);
 
@@ -1440,6 +1472,13 @@ ABP_API void abp_depth_reset_temporal(AbpDepthEngine* engine, int32_t new_genera
     impl.completed.valid = false;
 }
 
+ABP_API void abp_depth_set_adaptive_contrast(AbpDepthEngine* engine, float adaptive_contrast) {
+    if (!engine || !engine->impl || !std::isfinite(adaptive_contrast)) return;
+    auto& impl = *engine->impl;
+    std::lock_guard<std::mutex> lock(impl.mu);
+    impl.adaptive_contrast = std::clamp(adaptive_contrast, 0.0f, 1.0f);
+}
+
 ABP_API int32_t abp_depth_try_acquire_r16(
     AbpDepthEngine* engine,
     uint16_t* out_r16,
@@ -1535,12 +1574,12 @@ ABP_API int32_t abp_depth_run_selftest(
     }
 
     bool has_prev_stats = false, has_prev_grid = false;
-    float ema_lo = 0, ema_hi = 1, prev_grid[12]{};
+    float ema_lo = 0, ema_hi = 1, ema_gain = 1.0f, prev_grid[12]{};
     std::vector<uint16_t> r16;
     AbpDepthResultMeta meta{};
     if (!sess.infer_rgba_to_r16(
-            rgba.data(), /*flip_y=*/0,
-            has_prev_stats, ema_lo, ema_hi,
+            rgba.data(), /*flip_y=*/0, /*adaptive_contrast=*/0.5f,
+            has_prev_stats, ema_lo, ema_hi, ema_gain,
             prev_grid, has_prev_grid,
             r16, meta, err)) {
         copy_cstr(summary_buf, summary_cap, "infer_failed:" + err);
@@ -1749,6 +1788,18 @@ Java_com_abplayer_xr_NativeDepthPipeline_nativeResetTemporal(
     abp_depth_reset_temporal(
         reinterpret_cast<AbpDepthEngine*>(handle),
         static_cast<int32_t>(new_generation));
+}
+
+JNIEXPORT void JNICALL
+Java_com_abplayer_xr_NativeDepthPipeline_nativeSetAdaptiveContrast(
+    JNIEnv*,
+    jclass,
+    jlong handle,
+    jfloat adaptive_contrast) {
+    if (handle == 0) return;
+    abp_depth_set_adaptive_contrast(
+        reinterpret_cast<AbpDepthEngine*>(handle),
+        static_cast<float>(adaptive_contrast));
 }
 
 JNIEXPORT jint JNICALL

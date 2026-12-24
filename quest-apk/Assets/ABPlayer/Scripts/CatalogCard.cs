@@ -18,6 +18,7 @@ namespace ABPlayer
         TMP_Text groupTitle, groupSubtitle;
         [SerializeField] RawImage cover, avatar;
         [SerializeField] TMP_Text title, author, duration;
+        TMP_FontAsset titleFace, authorFace;
         [SerializeField] Button shortPress;
         [SerializeField] GameObject projectionIcon;
         TMP_Text projectionLabel;
@@ -62,6 +63,10 @@ namespace ABPlayer
         public Button AuthorButton => authorButton;
         string previousState;
         float fadeStart;
+        int lastDurationSeconds = int.MinValue;
+        bool lastDurationLive;
+        TextOverflowModes cachedTitleOverflow;
+        GameObject durParentObj, titleParentObj, authorParentObj;
         public static CatalogCard Create(Transform parent,CatalogHomeView owner)
         {
             var card=Instantiate(owner.Style.cardTemplate,parent,false);
@@ -109,8 +114,14 @@ namespace ABPlayer
             defaultCropper=cover.GetComponent<AutoRawImageCropper>();
 
             title.richText=author.richText=false;
-            title.overflowMode=SafeEllipsis(title.font);
+            titleFace = title.font;
+            authorFace = author.font;
+            cachedTitleOverflow=SafeEllipsis(title.font);
+            title.overflowMode=cachedTitleOverflow;
             author.overflowMode=SafeEllipsis(author.font);
+            durParentObj=duration ? duration.transform.parent.gameObject : null;
+            titleParentObj=title ? title.transform.parent.gameObject : null;
+            authorParentObj=author ? author.transform.parent.gameObject : null;
             title.fontSize=style.titleSize; author.fontSize=duration.fontSize=style.smallSize;
             defaultAvatar=avatar.texture as Texture2D;
             foreach(var graphic in GetComponentsInChildren<Graphic>(true))
@@ -131,7 +142,10 @@ namespace ABPlayer
             authorHoverFx.ExternalHoverChanged = OnAuthorHoverChanged;
             authorButton.onClick.AddListener(() =>
             {
-                if (media != null && CanOpenUploader(media))
+                if (media == null || !CanOpenUploader(media)) return;
+                if (string.Equals(media.Source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase))
+                    home.OpenExternalAuthor(media);
+                else
                     home.OpenBilibiliUploader(media);
             });
             shortPress.gameObject.AddComponent<CatalogCardPress>().Card=this;
@@ -204,15 +218,16 @@ namespace ABPlayer
                 userName.sizeDelta=new Vector2(nameW,baseUserNameSize.y);
                 userName.anchoredPosition=new Vector2(left+nameW*.5f,baseUserNamePos.y);
             }
-            title.rectTransform.anchoredPosition=Vector2.zero;
-            title.overflowMode=SafeEllipsis(title.font);
+            if(title.rectTransform.anchoredPosition!=Vector2.zero) title.rectTransform.anchoredPosition=Vector2.zero;
+            if(title.overflowMode!=cachedTitleOverflow) title.overflowMode=cachedTitleOverflow;
 
             if(customAspect)
             {
                 if(defaultCropper) defaultCropper.enabled=false;
                 if(!customCropper) customCropper=cover.gameObject.AddComponent<RoundedCoverCropper>();
                 customCropper.enabled=true;
-                customCropper.Bind(cover,defaultCoverMaterial,18f,1.5f,0.72f);
+                var sharedRounded = home ? home.AvmBackdropMaterial(defaultCoverMaterial) : defaultCoverMaterial;
+                customCropper.Bind(cover,sharedRounded,18f,1.5f,0.72f);
             }
             else
             {
@@ -238,11 +253,16 @@ namespace ABPlayer
             bool same=media!=null && media.Key==value.Key;
             titleMarquee?.ResetImmediate();
             media=value;
-            title.overflowMode=SafeEllipsis(title.font);
-            title.alignment=TextAlignmentOptions.MidlineLeft;
-            title.rectTransform.anchoredPosition=Vector2.zero;
-            title.text=media.Title ?? "";
-            author.text=media.Author ?? "";
+            bool lounge = media.Source == CatalogHomeView.LoungeSourceId;
+            title.font = lounge ? SubtitleFont.ForLoungeList(titleFace) : titleFace;
+            author.font = lounge ? SubtitleFont.ForLoungeList(authorFace) : authorFace;
+            if (title.overflowMode != cachedTitleOverflow) title.overflowMode = cachedTitleOverflow;
+            if (title.alignment != TextAlignmentOptions.MidlineLeft) title.alignment = TextAlignmentOptions.MidlineLeft;
+            if (title.rectTransform.anchoredPosition != Vector2.zero) title.rectTransform.anchoredPosition = Vector2.zero;
+            string nextTitle = media.Title ?? "";
+            string nextAuthor = media.Author ?? "";
+            if (title.text != nextTitle) title.text = nextTitle;
+            if (author.text != nextAuthor) author.text = nextAuthor;
             if(!same)
             {
                 cardPressed=false;
@@ -260,13 +280,25 @@ namespace ABPlayer
             bool showVr=isVr360 || (!group && string.Equals(media.Projection,"VR180",StringComparison.OrdinalIgnoreCase));
             ApplyLayout(home.ActiveCellWidth,coverHeight ?? home.ActiveCoverHeight,custom,custom && string.IsNullOrEmpty(media.Avatar),showVr);
             var seconds=Mathf.FloorToInt(media.Duration);
-            duration.text=TimeSpan.FromSeconds(Math.Max(0,seconds)).ToString(seconds>=3600 ? @"h\:mm\:ss" : @"m\:ss");
             bool live = media.Source == "bilibili" && BilibiliClient.LiveRoomId(media.Uri) > 0;
-            if (live) duration.text = "直播中";
-            duration.transform.parent.gameObject.SetActive(live || seconds>0);
-            if(highlightBackdrop) highlightBackdrop.SetActive(!group && (seconds>0 || !custom));
-            cover.gameObject.SetActive(!group);
-            title.transform.parent.gameObject.SetActive(!group); author.transform.parent.gameObject.SetActive(!group);
+            if (live != lastDurationLive || (!live && seconds != lastDurationSeconds))
+            {
+                lastDurationLive = live;
+                lastDurationSeconds = seconds;
+                duration.text = live
+                    ? "直播中"
+                    : TimeSpan.FromSeconds(Math.Max(0,seconds)).ToString(seconds>=3600 ? @"h\:mm\:ss" : @"m\:ss");
+            }
+            bool showDur = live || seconds>0;
+            if (durParentObj && durParentObj.activeSelf != showDur) durParentObj.SetActive(showDur);
+            if(highlightBackdrop)
+            {
+                bool showHbd = !group && (seconds>0 || !custom);
+                if (highlightBackdrop.activeSelf != showHbd) highlightBackdrop.SetActive(showHbd);
+            }
+            if (cover.gameObject.activeSelf != !group) cover.gameObject.SetActive(!group);
+            if (titleParentObj && titleParentObj.activeSelf != !group) titleParentObj.SetActive(!group);
+            if (authorParentObj && authorParentObj.activeSelf != !group) authorParentObj.SetActive(!group);
             if(projectionIcon)
             {
                 projectionIcon.SetActive(showVr);
@@ -297,10 +329,11 @@ namespace ABPlayer
             if(!groupFace){
                 groupFace=Rect(transform,"Library group");Stretch(groupFace);
                 groupPicture=Rect(groupFace,"Artwork").gameObject.AddComponent<RawImage>();groupPicture.raycastTarget=false;
-                groupTitle=PanelText(groupFace,"Name","",style.titleSize,style.ink,true);groupTitle.font=title.font;
+                groupTitle=PanelText(groupFace,"Name","",style.titleSize,style.ink,true);
                 groupSubtitle=PanelText(groupFace,"Details","",style.smallSize,style.muted,true);
             }
             groupFace.gameObject.SetActive(true);
+            groupTitle.font = title.font;
             Box(groupPicture.rectTransform,(w-side)/2,(h-side)/2,side,side);
             groupPicture.material=person ? avatar.material : null;
             if(person){groupPicture.uvRect=new UnityEngine.Rect(0,0,1,1);home.Network.BindCover(groupPicture,media.Cover,defaultAvatar);}
@@ -315,11 +348,23 @@ namespace ABPlayer
         public void Refresh()
         {
             if(media==null) return;
-            cache=home.Repository.Find(media);
+            // Native stereo is media metadata, independent of the PC conversion cache.
+            bool skipCacheLookup = media.Group != null ||
+                media.Source == CatalogHomeView.LoungeSourceId ||
+                media.Source == ExternalSourceRules.SourceId ||
+                media.Source == DeviceFolderRules.SourceId ||
+                RemoteMediaRules.IsRemoteMediaSource(media.Source);
+            cache = skipCacheLookup ? null : home.Repository.Find(media);
+            if (skipCacheLookup && !media.Native)
+            {
+                if (badge.gameObject.activeSelf) badge.gameObject.SetActive(false);
+                if (!holdingVisual && rim.enabled) rim.enabled = false;
+                return;
+            }
             string state=cache?.State ?? "";
             bool native=media.Native || cache?.Media.Native==true;
-            bool stereoReady=native || cache?.Full==true;
-            string label=native ? (cache?.Full==true ? "原生 3D ✓" : (media.Source=="local" ? "原生 3D" : "原生 3D · 在线")) : state switch {
+            bool local = media.Source == "local" || media.Source == DeviceFolderRules.SourceId;
+            string label=native ? (cache?.Full==true ? "原生 3D ✓" : (local ? "原生 3D" : "原生 3D · 在线")) : state switch {
                 "ready_full" when cache.Full => "3D ✓", "ready_partial" or "buffering" => $"3D 准备中 {Mathf.Min(99,Mathf.FloorToInt(cache.Progress*100))}%",
                 "queued" => "等待 3D", "error" => "失败 · 可重试", "paused" => "已暂停", _ => cache?.HasOriginal==true ? "2D 已缓存" : "" };
             badge.gameObject.SetActive(label!=""); status.text=label;
@@ -347,7 +392,7 @@ namespace ABPlayer
             consumed=false;
             cardPressed=true;
             if (hoverAlpha && hoverAlpha.isHovering) ShowCardHalo();
-            if(media==null || media.Group!=null || media.Source==ExternalSourceRules.SourceId || media.Source==CatalogHomeView.LoungeSourceId || RemoteMediaRules.IsRemoteMediaSource(media.Source) || media.Native || cache?.Full==true || cache?.Active==true ||
+            if(media==null || media.Group!=null || media.Source==ExternalSourceRules.SourceId || media.Source==CatalogHomeView.LoungeSourceId || media.Source==DeviceFolderRules.SourceId || RemoteMediaRules.IsRemoteMediaSource(media.Source) || media.Native || cache?.Full==true || cache?.Active==true ||
                home.Repository.Busy(media) || !home.Repository.Capabilities.CanUseRtx3D) return;
             pointer=e; started=Time.unscaledTime;
         }
@@ -357,11 +402,16 @@ namespace ABPlayer
             if (hoverAlpha && hoverAlpha.isHovering) ShowCardHalo();
             CancelHold();
         }
-        bool CanOpenUploader(CatalogMedia m) =>
-            m != null && m.Group == null &&
-            string.Equals(m.Source, "bilibili", StringComparison.OrdinalIgnoreCase) &&
-            !BilibiliClient.IsPgcUri(m.Uri) &&
-            !(home && home.InUploaderSpace && m.AuthorMid > 0 && m.AuthorMid == home.ActiveUploaderMid);
+        bool CanOpenUploader(CatalogMedia m)
+        {
+            if (m == null || m.Group != null) return false;
+            if (string.Equals(m.Source, "bilibili", StringComparison.OrdinalIgnoreCase))
+                return !BilibiliClient.IsPgcUri(m.Uri) &&
+                       !(home && home.InUploaderSpace && m.AuthorMid > 0 && m.AuthorMid == home.ActiveUploaderMid);
+            if (string.Equals(m.Source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase))
+                return home && home.CanOpenExternalAuthor(m);
+            return false;
+        }
 
         RectTransform CardHaloTarget => (media != null && media.Group != null)
             ? (RectTransform)shortPress.transform

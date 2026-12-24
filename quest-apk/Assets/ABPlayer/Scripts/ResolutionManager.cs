@@ -11,9 +11,25 @@ namespace ABPlayer
 {
     public class ResolutionManager : UnityEngine.MonoBehaviour
     {
-#if !ABPLAYER_PICO
-        private const float TargetRefreshHz = 90f;
+        public const float DefaultTargetRefreshHz = 90f;
+        public static ResolutionManager Instance { get; private set; }
+        public static event Action<float, bool> DisplayRateChanged;
+
+        private float targetRefreshHz = DefaultTargetRefreshHz;
+        private float currentRefreshHz = DefaultTargetRefreshHz;
+        private float[] availableRefreshRates = Array.Empty<float>();
+        private bool displayRateConfirmed;
+        private bool thermalThrottled;
+        private int lastOsThermalStatus;
+        private double nextThermalPollAt;
+#if ABPLAYER_PICO
+        private bool customTargetRefreshRequested;
 #endif
+
+        public float TargetRefreshHz => targetRefreshHz;
+        public float CurrentRefreshHz => currentRefreshHz > 1f ? currentRefreshHz : targetRefreshHz;
+        public float[] AvailableRefreshRates => availableRefreshRates;
+        public bool IsThermalThrottled => thermalThrottled;
         private IDisposable _viewSub;
         private Coroutine displaySetup;
         private Camera eye;
@@ -28,6 +44,7 @@ namespace ABPlayer
 
         private void OnEnable()
         {
+            Instance = this;
             VirtualEnvironmentManager.EnvironmentChanged += OnEnvironmentChanged;
             FixedVenueAdapter.SeatChanged += ApplyResolution;
             OVRManager.VrFocusAcquired += ScheduleDisplayTiming;
@@ -87,8 +104,45 @@ namespace ABPlayer
 
         private void OnDestroy()
         {
+            if (Instance == this) Instance = null;
             _viewSub?.Dispose();
             _viewSub = null;
+        }
+
+        public void SetDesiredRefreshRate(float hz)
+        {
+            float next = hz > 50f && float.IsFinite(hz) ? hz : DefaultTargetRefreshHz;
+#if ABPLAYER_PICO
+            customTargetRefreshRequested = hz > 50f && float.IsFinite(hz) && Mathf.Abs(hz - DefaultTargetRefreshHz) >= 0.25f;
+#endif
+            if (Mathf.Abs(next - targetRefreshHz) < 0.25f) return;
+            targetRefreshHz = next;
+            displayRateConfirmed = false;
+            if (Application.platform == RuntimePlatform.Android && isActiveAndEnabled)
+            {
+                if (displaySetup != null)
+                {
+                    StopCoroutine(displaySetup);
+                    displaySetup = null;
+                }
+                ScheduleDisplayTiming();
+            }
+        }
+
+        private void PollOsThermalStatus()
+        {
+            var player = MyVulkanSurfacePlugin.Instance;
+            int status = player ? player.GetNativeThermalStatus() : 0;
+            lastOsThermalStatus = status;
+            // Android PowerManager.THERMAL_STATUS_MODERATE = 2, SEVERE = 3, CRITICAL = 4.
+            bool osHot = status >= 2;
+            bool rateDropHot = displayRateConfirmed && targetRefreshHz >= 89f && currentRefreshHz > 1f && currentRefreshHz <= 75f;
+            bool nextHot = osHot || rateDropHot;
+            if (nextHot != thermalThrottled)
+            {
+                thermalThrottled = nextHot;
+                DisplayRateChanged?.Invoke(CurrentRefreshHz, thermalThrottled);
+            }
         }
 
         public void OnViewChanged(ABPlayer.ViewModel.PlayerView view)
@@ -281,11 +335,18 @@ namespace ABPlayer
             bool cpu = XrPerformanceSettingsFeature.SetPerformanceLevelHint(PerformanceDomain.Cpu, PerformanceLevelHint.SustainedHigh);
             bool gpu = XrPerformanceSettingsFeature.SetPerformanceLevelHint(PerformanceDomain.Gpu, PerformanceLevelHint.SustainedHigh);
             var display = OVRManager.display;
+            float desiredRate = targetRefreshHz;
             for (int i = 0; i < 5; ++i)
             {
                 yield return interval;
                 if (!OVRManager.hasVrFocus) continue;
-                var target = HighestRate(display.displayFrequenciesAvailable);
+                var rates = display.displayFrequenciesAvailable;
+                if (rates != null && rates.Length > 0) availableRefreshRates = rates;
+                float highest = HighestRate(rates);
+                float target = customTargetRefreshRequested && rates != null && Array.IndexOf(rates, targetRefreshHz) >= 0
+                    ? targetRefreshHz
+                    : (highest > 0f ? highest : targetRefreshHz);
+                desiredRate = target;
                 if (target <= 0f) continue;
                 if (Mathf.Abs(display.displayFrequency - target) < .1f) break;
                 if (i < 4) display.displayFrequency = target;
@@ -293,6 +354,15 @@ namespace ABPlayer
             while (!OVRManager.hasVrFocus) yield return interval;
             refreshRate = display.displayFrequency;
             if (refreshRate <= 0 && xrDisplay != null) xrDisplay.TryGetDisplayRefreshRate(out refreshRate);
+            if (refreshRate > 1f) currentRefreshHz = refreshRate;
+            if (Mathf.Abs(currentRefreshHz - desiredRate) < 0.6f) displayRateConfirmed = true;
+            var player = MyVulkanSurfacePlugin.Instance;
+            lastOsThermalStatus = player ? player.GetNativeThermalStatus() : 0;
+            bool osRefused90 = availableRefreshRates.Length > 0 && Array.IndexOf(availableRefreshRates, desiredRate) >= 0
+                && desiredRate >= 89f && currentRefreshHz <= 75f && lastOsThermalStatus >= 1;
+            thermalThrottled = (lastOsThermalStatus >= 2) || osRefused90;
+            MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming();
+            DisplayRateChanged?.Invoke(CurrentRefreshHz, thermalThrottled);
             allocatedScale = XRSettings.eyeTextureResolutionScale;
             var baseline = new Vector2Int(Mathf.CeilToInt(XRSettings.eyeTextureWidth / allocatedScale),
                 Mathf.CeilToInt(XRSettings.eyeTextureHeight / allocatedScale));
@@ -309,6 +379,15 @@ namespace ABPlayer
 
         private void Update()
         {
+            if (Application.platform == RuntimePlatform.Android)
+            {
+                double now = Time.realtimeSinceStartupAsDouble;
+                if (now >= nextThermalPollAt)
+                {
+                    nextThermalPollAt = now + 2.0;
+                    PollOsThermalStatus();
+                }
+            }
             if (!OVRManager.hasVrFocus || refreshRate <= 0) return;
             UpdatePanelBudget();
 #if ABPLAYER_FIELD_DEBUG
@@ -394,9 +473,26 @@ namespace ABPlayer
         }
 
 #if !ABPLAYER_PICO
+        private void Update()
+        {
+            if (Application.platform != RuntimePlatform.Android) return;
+            double now = Time.realtimeSinceStartupAsDouble;
+            if (now < nextThermalPollAt) return;
+            nextThermalPollAt = now + 2.0;
+            PollOsThermalStatus();
+        }
+
         private void OnDisplayRateChanged(float previous, float current)
         {
-            if (Mathf.Abs(current - TargetRefreshHz) > .1f) ScheduleDisplayTiming();
+            if (current > 1f) currentRefreshHz = current;
+            if (Mathf.Abs(current - targetRefreshHz) < 0.6f) displayRateConfirmed = true;
+            // Only treat an OS-forced drop from >=90Hz to <=75Hz as thermal throttling AFTER target rate was confirmed,
+            // avoiding false positives during initial startup / wake-up while Horizon OS transitions from 72Hz to 90Hz.
+            bool rateDropHot = displayRateConfirmed && targetRefreshHz >= 89f && current > 1f && current <= 75f;
+            thermalThrottled = (lastOsThermalStatus >= 2) || rateDropHot;
+            MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming();
+            DisplayRateChanged?.Invoke(CurrentRefreshHz, thermalThrottled);
+            if (!rateDropHot && Mathf.Abs(current - targetRefreshHz) > .1f) ScheduleDisplayTiming();
         }
 
         private void ScheduleDisplayTiming()
@@ -418,6 +514,9 @@ namespace ABPlayer
                 var available = display.displayFrequenciesAvailable;
                 float current = display.displayFrequency;
                 if (available.Length == 0 || current <= 0f) continue;
+                availableRefreshRates = available;
+                currentRefreshHz = current;
+                if (Mathf.Abs(current - targetRefreshHz) < 0.6f) displayRateConfirmed = true;
                 if (requests == 0)
                 {
                     ApplyResolution();
@@ -430,13 +529,22 @@ namespace ABPlayer
                     OVRManager.suggestedGpuPerfLevel = OVRManager.ProcessorPerformanceLevel.SustainedHigh;
                 }
                 // A new session can briefly report the previous application's refresh rate.
-                if (Array.IndexOf(available, TargetRefreshHz) < 0 || requests >= 3 ||
-                    (requests > 0 && Mathf.Abs(current - TargetRefreshHz) < .1f))
+                if (Array.IndexOf(available, targetRefreshHz) < 0 || requests >= 3 ||
+                    (requests > 0 && Mathf.Abs(current - targetRefreshHz) < .1f))
                 {
-                    Debug.Log($"[ABPlayerDisplay] OpenXR display {current:F0} Hz after {requests} requests.");
+                    var player = MyVulkanSurfacePlugin.Instance;
+                    lastOsThermalStatus = player ? player.GetNativeThermalStatus() : 0;
+                    // Only flag thermal throttle from display rate if OS refused an available >=90Hz rate after retries.
+                    bool osRefused90 = Array.IndexOf(available, targetRefreshHz) >= 0 && requests >= 3
+                        && targetRefreshHz >= 89f && current <= 75f && lastOsThermalStatus >= 1;
+                    thermalThrottled = (lastOsThermalStatus >= 2) || osRefused90;
+                    MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming();
+                    DisplayRateChanged?.Invoke(currentRefreshHz, thermalThrottled);
+                    Debug.Log($"[ABPlayerDisplay] OpenXR display {current:F0} Hz (target {targetRefreshHz:F0} Hz) after {requests} requests. " +
+                        $"thermalStatus={lastOsThermalStatus} throttled={thermalThrottled}");
                     break;
                 }
-                display.displayFrequency = TargetRefreshHz;
+                display.displayFrequency = targetRefreshHz;
                 requests++;
             }
             displaySetup = null;

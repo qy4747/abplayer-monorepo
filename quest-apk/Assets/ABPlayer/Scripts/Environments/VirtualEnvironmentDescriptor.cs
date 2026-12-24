@@ -51,6 +51,17 @@ namespace ABPlayer
         public Vector2Int filmMirrorSize = new Vector2Int(256, 144);
         public bool usesAmbientFilmTint;
 
+        [Header("Fixed Screen Geometry")]
+        [Tooltip("Fixed concave screen cylinder radius in metres (0 = flat screen).")]
+        public float fixedScreenCurveRadius;
+        [Tooltip("Max free-screen distance in metres when unlocked inside this venue (0 = default 3.0m).")]
+        public float freeScreenMaxDistance;
+
+        public float EffectiveFixedScreenCurveRadius =>
+            Creator != null && Creator.screenCurveRadius > 0f ? Creator.screenCurveRadius : fixedScreenCurveRadius;
+        public float EffectiveFreeScreenMaxDistance =>
+            Creator != null && Creator.freeScreenMaxDistance > 0f ? Creator.freeScreenMaxDistance : freeScreenMaxDistance;
+
         [Header("Frosted Glass Capture")]
         [Range(0.25f, 2.5f)] public float glassExposure = 1.0f;
 

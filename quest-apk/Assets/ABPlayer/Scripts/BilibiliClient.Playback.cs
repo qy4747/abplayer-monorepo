@@ -1771,26 +1771,14 @@ namespace ABPlayer
             return best;
         }
 
-        static bool IsPcdnMediaUrl(string url)
-        {
-            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
-                return false;
-            string host = (uri.Host ?? "").ToLowerInvariant();
-            return host.IndexOf("mcdn.bilivideo.", StringComparison.Ordinal) >= 0 ||
-                   host == "szbdyd.com" ||
-                   host.EndsWith(".szbdyd.com", StringComparison.Ordinal) ||
-                   host.IndexOf(".pcdn.", StringComparison.Ordinal) >= 0;
-        }
+        static bool IsPcdnMediaUrl(string url) => BilibiliMediaUrlRules.IsPcdnMediaUrl(url);
 
         List<string> CollectMediaUrls(JObject obj)
         {
             var raw = new List<string>();
             void Add(string u)
             {
-                if (string.IsNullOrWhiteSpace(u)) return;
-                string trimmed = u.Trim();
-                if (IsAllowedMediaUrl(trimmed) && !raw.Contains(trimmed))
-                    raw.Add(trimmed);
+                if (!string.IsNullOrWhiteSpace(u)) raw.Add(u);
             }
             Add((string)obj["baseUrl"]);
             Add((string)obj["base_url"]);
@@ -1802,23 +1790,7 @@ namespace ABPlayer
                     foreach (var item in arr) Add((string)item);
                 }
             }
-            // Prefer regular CDN mirrors (e.g. upos-*-mirror*) over mcdn/szbdyd PCDN nodes (matching PiliPlus VideoUtils).
-            if (raw.Count > 1)
-            {
-                var preferred = new List<string>(raw.Count);
-                var demoted = new List<string>();
-                for (int i = 0; i < raw.Count; i++)
-                {
-                    if (IsPcdnMediaUrl(raw[i])) demoted.Add(raw[i]);
-                    else preferred.Add(raw[i]);
-                }
-                if (preferred.Count > 0 && demoted.Count > 0)
-                {
-                    preferred.AddRange(demoted);
-                    return preferred;
-                }
-            }
-            return raw;
+            return BilibiliMediaUrlRules.FilterAndOrderMediaUrls(raw, ResolvePreviewOrigin());
         }
 
         public static float ParseFrameRate(JToken token)

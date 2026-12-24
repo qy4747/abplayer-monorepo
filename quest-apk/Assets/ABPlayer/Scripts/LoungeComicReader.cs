@@ -24,10 +24,13 @@ namespace ABPlayer
             public string route, episode;
             public int page;
             public float ratio;
+            public int mode;
         }
 
         static readonly Vector2 ComicCanvasSize = new(1920f, 1080f);
         static readonly Color PillBackdrop = new(.06f, .07f, .10f, .86f);
+        static readonly Color NextChapterBackdrop = new(.13f, .24f, .44f, .94f);
+        static readonly Color WebtoonBackdropColor = new(.09f, .10f, .13f, .94f);
         static readonly Color InkMuted = new(.90f, .92f, .96f, .95f);
         static readonly Color SpineShadowColor = new(0f, 0f, 0f, .24f);
 
@@ -36,6 +39,8 @@ namespace ABPlayer
         const float SlideDistanceUnits = 0.065f; // Rigid quad glide in canvas units (~65px at 1.0x), zero clipping & zero RT redraws
         const float CenterTapHalfWidth = 220f;
         const float BehindPanelOffset = 0.018f; // Keeps zoomed comic pages strictly behind TopBar & grab handles for both depth and raycasts.
+        const float WebtoonEndOverscrollTrigger = 120f;
+        const float WebtoonStickEndTriggerSec = 0.42f;
 
         CatalogHomeView home;
         NetworkManager network;
@@ -52,10 +57,14 @@ namespace ABPlayer
         bool webtoon, autoDecided, dirty, pendingSave, open, stickTurnLatched;
         bool toolbarVisible;
 
-        readonly RawImage[] printed = new RawImage[6];
+        readonly RawImage[] printed = new RawImage[10];
+        Image webtoonBackdrop;
         RectTransform centerSeamRect;
         RectTransform statusPillRect;
         TMP_Text pageStatus;
+        RectTransform nextChapterPillRect;
+        Button nextChapterButton;
+        TMP_Text nextChapterLabel;
         RectTransform hintPillRect;
         CanvasGroup hintGroup;
         TMP_Text hintText;
@@ -68,6 +77,17 @@ namespace ABPlayer
         float currentSlideOffset;
         float webtoonVelocity;
         float webtoonJumpRemaining;
+        float webtoonEndOverscroll;
+        float webtoonStickEndHold;
+        float knownWebtoonHeightSum;
+        int knownWebtoonHeightCount;
+
+        // Background next-chapter prefetch to eliminate chapter-end switch stalls
+        LoungeItem prefetchedItem;
+        LoungeItem prefetchingItem;
+        LoungeChapter prefetchedContent;
+        LoungeTextures prefetchedPages;
+        int prefetchVersion;
 
         internal bool IsOpen => open;
         internal bool ToolbarVisible => toolbarVisible;
@@ -75,6 +95,7 @@ namespace ABPlayer
         internal bool Spread => !webtoon && (mode == 1 || mode == 0);
         internal bool WebtoonMode => webtoon;
         internal int CurrentPage => page;
+        internal int DisplayPage => TotalPages <= 0 ? 0 : (webtoon && Finished ? TotalPages : page + 1);
         internal int TotalPages => content?.Pages.Count ?? 0;
         internal int LoadedPageCount => pages?.Count ?? 0;
         internal Texture2D GetLoadedPage(int idx) => pages?.Get(idx);
@@ -84,8 +105,18 @@ namespace ABPlayer
         internal event Action ToolbarChanged;
 
         float ComicSlotWidth => webtoon ? 940f : Spread ? 916f : 1820f;
-        bool Finished => content != null && page + (Spread ? 2 : 1) >= content.Pages.Count &&
-            (!webtoon || (1f - ratio) * WebtoonHeight(page) <= ComicViewportH + 2f);
+        bool Finished => content != null && (webtoon
+            ? LoungeRules.ComputeWebtoonRemainingHeight(content.Pages.Count, page, ratio, WebtoonHeight) <= ComicViewportH + 2f
+            : page + (Spread ? 2 : 1) >= content.Pages.Count);
+        LoungeItem NextChapterItem
+        {
+            get
+            {
+                if (chapters == null || chapter == null) return null;
+                int idx = chapters.IndexOf(chapter);
+                return idx >= 0 && idx + 1 < chapters.Count ? chapters[idx + 1] : null;
+            }
+        }
 
         internal void Initialize(CatalogHomeView owner, Transform anchor)
         {
@@ -112,7 +143,48 @@ namespace ABPlayer
             // Borderless: no opaque ReaderBackdrop; FloatingOverlayHost clears to Color.clear.
             comicContent = Rect(comicHost.Front, "Comic Content");
             Stretch(comicContent);
+            BuildNextChapterPill();
             BuildHintPill();
+        }
+
+        void BuildNextChapterPill()
+        {
+            if (!comicHost?.Front) return;
+            nextChapterPillRect = Rect(comicHost.Front, "ComicNextChapterPill");
+            nextChapterPillRect.anchorMin = nextChapterPillRect.anchorMax = nextChapterPillRect.pivot = new Vector2(0.5f, 0f);
+            nextChapterPillRect.anchoredPosition = new Vector2(0f, 24f);
+            nextChapterPillRect.sizeDelta = new Vector2(460f, 54f);
+            var bg = RoundedSurface(nextChapterPillRect, NextChapterBackdrop, 27f, true);
+            nextChapterButton = AttachButton(nextChapterPillRect, bg);
+            nextChapterButton.onClick.AddListener(() =>
+            {
+                Haptics.Click();
+                AdjacentChapter(1);
+            });
+            nextChapterLabel = Text(nextChapterPillRect, "NextChapterLabel", "", 22f, Color.white, true);
+            nextChapterLabel.fontStyle = FontStyles.Bold;
+            nextChapterLabel.raycastTarget = false;
+            Stretch(nextChapterLabel.rectTransform);
+            nextChapterPillRect.gameObject.SetActive(false);
+        }
+
+        void UpdateNextChapterPill()
+        {
+            if (!nextChapterPillRect || !nextChapterLabel) return;
+            var next = open && webtoon && Finished ? NextChapterItem : null;
+            bool show = next != null;
+            if (show)
+            {
+                string label = "下一话 · " + next.Label + "  →";
+                nextChapterLabel.text = label;
+                float targetW = Mathf.Clamp(label.Length * 22f + 68f, 280f, 840f);
+                nextChapterPillRect.sizeDelta = new Vector2(targetW, 54f);
+                nextChapterPillRect.SetAsLastSibling();
+            }
+            if (nextChapterPillRect.gameObject.activeSelf != show)
+                nextChapterPillRect.gameObject.SetActive(show);
+            if (hintPillRect)
+                hintPillRect.anchoredPosition = new Vector2(0f, show ? 92f : 34f);
         }
 
         bool ShouldDeferBackgroundUpload(int index)
@@ -148,6 +220,7 @@ namespace ABPlayer
             hintText.text = message;
             float targetW = Mathf.Clamp(message.Length * 24f + 72f, 260f, 980f);
             hintPillRect.sizeDelta = new Vector2(targetW, 52f);
+            hintPillRect.anchoredPosition = new Vector2(0f, nextChapterPillRect && nextChapterPillRect.gameObject.activeSelf ? 92f : 34f);
             hintUntil = Time.unscaledTime + Mathf.Max(0.8f, seconds);
             hintGroup.alpha = 1f;
             hintPillRect.SetAsLastSibling();
@@ -156,59 +229,158 @@ namespace ABPlayer
 
         static string Pref(LoungeItem item) => "ABPlayer.Lounge." + Hash128.Compute(item.WorkKey);
 
-        internal (string route, string episode, int page, float ratio)? ReadBookmark(LoungeItem item)
+        Bookmark ReadBookmarkRaw(LoungeItem item)
         {
             if (item == null || network == null || network.Connections.IsPreview) return null;
-            try
-            {
-                var mark = JsonUtility.FromJson<Bookmark>(PlayerPrefs.GetString(Pref(item), ""));
-                return mark == null ? null : (mark.route, mark.episode, mark.page, mark.ratio);
-            }
+            try { return JsonUtility.FromJson<Bookmark>(PlayerPrefs.GetString(Pref(item), "")); }
             catch (ArgumentException) { return null; }
+        }
+
+        internal (string route, string episode, int page, float ratio)? ReadBookmark(LoungeItem item)
+        {
+            var mark = ReadBookmarkRaw(item);
+            return mark == null ? null : (mark.route, mark.episode, mark.page, mark.ratio);
+        }
+
+        void ClearPrefetch()
+        {
+            prefetchVersion++;
+            prefetchingItem = null;
+            prefetchedItem = null;
+            prefetchedContent = null;
+            prefetchedPages?.Dispose();
+            prefetchedPages = null;
+        }
+
+        void MaybePrefetchNextChapter()
+        {
+            if (!open || content == null || content.Pages.Count == 0) return;
+            bool nearEnd = webtoon
+                ? LoungeRules.ComputeWebtoonRemainingHeight(content.Pages.Count, page, ratio, WebtoonHeight) <= ComicViewportH * 3.5f
+                : page + (Spread ? 2 : 1) >= content.Pages.Count - 2;
+            if (!nearEnd) return;
+            var next = NextChapterItem;
+            if (next == null || next.Source is not ILoungeComicSource) return;
+            if (next == prefetchedItem || next == prefetchingItem) return;
+            ClearPrefetch();
+            prefetchingItem = next;
+            StartCoroutine(PrefetchChapterRoutine(next, prefetchVersion));
+        }
+
+        IEnumerator PrefetchChapterRoutine(LoungeItem item, int pfId)
+        {
+            LoungeChapter result = null;
+            yield return ((ILoungeComicSource)item.Source).Open(item, (r, _) => result = r);
+            if (pfId != prefetchVersion || !open || result == null || result.Pages.Count == 0)
+            {
+                if (prefetchingItem == item) prefetchingItem = null;
+                yield break;
+            }
+            prefetchingItem = null;
+            prefetchedItem = item;
+            prefetchedContent = result;
+            prefetchedPages = new LoungeTextures(this);
+            prefetchedPages.PrefetchFirst(result.Pages, 2);
         }
 
         internal void OpenChapter(List<LoungeItem> list, LoungeItem item, bool resume = true, bool end = false, int explicitStartPage = -1)
         {
             if (item == null || item.Source is not ILoungeComicSource) return;
             SavePosition(true);
-            if (open) ShowHint("正在加载 " + item.Label + "…", 1.8f);
-            else home?.Feedback("正在打开 " + item.Label);
+            bool hitPrefetch = prefetchedItem == item && prefetchedContent != null;
+            if (!hitPrefetch)
+            {
+                if (open) ShowHint("正在加载 " + item.Label + "…", 1.8f);
+                else home?.Feedback("正在打开 " + item.Label);
+            }
             StartCoroutine(LoadChapter(list ?? new List<LoungeItem> { item }, item, resume, end, explicitStartPage, ++version));
         }
 
         IEnumerator LoadChapter(List<LoungeItem> list, LoungeItem item, bool resume, bool end, int explicitStartPage, int id)
         {
             LoungeChapter result = null;
+            LoungeTextures adoptedPages = null;
             string error = "";
-            yield return ((ILoungeComicSource)item.Source).Open(item, (r, e) => { result = r; error = e; });
-            if (id != version) yield break;
+            if (prefetchedItem == item && prefetchedContent != null)
+            {
+                result = prefetchedContent;
+                adoptedPages = prefetchedPages;
+                prefetchVersion++;
+                prefetchingItem = null;
+                prefetchedItem = null;
+                prefetchedContent = null;
+                prefetchedPages = null;
+            }
+            else
+            {
+                yield return ((ILoungeComicSource)item.Source).Open(item, (r, e) => { result = r; error = e; });
+            }
+            if (id != version)
+            {
+                adoptedPages?.Dispose();
+                yield break;
+            }
             if (result == null)
             {
+                adoptedPages?.Dispose();
                 string msg = string.IsNullOrEmpty(error) ? "章节加载失败" : error;
                 if (open) ShowHint(msg, 2.4f);
                 else home?.Feedback(msg);
                 yield break;
             }
             bool freshEnter = !open;
+            bool sameWork = !freshEnter && chapter != null && chapter.WorkKey == item.WorkKey;
+            if (adoptedPages == null) ClearPrefetch();
+            var savedRaw = ReadBookmarkRaw(item);
+            int savedMode = savedRaw != null ? savedRaw.mode : 0;
+            LoungeRules.ResolveChapterReadingMode(
+                sameWork, mode, webtoon, savedMode, result.Mode,
+                out mode, out webtoon, out autoDecided);
+
             pages.Dispose();
+            if (adoptedPages != null)
+            {
+                pages = adoptedPages;
+                pages.SetCallbacks(() => dirty = true, ShouldDeferBackgroundUpload);
+            }
+            else
+            {
+                pages = new LoungeTextures(this, () => dirty = true, ShouldDeferBackgroundUpload);
+            }
+
             chapters = list;
             chapter = item;
             content = result;
-            mode = 0;
-            webtoon = result.Mode == "webtoon";
-            autoDecided = result.Mode is "page" or "webtoon";
+            knownWebtoonHeightSum = 0f;
+            knownWebtoonHeightCount = 0;
+            for (int i = 0; i < content.Pages.Count; i++)
+            {
+                var pf = content.Pages[i];
+                if (pf.Width > 0 && pf.Height > 0)
+                {
+                    knownWebtoonHeightSum += Mathf.Max(1f, ComicSlotWidth * pf.Height / pf.Width);
+                    knownWebtoonHeightCount++;
+                }
+            }
+
             slideActive = false;
             currentSlideOffset = 0f;
             webtoonVelocity = 0f;
             webtoonJumpRemaining = 0f;
+            webtoonEndOverscroll = 0f;
+            webtoonStickEndHold = 0f;
 
-            var saved = resume ? ReadBookmark(item) : null;
-            bool match = saved.HasValue && saved.Value.route == item.Route && saved.Value.episode == item.Episode;
+            bool match = resume && savedRaw != null && savedRaw.route == item.Route && savedRaw.episode == item.Episode;
             int initial = explicitStartPage >= 0 ? explicitStartPage
                 : end ? content.Pages.Count - 1
-                : match ? saved.Value.page : 0;
+                : match ? savedRaw.page : 0;
             page = Mathf.Clamp(initial, 0, Math.Max(0, content.Pages.Count - 1));
-            ratio = explicitStartPage < 0 && !end && match ? Mathf.Clamp01(saved.Value.ratio) : 0f;
+            ratio = explicitStartPage < 0 && !end && match ? Mathf.Clamp01(savedRaw.ratio) : 0f;
+            if (webtoon && end && content.Pages.Count > 0)
+            {
+                ratio = 1f;
+                LoungeRules.StepWebtoonScroll(content.Pages.Count, ref page, ref ratio, 0f, ComicViewportH, WebtoonHeight, out _, out _);
+            }
             if (freshEnter) toolbarVisible = false;
             open = true;
             BuildReaderCanvas();
@@ -219,12 +391,15 @@ namespace ABPlayer
 
             if (freshEnter)
                 ShowHint("无边框纯享 · 点中央显隐工具栏 · 左右点/划翻页 · 挥手/B键退出", 2.8f);
+            else if (hintPillRect)
+                hintPillRect.gameObject.SetActive(false);
         }
 
         internal void Close(bool notify = true)
         {
             if (!open && comicHost != null && !comicHost.IsOpen) return;
             version++;
+            ClearPrefetch();
             SavePosition(true);
             open = false;
             toolbarVisible = false;
@@ -232,7 +407,10 @@ namespace ABPlayer
             currentSlideOffset = 0f;
             webtoonVelocity = 0f;
             webtoonJumpRemaining = 0f;
+            webtoonEndOverscroll = 0f;
+            webtoonStickEndHold = 0f;
             if (hintPillRect) hintPillRect.gameObject.SetActive(false);
+            if (nextChapterPillRect) nextChapterPillRect.gameObject.SetActive(false);
             comicHost?.HideDirect();
             if (comicContent) Clear(comicContent);
             pages?.Dispose();
@@ -252,11 +430,35 @@ namespace ABPlayer
         {
             if (chapter == null || !pendingSave || network == null || network.Connections.IsPreview) return;
             pendingSave = false;
-            var mark = new Bookmark { route = chapter.Route, episode = chapter.Episode, page = page, ratio = ratio };
+            var mark = new Bookmark { route = chapter.Route, episode = chapter.Episode, page = page, ratio = ratio, mode = mode };
             PlayerPrefs.SetString(Pref(chapter), JsonUtility.ToJson(mark));
             if (flush) PlayerPrefs.Save();
             if (network && chapter.Source is ExternalSourceClient.LoungeProvider)
                 network.StartCoroutine(((ILoungeComicSource)chapter.Source).Save(chapter, page, ratio, Finished));
+        }
+
+        void OnPageTextureLoaded(int index, Texture2D tex)
+        {
+            if (!tex || content == null || index < 0 || index >= content.Pages.Count) return;
+            var f = content.Pages[index];
+            bool hadDims = f.Width > 0 && f.Height > 0;
+            float oldH = WebtoonHeight(index);
+            f.Width = tex.width;
+            f.Height = tex.height;
+            float newH = WebtoonHeight(index);
+            if (!hadDims)
+            {
+                knownWebtoonHeightSum += newH;
+                knownWebtoonHeightCount++;
+            }
+            if (webtoon)
+            {
+                int prevPage = page;
+                if (index == page && !hadDims && oldH > 0f && newH > 0f)
+                    ratio = Mathf.Clamp01((ratio * oldH) / newH);
+                LoungeRules.StepWebtoonScroll(content.Pages.Count, ref page, ref ratio, 0f, ComicViewportH, WebtoonHeight, out _, out _);
+                if (prevPage != page) ToolbarChanged?.Invoke();
+            }
         }
 
         void Changed()
@@ -264,7 +466,11 @@ namespace ABPlayer
             dirty = true;
             pendingSave = true;
             saveAt = Time.unscaledTime + 0.85f;
-            if (content != null) pages.Window(content.Pages, page);
+            if (content != null)
+            {
+                pages.Window(content.Pages, page, webtoon, OnPageTextureLoaded);
+                MaybePrefetchNextChapter();
+            }
         }
 
         internal void CycleReadingMode()
@@ -272,11 +478,14 @@ namespace ABPlayer
             if (!open || content == null) return;
             mode = (mode + 1) % 4;
             webtoon = mode == 2 || (mode == 0 && IsLongStrip());
+            autoDecided = mode != 0;
             ratio = 0f;
             slideActive = false;
             currentSlideOffset = 0f;
             webtoonVelocity = 0f;
             webtoonJumpRemaining = 0f;
+            webtoonEndOverscroll = 0f;
+            webtoonStickEndHold = 0f;
             BuildReaderCanvas();
             Changed();
             ToolbarChanged?.Invoke();
@@ -370,9 +579,25 @@ namespace ABPlayer
             {
                 webtoonVelocity = 0f;
                 webtoonJumpRemaining = 0f;
-                ScrollWebtoon(-stick.y * 920f * dt);
+                if (stick.y < -0.35f && Finished && NextChapterItem != null)
+                {
+                    webtoonStickEndHold += dt;
+                    if (webtoonStickEndHold >= WebtoonStickEndTriggerSec)
+                    {
+                        webtoonStickEndHold = 0f;
+                        AdjacentChapter(1);
+                    }
+                    else if (webtoonStickEndHold >= 0.12f)
+                    {
+                        ShowHint("继续下拉进入下一话：" + NextChapterItem.Label, 0.9f);
+                    }
+                    return;
+                }
+                webtoonStickEndHold = 0f;
+                ScrollWebtoon(-stick.y * 920f * dt, fromUserInput: false);
                 return;
             }
+            webtoonStickEndHold = 0f;
             if (Mathf.Abs(stick.x) >= 0.65f)
             {
                 if (!stickTurnLatched)
@@ -410,16 +635,43 @@ namespace ABPlayer
             {
                 if (!webtoon) return;
                 webtoonJumpRemaining = 0f;
-                ScrollWebtoon(delta.y);
+                ScrollWebtoon(delta.y, fromUserInput: true);
+                if (Finished && delta.y > 0f)
+                {
+                    webtoonVelocity = 0f;
+                    return;
+                }
                 float dt = Mathf.Max(0.008f, Time.unscaledDeltaTime);
                 float instVel = Mathf.Clamp(delta.y / dt, -2600f, 2600f);
                 webtoonVelocity = Mathf.Lerp(webtoonVelocity, instVel, 0.45f);
             };
             surface.OnSwipeEnd = total =>
             {
-                if (!webtoon && Mathf.Abs(total.x) > 72f)
+                if (webtoon)
+                {
+                    if (Finished && NextChapterItem != null && webtoonEndOverscroll >= WebtoonEndOverscrollTrigger)
+                    {
+                        webtoonEndOverscroll = 0f;
+                        AdjacentChapter(1);
+                        return;
+                    }
+                    webtoonEndOverscroll = 0f;
+                    return;
+                }
+                if (Mathf.Abs(total.x) > 72f)
                     TurnPage((total.x < 0f ? 1 : -1) * (Rtl ? -1 : 1));
             };
+
+            webtoonBackdrop = null;
+            if (webtoon)
+            {
+                var bgRect = Rect(comicContent, "WebtoonBackdrop");
+                bgRect.anchorMin = bgRect.anchorMax = bgRect.pivot = new Vector2(.5f, .5f);
+                bgRect.anchoredPosition = Vector2.zero;
+                bgRect.sizeDelta = new Vector2(ComicSlotWidth, ComicViewportH);
+                webtoonBackdrop = Surface(bgRect, WebtoonBackdropColor, false);
+                webtoonBackdrop.enabled = false;
+            }
 
             for (int i = 0; i < printed.Length; i++)
             {
@@ -479,25 +731,51 @@ namespace ABPlayer
         float WebtoonHeight(int index)
         {
             var f = content.Pages[index];
-            return f.Width > 0 && f.Height > 0 ? Mathf.Max(1f, ComicSlotWidth * f.Height / f.Width) : ComicViewportH;
+            if (f.Width > 0 && f.Height > 0) return Mathf.Max(1f, ComicSlotWidth * f.Height / f.Width);
+            if (knownWebtoonHeightCount > 0)
+                return Mathf.Clamp(knownWebtoonHeightSum / knownWebtoonHeightCount, 360f, ComicViewportH);
+            return ComicViewportH;
         }
 
-        void ScrollWebtoon(float delta)
+        void ScrollWebtoon(float delta, bool fromUserInput = false)
         {
             if (content == null || content.Pages.Count == 0 || Mathf.Abs(delta) < 0.01f) return;
-            float top = ratio * WebtoonHeight(page) + delta;
             int startPage = page;
-            while (top >= WebtoonHeight(page) && page < content.Pages.Count - 1) top -= WebtoonHeight(page++);
-            while (top < 0f && page > 0) top += WebtoonHeight(--page);
-            if (page == content.Pages.Count - 1)
+            bool wasFinished = Finished;
+            float overscroll = LoungeRules.StepWebtoonScroll(
+                content.Pages.Count, ref page, ref ratio, delta, ComicViewportH, WebtoonHeight,
+                out bool hitStart, out bool hitEnd);
+            if (hitStart || hitEnd)
             {
-                float maxTop = Mathf.Max(0f, WebtoonHeight(page) - ComicViewportH);
-                if (top > maxTop) { top = maxTop; webtoonVelocity = 0f; webtoonJumpRemaining = 0f; }
+                webtoonVelocity = 0f;
+                webtoonJumpRemaining = 0f;
             }
-            if (page == 0 && top < 0f) { top = 0f; webtoonVelocity = 0f; webtoonJumpRemaining = 0f; }
-            ratio = Mathf.Clamp01(top / WebtoonHeight(page));
-            if (startPage != page) { Changed(); ToolbarChanged?.Invoke(); }
-            else { dirty = true; pendingSave = true; saveAt = Time.unscaledTime + 0.85f; }
+            if (fromUserInput && hitEnd && delta > 0f && NextChapterItem != null)
+            {
+                webtoonEndOverscroll += overscroll > 0.01f ? overscroll : delta;
+                if (webtoonEndOverscroll >= WebtoonEndOverscrollTrigger)
+                    ShowHint("松手进入下一话：" + NextChapterItem.Label, 1.0f);
+                else if (webtoonEndOverscroll >= 24f)
+                    ShowHint("继续上拉进入下一话：" + NextChapterItem.Label, 1.0f);
+            }
+            else if (delta < -4f)
+            {
+                webtoonEndOverscroll = 0f;
+            }
+
+            bool nowFinished = Finished;
+            if (startPage != page || wasFinished != nowFinished)
+            {
+                Changed();
+                ToolbarChanged?.Invoke();
+            }
+            else
+            {
+                dirty = true;
+                pendingSave = true;
+                saveAt = Time.unscaledTime + 0.85f;
+                MaybePrefetchNextChapter();
+            }
         }
 
         static Vector2 Fit(Texture tex, float w, float h) =>
@@ -594,6 +872,7 @@ namespace ABPlayer
                     {
                         webtoon = !webtoon;
                         BuildReaderCanvas();
+                        pages.Window(content.Pages, page, webtoon, OnPageTextureLoaded);
                         ToolbarChanged?.Invoke();
                     }
                 }
@@ -615,24 +894,56 @@ namespace ABPlayer
                 image.enabled = false;
                 image.texture = null;
             }
+            if (webtoonBackdrop) webtoonBackdrop.enabled = false;
             if (centerSeamRect) centerSeamRect.gameObject.SetActive(false);
 
             if (webtoon)
             {
                 float top = -ratio * WebtoonHeight(page);
-                for (int i = page; i < content.Pages.Count && i <= page + 4 && top < ComicViewportH; i++)
+                float stripBegin = float.PositiveInfinity;
+                float stripEnd = float.NegativeInfinity;
+                int visibleLoaded = 0;
+                for (int i = page; i < content.Pages.Count && i < page + printed.Length && top < ComicViewportH; i++)
                 {
                     float height = WebtoonHeight(i);
                     float begin = Mathf.Max(0f, top);
                     float end = Mathf.Min(ComicViewportH, top + height);
                     if (end > begin)
-                        PrintPage(i - page, pages.Get(i), 0f, (ComicViewportH - begin - end) * 0.5f,
-                            new Vector2(ComicSlotWidth, end - begin),
-                            new Rect(0f, 1f - (end - top) / height, 1f, (end - begin) / height));
+                    {
+                        if (begin < stripBegin) stripBegin = begin;
+                        if (end > stripEnd) stripEnd = end;
+                        var tex = pages.Get(i);
+                        if (tex)
+                        {
+                            visibleLoaded++;
+                            PrintPage(i - page, tex, 0f, (ComicViewportH - begin - end) * 0.5f,
+                                new Vector2(ComicSlotWidth, end - begin),
+                                new Rect(0f, 1f - (end - top) / height, 1f, (end - begin) / height));
+                        }
+                    }
                     top += height;
                 }
+                if (webtoonBackdrop && stripEnd > stripBegin)
+                {
+                    webtoonBackdrop.rectTransform.anchoredPosition = new Vector2(0f, (ComicViewportH - stripBegin - stripEnd) * 0.5f);
+                    webtoonBackdrop.rectTransform.sizeDelta = new Vector2(ComicSlotWidth, stripEnd - stripBegin);
+                    webtoonBackdrop.enabled = true;
+                }
+                if (statusPillRect && pageStatus)
+                {
+                    string pageErr = pages.Error(page);
+                    string wtStatus = !string.IsNullOrEmpty(pageErr)
+                        ? "图片加载失败（" + pageErr + "），点击画面中央重试"
+                        : visibleLoaded == 0 ? "正在加载高清漫画页…" : "";
+                    bool showWtStatus = !string.IsNullOrEmpty(wtStatus);
+                    statusPillRect.gameObject.SetActive(showWtStatus);
+                    if (showWtStatus) pageStatus.text = wtStatus;
+                }
+                UpdateNextChapterPill();
                 return;
             }
+
+            UpdateNextChapterPill();
 
             int slots = Spread ? 2 : 1;
             float maxFittedH = 0f;
