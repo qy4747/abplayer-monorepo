@@ -76,6 +76,7 @@
 
 ## 致谢、上游项目与开源许可
 
+- **本项目开源协议**：本仓库自有源码采用 [GNU General Public License v3.0（GPL-3.0）](LICENSE) 开源许可；所含上游第三方依赖、随包运行环境、字体图标与模型权重（含限非商用的预训练权重）仍分别遵循其原有许可声明。
 - **界面与播放效果参考**：Quest 端空间 UI 交互与播放视觉效果参考了 Photon。
 - **AVM 片库服务**：基于上游 [dengji85/avm](https://github.com/dengji85/avm)（MIT）整合与适配。
 - **Windows 桌面端**：界面基于 [egoist/mygo](https://github.com/egoist/mygo) 构建。
