@@ -11,6 +11,29 @@ using Xunit;
 
 public class LoungeTests
 {
+    [Fact]
+    public void BiliLyricsOnlyQueryRecognizedMusicAndMatchExactRecordingMetadata()
+    {
+        Assert.Equal("星光", LoungeRules.RecognizedSongTitle("发现《星光》"));
+        Assert.Empty(LoungeRules.RecognizedSongTitle("私人收藏《星光》"));
+        Assert.Empty(LoungeRules.RecognizedSongTitle("发现《星光》《月光》"));
+        Assert.Empty(LoungeRules.RecognizedSongTitle(null));
+        const string lrc = "[00:01.20]甲\n[00:10]乙\n[00:30]丙";
+        const string video = "在录音室听 歌手甲《星光》【Hi-res】";
+        var rejected = new[]
+        {
+            ("星光", "其他歌手", 180d, lrc), ("星光 (现场)", "歌手甲", 180d, lrc),
+            ("星光", "歌手甲", 183d, lrc), ("星光", "歌手甲", double.NaN, lrc),
+            ("星光", "歌手甲", 180d, "无时间戳"), ("星光", "歌手甲", 180d, lrc + "\n[04:00]丁")
+        };
+        Assert.Null(LoungeRules.MatchSyncedLyrics("星光", video, 180, rejected));
+        var found = LoungeRules.MatchSyncedLyrics("星光", video, 180, rejected
+            .Append(("星光", "歌手甲", 182d, lrc.Replace("甲", "旧")))
+            .Append(("星光", "歌手甲", 179.4d, lrc)));
+        Assert.Equal((1200L, "甲", ""), found.Lines[0]);
+        Assert.Equal(1, found.IndexAt(12500));
+    }
+
     [Theory]
     [InlineData("CoMiC", true, false)]
     [InlineData(" MUSIC ", false, true)]
@@ -191,6 +214,27 @@ public class LoungeTests
     }
 
     [Fact]
+    public void TallComicPacketsStillRespectTheSquarePixelBudget()
+    {
+        static sbyte[] Packet(int w, int h)
+        {
+            var bytes = new sbyte[8 + w * h * 4];
+            Buffer.BlockCopy(BitConverter.GetBytes(w), 0, bytes, 0, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(h), 0, bytes, 4, 4);
+            return bytes;
+        }
+        var strip = Packet(400, 4000);
+        Assert.True(LoungeRules.TryParseRawRgbaHeader(strip, LoungeRules.ComicMaxEdge, out var w, out var h, LoungeRules.MaxEdge));
+        Assert.Equal((400, 4000), (w, h));
+        Assert.False(LoungeRules.TryParseRawRgbaHeader(strip, LoungeRules.ComicMaxEdge, out _, out _));
+        Assert.False(LoungeRules.TryParseRawRgbaHeader(Packet(1, 4097), 2048, out _, out _, 4096));
+        Assert.False(LoungeRules.TryParseRawRgbaHeader(Packet(2049, 1), 2048, out _, out _, 4096));
+        Assert.True(LoungeRules.TryParseRawRgbaHeader(Packet(8, 32), 16, out _, out _, 32));
+        Assert.False(LoungeRules.TryParseRawRgbaHeader(Packet(9, 32), 16, out _, out _, 32));
+        Assert.False(LoungeRules.TryParseRawRgbaHeader(Packet(1, 513), 512, out _, out _));
+    }
+
+    [Fact]
     public void ComicChromeLayoutFollowsScaleAndClampsSafely()
     {
         LoungeRules.ComputeComicChromeLayout(1.0f, out float w1, out float h1, out float sx1, out float sy1, out float py1);
@@ -315,6 +359,37 @@ public class LoungeTests
         Assert.Equal(0f, minFarAlpha, 3);
     }
 
+    [Theory]
+    [InlineData(3f, 3.2f, 0f)]
+    [InlineData(1.2f, 1.28f, 0f)]
+    [InlineData(4.05f, 4.32f, 3f)]
+    [InlineData(18.8f, 21.6f, 0f)]
+    public void VenueLyricsKeepProjectedTextAndFlightInFrontOfScreen(float distance, float width, float radius)
+    {
+        var fit = LoungeStageRules.FitVenueLyrics(distance, width, radius);
+        float wall = distance - (radius > 0 ? radius * (1f - MathF.Cos(width * .5f / radius)) : 0f);
+        // Bound the projected quads, shader drift and outgoing particles in compact mode.
+        Assert.True(fit.depth + (5.25f - 3.5f) * fit.travel < wall);
+        Assert.True(fit.depth - (3.5f - 2.5f) * fit.travel > 1.52f * fit.uiScale);
+        Assert.InRange(fit.size / fit.depth, .18f, .29f);
+        Assert.True(3.2f * fit.uiScale < wall);
+    }
+
+    [Fact]
+    public void ComicSwipeThresholdScalesDownWhenPanelIsEnlarged()
+    {
+        Assert.Equal(72f, LoungeRules.ResolveComicSwipeThresholdPx(0.58f), 3);
+        Assert.Equal(72f, LoungeRules.ResolveComicSwipeThresholdPx(0.35f), 3);
+        Assert.Equal(72f, LoungeRules.ResolveComicSwipeThresholdPx(float.NaN), 3);
+
+        float at2x = LoungeRules.ResolveComicSwipeThresholdPx(0.58f * 2f);
+        Assert.Equal(36f, at2x, 3);
+
+        Assert.Equal(LoungeRules.ComicSwipeMinPx, LoungeRules.ResolveComicSwipeThresholdPx(4.5f), 3);
+        Assert.Equal(LoungeRules.ComicTapDragMinPx,
+            LoungeRules.ResolveComicSwipeThresholdPx(4.5f, LoungeRules.ComicTapDragBasePx, LoungeRules.ComicTapDragMinPx), 3);
+    }
+
     [Fact]
     public void GatheringNeedsSustainedRiseAndPausesWithAudio()
     {
@@ -353,5 +428,131 @@ public class LoungeTests
         Assert.Contains("data:image/png;base64," + Convert.ToBase64String(payload), await ok.Content.ReadAsStringAsync());
         for (int i=0; i<100 && !relay.Closed; i++) await Task.Delay(10);
         Assert.True(relay.Delivered && relay.Closed);
+    }
+
+    [Fact]
+    public void ComicStereoRoutingAndFallbackRules()
+    {
+        // PcFirst prefers PC when online, seamlessly falls back to OnDevice when offline or failed.
+        var d1 = ComicStereoRules.ResolveRoute(ComicStereoSourcePreference.PcFirst, pcAvailable: true, pcFailedForPage: false, deviceAvailable: true, deviceFailedForPage: false);
+        Assert.Equal(ComicStereoRoute.PcSbs, d1.Route);
+        Assert.False(d1.IsAutoFallback);
+
+        var d2 = ComicStereoRules.ResolveRoute(ComicStereoSourcePreference.PcFirst, pcAvailable: false, pcFailedForPage: false, deviceAvailable: true, deviceFailedForPage: false);
+        Assert.Equal(ComicStereoRoute.OnDevice, d2.Route);
+        Assert.True(d2.IsAutoFallback);
+
+        var d3 = ComicStereoRules.ResolveRoute(ComicStereoSourcePreference.PcFirst, pcAvailable: true, pcFailedForPage: true, deviceAvailable: true, deviceFailedForPage: false);
+        Assert.Equal(ComicStereoRoute.OnDevice, d3.Route);
+        Assert.True(d3.IsAutoFallback);
+
+        // DeviceOnly stays on device even when PC is online.
+        var d4 = ComicStereoRules.ResolveRoute(ComicStereoSourcePreference.DeviceOnly, pcAvailable: true, pcFailedForPage: false, deviceAvailable: true, deviceFailedForPage: false);
+        Assert.Equal(ComicStereoRoute.OnDevice, d4.Route);
+        Assert.False(d4.IsAutoFallback);
+
+        // Both unavailable returns None so reader cleanly restores 2D.
+        var d5 = ComicStereoRules.ResolveRoute(ComicStereoSourcePreference.PcFirst, pcAvailable: true, pcFailedForPage: true, deviceAvailable: true, deviceFailedForPage: true);
+        Assert.Equal(ComicStereoRoute.None, d5.Route);
+    }
+
+    [Fact]
+    public void ComicStereoAvmPathRewriteAndUploadRouting()
+    {
+        Assert.True(ComicStereoRules.TryBuildAvmSpatialPhotoPath(
+            "http://192.0.2.5:8770/api/quest/photos/42?library=lib-abc", "", 2048, out string avmPath));
+        Assert.Equal("/api/spatial/photos/42?library=lib-abc&max_edge=2048", avmPath);
+
+        // Archives, external URLs, and local files must route through POST /api/spatial/photos/render.
+        Assert.False(ComicStereoRules.TryBuildAvmSpatialPhotoPath(
+            "http://192.0.2.5:8770/api/quest/photos/42?library=lib-abc", "01.jpg", 2048, out _));
+        Assert.False(ComicStereoRules.TryBuildAvmSpatialPhotoPath(
+            "https://cdn.example.test/manga/01.jpg", "", 2048, out _));
+        Assert.False(ComicStereoRules.TryBuildAvmSpatialPhotoPath(
+            "/sdcard/Download/ABPlayer/Lounge/01.jpg", "", 2048, out _));
+        Assert.Equal("/api/spatial/photos/render?max_edge=2048", ComicStereoRules.BuildUploadSpatialPhotoPath(2048));
+        Assert.Equal("/api/spatial/photos/render?max_edge=4096", ComicStereoRules.BuildUploadSpatialPhotoPath(9999));
+
+        // Full-SBS aspect validation rejects odd width or mismatched aspect.
+        Assert.True(ComicStereoRules.IsValidFullSbsDimensions(2400, 1700, 1200, 1700));
+        Assert.False(ComicStereoRules.IsValidFullSbsDimensions(2401, 1700, 1200, 1700));
+        Assert.False(ComicStereoRules.IsValidFullSbsDimensions(1200, 1700, 1200, 1700));
+    }
+
+    [Fact]
+    public void ComicStereoPrefetchWindowAndFullSbsLayout()
+    {
+        // Forward reading prefetches next spread first, then previous spread.
+        Assert.Equal(new[] { 4, 5, 0, 1 }, ComicStereoRules.ResolvePrefetchIndices(2, 10, spread: true, stepDirection: 1));
+        Assert.Equal(new[] { 0, 1, 4, 5 }, ComicStereoRules.ResolvePrefetchIndices(2, 10, spread: true, stepDirection: -1));
+        Assert.Equal(new[] { 3, 1 }, ComicStereoRules.ResolvePrefetchIndices(2, 10, spread: false, stepDirection: 1));
+        Assert.Equal(new[] { 1 }, ComicStereoRules.ResolvePrefetchIndices(0, 2, spread: false, stepDirection: 1));
+
+        // Cache retention keeps [prevSpread .. nextSpread] and evicts out-of-window pages.
+        Assert.True(ComicStereoRules.ShouldRetainCachedPage(0, currentPage: 2, spread: true));
+        Assert.True(ComicStereoRules.ShouldRetainCachedPage(5, currentPage: 2, spread: true));
+        Assert.False(ComicStereoRules.ShouldRetainCachedPage(6, currentPage: 2, spread: true));
+
+        // RTL spread places Page0 on the right and Page1 on the left, with even Full-SBS dimensions.
+        var rtlSpread = ComicStereoRules.ComputeStereoSurfaceLayout(
+            1200, 1700, 1200, 1700, spread: true, rtl: true, slotWidth: 916f, viewportHeight: 1044f, maxTextureSize: 8192);
+        Assert.Equal(2, rtlSpread.PageCount);
+        Assert.True(rtlSpread.HasSeam);
+        Assert.True(rtlSpread.Page0.CanvasX > rtlSpread.Page1.CanvasX);
+        Assert.True(rtlSpread.Page0.NormX > rtlSpread.Page1.NormX);
+        Assert.Equal(rtlSpread.EyeWidth * 2, rtlSpread.SbsWidth);
+        Assert.Equal(0, rtlSpread.SbsWidth % 2);
+        Assert.InRange(rtlSpread.SbsWidth, 128, ComicStereoRules.MaxSpreadEyeWidth * 2);
+
+        // Single portrait page preserves portrait crispness up to MaxSingleEyeEdge without wasting spread width.
+        var single = ComicStereoRules.ComputeStereoSurfaceLayout(
+            1400, 2000, 0, 0, spread: false, rtl: false, slotWidth: 1820f, viewportHeight: 1044f, maxTextureSize: 8192);
+        Assert.Equal(1, single.PageCount);
+        Assert.False(single.HasSeam);
+        Assert.Equal(1400, single.EyeWidth);
+        Assert.Equal(2000, single.EyeHeight);
+        Assert.Equal(2800, single.SbsWidth);
+
+        // Low-res manga pages upscale cleanly up to 2048px for B3110 Mono2Stereo 3D mesh rasterization,
+        // while high-res pages stay 1:1 (only padding +1px if odd) and spreads keep exact 1:1 vertical height.
+        Assert.True(ComicStereoRules.ComputePicoMono2StereoInputSize(800, 1267, out int npuW, out int npuH));
+        Assert.Equal(1294, npuW);
+        Assert.Equal(2048, npuH);
+        Assert.True(ComicStereoRules.ComputePicoMono2StereoInputSize(1601, 2001, out int hiW, out int hiH));
+        Assert.Equal(1602, hiW);
+        Assert.Equal(2002, hiH);
+        var spreadNoShrink = ComicStereoRules.ComputeStereoSurfaceLayout(
+            1290, 2048, 1290, 2048, spread: true, rtl: false, slotWidth: 916f, viewportHeight: 1044f, maxTextureSize: 8192);
+        Assert.Equal(2048, spreadNoShrink.EyeHeight);
+        Assert.Equal(0, spreadNoShrink.EyeWidth % 2);
+        Assert.True(spreadNoShrink.EyeWidth >= 2580);
+        var oddSingle = ComicStereoRules.ComputeStereoSurfaceLayout(
+            800, 1267, 0, 0, spread: false, rtl: false, slotWidth: 1820f, viewportHeight: 1044f, maxTextureSize: 8192);
+        Assert.Equal(800, oddSingle.EyeWidth);
+        Assert.Equal(1268, oddSingle.EyeHeight);
+
+        // Toolbar labels
+        Assert.Equal("漫画 3D", ComicStereoRules.FormatToggleLabel(false, false, ComicStereoRoute.None));
+        Assert.Equal("3D 准备中", ComicStereoRules.FormatToggleLabel(true, false, ComicStereoRoute.None));
+        Assert.Equal("PC 3D", ComicStereoRules.FormatToggleLabel(true, true, ComicStereoRoute.PcSbs));
+        Assert.Equal("端侧 3D", ComicStereoRules.FormatToggleLabel(true, true, ComicStereoRoute.OnDevice));
+        Assert.Equal("来源·PC", ComicStereoRules.FormatSourceButtonLabel(ComicStereoSourcePreference.PcFirst, ComicStereoRoute.PcSbs, false));
+        Assert.Equal("自动·端侧", ComicStereoRules.FormatSourceButtonLabel(ComicStereoSourcePreference.PcFirst, ComicStereoRoute.OnDevice, true));
+        Assert.Equal("来源·端侧", ComicStereoRules.FormatSourceButtonLabel(ComicStereoSourcePreference.DeviceOnly, ComicStereoRoute.OnDevice, false));
+
+        // Legacy 1.2.7 desktop lacks POST /api/spatial/photos/render: trip breaker on 404/405/501 upload errors,
+        // never on AVM GET /api/spatial/photos/{id} or transient 429/500 errors.
+        Assert.True(ComicStereoRules.IsUnsupportedUploadEndpointStatus(useAvmGet: false, statusCode: 404));
+        Assert.True(ComicStereoRules.IsUnsupportedUploadEndpointStatus(useAvmGet: false, statusCode: 405));
+        Assert.True(ComicStereoRules.IsUnsupportedUploadEndpointStatus(useAvmGet: false, statusCode: 501));
+        Assert.False(ComicStereoRules.IsUnsupportedUploadEndpointStatus(useAvmGet: true, statusCode: 404));
+        Assert.False(ComicStereoRules.IsUnsupportedUploadEndpointStatus(useAvmGet: false, statusCode: 429));
+        Assert.False(ComicStereoRules.IsUnsupportedUploadEndpointStatus(useAvmGet: false, statusCode: 413));
+        Assert.False(ComicStereoRules.IsUnsupportedUploadEndpointStatus(useAvmGet: false, statusCode: 424));
+
+        Assert.True(ComicStereoRules.IsLegacyDesktopForComicUpload(canUseRtx3D: true, spatialHealthKnown: true, photoUploadRenderSupported: false));
+        Assert.False(ComicStereoRules.IsLegacyDesktopForComicUpload(canUseRtx3D: true, spatialHealthKnown: true, photoUploadRenderSupported: true));
+        Assert.False(ComicStereoRules.IsLegacyDesktopForComicUpload(canUseRtx3D: true, spatialHealthKnown: false, photoUploadRenderSupported: false));
+        Assert.False(ComicStereoRules.IsLegacyDesktopForComicUpload(canUseRtx3D: false, spatialHealthKnown: true, photoUploadRenderSupported: false));
     }
 }

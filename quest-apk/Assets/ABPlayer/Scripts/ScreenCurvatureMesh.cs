@@ -12,9 +12,8 @@ namespace ABPlayer
         static readonly List<float> GlowSamples = new(64);
 
         /// <summary>
-        /// Populates <paramref name="mesh"/> as either a unit quad (when <paramref name="radiusWorld"/> &lt;= 0)
-        /// or a concave cylinder arc whose world-space vertices after scaling by <paramref name="lossyScale"/>
-        /// match OVROverlay.OverlayShape.Cylinder with exact UV correspondence.
+        /// Builds a flat quad or concave cylinder with the requested world-space width and height
+        /// after scaling by <paramref name="lossyScale"/>.
         /// </summary>
         public static void BuildCurvedQuad(
             Mesh mesh,
@@ -26,15 +25,21 @@ namespace ABPlayer
         {
             if (!mesh) return;
 
-            if (radiusWorld <= 0f || arcWidthWorld <= 1e-4f || heightWorld <= 1e-4f)
+            float sx = Mathf.Abs(lossyScale.x) > 1e-4f ? lossyScale.x : arcWidthWorld;
+            float sy = Mathf.Abs(lossyScale.y) > 1e-4f ? lossyScale.y : heightWorld;
+            bool validSize = arcWidthWorld > 1e-4f && heightWorld > 1e-4f;
+            if (radiusWorld <= 0f || !validSize)
             {
+                // The depth quad covers only the opaque interior, even when its transform spans the full screen.
+                float hx = validSize ? 0.5f * arcWidthWorld / Mathf.Abs(sx) : 0.5f;
+                float hy = validSize ? 0.5f * heightWorld / Mathf.Abs(sy) : 0.5f;
                 mesh.Clear(false);
                 mesh.vertices = new[]
                 {
-                    new Vector3(-0.5f, -0.5f, 0f),
-                    new Vector3(-0.5f,  0.5f, 0f),
-                    new Vector3( 0.5f,  0.5f, 0f),
-                    new Vector3( 0.5f, -0.5f, 0f),
+                    new Vector3(-hx, -hy, 0f),
+                    new Vector3(-hx,  hy, 0f),
+                    new Vector3( hx,  hy, 0f),
+                    new Vector3( hx, -hy, 0f),
                 };
                 mesh.normals = new[]
                 {
@@ -52,8 +57,6 @@ namespace ABPlayer
                 return;
             }
 
-            float sx = Mathf.Abs(lossyScale.x) > 1e-4f ? lossyScale.x : arcWidthWorld;
-            float sy = Mathf.Abs(lossyScale.y) > 1e-4f ? lossyScale.y : heightWorld;
             float sz = Mathf.Abs(lossyScale.z) > 1e-4f ? lossyScale.z : 1f;
 
             // Clamp effective arc angle strictly below 176 deg even for heavily padded halo meshes.

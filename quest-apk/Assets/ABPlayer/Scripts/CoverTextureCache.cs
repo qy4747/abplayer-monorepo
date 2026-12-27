@@ -19,13 +19,19 @@ namespace ABPlayer
         readonly Dictionary<string, long> textureBytes = new();
         readonly Dictionary<string, LinkedListNode<string>> order = new();
         readonly LinkedList<string> recent = new();
-        readonly Dictionary<RawImage, string> targets = new();
+        readonly Dictionary<RawImage, PendingLoad> targets = new();
         readonly Dictionary<RawImage, Texture2D> placeholders = new();
         readonly struct PendingLoad
         {
             public readonly string CacheUrl;
             public readonly string RawUrl;
-            public PendingLoad(string cacheUrl, string rawUrl) { CacheUrl = cacheUrl; RawUrl = rawUrl; }
+            public readonly CatalogMedia Cloud;
+            public PendingLoad(string cacheUrl, string rawUrl, CatalogMedia cloud)
+            {
+                CacheUrl = cacheUrl;
+                RawUrl = rawUrl;
+                Cloud = cloud;
+            }
         }
         readonly HashSet<string> loading = new();
         readonly Queue<PendingLoad> queue = new();
@@ -87,7 +93,7 @@ namespace ABPlayer
         internal bool HasDemand(string url)
         {
             foreach (var pair in targets)
-                if (pair.Value == url && pair.Key && pair.Key.isActiveAndEnabled) return true;
+                if (pair.Value.CacheUrl == url && pair.Key && pair.Key.isActiveAndEnabled) return true;
             return false;
         }
 
@@ -163,22 +169,7 @@ namespace ABPlayer
             return url + "@" + width + "w" + outExt;
         }
 
-        static string TryDeriveRawBilibiliUrl(string cacheUrl)
-        {
-            if (string.IsNullOrEmpty(cacheUrl)) return null;
-            string paramSuffix = "?param=" + AndroidCoverMaxEdge + "y" + AndroidCoverMaxEdge;
-            if (cacheUrl.EndsWith(paramSuffix, System.StringComparison.OrdinalIgnoreCase))
-                return cacheUrl.Substring(0, cacheUrl.Length - paramSuffix.Length);
-            if (!IsBilibiliImageHost(cacheUrl)) return null;
-            int at = cacheUrl.LastIndexOf('@');
-            if (at <= 0) return null;
-            string suffix = cacheUrl.Substring(at);
-            if (suffix == "@672w.jpg" || suffix == "@672w.png" || suffix == "@160w.jpg" || suffix == "@160w.png")
-                return cacheUrl.Substring(0, at);
-            return null;
-        }
-
-        public void Bind(RawImage target, string url, Texture2D placeholder)
+        public void Bind(RawImage target, string url, Texture2D placeholder, CatalogMedia cloud = null)
         {
             if (!target) return;
             string rawUrl = BilibiliClient.NormalizeImageUrl(url);
@@ -192,7 +183,16 @@ namespace ABPlayer
                 bindCounter = 0;
                 PruneDeadTargets();
             }
-            targets[target] = cacheUrl ?? "";
+            string fallback = cacheUrl != rawUrl ? rawUrl : null;
+            if (cloud != null)
+            {
+                // Same URL can represent different media under different WebDAV accounts.
+                cacheUrl = cloud.CloudAuthVersion == network.CloudDrives.AuthVersion
+                    ? $"{cloud.Uri}|{cloud.CloudAuthVersion}|{cloud.FileBytes}|{cloud.Cover}|{cloud.CloudPoster}" : "";
+                fallback = cloud.CloudPoster;
+            }
+            var pending = new PendingLoad(cacheUrl ?? "", fallback, cloud);
+            targets[target] = pending;
             if (placeholder) placeholders[target] = placeholder;
             else placeholders.Remove(target);
             var image = Get(cacheUrl);
@@ -202,7 +202,7 @@ namespace ABPlayer
                 if (failedUntil.TryGetValue(cacheUrl, out float retryAt) && Time.unscaledTime < retryAt) return;
                 if (loading.Add(cacheUrl))
                 {
-                    queue.Enqueue(new PendingLoad(cacheUrl, cacheUrl != rawUrl ? rawUrl : null));
+                    queue.Enqueue(pending);
                     PumpQueue();
                 }
             }
@@ -233,8 +233,12 @@ namespace ABPlayer
         {
             get
             {
+#if ABPLAYER_PICO
                 var home = CatalogHomeView.Instance;
                 return home && home.Grid && home.Grid.PaceCovers;
+#else
+                return false;
+#endif
             }
         }
 
@@ -284,7 +288,7 @@ namespace ABPlayer
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
                 FieldDebug.PicoFieldTrace.Current?.CoverStart();
 #endif
-                network.StartCoroutine(Load(nextUrl, item.RawUrl, generation, trimEpoch));
+                network.StartCoroutine(Load(item, generation, trimEpoch));
             }
         }
 
@@ -315,7 +319,22 @@ namespace ABPlayer
             if (target.TryGetComponent<RoundedCoverCropper>(out var roundCrop)) roundCrop.Sync();
         }
 
-        UnityWebRequest CreateRequest(string url, bool includeBiliReferer, bool rawBytes, out bool isBiliImage)
+        bool CloudAuthorization(CatalogMedia media, string url, out string authorization)
+        {
+            authorization = "";
+            if (media.CloudAuthVersion != network.CloudDrives.AuthVersion ||
+                !RemoteMediaRules.TryParseCloudItemUri(media.Uri, out string driveId, out _)) return false;
+            var drive = network.CloudDrives.FindById(driveId);
+            if (drive == null) return false;
+            if (drive.Kind != RemoteMediaRules.KindWebDav) return true;
+            if (!RemoteMediaRules.MatchesBaseUrlPrefix(drive.BaseUrl, url)) return false;
+            if (drive.AuthMode == RemoteMediaRules.AuthBasic &&
+                (!string.IsNullOrEmpty(drive.Username) || !string.IsNullOrEmpty(drive.Secret)))
+                authorization = CloudDriveRules.BuildBasicAuthHeader(drive.Username, drive.Secret);
+            return true;
+        }
+
+        UnityWebRequest CreateRequest(string url, CatalogMedia cloud, bool includeBiliReferer, bool rawBytes, out bool isBiliImage)
         {
             UnityWebRequest request;
             if (rawBytes)
@@ -330,9 +349,16 @@ namespace ABPlayer
             }
             try
             {
-                string token = network.Connections.TokenForRequest(network.avmOrigin, url);
+                string token = cloud == null ? network.Connections.TokenForRequest(network.avmOrigin, url) : "";
                 isBiliImage = false;
-                if (TryApplyRemoteMediaImageAuth(url, request))
+                if (cloud != null)
+                {
+                    // Server-provided thumbs can point at an unrelated service. Never borrow its token.
+                    if (!CloudAuthorization(cloud, url, out var auth)) throw new System.InvalidOperationException();
+                    request.redirectLimit = auth.Length > 0 ? 0 : 2;
+                    if (auth.Length > 0) request.SetRequestHeader("Authorization", auth);
+                }
+                else if (TryApplyRemoteMediaImageAuth(url, request))
                 {
                 }
                 else if (token.Length > 0)
@@ -354,7 +380,7 @@ namespace ABPlayer
                     if (includeBiliReferer)
                         request.SetRequestHeader("Referer", "https://www.bilibili.com/");
                 }
-                request.timeout = 10;
+                request.timeout = cloud == null ? 10 : 5;
                 return request;
             }
             catch
@@ -373,6 +399,87 @@ namespace ABPlayer
         static System.IntPtr decodeRgbaMethodId = System.IntPtr.Zero;
         static bool androidDecodeInitAttempted;
         static bool loggedOffThreadFailure;
+        static AndroidJavaClass deviceMedia;
+        static System.Threading.Tasks.Task<sbyte[]> activeProbe;
+        static bool probeClaimed;
+        static int probeId;
+
+        static sbyte[] DecodeRemote(int id, string url, string authorization)
+        {
+            if (AndroidJNI.AttachCurrentThread() != 0) return null;
+            try
+            {
+                return deviceMedia.CallStatic<sbyte[]>("decodeRemoteThumbnailRgba", id, url, authorization, AndroidCoverMaxEdge);
+            }
+            catch (System.Exception) { return null; }
+            finally { AndroidJNI.DetachCurrentThread(); }
+        }
+
+        static Texture2D UploadRgba(sbyte[] decoded, int w, int h)
+        {
+            Texture2D image = null;
+            try
+            {
+                image = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false, linear: false);
+                image.SetPixelData(decoded, 0, 8);
+                image.Apply(false, true);
+                return image;
+            }
+            catch (System.Exception)
+            {
+                if (image) Object.Destroy(image);
+                return null;
+            }
+        }
+
+        IEnumerator ProbeVideo(PendingLoad item, int version, System.Action<Texture2D> finish)
+        {
+            var cloud = item.Cloud;
+            if (!RemoteMediaRules.TryParseCloudItemUri(cloud.Uri, out string drive, out _)) yield break;
+            string scope = $"no-range:{drive}:{cloud.CloudAuthVersion}";
+            bool Needed() => version == generation && cloud.CloudAuthVersion == network.CloudDrives.AuthVersion &&
+                HasDemand(item.CacheUrl);
+            float settled = Time.unscaledTime + .2f;
+            while (Needed())
+            {
+                if (failedUntil.TryGetValue(scope, out float retry) && retry > Time.unscaledTime) yield break;
+                if (Scrolling) settled = Time.unscaledTime + .2f;
+                if (Time.unscaledTime >= settled && !probeClaimed && (activeProbe == null || activeProbe.IsCompleted)) break;
+                yield return null;
+            }
+            if (!Needed() || !CloudAuthorization(cloud, cloud.CloudVideoUrl, out string auth)) yield break;
+            try { deviceMedia ??= new AndroidJavaClass("com.abplayer.xr.DeviceMediaBridge"); }
+            catch (System.Exception) { yield break; }
+            int id = ++probeId;
+            string video = cloud.CloudVideoUrl;
+            var task = activeProbe = System.Threading.Tasks.Task.Run(() => DecodeRemote(id, video, auth));
+            probeClaimed = true;
+            try
+            {
+                while (!task.IsCompleted && Needed()) yield return null;
+                if (!Needed() || task.IsFaulted || task.IsCanceled) yield break;
+                var packet = task.Result;
+                if (packet != null && packet.Length == 0)
+                    failedUntil[scope] = Time.unscaledTime + FailureRetryDelaySeconds;
+                if (!LoungeRules.TryParseRawRgbaHeader(packet, AndroidCoverMaxEdge, out int w, out int h)) yield break;
+                while (Needed() && (Scrolling || lastTextureFrame == Time.frameCount)) yield return null;
+                if (!Needed()) yield break;
+                lastTextureFrame = Time.frameCount;
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                finish(UploadRgba(packet, w, h));
+                RecordCoverUploadMs(start, false);
+            }
+            finally
+            {
+                probeClaimed = false;
+                if (!task.IsCompleted)
+                {
+                    try { deviceMedia.CallStatic("cancelRemoteThumbnail", id); }
+                    catch (System.Exception) { }
+                }
+                else if (activeProbe == task) activeProbe = null;
+            }
+        }
 
         internal static bool TryGetLoungeMediaDecodeRgba(out System.IntPtr cls, out System.IntPtr mid)
         {
@@ -395,7 +502,7 @@ namespace ABPlayer
                     Debug.LogWarning("[CoverCache] AndroidJavaClass(LoungeMedia).GetRawClass() returned null");
                     return;
                 }
-                System.IntPtr mid = AndroidJNI.GetStaticMethodID(rawCls, "decodeRgba", "([BI)[B");
+                System.IntPtr mid = AndroidJNI.GetStaticMethodID(rawCls, "decodeRgba", "([BII)[B");
                 System.IntPtr exc = AndroidJNI.ExceptionOccurred();
                 if (exc != System.IntPtr.Zero)
                 {
@@ -421,19 +528,23 @@ namespace ABPlayer
 
 #endif
 
-        IEnumerator Load(string url, string rawFallbackUrl, int version, int loadTrimEpoch)
+        IEnumerator Load(PendingLoad pending, int version, int loadTrimEpoch)
         {
+            string url = pending.CacheUrl;
+            string rawFallbackUrl = pending.RawUrl;
+            var cloud = pending.Cloud;
             Texture2D image = null;
             bool ok = false;
             bool canceledRetry = false;
-            string requestUrl = url;
+            string requestUrl = cloud == null ? url : cloud.Cover;
             bool includeReferer = false;
             bool triedRawFallback = false;
             bool triedReferer = false;
             bool unityFallback = false;
+            bool releasedSlot = false;
             try
             {
-                for (int attempt = 0; attempt < 3; attempt++)
+                for (int attempt = 0; attempt < 3 && !string.IsNullOrEmpty(requestUrl); attempt++)
                 {
 #if UNITY_ANDROID && !UNITY_EDITOR
                     bool useOffThreadDecode = !unityFallback && !IsBilibiliImageHost(requestUrl);
@@ -449,7 +560,7 @@ namespace ABPlayer
                     bool isBiliImage;
                     try
                     {
-                        request = CreateRequest(requestUrl, includeBiliReferer: includeReferer, rawBytes: useOffThreadDecode, out isBiliImage);
+                        request = CreateRequest(requestUrl, cloud, includeBiliReferer: includeReferer, rawBytes: useOffThreadDecode, out isBiliImage);
                     }
                     catch (System.Exception)
                     {
@@ -460,7 +571,20 @@ namespace ABPlayer
                     byte[] rawData = null;
                     try
                     {
-                        yield return request.SendWebRequest();
+                        var operation = request.SendWebRequest();
+                        if (cloud == null) yield return operation;
+                        else while (!operation.isDone)
+                        {
+                            if (version != generation || !HasDemand(url) || cloud.CloudAuthVersion != network.CloudDrives.AuthVersion)
+                            {
+                                canceledRetry = true;
+                                request.Abort();
+                                break;
+                            }
+                            if (request.downloadedBytes > 8 * 1024 * 1024) { request.Abort(); break; }
+                            yield return null;
+                        }
+                        if (canceledRetry) break;
                         responseCode = request.responseCode;
                         if (version == generation && request.result == UnityWebRequest.Result.Success)
                         {
@@ -501,7 +625,7 @@ namespace ABPlayer
                     {
                         sbyte[] decoded = null;
                         yield return LoungeIO.Run(
-                            () => LoungeTextures.DecodeRgbaOnWorker(rawData, AndroidCoverMaxEdge, loungeMediaClassGlobal, decodeRgbaMethodId),
+                            () => LoungeTextures.DecodeRgbaOnWorker(rawData, AndroidCoverMaxEdge, AndroidCoverMaxEdge, loungeMediaClassGlobal, decodeRgbaMethodId),
                             (packet, _) => decoded = packet);
                         if (version != generation) break;
                         if (!HasDemand(url)) { canceledRetry = true; break; }
@@ -518,18 +642,8 @@ namespace ABPlayer
                             double traceStart = trace != null ? Time.realtimeSinceStartupAsDouble : 0;
 #endif
                             long start = System.Diagnostics.Stopwatch.GetTimestamp();
-                            try
-                            {
-                                image = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false, linear: false);
-                                image.SetPixelData(decoded, 0, 8);
-                                image.Apply(false, true);
-                                ok = true;
-                            }
-                            catch (System.Exception)
-                            {
-                                if (image) Object.Destroy(image);
-                                image = null;
-                            }
+                            image = UploadRgba(decoded, w, h);
+                            ok = image != null;
                             RecordCoverUploadMs(start, false);
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
                             if (ok) trace?.CoverReady(traceStart, image.width, image.height);
@@ -551,7 +665,7 @@ namespace ABPlayer
 
                     if (ok || version != generation)
                         break;
-                    if ((responseCode == 400 || responseCode == 404) && !triedRawFallback &&
+                    if ((cloud != null || responseCode == 400 || responseCode == 404) && !triedRawFallback &&
                         !string.IsNullOrEmpty(rawFallbackUrl) && rawFallbackUrl != requestUrl)
                     {
                         if (!HasDemand(url)) { canceledRetry = true; break; }
@@ -570,19 +684,32 @@ namespace ABPlayer
                     }
                     break;
                 }
+#if UNITY_ANDROID && !UNITY_EDITOR
+                if (!ok && !canceledRetry && version == generation && !string.IsNullOrEmpty(cloud?.CloudVideoUrl))
+                {
+                    // A slow keyframe must never occupy the image queue or block an available poster.
+                    releasedSlot = true;
+                    activeLoads = Mathf.Max(0, activeLoads - 1);
+                    PumpQueue();
+                    yield return ProbeVideo(pending, version, tex => image = tex);
+                    ok = image != null;
+                    canceledRetry = !HasDemand(url);
+                }
+#endif
             }
             finally
             {
                 if (version == generation)
                 {
-                    activeLoads = Mathf.Max(0, activeLoads - 1);
+                    if (!releasedSlot) activeLoads = Mathf.Max(0, activeLoads - 1);
                     loading.Remove(url);
                 }
             }
 
-            if (version != generation)
+            if (version != generation || (cloud != null && cloud.CloudAuthVersion != network.CloudDrives.AuthVersion))
             {
                 if (image) Object.Destroy(image);
+                PumpQueue();
                 yield break;
             }
 
@@ -620,7 +747,7 @@ namespace ABPlayer
             foreach (var binding in targets)
             {
                 if (!binding.Key) deadTargets.Add(binding.Key);
-                else if (binding.Value == url) Set(binding.Key, image);
+                else if (binding.Value.CacheUrl == url) Set(binding.Key, image);
             }
             for (int i = 0; i < deadTargets.Count; i++)
             {
@@ -639,7 +766,7 @@ namespace ABPlayer
                 {
                     var evictedTex = textures[candidateUrl];
                     foreach (var pair in targets)
-                        if (pair.Key && pair.Value == candidateUrl && pair.Key.texture == evictedTex)
+                        if (pair.Key && pair.Value.CacheUrl == candidateUrl && pair.Key.texture == evictedTex)
                             RestorePlaceholder(pair.Key);
                     Object.Destroy(evictedTex);
                     textures.Remove(candidateUrl);
@@ -668,7 +795,7 @@ namespace ABPlayer
                     if (textures.TryGetValue(candidateUrl, out var evictedTex))
                     {
                         foreach (var pair in targets)
-                            if (pair.Key && pair.Value == candidateUrl && pair.Key.texture == evictedTex)
+                            if (pair.Key && pair.Value.CacheUrl == candidateUrl && pair.Key.texture == evictedTex)
                                 RestorePlaceholder(pair.Key);
                         if (evictedTex) Object.Destroy(evictedTex);
                         textures.Remove(candidateUrl);
@@ -699,7 +826,7 @@ namespace ABPlayer
                 string url = toRemove[i];
                 var tex = textures[url];
                 foreach (var pair in targets)
-                    if (pair.Key && pair.Value == url && pair.Key.texture == tex)
+                    if (pair.Key && pair.Value.CacheUrl == url && pair.Key.texture == tex)
                         RestorePlaceholder(pair.Key);
                 if (tex) Object.Destroy(tex);
                 textures.Remove(url);
@@ -723,12 +850,12 @@ namespace ABPlayer
                     IsRemotePrefixActive(prefix);
                 foreach (var pair in targets)
                 {
-                    string u = pair.Value;
+                    string u = pair.Value.CacheUrl;
                     if (!pair.Key || string.IsNullOrEmpty(u)) continue;
                     if (!originStillActive && MatchesOriginPrefix(prefix, u)) continue;
                     if (textures.ContainsKey(u)) continue;
                     if (failedUntil.TryGetValue(u, out float retryAt) && Time.unscaledTime < retryAt) continue;
-                    if (loading.Add(u)) queue.Enqueue(new PendingLoad(u, TryDeriveRawBilibiliUrl(u)));
+                    if (loading.Add(u)) queue.Enqueue(pair.Value);
                 }
                 PumpQueue();
             }

@@ -181,6 +181,10 @@ type App struct {
 // NewApp initializes the clean desktop controller with zero hardcoded secrets.
 func NewApp() *App {
 	cfg, _ := config.LoadDesktop(embedded.HasServices())
+	return NewAppWithSettings(cfg)
+}
+
+func NewAppWithSettings(cfg config.Settings) *App {
 	a := &App{
 		settings:        cfg,
 		avmAgeConfirmed: cfg.AvmEnabled,
@@ -1753,13 +1757,14 @@ func (a *App) buildPushPayloadForLocked(pushAvm, pushSpatial, pushBili bool) syn
 	}
 	if !a.settings.Staging() && pushBili && a.biliSession.LoggedIn {
 		p.BilibiliCookie = a.biliSession.CookieHeader
+		p.BilibiliAccessKey = a.biliSession.AccessKey
 	}
 	return p
 }
 
 func (a *App) PickDirectory(title string, apply func(string)) {
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		paths, err := a.openDialog(mygo.OpenDialogOptions{
 			Parent:    a.win,
 			Title:     title,
 			Directory: true,

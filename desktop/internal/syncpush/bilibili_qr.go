@@ -3,6 +3,8 @@ package syncpush
 import (
 	"bufio"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,7 +22,13 @@ import (
 	"ab-player-desktop/internal/crypto"
 )
 
-const biliUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+const (
+	biliUA        = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	biliAppKey    = "dfca71928277209b"
+	biliAppSec    = "b5475a8825547a4fc26c7d518eaaa02e"
+	biliAppUA     = "Mozilla/5.0 BiliDroid/2.0.1 (bbcallen@gmail.com) os/android model/android_hd mobi_app/android_hd build/2001100 channel/master innerVer/2001100 osVer/15 network/2"
+	tvQRKeyPrefix = "tv:"
+)
 
 // BiliSession represents a verified local Bilibili session persisted ONLY via DPAPI encryption.
 type BiliSession struct {
@@ -26,6 +36,8 @@ type BiliSession struct {
 	Mid          int64             `json:"mid"`
 	Username     string            `json:"username"`
 	CookieHeader string            `json:"cookie_header"`
+	AccessKey    string            `json:"access_key,omitempty"`
+	RefreshToken string            `json:"refresh_token,omitempty"`
 	Cookies      map[string]string `json:"cookies,omitempty"`
 	UpdatedAt    time.Time         `json:"updated_at"`
 }
@@ -108,8 +120,59 @@ func ClearSession() error {
 	return err
 }
 
-// GenerateQR requests a fresh Bilibili web login QR code.
+func rfc3986Encode(value string) string {
+	const hexUpper = "0123456789ABCDEF"
+	var sb strings.Builder
+	sb.Grow(len(value) * 2)
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+			b == '_' || b == '.' || b == '-' || b == '~' {
+			sb.WriteByte(b)
+		} else {
+			sb.WriteByte('%')
+			sb.WriteByte(hexUpper[(b>>4)&0x0F])
+			sb.WriteByte(hexUpper[b&0x0F])
+		}
+	}
+	return sb.String()
+}
+
+func signAppParams(params map[string]string, nowSec int64) string {
+	merged := make(map[string]string, len(params)+2)
+	for k, v := range params {
+		if k == "" || k == "sign" {
+			continue
+		}
+		merged[k] = v
+	}
+	merged["appkey"] = biliAppKey
+	merged["ts"] = strconv.FormatInt(nowSec, 10)
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var sb strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			sb.WriteByte('&')
+		}
+		sb.WriteString(rfc3986Encode(k))
+		sb.WriteByte('=')
+		sb.WriteString(rfc3986Encode(merged[k]))
+	}
+	query := sb.String()
+	sum := md5.Sum([]byte(query + biliAppSec))
+	return query + "&sign=" + hex.EncodeToString(sum[:])
+}
+
+// GenerateQR requests a fresh Bilibili QR code, preferring TV/HD QR login so one scan yields
+// both App access_key (mobile recommendation feed) and full Web cookies, with automatic Web QR fallback.
 func (c *BiliClient) GenerateQR(ctx context.Context) (QRGenerateResult, error) {
+	if res, ok := c.generateTVQR(ctx); ok {
+		return res, nil
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		"https://passport.bilibili.com/x/passport-login/web/qrcode/generate", nil)
 	if err != nil {
@@ -138,8 +201,50 @@ func (c *BiliClient) GenerateQR(ctx context.Context) (QRGenerateResult, error) {
 	return QRGenerateResult{URL: body.Data.URL, QRCodeKey: body.Data.QRCodeKey}, nil
 }
 
-// PollQR checks scan status and extracts verified auth cookies on confirmation.
+func (c *BiliClient) generateTVQR(ctx context.Context) (QRGenerateResult, bool) {
+	form := signAppParams(map[string]string{
+		"local_id": "0",
+		"platform": "android",
+		"mobi_app": "android_hd",
+	}, time.Now().Unix())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://passport.bilibili.com/x/passport-tv-login/qrcode/auth_code", strings.NewReader(form))
+	if err != nil {
+		return QRGenerateResult{}, false
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", biliAppUA)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return QRGenerateResult{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return QRGenerateResult{}, false
+	}
+	var body struct {
+		Code int `json:"code"`
+		Data struct {
+			URL      string `json:"url"`
+			AuthCode string `json:"auth_code"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&body); err != nil {
+		return QRGenerateResult{}, false
+	}
+	authCode := strings.TrimSpace(body.Data.AuthCode)
+	scanURL := strings.TrimSpace(body.Data.URL)
+	if body.Code != 0 || authCode == "" || scanURL == "" {
+		return QRGenerateResult{}, false
+	}
+	return QRGenerateResult{URL: scanURL, QRCodeKey: tvQRKeyPrefix + authCode}, true
+}
+
+// PollQR checks scan status and extracts verified auth cookies (plus App access_key on TV QR login) on confirmation.
 func (c *BiliClient) PollQR(ctx context.Context, qrKey string) (QRPollResult, error) {
+	if strings.HasPrefix(qrKey, tvQRKeyPrefix) {
+		return c.pollTVQR(ctx, strings.TrimSpace(strings.TrimPrefix(qrKey, tvQRKeyPrefix)))
+	}
 	u := "https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=" + url.QueryEscape(qrKey)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -197,6 +302,94 @@ func (c *BiliClient) PollQR(ctx context.Context, qrKey string) (QRPollResult, er
 		msg := body.Data.Message
 		if msg == "" {
 			msg = fmt.Sprintf("状态码 %d", body.Data.Code)
+		}
+		return QRPollResult{State: "error", Message: msg}, nil
+	}
+}
+
+func (c *BiliClient) pollTVQR(ctx context.Context, authCode string) (QRPollResult, error) {
+	if authCode == "" {
+		return QRPollResult{State: "expired", Message: "二维码已过期，请刷新"}, nil
+	}
+	form := signAppParams(map[string]string{
+		"auth_code": authCode,
+		"local_id":  "0",
+	}, time.Now().Unix())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://passport.bilibili.com/x/passport-tv-login/qrcode/poll", strings.NewReader(form))
+	if err != nil {
+		return QRPollResult{State: "error"}, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", biliAppUA)
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return QRPollResult{State: "error", Message: "网络连接异常，请稍候"}, err
+	}
+	defer resp.Body.Close()
+
+	var body struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Data    struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+			TokenInfo    struct {
+				AccessToken  string `json:"access_token"`
+				RefreshToken string `json:"refresh_token"`
+			} `json:"token_info"`
+			CookieInfo struct {
+				Cookies []struct {
+					Name  string `json:"name"`
+					Value string `json:"value"`
+				} `json:"cookies"`
+			} `json:"cookie_info"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&body); err != nil {
+		return QRPollResult{State: "error", Message: "状态查询失败"}, err
+	}
+	switch body.Code {
+	case 86039:
+		return QRPollResult{State: "waiting", Message: "等待手机 B 站扫码"}, nil
+	case 86090:
+		return QRPollResult{State: "scanned", Message: "已扫码，请在手机确认"}, nil
+	case 86038:
+		return QRPollResult{State: "expired", Message: "二维码已过期，请刷新"}, nil
+	case 0:
+		jar := map[string]string{}
+		for _, ck := range body.Data.CookieInfo.Cookies {
+			name := strings.TrimSpace(ck.Name)
+			val := strings.TrimSpace(ck.Value)
+			if name != "" && val != "" {
+				jar[name] = normalizeCookieValue(name, val)
+			}
+		}
+		for _, ck := range resp.Cookies() {
+			if ck.Name != "" && ck.Value != "" && jar[ck.Name] == "" {
+				jar[ck.Name] = normalizeCookieValue(ck.Name, ck.Value)
+			}
+		}
+		header := BuildCookieHeader(jar)
+		sess, err := c.VerifyCookieHeader(ctx, header)
+		if err != nil {
+			return QRPollResult{State: "error", Message: err.Error()}, err
+		}
+		accessKey := strings.TrimSpace(body.Data.AccessToken)
+		if accessKey == "" {
+			accessKey = strings.TrimSpace(body.Data.TokenInfo.AccessToken)
+		}
+		refreshTok := strings.TrimSpace(body.Data.RefreshToken)
+		if refreshTok == "" {
+			refreshTok = strings.TrimSpace(body.Data.TokenInfo.RefreshToken)
+		}
+		sess.AccessKey = accessKey
+		sess.RefreshToken = refreshTok
+		return QRPollResult{State: "confirmed", Message: "登录成功", Session: &sess}, nil
+	default:
+		msg := strings.TrimSpace(body.Message)
+		if msg == "" {
+			msg = fmt.Sprintf("状态码 %d", body.Code)
 		}
 		return QRPollResult{State: "error", Message: msg}, nil
 	}

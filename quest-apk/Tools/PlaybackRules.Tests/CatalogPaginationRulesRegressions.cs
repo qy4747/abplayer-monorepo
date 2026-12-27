@@ -114,12 +114,115 @@ public class CatalogPaginationRulesRegressions
     [InlineData("Oculus Quest 3", true, true)]
     [InlineData("Oculus Quest 3S", true, true)]
     [InlineData("Meta Quest 3", true, true)]
+    [InlineData("Meta Quest 3S", true, true)]
+    [InlineData("panther", true, true)]
+    [InlineData("eureka", true, true)]
     [InlineData("PICO 4 Ultra", true, true)]
     [InlineData("Google Pixel 8", true, false)]
     [InlineData("Oculus Quest 3", false, false)]
     [InlineData("", true, false)]
     public void DetectsQuestAndPicoHeadsetsForSoftKeyboardOverride(string model, bool isAndroid, bool expected) =>
         Assert.Equal(expected, CatalogPaginationRules.ShouldForceTouchScreenKeyboard(model, isAndroid));
+
+    [Fact]
+    public void ManagedKeyboardEscalatesColdStartFromNudgeToSingleReopenWithoutPrematureClose()
+    {
+        // Early startup while overlay has not yet appeared -> wait patiently
+        Assert.Equal(
+            ManagedKeyboardTickAction.KeepOpen,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 0.10f, ManagedKeyboardStatus.Visible, keyboardActive: true,
+                globalVisible: false, sawOverlayVisible: false, sawFocusLoss: false, sawFocusReturn: false,
+                textChanged: false, imeNudged: false, retryCount: 0));
+
+        // Still no overlay/focus loss after nudge delay -> nudge Android InputMethodManager once
+        Assert.Equal(
+            ManagedKeyboardTickAction.NudgeIme,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 0.28f, ManagedKeyboardStatus.Visible, keyboardActive: true,
+                globalVisible: false, sawOverlayVisible: false, sawFocusLoss: false, sawFocusReturn: false,
+                textChanged: false, imeNudged: false, retryCount: 0));
+
+        // After nudge, wait until cold retry delay before reopening
+        Assert.Equal(
+            ManagedKeyboardTickAction.KeepOpen,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 0.40f, ManagedKeyboardStatus.Visible, keyboardActive: true,
+                globalVisible: false, sawOverlayVisible: false, sawFocusLoss: false, sawFocusReturn: false,
+                textChanged: false, imeNudged: true, retryCount: 0));
+
+        // Still no overlay/focus loss at cold retry delay -> perform one clean reopen
+        Assert.Equal(
+            ManagedKeyboardTickAction.RetryReopen,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 0.56f, ManagedKeyboardStatus.Visible, keyboardActive: true,
+                globalVisible: false, sawOverlayVisible: false, sawFocusLoss: false, sawFocusReturn: false,
+                textChanged: false, imeNudged: true, retryCount: 0));
+
+        // After single auto retry exhausted, keep active dialog open instead of loop-reopening
+        Assert.Equal(
+            ManagedKeyboardTickAction.KeepOpen,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 0.80f, ManagedKeyboardStatus.Visible, keyboardActive: true,
+                globalVisible: false, sawOverlayVisible: false, sawFocusLoss: false, sawFocusReturn: false,
+                textChanged: false, imeNudged: true, retryCount: 1));
+    }
+
+    [Fact]
+    public void ManagedKeyboardProtectsColdStartupCanceledAndCommitsOrCancelsAfterOverlayShown()
+    {
+        // Cold-start transient Canceled/LostFocus before overlay ever appeared -> hold then retry once
+        Assert.Equal(
+            ManagedKeyboardTickAction.KeepOpen,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 0.08f, ManagedKeyboardStatus.LostFocus, keyboardActive: false,
+                globalVisible: false, sawOverlayVisible: false, sawFocusLoss: false, sawFocusReturn: false,
+                textChanged: false, imeNudged: false, retryCount: 0));
+
+        Assert.Equal(
+            ManagedKeyboardTickAction.RetryReopen,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 0.30f, ManagedKeyboardStatus.Canceled, keyboardActive: false,
+                globalVisible: false, sawOverlayVisible: false, sawFocusLoss: false, sawFocusReturn: false,
+                textChanged: false, imeNudged: false, retryCount: 0));
+
+        // Once retry budget is exhausted and grace passes, close cleanly so field does not hang
+        Assert.Equal(
+            ManagedKeyboardTickAction.CancelAndClose,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 0.65f, ManagedKeyboardStatus.Canceled, keyboardActive: false,
+                globalVisible: false, sawOverlayVisible: false, sawFocusLoss: false, sawFocusReturn: false,
+                textChanged: false, imeNudged: true, retryCount: 1));
+
+        // Once Horizon OS focus loss confirmed overlay appeared, Done/Canceled/LostFocus act cleanly
+        Assert.Equal(
+            ManagedKeyboardTickAction.KeepOpen,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 0.20f, ManagedKeyboardStatus.LostFocus, keyboardActive: true,
+                globalVisible: false, sawOverlayVisible: false, sawFocusLoss: true, sawFocusReturn: false,
+                textChanged: false, imeNudged: false, retryCount: 0));
+
+        Assert.Equal(
+            ManagedKeyboardTickAction.FinishWithoutSubmit,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 0.25f, ManagedKeyboardStatus.LostFocus, keyboardActive: false,
+                globalVisible: false, sawOverlayVisible: false, sawFocusLoss: true, sawFocusReturn: true,
+                textChanged: false, imeNudged: false, retryCount: 0));
+
+        Assert.Equal(
+            ManagedKeyboardTickAction.CancelAndClose,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 0.90f, ManagedKeyboardStatus.Canceled, keyboardActive: false,
+                globalVisible: false, sawOverlayVisible: true, sawFocusLoss: true, sawFocusReturn: true,
+                textChanged: true, imeNudged: false, retryCount: 0));
+
+        Assert.Equal(
+            ManagedKeyboardTickAction.CommitAndClose,
+            CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: 1.20f, ManagedKeyboardStatus.Done, keyboardActive: false,
+                globalVisible: false, sawOverlayVisible: true, sawFocusLoss: true, sawFocusReturn: true,
+                textChanged: true, imeNudged: false, retryCount: 0));
+    }
 
     [Theory]
     [InlineData(false, 200, -352, true, ShortSourceFailureAction.ConsumeAndContinue)]

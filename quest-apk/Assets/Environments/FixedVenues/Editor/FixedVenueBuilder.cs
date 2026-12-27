@@ -12,7 +12,7 @@ namespace ABPlayer.Editor
     {
         const string Art = "Assets/Environments/FixedVenues/";
         const string Library = "Assets/Resources/Environments/";
-        static readonly string[] Ids = { "exhibit-07", "table-08", "on-air", "rain-crossing", "lecture-301", "starsea", "emberlake", "skyline", ScreeningRoom.Id };
+        static readonly string[] Ids = { "exhibit-07", "table-08", "ktv", "rain-crossing", "lecture-301", "starsea", "emberlake", "skyline", ScreeningRoom.Id };
 
         public static void AppendVenues(VirtualEnvironmentCatalog catalog)
         {
@@ -34,8 +34,8 @@ namespace ABPlayer.Editor
                 if (id=="starsea") BakeStarsea();
                 else if (id=="emberlake") BakeEmberlake();
                 else if (id=="skyline") BakeSkyline();
-                // The .abcinema importer owns the screening room mesh.
-                else if (id!=ScreeningRoom.Id) Bake(id, surfaces, drape);
+                // ScreeningRoom has its own importer and KTV is baked by the Canton scene project.
+                else if (id!=ScreeningRoom.Id && id!="ktv") Bake(id, surfaces, drape);
             }
             var catalog = AssetDatabase.LoadAssetAtPath<VirtualEnvironmentCatalog>(Library+"VirtualEnvironmentCatalog.asset");
             AppendVenues(catalog);

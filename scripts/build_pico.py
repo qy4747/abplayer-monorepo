@@ -120,14 +120,17 @@ def prepare(home, project, replay_unity=None, field_debug=False):
     for filename in ("PicoEnvironments.graphicsstate", "PicoEnvironments.graphicsstate.meta"):
         write("Assets/Resources/Environments/" + filename, SRC / "Tools" / filename)
     files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-                                     "--", "Assets", "ProjectSettings", "Tools/VulkanSurface", "Tools/PicoMeadows"], cwd=SRC).decode()
+                                     "--", "Assets", "ProjectSettings", "Tools/VulkanSurface", "Tools/PicoMeadows", "Tools/PicoMono2Stereo"], cwd=SRC).decode()
     # Stage the dense opaque near-field meadows aligned with Quest main (a81ce90). These meshes
     # use a different UV layout, so always stage their shaders and materials too.
+    # Also stage PICO-only B3110 Mono2Stereo/QNN ARM64 libraries into Assets/Plugins/Android/.
     # Keep the prefabs and asset GUIDs shared with Quest.
     sources = {}
     for name in filter(None, files.split("\0")):
         if name.startswith("Tools/PicoMeadows/"):
             sources["Assets/" + name.removeprefix("Tools/PicoMeadows/")] = SRC / name
+        elif name.startswith("Tools/PicoMono2Stereo/arm64-v8a/"):
+            sources["Assets/Plugins/Android/" + name.removeprefix("Tools/PicoMono2Stereo/arm64-v8a/")] = SRC / name
         else:
             sources.setdefault(name, SRC / name)
     for rel, src in sources.items():
@@ -152,18 +155,33 @@ def prepare(home, project, replay_unity=None, field_debug=False):
             cfg = (demo / rel).read_text().split("  m_configObjects:")[1]
             write(rel, text=val + "  m_configObjects:" + re.sub(r"(?m)^    com.unity.input.*\n", "", cfg))
         elif rel.endswith("ABPlayerMedia3~/proguard-user.txt"):
-            # These classes are loaded from the PICO native plugin, invisible to R8.
+            # These classes are loaded from the PICO native plugin or B3110 Mono2Stereo JNI, invisible to R8.
             rules = "".join(f"-keep class {prefix}.** {{ *; }}\n" for prefix in
-                            ("com.psmart.aosoperation", "com.pico.pxr"))
+                            ("com.psmart.aosoperation", "com.pico.pxr", "com.ss.android.spatial.videoplayer.mono2stereo"))
+            rules += "-keep class com.abplayer.xr.Mono2StereoModelStore { *; }\n"
+            rules += "-keep class com.abplayer.xr.PicoMono2StereoPipeline { *; }\n"
+            rules += "-keep class com.abplayer.xr.PicoMono2StereoPipeline$* { *; }\n"
             write(rel, text=src.read_text() + "\n" + rules)
         elif rel.endswith("/LauncherManifest.xml"):
             val = re.sub(r"(?im)^.*(?:oculus\.|OpenXR 1\.15).*\n", "", src.read_text())
+            # Allow querying the B3110 system video player APK to extract assets/mono2stereo/ at runtime.
+            val = val.replace("</queries>",
+                              '        <package android:name="com.picoxr.videoplayer"/>\n'
+                              '    </queries>', 1)
             # Quest's build processor adds its network XML. Reuse the same LAN policy on OpenXR.
             val = val.replace("<application ", '<uses-permission android:name="com.picovr.permission.SPATIAL_DATA"/>\n'
                               '    <uses-permission android:name="android.permission.CAMERA"/>\n'
                               '    <uses-feature android:name="android.hardware.camera" android:required="false"/>\n'
                               '    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false"/>\n'
                               '    <application android:networkSecurityConfig="@xml/abplayer_network" ', 1)
+            # Required on API 35/36 so QNN HTP V81 / libmono2stereo_module.so can dlopen Hexagon DSP RPC.
+            val = val.replace('<uses-native-library android:name="libOpenCL.so" android:required="false"/>',
+                              '<uses-native-library android:name="libcdsprpc.so" android:required="false"/>\n'
+                              '        <uses-native-library android:name="libadsprpc.so" android:required="false"/>\n'
+                              '        <uses-native-library android:name="libQnnHtpV81Stub.so" android:required="false"/>\n'
+                              '        <uses-native-library android:name="libOpenCL.so" android:required="false"/>', 1)
+            if 'com.picoxr.videoplayer' not in val or 'libcdsprpc.so' not in val:
+                raise ValueError("B3110 Mono2Stereo manifest entries failed to inject")
             # Do not ask for optional room or camera access while creating the XR session.
             val = val.replace('<meta-data android:name="unity.splash-enable"',
                               # The custom, deferred provider still consumes scene anchors.

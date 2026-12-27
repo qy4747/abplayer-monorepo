@@ -114,6 +114,8 @@ namespace ABPlayer
     internal sealed class LoungeSong
     {
         internal LoungeFile Audio, Cover;
+        internal string[] BilibiliUrls = Array.Empty<string>();
+        internal bool BilibiliRangeCompat;
         internal string Title, Artist, Album, Entitlement, Mime, LyricsUrl, Quality;
         internal int Seconds;
         internal LoungeLyrics Inline;

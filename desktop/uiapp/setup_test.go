@@ -2,16 +2,19 @@ package uiapp
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"ab-player-desktop/internal/adb"
 	"ab-player-desktop/internal/bootstrap"
 	"ab-player-desktop/internal/config"
+	"ab-player-desktop/internal/embedded"
 	"ab-player-desktop/internal/service"
 	"ab-player-desktop/internal/spatial"
 )
@@ -30,6 +33,76 @@ func TestStartupOnlyProvisionsLibrary(t *testing.T) {
 	}
 }
 
+func TestRuntimeStorageShowsPendingLocationAndResets(t *testing.T) {
+	a := newPairingTestApp(t)
+	a.settingsOpen = true
+	dest := t.TempDir()
+	a.openDialog = func(mygo.OpenDialogOptions) ([]string, error) { return []string{dest}, nil }
+	cfg := a.settings
+	row := ui.NewTester(func(c *ui.Context) { a.renderRuntimeStorage(c, NewPalette(), cfg) }, 580, 120)
+	if err := row.Click("选择位置"); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(dest, "ABPlayer-Environment")
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		saved, err := config.LoadDesktop(true)
+		if err == nil && saved.RuntimeHome == home {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("selection not saved", err, saved.RuntimeHome)
+		}
+	}
+	tester := ui.NewTester(a.View(), 960, 650)
+	if !tester.HasText("运行环境") || !tester.HasText("下次启动使用") || config.RuntimeHome() == home {
+		t.Fatal("missing restart hint or changed running environment", tester.Texts())
+	}
+	if err := tester.Click("恢复默认"); err != nil {
+		t.Fatal(err)
+	}
+	a.saves.Wait()
+	if saved, err := config.LoadDesktop(true); err != nil || saved.RuntimeHome != "" || a.settings.RuntimeHome != "" {
+		t.Fatal("failed to cancel pending switch", err)
+	}
+}
+
+func TestBundledAlternateRuntimeOffline(t *testing.T) {
+	if !embedded.HasServices() {
+		t.Skip("requires embedded services")
+	}
+	root := t.TempDir()
+	t.Setenv("ABPLAYER_DATA_DIR", root)
+	t.Setenv("UV_OFFLINE", "1")
+	t.Setenv("UV_NO_CONFIG", "1")
+	cfg, err := config.LoadDesktop(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RuntimeHome, err = cfg.PrepareRuntimeHome(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.ActivateRuntime(cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = config.ActivateRuntime(config.Settings{}) })
+	if err := bootstrap.InstallMediaTools(); err != nil {
+		t.Fatal(err)
+	}
+	if err := adb.InstallBundled(); err != nil {
+		t.Fatal(err)
+	}
+	rt := bootstrap.NewRuntimeManager(nil)
+	py, err := rt.EnsureServiceVenv(t.Context(), cfg.AvmDir, "avm")
+	if err != nil || py != filepath.Join(cfg.RuntimeHome, "venvs", "avm", "Scripts", "python.exe") {
+		t.Fatal("failed to prepare library on selected drive", py, err)
+	}
+	for _, sub := range []string{"runtime", "venvs"} {
+		if _, err := os.Stat(filepath.Join(root, sub)); !os.IsNotExist(err) {
+			t.Fatal("unexpected write to default location", sub)
+		}
+	}
+}
 func TestQuestAndPackageStates(t *testing.T) {
 	a := newPairingTestApp(t)
 	a.tab = TabSync

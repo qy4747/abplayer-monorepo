@@ -21,6 +21,7 @@ import static android.opengl.GLES20.*;
 final class VideoOutput {
     interface Events {
         default void picoSurfaceState(int layerId, int state) {}
+        default void swapVideoSurface(Input input, Surface surface, boolean mono2Stereo) {}
         void inputReady(Input input, Surface surface);
         void prepared(Input input);
         void presented(Input input, boolean pano, long mediaMs, boolean switched);
@@ -34,6 +35,8 @@ final class VideoOutput {
         volatile long requestedMs;
         volatile int layout, width, height;
         volatile float pixelRatio = 1;
+        volatile float frameRate;
+        volatile int colorSpace = -1;
         volatile int decoderDrops;
         int sourceTransfer = -1, codecTransfer = -1;
         volatile String decoderName = "pending";
@@ -227,6 +230,11 @@ final class VideoOutput {
     private int flatWidth, flatHeight, panoWidth, panoHeight;
     private HardwareFrames lighting;
     private NativeDepthPipeline depthPipeline;
+    private PicoMono2StereoPipeline mono2Stereo;
+    private boolean mono2StereoWantFallback;
+    private float pendingMonoFallbackStrength = NativeDepthPipeline.DEFAULT_STRENGTH;
+    private float pendingMonoFallbackConvergence = NativeDepthPipeline.DEFAULT_CONVERGENCE;
+    private float mono2StereoConvergence = NativeDepthPipeline.DEFAULT_CONVERGENCE;
     // Index 0 = quad, 1 = equirect. Unity reserves the ID before posting to
     // Android main. Only GL acquires/releases the native window. Never wait for
     // either thread or call EGL while holding the reservation lock.
@@ -855,6 +863,7 @@ final class VideoOutput {
             picoPanoramaVersion = version;
             panoMode = true;
             outputGeneration++;
+            disableMono2Stereo(true, true);
             if (syncActive) exitSyncImmediate(true);
             retryPanorama.run();
         });
@@ -872,7 +881,10 @@ final class VideoOutput {
                 outputGeneration++;
             }
             panoMode=spherical; flatEnabled=enabled;
-            if (spherical && syncActive) exitSyncImmediate(true);
+            if (spherical) {
+                disableMono2Stereo(true, true);
+                if (syncActive) exitSyncImmediate(true);
+            }
             drawActive();
         });
     }
@@ -900,6 +912,9 @@ final class VideoOutput {
             outputGeneration++;
             if (syncActive) flushSyncQueues(true);
             if (enhancePipeline != null) enhancePipeline.resetAllState();
+            if (mono2Stereo != null && mono2Stereo.isActiveOrStarting()) {
+                mono2Stereo.onSeek();
+            }
             if (depthPipeline != null && depthPipeline.isActiveOrExiting()) {
                 depthPipeline.onDiscontinuity(outputGeneration);
                 scheduleDepthPumpIfNeeded();
@@ -926,6 +941,93 @@ final class VideoOutput {
             }
         });
     }
+    private PicoMono2StereoPipeline ensureMono2Stereo() {
+        if (mono2Stereo != null) return mono2Stereo;
+        if (!picoMode || bridge.IsPicoEmulator() || !PicoMono2StereoPipeline.isB3110Device()) return null;
+        mono2Stereo = new PicoMono2StereoPipeline(context, gl, new PicoMono2StereoPipeline.Callbacks() {
+            @Override public boolean ensureGlCurrent() {
+                if (program == 0 || display == EGL_NO_DISPLAY || egl == EGL_NO_CONTEXT || idle == EGL_NO_SURFACE) {
+                    return false;
+                }
+                current(idle);
+                return true;
+            }
+            @Override public void onSwapVideoSurface(Input owner, Surface surface) {
+                if (owner == null || !owner.live) return;
+                if (surface != null) {
+                    events.swapVideoSurface(owner, surface, true);
+                } else if (owner.surface != null && owner.surface.isValid()) {
+                    events.swapVideoSurface(owner, owner.surface, false);
+                }
+            }
+            @Override public void onSbsFrameAvailable(Input owner, long mediaMs) {
+                if (owner == null || !owner.live || owner != active) return;
+                long nowNs = System.nanoTime();
+                if (mediaMs >= 0L) {
+                    owner.onFrameConsumed(mediaMs, nowNs);
+                } else {
+                    owner.frameSeq++;
+                }
+                lastDecoderFrameNs = nowNs;
+                drawActive(true);
+            }
+            @Override public void onReady(Input owner, String backend, String profile, int audioSyncDelayMs) {
+                mono2StereoWantFallback = false;
+                events.depthStateChanged(owner, "ready", backend, profile, "");
+            }
+            @Override public void onFallbackToZipDepth(Input owner, String reason) {
+                Log.w("VideoOutput", "B3110 Mono2Stereo fallback to ZipDepth: " + reason);
+                if (mono2StereoWantFallback && owner != null && owner == active && depthOwner == owner) {
+                    mono2StereoWantFallback = false;
+                    enableZipDepthLocked(pendingMonoFallbackStrength, pendingMonoFallbackConvergence);
+                }
+            }
+            @Override public void onStopped(Input owner) {
+                if (owner != null) {
+                    events.depthStateChanged(owner, "off", "None", "None", "");
+                }
+            }
+        });
+        return mono2Stereo;
+    }
+    private static float clampMonoConvergence(float convergence) {
+        if (!Float.isFinite(convergence)) return NativeDepthPipeline.DEFAULT_CONVERGENCE;
+        return Math.max(0.15f, Math.min(0.85f, convergence));
+    }
+    private boolean isMono2StereoRendering(Input input) {
+        return mono2Stereo != null && input != null && input.layout == 0
+            && projection == 0 && !panoMode && mono2Stereo.isRenderingFor(input);
+    }
+    private boolean isMono2StereoBusy() {
+        return mono2Stereo != null && mono2Stereo.isActiveOrStarting();
+    }
+    private void disableMono2Stereo(boolean restoreVideoSurface, boolean emitStopped) {
+        mono2StereoWantFallback = false;
+        if (mono2Stereo != null && mono2Stereo.isActiveOrStarting()) {
+            mono2Stereo.disable(restoreVideoSurface, emitStopped);
+        }
+    }
+    private void enableZipDepthLocked(float strength, float convergence) {
+        if (!isEs3) {
+            exitSyncImmediate(true);
+            depthPipeline.failAndStop("GLES 3.0 required for frame-sync 3D");
+            depthOwner = null;
+            return;
+        }
+        if (active != null && active.width >= 64 && active.height >= 64 &&
+            !canSupportHeldFrameSize(active.width, active.height)) {
+            exitSyncImmediate(true);
+            depthPipeline.failAndStop("video too large for frame sync: " + active.width + "x" + active.height);
+            depthOwner = null;
+            return;
+        }
+        depthPipeline.enable(active, outputGeneration, strength, convergence);
+        updateSyncState();
+        if (active != null && active.live && active.frameMs >= 0) {
+            drawActive(false);
+        }
+        scheduleDepthPumpIfNeeded();
+    }
     void setOnDevice3D(boolean enabled, boolean immediateExit, float strength, float convergence) {
         gl.post(() -> {
             try {
@@ -934,34 +1036,34 @@ final class VideoOutput {
                 if (enabled) {
                     cancelIdle3DRelease();
                     depthOwner = active;
-                    if (!isEs3) {
-                        exitSyncImmediate(true);
-                        depthPipeline.failAndStop("GLES 3.0 required for frame-sync 3D");
-                        depthOwner = null;
-                        return;
+                    PicoMono2StereoPipeline m2s = ensureMono2Stereo();
+                    if (m2s != null && active != null && active.live && m2s.canAttempt(active)) {
+                        if (depthPipeline != null && depthPipeline.isActiveOrExiting()) {
+                            depthPipeline.disable(true);
+                        }
+                        if (syncActive) exitSyncImmediate(true);
+                        pendingMonoFallbackStrength = strength;
+                        pendingMonoFallbackConvergence = convergence;
+                        mono2StereoConvergence = clampMonoConvergence(convergence);
+                        mono2StereoWantFallback = true;
+                        if (m2s.enable(active, strength)) {
+                            return;
+                        }
+                        mono2StereoWantFallback = false;
                     }
-                    if (active != null && active.width >= 64 && active.height >= 64 &&
-                        !canSupportHeldFrameSize(active.width, active.height)) {
-                        exitSyncImmediate(true);
-                        depthPipeline.failAndStop("video too large for frame sync: " + active.width + "x" + active.height);
-                        depthOwner = null;
-                        return;
-                    }
-                    depthPipeline.enable(active, outputGeneration, strength, convergence);
-                    updateSyncState();
-                    if (active != null && active.live && active.frameMs >= 0) {
-                        drawActive(false);
-                    }
+                    enableZipDepthLocked(strength, convergence);
                 } else {
+                    boolean wasMono = isMono2StereoBusy();
+                    disableMono2Stereo(true, true);
                     boolean immediateDone = depthPipeline.disable(immediateExit);
-                    if (immediateDone || immediateExit) depthOwner = null;
+                    if (wasMono || immediateDone || immediateExit) depthOwner = null;
                     boolean stateDrew = false;
                     if (immediateExit) {
                         exitSyncImmediate(true);
                     } else {
                         stateDrew = updateSyncState();
                     }
-                    if (immediateDone && !stateDrew && !syncActive && active != null && active.live && active.frameMs >= 0) {
+                    if ((wasMono || immediateDone) && !stateDrew && !syncActive && active != null && active.live && active.frameMs >= 0) {
                         drawActive(false);
                     }
                 }
@@ -973,6 +1075,15 @@ final class VideoOutput {
     }
     void setOnDevice3DParams(float strength, float convergence) {
         gl.post(() -> {
+            float clampedConv = clampMonoConvergence(convergence);
+            boolean monoConvChanged = Math.abs(clampedConv - mono2StereoConvergence) > 0.0005f;
+            mono2StereoConvergence = clampedConv;
+            pendingMonoFallbackStrength = strength;
+            pendingMonoFallbackConvergence = convergence;
+            if (mono2Stereo != null) mono2Stereo.setStrength(strength);
+            if (monoConvChanged && isMono2StereoRendering(active)) {
+                scheduleGeometryDraw();
+            }
             if (depthPipeline == null) return;
             depthPipeline.setParams(strength, convergence);
             if (depthPipeline.isRenderingActive() && active != null && active.live && active.frameMs >= 0) {
@@ -1000,6 +1111,15 @@ final class VideoOutput {
         boolean edgeBlend
     ) {
         gl.post(() -> {
+            float clampedConv = clampMonoConvergence(convergence);
+            boolean monoConvChanged = Math.abs(clampedConv - mono2StereoConvergence) > 0.0005f;
+            mono2StereoConvergence = clampedConv;
+            pendingMonoFallbackStrength = strength;
+            pendingMonoFallbackConvergence = convergence;
+            if (mono2Stereo != null) mono2Stereo.setStrength(strength);
+            if (monoConvChanged && isMono2StereoRendering(active)) {
+                scheduleGeometryDraw();
+            }
             if (depthPipeline == null) return;
             depthPipeline.setAdvancedParams(
                 strength, convergence, depthContrast, adaptiveContrast,
@@ -1013,6 +1133,9 @@ final class VideoOutput {
     void notifyOnDevice3DDiscontinuity() {
         gl.post(() -> {
             if (syncActive) flushSyncQueues(true);
+            if (mono2Stereo != null && mono2Stereo.isActiveOrStarting()) {
+                mono2Stereo.onSeek();
+            }
             if (depthPipeline != null && depthPipeline.isActiveOrExiting()) {
                 depthPipeline.onDiscontinuity(outputGeneration);
                 scheduleDepthPumpIfNeeded();
@@ -1024,7 +1147,9 @@ final class VideoOutput {
         final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
         gl.post(() -> {
             try {
-                if (depthPipeline != null) {
+                if (mono2Stereo != null && mono2Stereo.isActiveOrStarting()) {
+                    holder[0] = mono2Stereo.formatStatus(observedFlatHz, flatWidth, flatHeight);
+                } else if (depthPipeline != null) {
                     holder[0] = depthPipeline.formatStatus(observedFlatHz, flatWidth, flatHeight);
                 }
             } finally {
@@ -1071,7 +1196,18 @@ final class VideoOutput {
     }
     void onActiveSizeChanged() {
         gl.post(() -> {
-            if (program == 0 || !unityRgbHighRes || active == null || !active.live) return;
+            if (program == 0 || active == null || !active.live) return;
+            if (mono2Stereo != null && mono2Stereo.isActiveOrStarting() && !mono2Stereo.matchesSize(active)) {
+                current(idle);
+                if (mono2Stereo.canAttempt(active)) {
+                    mono2StereoWantFallback = true;
+                    mono2Stereo.enable(active, pendingMonoFallbackStrength);
+                } else {
+                    disableMono2Stereo(true, false);
+                    enableZipDepthLocked(pendingMonoFallbackStrength, pendingMonoFallbackConvergence);
+                }
+            }
+            if (!unityRgbHighRes) return;
             try {
                 if (recreateLightingSurfaceIfNeeded(active) && active.frameMs >= 0) drawActive(true);
             } catch (RuntimeException e) { error(active, e); }
@@ -1316,7 +1452,7 @@ final class VideoOutput {
                 input.decoder=new SurfaceTexture(input.texture);
                 input.surface=new Surface(input.decoder);
                 input.decoder.setOnFrameAvailableListener(texture -> frame(input),gl);
-                if (primary) { active=input; transitionNs=0; unfolding=false; foldingStart=0; outputGeneration++; }
+                if (primary) { disableMono2Stereo(false, false); active=input; transitionNs=0; unfolding=false; foldingStart=0; outputGeneration++; }
                 events.inputReady(input,input.surface);
             } catch (Exception e) { error(input,e); }
         });
@@ -1383,7 +1519,7 @@ final class VideoOutput {
         });
     }
     void promoteAdjacent(Input input) {
-        gl.post(() -> { active=input; candidate=null; transitionNs=0; unfolding=false; foldingStart=0; outputGeneration++; drawActive(); });
+        gl.post(() -> { disableMono2Stereo(false, false); active=input; candidate=null; transitionNs=0; unfolding=false; foldingStart=0; outputGeneration++; drawActive(); });
     }
     void cancelCommit(Input input, String reason) {
         gl.post(() -> {
@@ -1406,6 +1542,7 @@ final class VideoOutput {
         transitionStart=System.nanoTime(); transitionNs=requestedTransitionNs;
         // Publish identity only after the new texture AND its packing have been swapped successfully.
         outputGeneration++;
+        disableMono2Stereo(true, true);
         if (syncActive) flushSyncQueues(true);
         if (!present(next,true)) return false;
         foldingStart=0;
@@ -1478,11 +1615,13 @@ final class VideoOutput {
         // An opaque VR projection can hide an otherwise healthy underlay.
         // Draw the movie into the scene's own eye pass. Keep the window warm
         // for passthrough, and preserve the same decoder, held slot and depth.
+        final boolean mono3d = !spherical && isMono2StereoRendering(input);
         final boolean scene = picoSceneVideo && !spherical && !panoMode &&
                 (drawCompositor || picoMeshOutput);
-        final boolean sceneDepth = scene && input.layout == 0 && flatHeldSlot != null &&
+        final boolean sceneZipDepth = scene && !mono3d && input.layout == 0 && flatHeldSlot != null &&
                 flatHeldSlot.yTex != 0 && flatHeldSlot.uvTex != 0 && projection == 0 &&
                 depthPipeline != null && depthPipeline.isRenderingActive();
+        final boolean sceneStereo = sceneZipDepth || (scene && mono3d && input.layout == 0 && projection == 0);
         if (scene) {
             drawCompositor = false;
             drawUnityRgb = true;
@@ -1491,7 +1630,7 @@ final class VideoOutput {
             int w = spherical ? panoWidth : flatWidth, h = spherical ? panoHeight : flatHeight;
             int index = spherical ? 1 : 0;
             // Do not split a 2D frame in half, even during a stereo track switch.
-            boolean shared = picoLayer[index] != 0 && input.layout == 0 && (spherical || !syncActive);
+            boolean shared = picoLayer[index] != 0 && input.layout == 0 && (spherical || (!syncActive && !mono3d));
             boolean drewMonoHalf;
             long swapStartNs;
             try {
@@ -1554,13 +1693,13 @@ final class VideoOutput {
         }
         boolean unitySwapped = false;
         if (wantUnityExport) {
-            recreateLightingSurfaceIfNeeded(input,sceneDepth);
+            recreateLightingSurfaceIfNeeded(input,sceneStereo);
             boolean unityOnly = !drawCompositor;
             // In frame-synced 3D the decoder can be several frames ahead of
             // the display. Sample the same Y/UV slot that just reached EGL,
             // including its timestamps. Full RGB depth input stays live.
             HeldFrames.Slot displayed = picoMode && (scene || (!unityOnly && !unityRgbHighRes)) && !spherical
-                && flatHeldSlot != null && flatHeldSlot.yTex != 0 && flatHeldSlot.uvTex != 0 ? flatHeldSlot : null;
+                && !mono3d && flatHeldSlot != null && flatHeldSlot.yTex != 0 && flatHeldSlot.uvTex != 0 ? flatHeldSlot : null;
             final long framePts = displayed != null ? displayed.mediaMs : input.frameMs;
             final long frameSeq = displayed != null ? displayed.seq : input.frameSeq;
             Runnable onPublished = unityOnly
@@ -1580,10 +1719,10 @@ final class VideoOutput {
                 lighting.begin(input, frameSeq, framePts, outputGeneration,
                     unityRgbHighRes || (picoMeshOutput && !spherical && input.layout == 0), unityOnly,
                     picoMode && unityOnly, panoramaVersion, picoFlatSwapNs,
-                    scene ? (sceneDepth ? 1 : input.layout) : -1, onPublished)) {
+                    scene ? (sceneStereo ? 1 : input.layout) : -1, onPublished)) {
                 boolean swapped = false;
                 try {
-                    int outMode = sceneDepth ? 0 : spherical ? 3 : (unityRgbHighRes && !picoMeshOutput && !scene ? 4 : 2);
+                    int outMode = sceneZipDepth ? 0 : spherical ? 3 : (unityRgbHighRes && !picoMeshOutput && !scene ? 4 : 2);
                     draw(input, light, lighting.width, lighting.height, outMode, false, displayed, false);
                     // Sample the display AHB before swap, never the secondary ambient-light export.
                     if (frameListener != null && picoMode && unityOnly)
@@ -1604,7 +1743,7 @@ final class VideoOutput {
                         lastFlatSwapNs = lastLightingExportNs;
                     }
                     if ((panoramaVersion != 0 || picoMeshOutput || scene) && unityOnly)
-                        input.recordSwap(scene ? -1 : 0, input.layout == 0 && !sceneDepth ? 1 : 2, lighting.width,
+                        input.recordSwap(scene ? -1 : 0, input.layout == 0 && !sceneStereo ? 1 : 2, lighting.width,
                             lighting.height, spherical, lastLightingExportNs, lastLightingExportNs - swapStartNs, frameSeq);
                     unitySwapped = true;
                 } catch (RuntimeException e) {
@@ -1619,7 +1758,7 @@ final class VideoOutput {
     }
     private boolean canUseFlatMonoHalf(int output, Input input, boolean useHeld) {
         return !picoMode && output == 0 && flatMonoHalfAllowed && input != null && input.layout == 0
-            && !useHeld && (depthPipeline == null || !depthPipeline.isActiveOrExiting())
+            && !useHeld && !isMono2StereoBusy() && (depthPipeline == null || !depthPipeline.isActiveOrExiting())
             && pulsePhase == 0 && !unfolding && foldingStart == 0 && transitionNs == 0;
     }
     private boolean draw(Input input,EGLSurface target,int w,int h,int output,boolean switched,HeldFrames.Slot heldSlot,boolean sharedMono) {
@@ -1629,7 +1768,8 @@ final class VideoOutput {
         if (output == 0 && pulsePhase != 0) {
             sampleSyncPulseValues(System.nanoTime());
         }
-        boolean useHeld = (output == 0 || (picoMode && output == 2)) && syncActive &&
+        boolean useMono3d = (output == 0 || output == 2) && isMono2StereoRendering(input);
+        boolean useHeld = !useMono3d && (output == 0 || (picoMode && output == 2)) && syncActive &&
             heldSlot != null && heldSlot.yTex != 0 && heldSlot.uvTex != 0;
         if (output == 0 && useHeld && input.layout == 0 && projection == 0 && depthPipeline != null && depthPipeline.isRenderingActive()) {
             current(target);
@@ -1651,7 +1791,7 @@ final class VideoOutput {
         int activeSrMode = 0;
         float activeSrStrength = 0f;
         boolean animeLumaReady = false;
-        if (output == 0 && enhancePipeline != null && enhancePipeline.srMode() > 0 && projection == 0 && blur <= 0.0001f) {
+        if (output == 0 && !useMono3d && enhancePipeline != null && enhancePipeline.srMode() > 0 && projection == 0 && blur <= 0.0001f) {
             activeSrMode = enhancePipeline.srMode();
             activeSrStrength = enhancePipeline.srStrength();
             // On high-pixel-count targets (e.g. PICO Space Pro 7680x2160 = 16.6M px), running 12-tap OES
@@ -1704,17 +1844,26 @@ final class VideoOutput {
         glUseProgram(prog.id);
         // The same program also draws lighting and virtual scenes in this frame.
         glUniform1f(prog.targetY, flipFlat ? -1f : 1f);
-        glActiveTexture(GL_TEXTURE0); glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, input.texture);
+        int sampleTexture = useMono3d ? mono2Stereo.sbsTextureId() : input.texture;
+        float[] sampleMatrix = useMono3d ? mono2Stereo.sbsMatrix() : input.matrix;
+        float effectiveLayout = useMono3d ? 1f : input.layout;
+        int sampleW = useMono3d ? mono2Stereo.sbsWidth() : input.width;
+        int sampleH = useMono3d ? mono2Stereo.sbsHeight() : input.height;
+        int effectiveHdr = useMono3d ? mono2Stereo.resolveHdrTransfer(input.hdrTransfer) : input.hdrTransfer;
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, sampleTexture);
         glVertexAttribPointer(prog.position, 2, GL_FLOAT, false, 0, quad); glEnableVertexAttribArray(prog.position);
         if (u[0] >= 0) glUniform1i(u[0], 0);
         float aspect = projection != 0 ? 14f / 9f : input.aspect();
         if (u[1] >= 0) glUniform1f(u[1], output == 0 && screenAspect > 0 ? screenAspect : aspect);
         if (u[2] >= 0) glUniform1f(u[2], corner);
         if (u[3] >= 0) glUniform1f(u[3], feather);
-        if (u[4] >= 0) glUniform1f(u[4], crop);
-        if (u[5] >= 0) glUniform1f(u[5], input.layout);
-        if (u[6] >= 0) glUniform2f(u[6], 1f / input.width, 1f / input.height);
-        if (u[7] >= 0) glUniformMatrix4fv(u[7], 1, false, input.matrix, 0);
+        float effectiveCrop = useMono3d && output == 0
+            ? Math.max(0f, Math.min(0.05f, crop + (mono2StereoConvergence - NativeDepthPipeline.DEFAULT_CONVERGENCE) * 0.042857f))
+            : crop;
+        if (u[4] >= 0) glUniform1f(u[4], effectiveCrop);
+        if (u[5] >= 0) glUniform1f(u[5], effectiveLayout);
+        if (u[6] >= 0) glUniform2f(u[6], 1f / Math.max(1, sampleW), 1f / Math.max(1, sampleH));
+        if (u[7] >= 0) glUniformMatrix4fv(u[7], 1, false, sampleMatrix, 0);
         if (u[8] >= 0) glUniform1f(u[8], 1f);
         if (u[14] >= 0) glUniform1f(u[14], effectiveFlatten);
         if (u[15] >= 0) glUniform2f(u[15], 0f, 0f);
@@ -1762,10 +1911,10 @@ final class VideoOutput {
         if (u[34] >= 0) glUniform1f(u[34], roomTransmission);
         if (u[35] >= 0) {
             boolean shrinkLight = picoMode && output == 2 && !picoMeshOutput && !picoSceneVideo && !unityRgbHighRes
-                && (input.width >= 1.5f * w || input.height >= 1.5f * h);
+                && (sampleW >= 1.5f * w || sampleH >= 1.5f * h);
             glUniform2f(u[35], shrinkLight ? 1f / w : 0f, shrinkLight ? 1f / h : 0f);
         }
-        if (prog.hdr >= 0) glUniform1f(prog.hdr, input.hdrTransfer);
+        if (prog.hdr >= 0) glUniform1f(prog.hdr, effectiveHdr);
         if (prog.alphaA >= 0 || prog.alphaB >= 0) {
             float imm = Math.max(0f, Math.min(1f, immersive));
             float sl = Math.max(0f, Math.min(1f, slider));
@@ -1822,6 +1971,7 @@ final class VideoOutput {
                 gl.removeCallbacks(retryScene);
                 if (geometryDrawScheduled) { gl.removeCallbacks(geometryRedraw); geometryDrawScheduled = false; }
                 cancelIdle3DRelease();
+                disableMono2Stereo(false, false);
                 if (syncActive || pulsePhase != 0 || (held != null && held.count > 0)) exitSyncImmediate(true);
                 if (depthPipeline != null) depthPipeline.releaseIdleResources();
             }
@@ -1848,6 +1998,7 @@ final class VideoOutput {
                 current(idle);
                 exitSyncImmediate(true);
                 if (held != null) { held.releasePrograms(); held = null; }
+                if (mono2Stereo != null) { mono2Stereo.dispose(); mono2Stereo = null; }
                 if (enhancePipeline != null) { enhancePipeline.dispose(); enhancePipeline = null; }
                 if (depthPipeline!=null) { depthPipeline.dispose(); depthPipeline=null; }
                 releaseWindow(0); releaseWindow(1); dropWindow(light);

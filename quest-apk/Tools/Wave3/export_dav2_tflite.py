@@ -249,6 +249,8 @@ def main():
     ap.add_argument("--safetensors", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--verify-video", type=Path, default=None)
+    ap.add_argument("--square-size", type=int, default=0,
+                    help="Optional single square static-image size divisible by 28 (e.g. 392 -> dav2_s_392x392_wi8.tflite)")
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -258,10 +260,16 @@ def main():
 
     manifest = {"source_safetensors_sha256": src_sha, "models": {}}
 
-    for name, h, w in [
-        ("dav2_s_196x336_wi8", 196, 336),
-        ("dav2_s_336x196_wi8", 336, 196),
-    ]:
+    targets = (
+        [(f"dav2_s_{args.square_size}x{args.square_size}_wi8", args.square_size, args.square_size)]
+        if args.square_size > 0
+        else [
+            ("dav2_s_196x336_wi8", 196, 336),
+            ("dav2_s_336x196_wi8", 336, 196),
+        ]
+    )
+
+    for name, h, w in targets:
         fn = build_dav2_fn(sd, h, w)
         concrete = fn.get_concrete_function()
         conv = tf.lite.TFLiteConverter.from_concrete_functions([concrete])

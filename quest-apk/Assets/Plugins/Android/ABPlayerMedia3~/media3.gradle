@@ -11,6 +11,7 @@ dependencies {
     implementation "androidx.media3:media3-database:${media3Version}"
     implementation "androidx.media3:media3-datasource:${media3Version}"
     implementation "androidx.media3:media3-datasource-okhttp:${media3Version}"
+    implementation "androidx.webkit:webkit:1.12.1"
 }
 android.defaultConfig.consumerProguardFiles 'proguard-abplayer-player.txt'
 android.androidResources.noCompress += 'tflite'

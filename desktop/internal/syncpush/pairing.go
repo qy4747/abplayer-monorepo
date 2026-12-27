@@ -31,9 +31,10 @@ type ConfigPayload struct {
 	AvmOrigin       string `json:"avm_origin,omitempty"`
 	AvmToken        string `json:"avm_token,omitempty"`
 	AvmEnabled      *bool  `json:"avm_enabled,omitempty"`
-	SpatialOrigin   string `json:"spatial_origin,omitempty"`
-	BilibiliCookie  string `json:"bilibili_cookie,omitempty"`
-	TrustedUSB      bool   `json:"trusted_usb,omitempty"`
+	SpatialOrigin     string `json:"spatial_origin,omitempty"`
+	BilibiliCookie    string `json:"bilibili_cookie,omitempty"`
+	BilibiliAccessKey string `json:"bilibili_access_key,omitempty"`
+	TrustedUSB        bool   `json:"trusted_usb,omitempty"`
 }
 
 type ItemResult struct {
@@ -101,6 +102,9 @@ func StartPairing(bindHost, advertiseHost string, payload ConfigPayload, ttl tim
 	}
 	if payload.AvmOrigin == "" && payload.AvmToken != "" {
 		return nil, errors.New("缺少令牌对应的 AVM 片匣地址")
+	}
+	if payload.BilibiliCookie == "" && payload.BilibiliAccessKey != "" {
+		return nil, errors.New("缺少 B 站 Cookie 对应的授权凭据")
 	}
 	var id [16]byte
 	rand.Read(id[:])

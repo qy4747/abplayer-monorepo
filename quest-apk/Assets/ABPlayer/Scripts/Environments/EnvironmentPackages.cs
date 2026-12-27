@@ -19,6 +19,7 @@ namespace ABPlayer
         public const int DefaultProtocolVersion = 2;
         public int protocol_version, scene_protocol_version;
         public int creator_package_version;
+        public bool root_scene_packages;
         public string android_package, apk_version, unity_version, platform;
         public Scene[] scenes;
 
@@ -37,6 +38,17 @@ namespace ABPlayer
         }
 
         public static string Digest(string path) => SceneKit.ScenePackage.Digest(path);
+
+        internal static string BundlePath(string root, string id, string title, string creatorFile)
+        {
+            if (!string.IsNullOrEmpty(creatorFile)) return Path.Combine(root, creatorFile);
+            var canonical = Path.Combine(root, id + ".abscene");
+            if (!SceneKit.ScenePackage.HasChineseTitle(title) ||
+                title.Contains('/') || title.Contains('\\') || title.Contains(':')) return canonical;
+            var named = Path.Combine(root, title + ".abscene");
+            var file = new FileInfo(canonical);
+            return (!file.Exists || file.Length == 0) && File.Exists(named) ? named : canonical;
+        }
 
         public static bool HasUnityFSHeader(string path)
         {
@@ -61,7 +73,7 @@ namespace ABPlayer
     {
         public readonly string Root;
         readonly ScenePackCatalog manifest;
-        readonly Dictionary<string, (long modified, long length, bool valid)> hashes = new();
+        readonly Dictionary<string, (long modified, long length, string name, bool valid)> hashes = new();
         Dictionary<string, (SceneAvailability state, int percent, long modified, long length)> states = new();
         readonly HashSet<string> replaced = new();
         readonly HashSet<string> tuningChanged = new();
@@ -91,7 +103,6 @@ namespace ABPlayer
             {
                 var asset = Resources.Load<TextAsset>(ScenePackCatalog.ResourceName);
                 ScenePackCatalog index = null;
-                string catalogJson = null;
                 if (asset)
                 {
                     index = JsonUtility.FromJson<ScenePackCatalog>(asset.text);
@@ -99,7 +110,6 @@ namespace ABPlayer
                         index.unity_version != Application.unityVersion || index.android_package != Application.identifier ||
                         index.apk_version != Application.version || !ScenePackCatalog.IsSupportedPlatform(index.platform))
                         throw new InvalidDataException("Wrong or missing APK scene catalog");
-                    catalogJson = asset.text;
                 }
                 else
                 {
@@ -128,10 +138,13 @@ namespace ABPlayer
                         platform = "android-xr",
                         scenes = builtIns.ToArray()
                     };
-                    catalogJson = JsonUtility.ToJson(index, true);
                 }
+                index.root_scene_packages = true;
+                string catalogJson = JsonUtility.ToJson(index, true);
                 var root = Path.Combine(Application.persistentDataPath, "ABPlayerScenes");
                 Directory.CreateDirectory(root);
+                try { Directory.CreateDirectory(Path.Combine(root, SceneKit.SceneManifest.Folder)); }
+                catch (IOException e) { Debug.LogWarning("[Scene Kit] Cannot create Creators: " + e.Message); }
                 string file = Path.Combine(root, "catalog.json");
                 if (!File.Exists(file) || File.ReadAllText(file) != catalogJson)
                 {
@@ -152,19 +165,15 @@ namespace ABPlayer
 
         string ComputeCreatorStamp()
         {
-            var dir = Path.Combine(Root, SceneKit.SceneManifest.Folder);
-            if (!Directory.Exists(dir)) return "";
             try
             {
                 var list = new List<string>();
-                foreach (var path in Directory.EnumerateFiles(dir, "*.abscene"))
+                foreach (var file in CreatorScenes.PackageFiles(Root, manifest))
                 {
-                    if (list.Count >= 32) break;
+                    var path = Path.Combine(Root, file);
                     var fi = new FileInfo(path);
-                    var id = Path.GetFileNameWithoutExtension(path);
-                    if (!SceneKit.SceneManifest.IsValidDynamicId(id) && !SceneKit.ScenePackage.HasChineseTitle(id)) continue;
                     var bfi = new FileInfo(Path.ChangeExtension(path, ".json"));
-                    list.Add(id + ":" + fi.LastWriteTimeUtc.Ticks + ":" + fi.Length + ":" +
+                    list.Add(file + ":" + fi.LastWriteTimeUtc.Ticks + ":" + fi.Length + ":" +
                         (bfi.Exists ? bfi.LastWriteTimeUtc.Ticks + ":" + bfi.Length : "0"));
                 }
                 list.Sort(StringComparer.Ordinal);
@@ -312,8 +321,7 @@ namespace ABPlayer
                     continue;
                 }
                 // The catalog ID is stable even when a direct copy kept its Chinese name.
-                var final = new FileInfo(entry.creator && !string.IsNullOrEmpty(entry.bundleFile)
-                    ? Path.Combine(Root, SceneKit.SceneManifest.Folder, entry.bundleFile) : path + ".abscene");
+                var final = new FileInfo(ScenePackCatalog.BundlePath(Root, entry.id, entry.title, entry.bundleFile));
                 var part = new FileInfo(path + ".part");
                 var state = SceneAvailability.Missing;
                 long stamp = 0, length = 0;
@@ -321,13 +329,14 @@ namespace ABPlayer
                 {
                     stamp = final.LastWriteTimeUtc.Ticks;
                     length = final.Length;
-                    if (!hashes.TryGetValue(entry.id, out var cached) || cached.modified != stamp || cached.length != length)
+                    if (!hashes.TryGetValue(entry.id, out var cached) || cached.modified != stamp ||
+                        cached.length != length || cached.name != final.Name)
                     {
                         bool valid = entry.creator
                             ? length == entry.bundleOffset + entry.bytes &&
                               SceneKit.ScenePackage.Digest(final.FullName, entry.bundleOffset) == entry.sha256
                             : length >= 8 && length <= SceneKit.SceneManifest.MaxBytes && ScenePackCatalog.HasUnityFSHeader(final.FullName);
-                        hashes[entry.id] = cached = (stamp, length, valid);
+                        hashes[entry.id] = cached = (stamp, length, final.Name, valid);
                     }
                     state = cached.valid ? SceneAvailability.Ready : SceneAvailability.Invalid;
                 }

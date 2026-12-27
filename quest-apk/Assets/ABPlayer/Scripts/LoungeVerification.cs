@@ -15,6 +15,39 @@ namespace ABPlayer
     {
         public static IEnumerator Run(CatalogHomeView home, string directory) => Drive(LoungeRoom.Verify(home, directory));
 
+        public static IEnumerator VerifyBiliMusic(BilibiliClient client) => Drive(CheckBiliMusic(client));
+        public static IEnumerator VerifyBiliMenu(CatalogHomeView home) => Drive(home.VerifyBiliMusicMenu());
+
+        static IEnumerator CheckBiliMusic(BilibiliClient client)
+        {
+            bool loaded = false;
+            yield return client.EnsureFavoriteFolders(ok => loaded = ok);
+            if (!loaded) throw new Exception("B站 test folder listing failed");
+            var ids = new HashSet<string>();
+            var source = new BilibiliClient.FavoriteMusic(client, ids);
+            LoungeListing list = null;
+            yield return source.Browse(new LoungeQuery(), (l, _) => list = l);
+            if (list?.Items.Count != 0) throw new Exception("Unselected B站 music folders visible");
+            ids.Add("952700102");
+            yield return source.Browse(new LoungeQuery(), (l, _) => list = l);
+            if (list?.Items.Count != 1 || list.Items[0].Title != "VR精选")
+                throw new Exception("B站 folder selection failed");
+            LoungeDetail album = null;
+            yield return source.Detail(list.Items[0], (d, _) => album = d);
+            var tracks = album?.Routes[0].items;
+            if (tracks?.Count != 2 || tracks[0].Episode != "2000000" || tracks[1].Episode != "3000000" ||
+                tracks[1].Title != "副校准段") throw new Exception("B站 playlist lost pagination or multi-part tracks");
+            LoungeSong song = null;
+            yield return source.Play(tracks[1], "", (s, _) => song = s);
+            if (song?.Audio?.Id != "3000000" || !song.Audio.Url.EndsWith("/media/a.mp4") ||
+                song.Mime != "audio/mp4" || song.Audio.Headers.ContainsKey("Cookie") || !song.Audio.Headers.ContainsKey("Referer"))
+                throw new Exception("B站 music did not select the independent P2 audio track");
+            LoungeLyrics lyrics = null;
+            yield return source.Lyrics(tracks[1], song, l => lyrics = l);
+            if (lyrics?.Lines.Count != 2 || !lyrics.Lines[0].text.StartsWith("P2") || lyrics.Lines[1].ms != 14000)
+                throw new Exception("B站 P2 subtitle timing or language failed");
+        }
+
         // The editor verification runner pumps enumerators itself, outside the runtime coroutine scheduler.
         static IEnumerator Drive(IEnumerator steps)
         {
@@ -27,6 +60,117 @@ namespace ABPlayer
                 }
                 else yield return null;
             }
+        }
+    }
+
+    internal sealed partial class LoungeComicReader
+    {
+        // Exercises the real unified Stereo OVROverlay (Full-SBS) pipeline for both Route 1 (PC)
+        // and Route 2 (On-Device) in PlayMode without requiring live RTX or blocking native inference.
+        internal bool VerifyDualRouteStereoOverlay()
+        {
+            if (!StereoEnabled || webtoon) return false;
+            RenderCurrentPages();
+
+            var mono0 = pages?.Get(page);
+            bool pair = Spread && page + 1 < TotalPages;
+            var mono1 = pair ? pages?.Get(page + 1) : null;
+            if (!mono0 || (pair && !mono1)) return false;
+
+            // 1) Verify Route 2 (On-Device) reads effective StereoStrength / Convergence / DepthContrast
+            //    and bakes into the unified Full-SBS Stereo OVROverlay.
+            var playerDepth = MyVulkanSurfacePlugin.Instance ? MyVulkanSurfacePlugin.Instance.OnDeviceDepth : null;
+            float prevS = playerDepth ? playerDepth.StereoStrength : PlayerPrefs.GetFloat(OnDeviceDepthController.StrengthPrefsKey, OnDeviceDepthController.DefaultStereoStrength);
+            float prevC = playerDepth ? playerDepth.Convergence : PlayerPrefs.GetFloat(OnDeviceDepthController.ConvergencePrefsKey, OnDeviceDepthController.DefaultConvergence);
+            float prevK = playerDepth ? playerDepth.DepthContrast : PlayerPrefs.GetFloat(OnDeviceDepthController.DepthContrastPrefsKey, OnDeviceDepthController.DefaultDepthContrast);
+            bool hadS = PlayerPrefs.HasKey(OnDeviceDepthController.StrengthPrefsKey);
+            bool hadC = PlayerPrefs.HasKey(OnDeviceDepthController.ConvergencePrefsKey);
+            bool hadK = PlayerPrefs.HasKey(OnDeviceDepthController.DepthContrastPrefsKey);
+
+            const float testStrength = 0.024f;
+            const float testConvergence = 0.62f;
+            const float testContrast = 1.15f;
+
+            try
+            {
+                if (playerDepth)
+                {
+                    playerDepth.SetStereoStrength(testStrength, persist: false);
+                    playerDepth.SetConvergence(testConvergence, persist: false);
+                    playerDepth.SetDepthContrast(testContrast, persist: false);
+                }
+                else
+                {
+                    PlayerPrefs.SetFloat(OnDeviceDepthController.StrengthPrefsKey, testStrength);
+                    PlayerPrefs.SetFloat(OnDeviceDepthController.ConvergencePrefsKey, testConvergence);
+                    PlayerPrefs.SetFloat(OnDeviceDepthController.DepthContrastPrefsKey, testContrast);
+                }
+
+                if (!BakeAndPresentOnDevice(mono0, mono1, Texture2D.grayTexture, pair ? Texture2D.blackTexture : null, pair))
+                    return false;
+                ActiveStereoRoute = ComicStereoRoute.OnDevice;
+                RenderCurrentPages(); // Background page completion must never re-enable mono pages over Stereo OVROverlay.
+
+                if (!VerifySharedStereoOverlayInvariants(pair)) return false;
+                if (Mathf.Abs(LastAppliedStereoStrength - testStrength) > 0.0005f) return false;
+                if (Mathf.Abs(LastAppliedConvergence - testConvergence) > 0.001f) return false;
+                if (Mathf.Abs(LastAppliedDepthContrast - testContrast) > 0.005f) return false;
+
+                // 2) Verify Route 1 (PC Full-SBS) shares the EXACT same Stereo OVROverlay & Full-SBS RT.
+                var overlayBefore = StereoOverlay;
+                var sbs0 = new Texture2D(mono0.width * 2, mono0.height, TextureFormat.RGBA32, false, false);
+                var sbs1 = pair ? new Texture2D(mono1.width * 2, mono1.height, TextureFormat.RGBA32, false, false) : null;
+                try
+                {
+                    if (!BakeAndPresentPcSbs(sbs0, sbs1, mono0, mono1, pair)) return false;
+                    ActiveStereoRoute = ComicStereoRoute.PcSbs;
+                    if (!ReferenceEquals(StereoOverlay, overlayBefore)) return false;
+                    if (!VerifySharedStereoOverlayInvariants(pair)) return false;
+                }
+                finally
+                {
+                    UnityEngine.Object.Destroy(sbs0);
+                    if (sbs1) UnityEngine.Object.Destroy(sbs1);
+                }
+            }
+            finally
+            {
+                if (playerDepth)
+                {
+                    playerDepth.SetStereoStrength(prevS, persist: false);
+                    playerDepth.SetConvergence(prevC, persist: false);
+                    playerDepth.SetDepthContrast(prevK, persist: false);
+                }
+                else
+                {
+                    if (hadS) PlayerPrefs.SetFloat(OnDeviceDepthController.StrengthPrefsKey, prevS);
+                    else PlayerPrefs.DeleteKey(OnDeviceDepthController.StrengthPrefsKey);
+                    if (hadC) PlayerPrefs.SetFloat(OnDeviceDepthController.ConvergencePrefsKey, prevC);
+                    else PlayerPrefs.DeleteKey(OnDeviceDepthController.ConvergencePrefsKey);
+                    if (hadK) PlayerPrefs.SetFloat(OnDeviceDepthController.DepthContrastPrefsKey, prevK);
+                    else PlayerPrefs.DeleteKey(OnDeviceDepthController.DepthContrastPrefsKey);
+                }
+            }
+
+            if (pair && Rtl && !(ActiveStereoLayout.Page0.CanvasX > ActiveStereoLayout.Page1.CanvasX))
+                return false;
+
+            return true;
+        }
+
+        bool VerifySharedStereoOverlayInvariants(bool pair)
+        {
+            if (!stereoReady || !StereoOverlay || !StereoSbsTexture || !StereoSbsTexture.IsCreated()) return false;
+            if (!StereoOverlay.overrideTextureRectMatrix) return false;
+            if (StereoOverlay.srcRectLeft != new Rect(0f, 0f, 0.5f, 1f)) return false;
+            if (StereoOverlay.srcRectRight != new Rect(0.5f, 0f, 0.5f, 1f)) return false;
+            if (StereoOverlay.compositionDepth != StereoOverlayCompositionDepth) return false;
+            if (!ReferenceEquals(StereoOverlay.textures[0], StereoSbsTexture)) return false;
+            if ((StereoSbsTexture.width & 1) != 0) return false;
+            if (!stereoQuadRenderer || !stereoQuadRenderer.enabled) return false;
+            for (int i = 0; i < (pair ? 2 : 1); i++)
+                if (printed[i] && printed[i].enabled) return false;
+            return true;
         }
     }
 
@@ -44,6 +188,64 @@ namespace ABPlayer
                     new LoungeItem { Source = this, Kind = LoungeKind.Track, Id = "track" + i, Title = "Track " + i }).ToList()));
                 done(detail, "");
                 yield break;
+            }
+        }
+
+        internal IEnumerator VerifyBiliMusicMenu()
+        {
+            var client = Repository.Bilibili;
+            if (!ExternalSourceRules.IsLoopbackOrigin(client.ResolveApiOrigin()))
+                throw new InvalidOperationException("B站 music verification requires loopback");
+            BilibiliQrStartResult qr = null;
+            yield return client.StartQrLogin(result => qr = result);
+            for (int i = 0; i < 3 && !client.LoggedIn; i++)
+                yield return client.PollQrLogin(qr.QrCodeKey, _ => { });
+            if (!client.LoggedIn || client.Mid != 9527001) throw new Exception("B站 fixture login failed");
+            string key = BilibiliClient.FavoriteMusic.PrefKey(client.Mid);
+            string lyrics = BilibiliClient.FavoriteMusic.LyricsKey(client.Mid);
+            string oldFolders = PlayerPrefs.HasKey(key) ? PlayerPrefs.GetString(key) : null;
+            int oldLyrics = PlayerPrefs.GetInt(lyrics, -1);
+            try
+            {
+                PlayerPrefs.DeleteKey(key);
+                PlayerPrefs.DeleteKey(lyrics);
+                yield return LoungeVerification.VerifyBiliMusic(client);
+                OpenLoungeMusic();
+                OpenLoungeSourcePicker();
+                void ChooseButton(string label) => popover.GetComponentsInChildren<UnityEngine.UI.Button>()
+                    .Single(b => b.name == label).onClick.Invoke();
+                ChooseButton("B站收藏夹");
+                yield return LoungeRoom.WaitFor(() => popover && popover.name == "管理 B站收藏夹", "first folder picker");
+                ChooseButton("VR精选  ·  3");
+                ChooseButton("确定");
+                yield return LoungeRoom.WaitFor(() => State.Loaded && State.Items.Count == 1, "only checked folder");
+                if (BilibiliClient.FavoriteMusic.OnlineLyrics(client.Mid) || State.Items[0].Title != "VR精选")
+                    throw new Exception("B站 music defaults");
+                OpenBiliMusicFolders();
+                ChooseButton("联网歌词  关");
+                ChooseButton("取消");
+                if (BilibiliClient.FavoriteMusic.OnlineLyrics(client.Mid)) throw new Exception("Cancelled lyrics consent saved");
+                OpenBiliMusicFolders();
+                ChooseButton("联网歌词  关");
+                ChooseButton("确定");
+                yield return LoungeRoom.WaitFor(() => State.Loaded && State.Items.Count == 1, "saved folder after lyrics opt-in");
+                if (!BilibiliClient.FavoriteMusic.OnlineLyrics(client.Mid)) throw new Exception("Lyrics opt-in missing");
+                OpenLoungeMedia(State.Items[0]);
+                yield return LoungeRoom.WaitFor(() => loungePlaylistActive && State.Items.Count == 2, "B站 playlist");
+                OpenLoungeMedia(State.Items[1]);
+                var audio = LoungeAudioController.Instance;
+                yield return LoungeRoom.WaitFor(() => audio.Lyrics?.Lines.Count == 2, "B站 music and lyrics");
+                Navigate("bilibili");
+                if (!audio.HasSong || audio.Queue.Count != 2 || MyVulkanSurfacePlugin.Instance.HasFrame)
+                    throw new Exception("B站 music did not stay in the lounge player");
+                client.Logout();
+                if (audio.HasSong || audio.Queue.Count != 0) throw new Exception("B站 music survived account change");
+            }
+            finally
+            {
+                if (oldFolders == null) PlayerPrefs.DeleteKey(key); else PlayerPrefs.SetString(key, oldFolders);
+                if (oldLyrics == -1) PlayerPrefs.DeleteKey(lyrics); else PlayerPrefs.SetInt(lyrics, oldLyrics);
+                PlayerPrefs.Save();
             }
         }
 
@@ -131,7 +333,7 @@ namespace ABPlayer
             if (!value) throw new InvalidOperationException("Lounge: " + name);
         }
 
-        static IEnumerator WaitFor(Func<bool> check, string name)
+        internal static IEnumerator WaitFor(Func<bool> check, string name)
         {
             float end = Time.realtimeSinceStartup + 14;
             while (!check())
@@ -233,18 +435,38 @@ namespace ABPlayer
             yield return null;
             var reader = home.ComicReader;
             AssertLounge(reader.Spread && reader.Rtl && reader.LoadedPageCount == 4 && reader.OverlayOpen, "initial overlay reader");
+            AssertLounge(!reader.StereoEnabled, "comic stereo defaults off");
+            reader.SetToolbarVisible(true);
+            home.ToolbarRoot.GetComponentsInChildren<UnityEngine.UI.Button>(true)
+                .Single(b => b.gameObject.activeSelf && b.name == "漫画 3D").onClick.Invoke();
+            AssertLounge(reader.StereoEnabled && reader.VerifyDualRouteStereoOverlay(),
+                "unified Full-SBS Stereo OVROverlay works for both Route 1 PC & Route 2 On-Device with user settings and RTL spread");
+            var prevPref = reader.StereoSourcePreference;
+            reader.ToggleStereoSource();
+            AssertLounge(reader.StereoSourcePreference != prevPref, "toolbar switches PC/Device stereo source");
+            reader.ToggleStereoSource();
+            AssertLounge(reader.StereoSourcePreference == prevPref, "toolbar restores stereo source preference");
             reader.TurnPage(1);
-            AssertLounge(reader.CurrentPage == 2, "turn page");
+            AssertLounge(reader.CurrentPage == 2 && !reader.IsStereoReady, "turn page invalidates uncached stereo presentation");
+            reader.ToggleStereo();
+            AssertLounge(!reader.StereoEnabled && !reader.IsStereoReady, "toggle off cleanly releases stereo overlay");
+            reader.SetToolbarVisible(false);
             reader.TurnPage(1);
             yield return WaitFor(() => reader.GetLoadedPage(4), "second window");
             AssertLounge(reader.LoadedPageCount == 6 && !reader.GetLoadedPage(0), "page eviction");
             yield return comics.Save(route[0], 4, 0, false);
 
             reader.CycleReadingMode(); // -> spread
+            reader.ToggleStereo();
             reader.CycleReadingMode(); // -> webtoon
-            AssertLounge(reader.WebtoonMode, "webtoon switch");
+            reader.ToggleStereo();
+            AssertLounge(reader.WebtoonMode && !reader.StereoEnabled, "webtoon clears and rejects stereo");
             reader.CycleReadingMode(); // -> single
             AssertLounge(!reader.Spread && !reader.WebtoonMode && reader.CurrentPage == 4, "single page switch");
+            reader.ToggleStereo();
+            AssertLounge(reader.VerifyDualRouteStereoOverlay(), "single page unified stereo overlay");
+            reader.ToggleStereo();
+            AssertLounge(!reader.StereoEnabled, "restore 2D after single page stereo");
 
             // Play music via persistent LoungeAudioController and verify right-dock music drawer.
             yield return songs.Browse(new LoungeQuery { Music = true }, (l, _) => list = l);
@@ -338,7 +560,7 @@ namespace ABPlayer
                         UnityEditor.ShaderUtil.GetShaderMessages(sh).Select(m => m.message)));
             }
             var fixedLyrics = stage.transform.Find("StageRoot/SpatialLyrics").GetComponent<Canvas>();
-            var projection = stage.transform.Find("StageRoot/Lyric projection").GetComponent<MeshFilter>();
+            var projection = stage.transform.Find("StageRoot/Glyphs/Lyric projection").GetComponent<MeshFilter>();
             while (stage.Theme != MusicStageTheme.Rain) { stage.CycleTheme(); yield return null; }
             AssertLounge(!stage.transform.Find("StageRoot/MusicPerformance/WhaleSongWorld"), "music world released");
             AssertLounge(!stage.transform.Find("StageRoot/MusicPerformance/BloomWorld"), "garden released");

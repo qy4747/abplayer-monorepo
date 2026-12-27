@@ -24,6 +24,18 @@ from test_pipeline_online import RecordingPrewarmTestEngine
 BASE = "/api/spatial/subtitles"
 
 
+def test_subtitle_python_follows_runtime_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("ABPLAYER_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("ABPLAYER_RUNTIME_HOME", raising=False)
+    monkeypatch.delenv("SPATIAL_SUBTITLE_PYTHON", raising=False)
+    relative = subtitle_python().relative_to(tmp_path)
+    assert relative.parts[:2] == ("venvs", "subtitles")
+    monkeypatch.setenv("ABPLAYER_RUNTIME_HOME", str(tmp_path / "new"))
+    assert subtitle_python() == tmp_path / "new" / relative
+    monkeypatch.setenv("SPATIAL_SUBTITLE_PYTHON", str(tmp_path / "custom"))
+    assert subtitle_python() == tmp_path / "custom"
+
+
 @pytest.fixture
 def cfg(tmp_path):
     return ServerConfig(

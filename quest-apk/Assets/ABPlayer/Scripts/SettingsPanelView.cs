@@ -37,7 +37,7 @@ namespace ABPlayer
         Button openDepthCalibrationButton, resetDepthCalibrationButton;
         OnDeviceDepthController subscribedDepth;
 #if ABPLAYER_PICO
-        Button inputPermissionButton, picoFlipButton;
+        Button inputPermissionButton, picoFlipButton, hideGazeCursorButton;
 #endif
 
         public static SettingsPanelView Instance { get; private set; }
@@ -126,6 +126,9 @@ namespace ABPlayer
             RefreshBilibiliOverseasToggle();
             RefreshGlobalGesturesToggle();
             RefreshEnhanceToggles();
+#if ABPLAYER_PICO
+            RefreshHideGazeCursorToggle();
+#endif
             RefreshPermissionControl();
         }
 
@@ -159,9 +162,9 @@ namespace ABPlayer
             Place((RectTransform)cameraPermissionButton.transform, -778f, 88f, 244f, 44f);
 #if ABPLAYER_PICO
             inputPermissionButton = CatalogWidgets.PillButton(root, "授权手势定位",
-                PicoGazePinch.RequestHandPermission, appearance, false, false, ControlFontSize);
+                PicoGazePinch.RequestInputPermissions, appearance, false, false, ControlFontSize);
             inputPermissionButton.name = "EnablePicoInput";
-            Place((RectTransform)inputPermissionButton.transform, -548f, 88f, 176f, 44f);
+            Place((RectTransform)inputPermissionButton.transform, -548f, 88f, 196f, 44f);
             picoFlipButton = ActionButton("TogglePicoUiFlip", "界面上下翻转", -330f, 220f, TogglePicoUiFlip);
             RefreshPicoUiFlip();
 #endif
@@ -300,6 +303,13 @@ namespace ABPlayer
             cinemaRefreshMatchButton.name = "ToggleCinemaRefreshMatch";
             Place((RectTransform)cinemaRefreshMatchButton.transform, 294f, -316f, 356f, 44f);
             RefreshEnhanceToggles();
+#if ABPLAYER_PICO
+            hideGazeCursorButton = CatalogWidgets.PillButton(root, "眼追隐藏光标白点：开",
+                ToggleHideGazeCursor, appearance, PicoGazePinch.HideGazeCursor, false, ControlFontSize);
+            hideGazeCursorButton.name = "ToggleHideGazeCursor";
+            Place((RectTransform)hideGazeCursorButton.transform, 660f, -316f, 328f, 44f);
+            RefreshHideGazeCursorToggle();
+#endif
 
             // On-Device 2D->3D visual calibration section (presets + live big-screen demo entry)
             var depthDivider = CatalogWidgets.Rect(root, "DepthCalibrationDivider");
@@ -464,7 +474,14 @@ namespace ABPlayer
         void RefreshPermissionControl()
         {
 #if ABPLAYER_PICO
-            if (inputPermissionButton) inputPermissionButton.gameObject.SetActive(!PicoGazePinch.HandGranted);
+            if (inputPermissionButton)
+            {
+                bool needHand = !PicoGazePinch.HandGranted;
+                bool needEye = PicoGazePinch.NeedsEyePermission;
+                inputPermissionButton.gameObject.SetActive(needHand || needEye);
+                var label = inputPermissionButton.GetComponentInChildren<TMP_Text>(true);
+                if (label) label.text = needHand && needEye ? "授权手势与眼动" : needEye ? "授权眼动追踪" : "授权手势定位";
+            }
 #endif
             if (cameraPermissionButton)
 #if ABPLAYER_PICO
@@ -647,6 +664,27 @@ namespace ABPlayer
             var label = globalGesturesButton.GetComponentInChildren<TMP_Text>(true);
             if (label) label.text = enabled ? "全局手势：开" : "全局手势：关";
         }
+#if ABPLAYER_PICO
+        void ToggleHideGazeCursor()
+        {
+            Haptics.Click();
+            bool next = !PicoGazePinch.HideGazeCursor;
+            PicoGazePinch.HideGazeCursor = next;
+            RefreshHideGazeCursorToggle();
+            if (status) status.text = next
+                ? "已开启眼追隐藏光标白点：眼动凝视时隐藏白点（纯手追与手柄自动恢复）。"
+                : "已关闭眼追隐藏光标白点：眼动凝视时也将显示光标白点。";
+        }
+
+        void RefreshHideGazeCursorToggle()
+        {
+            if (!hideGazeCursorButton) return;
+            bool enabled = PicoGazePinch.HideGazeCursor;
+            CatalogWidgets.SetPillSelected(hideGazeCursorButton, enabled);
+            var label = hideGazeCursorButton.GetComponentInChildren<TMP_Text>(true);
+            if (label) label.text = enabled ? "眼追隐藏光标白点：开" : "眼追隐藏光标白点：关";
+        }
+#endif
 
         void TogglePcAutoEnhance()
         {
@@ -1258,10 +1296,19 @@ namespace ABPlayer
                 resetDepthCalibrationButton.interactable = !ctrl.IsAllDefaults;
             if (depthCalibrationSummary && ctrl)
             {
-                string switches =
-                    $"滤镜 {(ctrl.DepthFilterEnabled ? "开" : "关")} · 平滑 {(ctrl.SmoothingEnabled ? "开" : "关")} · 边缘融合 {(ctrl.EdgeBlendEnabled ? "开" : "关")}";
-                depthCalibrationSummary.text =
-                    $"当前：{ctrl.ActivePresetSummaryLabel()}  ·  强度 {ctrl.StereoStrength * 100f:0.00}%  ·  会聚 {Mathf.RoundToInt(ctrl.Convergence * 100f)}%  ·  对比度 {ctrl.DepthContrast:0.00}x  ·  自适应 {Mathf.RoundToInt(ctrl.AdaptiveContrast * 100f)}%  ·  {switches}";
+                bool nativeMono = MyVulkanSurfacePlugin.Instance && MyVulkanSurfacePlugin.Instance.UsesPicoMono2StereoMode;
+                if (nativeMono)
+                {
+                    depthCalibrationSummary.text =
+                        $"当前：{ctrl.ActivePresetSummaryLabel()}  ·  Space Pro 原生 NPU  ·  强度 {ctrl.StereoStrength * 100f:0.00}%  ·  会聚 {Mathf.RoundToInt(ctrl.Convergence * 100f)}%（对比度 / 滤镜 / 平滑由 NPU 内置管理）";
+                }
+                else
+                {
+                    string switches =
+                        $"滤镜 {(ctrl.DepthFilterEnabled ? "开" : "关")} · 平滑 {(ctrl.SmoothingEnabled ? "开" : "关")} · 边缘融合 {(ctrl.EdgeBlendEnabled ? "开" : "关")}";
+                    depthCalibrationSummary.text =
+                        $"当前：{ctrl.ActivePresetSummaryLabel()}  ·  强度 {ctrl.StereoStrength * 100f:0.00}%  ·  会聚 {Mathf.RoundToInt(ctrl.Convergence * 100f)}%  ·  对比度 {ctrl.DepthContrast:0.00}x  ·  自适应 {Mathf.RoundToInt(ctrl.AdaptiveContrast * 100f)}%  ·  {switches}";
+                }
             }
         }
 

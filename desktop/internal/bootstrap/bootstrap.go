@@ -117,7 +117,7 @@ func (r *RuntimeManager) setRuntimeSubstage(stage string, fraction float64) {
 
 // RuntimeRoot keeps the portable Python toolchain outside the source trees.
 func RuntimeRoot() string {
-	return filepath.Join(config.AppDataDir(), "runtime")
+	return config.RuntimeDir()
 }
 
 func mediaDir() string {

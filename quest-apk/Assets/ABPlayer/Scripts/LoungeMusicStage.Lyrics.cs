@@ -17,7 +17,7 @@ namespace ABPlayer
         float lineAge, lastInkProgress = -1f, nextInkUpdate;
         float lineProgress;
         Material lyricVeil;
-        Transform veilTr;
+        Transform veilTr, glyphRoot;
         SharedOVROverlayCanvas lyricLayer;
         string headerText = "";
 
@@ -76,12 +76,14 @@ namespace ABPlayer
             lyricVeil = new Material(LoadStageShader("ABPlayerLyricVeil", "Hidden/ABPlayer/LyricVeil"));
             veil.GetComponent<MeshRenderer>().sharedMaterial = lyricVeil;
             BuildLyricSparks();
+            glyphRoot = new GameObject("Glyphs").transform;
+            glyphRoot.SetParent(stageRoot, false);
             var flight = LoadStageShader("ABPlayerGlyphFlight", "Hidden/ABPlayer/GlyphFlight");
-            arriving = new GlyphCloud(stageRoot, flight, "Gather into type");
-            departing = new GlyphCloud(stageRoot, flight, "Dissolve into smoke");
+            arriving = new GlyphCloud(glyphRoot, flight, "Gather into type");
+            departing = new GlyphCloud(glyphRoot, flight, "Dissolve into smoke");
             var projection = LoadStageShader("ABPlayerProjection", "Hidden/ABPlayer/Projection");
-            projectedLine = new GlyphCloud(stageRoot, projection, "Lyric projection");
-            projectedTranslation = new GlyphCloud(stageRoot, projection, "Projected translation");
+            projectedLine = new GlyphCloud(glyphRoot, projection, "Lyric projection");
+            projectedTranslation = new GlyphCloud(glyphRoot, projection, "Projected translation");
         }
 
         void ReleaseLyrics()
@@ -190,8 +192,42 @@ namespace ABPlayer
             }
         }
 
+        void FitLyricsToVenue()
+        {
+            // Audio-only playback leaves the screen renderer disabled, but the room still has a wall.
+            var venue = inScene ? FixedVenueAdapter.Current : null;
+            var panel = venue && venue.isActiveAndEnabled && venue.panel ? venue.panel.transform : null;
+            Vector3 offset = Vector3.zero, glyphOffset = Vector3.zero, glyphScale = Vector3.one;
+            Quaternion rotation = Quaternion.identity;
+            float scale = 1;
+            if (panel)
+            {
+                rotation = Quaternion.Inverse(transform.rotation) * panel.rotation;
+                var center = Quaternion.Inverse(panel.rotation) * (panel.position - transform.position);
+                float distance = Mathf.Max(.35f, center.z);
+                var fit = LoungeStageRules.FitVenueLyrics(distance, Mathf.Abs(panel.lossyScale.x),
+                    FixedVenueAdapter.CurrentVenueCurveRadius);
+                scale = fit.uiScale;
+                // Lift the controls and their restore button together, including the ray colliders.
+                float lift = Mathf.Clamp(center.y * .5f, .12f * scale, .24f * scale);
+                float x = center.x * (ControlBarBaseLocalPos.z * scale / distance);
+                offset = rotation * new Vector3(x, lift, 0);
+                if (Projected)
+                {
+                    glyphScale = new Vector3(fit.size, fit.size, fit.travel) / scale;
+                    glyphOffset = new Vector3(center.x * fit.depth / distance - x, 0, fit.depth - 3.5f * fit.travel) / scale;
+                }
+            }
+            if (stageRoot.localPosition != offset || stageRoot.localRotation != rotation)
+                stageRoot.SetLocalPositionAndRotation(offset, rotation);
+            if (stageRoot.localScale != Vector3.one * scale) stageRoot.localScale = Vector3.one * scale;
+            if (glyphRoot.localPosition != glyphOffset) glyphRoot.localPosition = glyphOffset;
+            if (glyphRoot.localScale != glyphScale) glyphRoot.localScale = glyphScale;
+        }
+
         void UpdateLyricsWall(float dt, float beat)
         {
+            FitLyricsToVenue();
             long pos = audioCtrl ? audioCtrl.LyricPositionMs : 0;
             var lyrics = audioCtrl ? audioCtrl.Lyrics : null;
             int idx = lyrics?.IndexAt(pos) ?? -1;

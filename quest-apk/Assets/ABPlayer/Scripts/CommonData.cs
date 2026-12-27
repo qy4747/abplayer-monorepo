@@ -57,11 +57,14 @@ namespace ABPlayer.Interaction
         }
 
         public static bool TryBeginPanelGrab(MonoBehaviour owner, InteractableUnityEventWrapper wrapper,
+            Transform directHand, out Ray ray) =>
+            TryBeginPanelGrabSurface(owner, wrapper != null ? wrapper.GetComponent<RayInteractable>() : null, directHand, out ray);
+
+        public static bool TryBeginPanelGrabSurface(MonoBehaviour owner, RayInteractable surface,
             Transform directHand, out Ray ray)
         {
             ray = default;
             if (owner == null || grabOwner != null) return false;
-            var surface = wrapper != null ? wrapper.GetComponent<RayInteractable>() : null;
             RayInteractor selecting = null;
             if (directHand == null && surface != null && Application.isPlaying)
             {
@@ -119,6 +122,7 @@ namespace ABPlayer.Interaction
         {
             if (grabOwner is SizeController size) size.StopAdjustingSize();
             else if (grabOwner is PositionController position) position.StopAdjustingPosition();
+            else if (grabOwner is ABPlayer.CatalogDetailDrawer drawer) drawer.StopCommentDrag();
             if (grabOwner) ReleasePanelGrab(grabOwner);
             GetVideoProgressController()?.CancelSliderInteraction();
             GetPanoModeController()?.CancelSliderInteraction();

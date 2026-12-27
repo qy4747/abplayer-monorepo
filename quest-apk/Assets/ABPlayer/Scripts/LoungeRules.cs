@@ -12,6 +12,31 @@ namespace ABPlayer
     {
         internal const int MaxImageBytes = 24 * 1024 * 1024;
         internal const int MaxLyricsBytes = 1024 * 1024;
+
+        internal static string RecognizedSongTitle(string musicTitle) =>
+            Regex.Match(musicTitle ?? "", @"^发现《([^《》<>\p{C}]{1,80})》$").Groups[1].Value.Trim();
+
+        internal static LoungeLyrics MatchSyncedLyrics(string title, string videoTitle, int seconds,
+            IEnumerable<(string name, string artist, double duration, string lrc)> candidates)
+        {
+            if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(videoTitle) || seconds <= 0) return null;
+            LoungeLyrics best = null;
+            double bestDelta = double.MaxValue;
+            foreach (var row in candidates)
+            {
+                double delta = Math.Abs(row.duration - seconds);
+                if (!double.IsFinite(delta) || delta > 2 || delta >= bestDelta ||
+                    !string.Equals(title, row.name, StringComparison.OrdinalIgnoreCase) ||
+                    string.IsNullOrWhiteSpace(row.artist) || !videoTitle.Contains(row.artist, StringComparison.OrdinalIgnoreCase) ||
+                    string.IsNullOrWhiteSpace(row.lrc)) continue;
+                var lyrics = LoungeLyrics.Parse(row.lrc);
+                if (lyrics.Lines.Count < 3 || lyrics.Lines[^1].ms > (seconds + 2L) * 1000 ||
+                    lyrics.Lines[^1].ms <= lyrics.Lines[0].ms) continue;
+                best = lyrics;
+                bestDelta = delta;
+            }
+            return best;
+        }
         internal const int MaxEdge = 4096;
         internal const int ComicMaxEdge = 2048;
         internal const int MaxRequests = 5;
@@ -19,9 +44,29 @@ namespace ABPlayer
         internal const float ComicBaseHeight = 1.08f;
         internal const float ComicChromeMinScale = 1.0f;
         internal const float ComicChromeMaxScale = 1.45f;
+        internal const float ComicSwipeBasePx = 72f;
+        internal const float ComicSwipeMinPx = 18f;
+        internal const float ComicSwipeReferenceScale = 0.58f;
+        internal const float ComicTapDragBasePx = 15f;
+        internal const float ComicTapDragMinPx = 5f;
         internal static readonly int[] PagePrefetchOffsets = { 0, 1, -1, 2, -2, 3 };
         internal static readonly int[] WebtoonPrefetchOffsets = { 0, 1, 2, 3, 4, 5, 6, 7, 8, -1, -2, -3 };
         internal static bool InWindow(int index, int current) => index >= current - 2 && index <= current + 3;
+
+        internal static float ResolveComicSwipeThresholdPx(
+            float combinedScale,
+            float baseThresholdPx = ComicSwipeBasePx,
+            float minThresholdPx = ComicSwipeMinPx)
+        {
+            float safeBase = float.IsFinite(baseThresholdPx) && baseThresholdPx > 0f ? baseThresholdPx : ComicSwipeBasePx;
+            float safeMin = float.IsFinite(minThresholdPx) && minThresholdPx > 0f
+                ? Math.Min(minThresholdPx, safeBase)
+                : Math.Min(ComicSwipeMinPx, safeBase);
+            if (!float.IsFinite(combinedScale) || combinedScale <= ComicSwipeReferenceScale)
+                return safeBase;
+            float scaled = safeBase * (ComicSwipeReferenceScale / combinedScale);
+            return scaled < safeMin ? safeMin : scaled;
+        }
         internal static bool InComicWindow(int index, int current, bool webtoon) =>
             webtoon ? (index >= current - 3 && index <= current + 8) : InWindow(index, current);
 
@@ -166,13 +211,14 @@ namespace ABPlayer
             positionBarY = -0.5f * chromeHeight - 0.06f;
         }
 
-        internal static bool TryParseRawRgbaHeader(sbyte[] packet, int maxEdge, out int width, out int height)
+        internal static bool TryParseRawRgbaHeader(sbyte[] packet, int maxEdge, out int width, out int height, int maxHeight = 0)
         {
             width = height = 0;
             if (packet == null || packet.Length < 12) return false;
             int w = ((byte)packet[0]) | (((byte)packet[1]) << 8) | (((byte)packet[2]) << 16) | (((byte)packet[3]) << 24);
             int h = ((byte)packet[4]) | (((byte)packet[5]) << 8) | (((byte)packet[6]) << 16) | (((byte)packet[7]) << 24);
-            if (w <= 0 || h <= 0 || w > maxEdge || h > maxEdge) return false;
+            if (w <= 0 || h <= 0 || w > maxEdge || h > (maxHeight > 0 ? maxHeight : maxEdge) ||
+                (long)w * h > (long)maxEdge * maxEdge) return false;
             long expected = 8L + (long)w * h * 4L;
             if (expected != packet.Length) return false;
             width = w;

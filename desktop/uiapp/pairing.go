@@ -99,7 +99,11 @@ func (a *App) pairSelectionForLocked(pushAvm, pushSpatial, pushBili, custom bool
 	}
 	if pushBili && a.biliSession.LoggedIn {
 		s.account = a.biliSession.Mid
-		s.cookie = sha256.Sum256([]byte(a.biliSession.CookieHeader))
+		if a.biliSession.AccessKey != "" {
+			s.cookie = sha256.Sum256([]byte(a.biliSession.CookieHeader + "\x00" + a.biliSession.AccessKey))
+		} else {
+			s.cookie = sha256.Sum256([]byte(a.biliSession.CookieHeader))
+		}
 	}
 	return s
 }
@@ -428,11 +432,13 @@ func (a *App) checkedPayloadWithSelectionLocked(item string, customSel *syncSele
 	case "avm", "avm-sync":
 		p.SpatialOrigin = ""
 		p.BilibiliCookie = ""
+		p.BilibiliAccessKey = ""
 	case "spatial":
 		p.AvmOrigin = ""
 		p.AvmToken = ""
 		p.AvmEnabled = nil
 		p.BilibiliCookie = ""
+		p.BilibiliAccessKey = ""
 	case "bilibili":
 		p.AvmOrigin = ""
 		p.AvmToken = ""
@@ -442,6 +448,7 @@ func (a *App) checkedPayloadWithSelectionLocked(item string, customSel *syncSele
 		// A new headset or LAN scan cannot be assumed to have received the
 		// shared AVM token. Send both endpoints, never the user's cookies.
 		p.BilibiliCookie = ""
+		p.BilibiliAccessKey = ""
 		if !a.settings.SpatialSyncPending || !a.sameLibraryLocked() || p.AvmOrigin != a.localAvmOriginLocked() ||
 			p.SpatialOrigin != fmt.Sprintf("http://%s:%d", a.activeLANIPLocked(), a.settings.SpatialPort) {
 			return p, errors.New("请先启动匹配的电脑播放和 PC 3D 转换服务，并使用自动地址")

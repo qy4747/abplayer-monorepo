@@ -41,6 +41,7 @@ namespace ABPlayer
         static readonly string[] BlockedLocalHostSuffixes =
         {
             "localhost",
+            "invalid",
             "local",
             "internal",
             "lan",

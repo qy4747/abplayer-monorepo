@@ -28,6 +28,7 @@ MonoBehaviour:
   requiresFilmMirrorTexture: 0
   filmMirrorSize: {x: 256, y: 144}
   usesAmbientFilmTint: 1
+  foveation: 1
   glassExposure: 1
   ambienceLoop: {fileID: 0}
   hasReverb: 0

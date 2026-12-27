@@ -8,6 +8,7 @@ import java.net.Proxy;
 import java.net.SocketTimeoutException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -243,6 +244,7 @@ public final class BilibiliMirrorTest {
             checkBytes(scoped.newBuilder().addInterceptor(audio).build(), a+"headers", 321);
             assert seen.equals(Arrays.asList("headers","wrong","audio")) : seen;
             audio.cancel();
+            lounge(server, scoped);
 
             seen.clear();
             AtomicBoolean active = new AtomicBoolean();
@@ -364,6 +366,59 @@ public final class BilibiliMirrorTest {
             client.connectionPool().evictAll();
             server.removeContext(path);
         }
+    }
+
+    private static void lounge(HttpServer server, OkHttpClient base) throws Exception {
+        String root = origin + "/music/";
+        String backup = root.replace("127.0.0.1", "localhost") + "audio";
+        Map<String, String> headers = Map.of("Referer", "https://www.bilibili.com/",
+            "Origin", "https://www.bilibili.com", "User-Agent", "test-player",
+            "Cookie", "private", "Authorization", "private", "X-Custom", "private");
+        List<String> seen = new CopyOnWriteArrayList<>();
+        server.createContext("/music/", x -> {
+            try {
+                String path = x.getRequestURI().getPath().substring(7);
+                var h = x.getRequestHeaders();
+                boolean media = List.of("Referer", "Origin", "User-Agent").stream()
+                    .allMatch(k -> headers.get(k).equals(h.getFirst(k)));
+                boolean secret = h.containsKey("Cookie") || h.containsKey("Authorization") || h.containsKey("X-Custom");
+                seen.add(path + ":" + media + ":" + secret);
+                if (path.equals("redirect")) {
+                    x.getResponseHeaders().set("Location", backup);
+                    x.sendResponseHeaders(302, -1);
+                    return;
+                }
+                String range = h.getFirst("Range");
+                if (path.equals("denied") || !media || (path.equals("bounded") && range == null)) {
+                    x.sendResponseHeaders(403, -1);
+                    return;
+                }
+                int size = "bytes=0-0".equals(range) ? 1 : 32768;
+                if (range != null) x.getResponseHeaders().set("Content-Range", "bytes 0-" + (size - 1) + "/32768");
+                x.sendResponseHeaders(range == null ? 200 : 206, size);
+                x.getResponseBody().write(video, 0, size);
+            } finally { x.close(); }
+        });
+        for (String path : List.of("redirect", "denied", "bounded", "plugin")) {
+            seen.clear();
+            String url = root + (path.equals("plugin") ? "redirect" : path);
+            String[] urls = switch (path) {
+                case "plugin" -> new String[0];
+                case "denied" -> new String[]{url, backup};
+                default -> new String[]{url};
+            };
+            try (LoungeHttp http = new LoungeHttp(base, url, headers, urls, path.equals("bounded"));
+                 Response r = http.client.newCall(new Request.Builder().url(url).build()).execute()) {
+                if (path.equals("plugin")) {
+                    assert r.code() == 403 && seen.equals(List.of("redirect:true:true", "audio:false:false")) : seen;
+                } else {
+                    assert r.isSuccessful() && Arrays.equals(r.body().bytes(), Arrays.copyOf(video, 32768)) : seen;
+                    assert seen.equals(List.of(path + ":true:false",
+                        (path.equals("bounded") ? "bounded" : "audio") + ":true:false")) : seen;
+                }
+            }
+        }
+        System.out.println("Lounge audio: redirect, HTTP 403 mirror, bounded ranges and credential isolation passed");
     }
 
     public static void main(String[] args) throws Exception {

@@ -256,6 +256,14 @@ namespace ABPlayer
             float interiorW = Mathf.Abs(size.x) * scale.x;
             float interiorH = Mathf.Abs(size.y) * scale.y;
             SyncDepthMesh(interiorW, interiorH, radius, size);
+#if UNITY_ASSERTIONS
+            if (radius <= 0f)
+            {
+                var depthSize = Vector3.Scale(depthMesh.bounds.size, matrix.lossyScale);
+                Debug.Assert(Mathf.Abs(depthSize.x - interiorW) < .002f && Mathf.Abs(depthSize.y - interiorH) < .002f,
+                    "Flat screen depth must match the opaque interior");
+            }
+#endif
             // Submit for this eye camera and this frame only. Glass cubemaps
             // and transition captures must still see the complete environment.
             var rp = new RenderParams(screenDepth) { camera = eye, layer = gameObject.layer,

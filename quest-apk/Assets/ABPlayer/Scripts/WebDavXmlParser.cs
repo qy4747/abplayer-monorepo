@@ -14,6 +14,7 @@ namespace ABPlayer
         public string Name = "";
         public bool IsCollection;
         public long ContentLength;
+        public long ModifiedUtcMs;
         public string ContentType = "";
     }
 
@@ -23,12 +24,12 @@ namespace ABPlayer
     public static class WebDavXmlParser
     {
         public const int MaxResponseBytes = 8 * 1024 * 1024;
-        public const int MaxEntries = 5000;
+        public const int MaxEntries = CloudDriveRules.MaxDirectoryEntries;
 
         public const string PropfindBody =
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
             "<d:propfind xmlns:d=\"DAV:\"><d:prop>" +
-            "<d:displayname/><d:resourcetype/><d:getcontentlength/><d:getcontenttype/>" +
+            "<d:displayname/><d:resourcetype/><d:getcontentlength/><d:getcontenttype/><d:getlastmodified/>" +
             "</d:prop></d:propfind>";
 
         public static bool TryParseMultiStatus(
@@ -137,6 +138,7 @@ namespace ABPlayer
             string curName = "";
             bool curIsCollection = false;
             long curLength = 0;
+            long curModified = 0;
             string curType = "";
             bool hasGoodPropStat = false;
             bool skipRead = false;
@@ -159,6 +161,7 @@ namespace ABPlayer
                         curName = "";
                         curIsCollection = false;
                         curLength = 0;
+                        curModified = 0;
                         curType = "";
                     }
                     else if (inPropStat && string.Equals(local, "status", StringComparison.OrdinalIgnoreCase))
@@ -196,6 +199,14 @@ namespace ABPlayer
                             skipRead = true;
                         }
                     }
+                    else if (inProp && string.Equals(local, "getlastmodified", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!empty)
+                        {
+                            curModified = CloudDriveRules.ModifiedUtcMs(sub.ReadElementContentAsString());
+                            skipRead = true;
+                        }
+                    }
                     else if (inProp && string.Equals(local, "getcontenttype", StringComparison.OrdinalIgnoreCase))
                     {
                         if (!empty) { curType = (sub.ReadElementContentAsString() ?? "").Trim(); skipRead = true; }
@@ -212,6 +223,7 @@ namespace ABPlayer
                     {
                         if (propStatOk)
                         {
+                            if (curModified > 0) entry.ModifiedUtcMs = curModified;
                             if (!hasGoodPropStat || (!bestIsCollection && curIsCollection) || (bestLength == 0 && curLength > 0))
                             {
                                 hasGoodPropStat = true;

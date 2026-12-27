@@ -7,6 +7,9 @@ Shader "ABPlayer/FixedVenue"
         _DeskLight ("Downward lighting", 2D) = "black" {}
         _SeatDepth ("Seated visibility", 2D) = "white" {}
         _VenueLighting ("Film tint and exposure", Vector) = (0,0,0,1)
+        _HideScreenHousing ("Hide fixed screen housing", Float) = 0
+        _ScreenHousingMin ("Screen housing min", Vector) = (0,0,0,0)
+        _ScreenHousingMax ("Screen housing max", Vector) = (0,0,0,0)
     }
     SubShader
     {
@@ -22,6 +25,8 @@ Shader "ABPlayer/FixedVenue"
             #include "../EnvironmentFilmLight.cginc"
             sampler2D _MainTex, _SeatLight, _SeatDepth, _DeskLight;
             half4 _VenueLighting;
+            half _HideScreenHousing;
+            float4 _ScreenHousingMin, _ScreenHousingMax;
             float4 _SeatDepth_TexelSize;
             struct Vertex
             {
@@ -46,7 +51,16 @@ Shader "ABPlayer/FixedVenue"
             {
                 Varyings o;
                 UNITY_SETUP_INSTANCE_ID(v);
+                UNITY_INITIALIZE_OUTPUT(Varyings,o);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+                if (_HideScreenHousing > 0.5h &&
+                    v.p.x >= _ScreenHousingMin.x && v.p.x <= _ScreenHousingMax.x &&
+                    v.p.y >= _ScreenHousingMin.y && v.p.y <= _ScreenHousingMax.y &&
+                    v.p.z >= _ScreenHousingMin.z && v.p.z <= _ScreenHousingMax.z)
+                {
+                    o.p = float4(0,0,-2,1);
+                    return o;
+                }
                 o.p = UnityObjectToClipPos(v.p);
                 o.uv = v.uv.xy;
                 // Seat-space lighting stays on each surface as either eye moves.

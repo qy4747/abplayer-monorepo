@@ -20,6 +20,7 @@ namespace ABPlayer
             internal readonly List<Comment> Items = new();
             internal string Next;
             internal string Error;
+            internal long TotalCount = -1;
         }
 
         internal IEnumerator Comments(long aid, long root, string cursor, bool newest, Action<CommentPage> done)
@@ -64,10 +65,20 @@ namespace ABPlayer
                 }
                 if (root == 0 && string.IsNullOrEmpty(cursor)) Add(data["top_replies"] as JArray);
                 Add(data["replies"] as JArray);
-                if (root == 0 && data["cursor"] is JObject nav && !CatalogMedia.Flag(nav["is_end"]))
+                if (root == 0 && data["cursor"] is JObject nav)
                 {
-                    string offset = TryReadString((nav["pagination_reply"] as JObject)?["next_offset"]);
-                    if (!string.IsNullOrEmpty(offset) && offset != cursor) result.Next = offset;
+                    long allCount = ReadStatCount(nav["all_count"]);
+                    if (allCount >= 0) result.TotalCount = allCount;
+                    if (!CatalogMedia.Flag(nav["is_end"]))
+                    {
+                        string offset = TryReadString((nav["pagination_reply"] as JObject)?["next_offset"]);
+                        if (!string.IsNullOrEmpty(offset) && offset != cursor) result.Next = offset;
+                    }
+                }
+                if (root == 0 && result.TotalCount < 0 && data["page"] is JObject rootPage)
+                {
+                    long acount = ReadStatCount(rootPage["acount"] ?? rootPage["count"]);
+                    if (acount >= 0) result.TotalCount = acount;
                 }
                 if (root > 0 && data["page"] is JObject paging && TryReadInt(paging["count"], out int total) &&
                     TryReadInt(paging["size"], out int size) && size > 0 && (long)page * size < total)

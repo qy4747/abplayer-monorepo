@@ -71,10 +71,34 @@ namespace ABPlayer
             foreach (var face in new[] { primaryFace, config.source != primaryFace ? config.source : null })
             {
                 if (!face || runtime.Exists(f => f && f.sourceFontFile == face)) continue;
-                var extension = TMP_FontAsset.CreateFontAsset(face, 64, 8,
-                    UnityEngine.TextCore.LowLevel.GlyphRenderMode.SDFAA, 1024, 1024, AtlasPopulationMode.Dynamic, true);
-                if (!extension) continue;
-                extension.name = face.name + " (runtime)";
+                AddFace(TMP_FontAsset.CreateFontAsset(face, 64, 8,
+                    UnityEngine.TextCore.LowLevel.GlyphRenderMode.SDFAA, 1024, 1024, AtlasPopulationMode.Dynamic, true), face.name);
+            }
+            if (Application.platform == RuntimePlatform.Android)
+            {
+                // Keep the bundled glyphs first. Face 2 uses the simplified Chinese forms.
+                AddSystemFont("NotoSansCJK-Regular.ttc", 2);
+                AddSystemFont("NotoSansSymbols-Regular-Subsetted.ttf");
+                AddSystemFont("NotoSansSymbols-Regular-Subsetted2.ttf");
+                AddSystemFont("NotoSansSymbols-Regular.ttf");
+                AddSystemFont("NotoSansSymbols2-Regular.ttf");
+            }
+            TMP_Settings.fallbackFontAssets = runtime;
+            Application.quitting -= Restore;
+            Application.quitting += Restore;
+
+            void AddSystemFont(string file, int index = 0)
+            {
+                string path = "/system/fonts/" + file;
+                if (System.IO.File.Exists(path))
+                    AddFace(TMP_FontAsset.CreateFontAsset(path, index, 64, 8,
+                        UnityEngine.TextCore.LowLevel.GlyphRenderMode.SDFAA, 1024, 1024), file);
+            }
+
+            void AddFace(TMP_FontAsset extension, string name)
+            {
+                if (!extension) return;
+                extension.name = name + " (runtime)";
                 extension.boldStyle = 0.55f;
                 extension.hideFlags = HideFlags.DontSave;
                 if (extension.material)
@@ -90,10 +114,45 @@ namespace ABPlayer
                 runtime.Add(extension);
                 runtimeFaces.Add(extension);
             }
-            TMP_Settings.fallbackFontAssets = runtime;
-            Application.quitting -= Restore;
-            Application.quitting += Restore;
         }
+
+#if UNITY_EDITOR
+        public static void CheckCatalogFallback()
+        {
+            var root = new GameObject("Catalog glyph check", typeof(Canvas), typeof(UnityEngine.UI.RectMask2D));
+            try
+            {
+                Install();
+                root.GetComponent<Canvas>().renderMode = RenderMode.WorldSpace;
+                var label = Instantiate(CatalogAppearance.Active.cardTemplate.Title, root.transform, false);
+                CatalogCard.ConfigureLabel(label);
+                label.overflowMode = TextOverflowModes.Overflow;
+                label.gameObject.SetActive(true);
+                const string sample = "A暴雪粉丝融宗爽帅鸣潮宵";
+                label.canvasRenderer.cull = true;
+                label.text = sample;
+                label.ForceMeshUpdate();
+                for (int i = 0; i < sample.Length; ++i)
+                    if (i >= label.textInfo.characterCount || label.textInfo.characterInfo[i].textElement.unicode != sample[i])
+                        throw new System.InvalidOperationException("Missing catalog glyph " + sample[i]);
+                var children = label.GetComponentsInChildren<TMP_SubMeshUI>();
+                if (children.Length == 0 || System.Array.Exists(children, sub => !sub.canvasRenderer.cull))
+                    throw new System.InvalidOperationException("Offscreen catalog fallback is visible");
+                label.canvasRenderer.cull = false;
+                root.GetComponent<UnityEngine.UI.RectMask2D>().PerformClipping();
+                label.text = sample + "设置";
+                label.ForceMeshUpdate();
+                foreach (var sub in label.GetComponentsInChildren<TMP_SubMeshUI>())
+                    if (sub.canvasRenderer.cull || !sub.canvasRenderer.hasRectClipping)
+                        throw new System.InvalidOperationException("Reused catalog fallback did not inherit the mask");
+            }
+            finally
+            {
+                DestroyImmediate(root);
+                Restore();
+            }
+        }
+#endif
 
         static void DestroyTemp(Object obj)
         {
@@ -119,13 +178,12 @@ namespace ABPlayer
             foreach (var face in runtimeFaces)
             {
                 if (!face) continue;
-                // Only destroy dynamically created atlas textures (never DanmakuFont's shared baked asset atlas).
-                if (face.atlasPopulationMode == AtlasPopulationMode.Dynamic && face.atlasTextures != null)
+                // TMP destroys the atlas and material on teardown, so detach assets borrowed by static clones.
+                if (face.atlasPopulationMode == AtlasPopulationMode.Static)
                 {
-                    foreach (var tex in face.atlasTextures) DestroyTemp(tex);
+                    face.atlasTextures = null;
+                    face.material = null;
                 }
-                if (face.atlasPopulationMode == AtlasPopulationMode.Dynamic)
-                    DestroyTemp(face.material);
                 DestroyTemp(face);
             }
             runtimeFaces.Clear();

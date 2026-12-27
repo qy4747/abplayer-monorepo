@@ -36,6 +36,9 @@ namespace ABPlayer
                 target.RegisterDirtyLayoutCallback(invalidate);
                 target.RegisterDirtyVerticesCallback(invalidate);
                 target.RegisterDirtyMaterialCallback(invalidate);
+                // TMP fallback submeshes spawned during CanvasUpdate.PreRender miss that frame's
+                // ClipperRegistry.Cull pass; mark their parent RectMask2D dirty before the next capture.
+                if (target is TMPro.TMP_SubMeshUI sub && sub.maskable) sub.RecalculateClipping();
                 dirty = true;
             }
 

@@ -16,7 +16,7 @@ namespace ABPlayer
     /// and strictly before PlayerOverlayCanvas (105) / SharedOVROverlayCanvas (110).
     /// </summary>
     [DefaultExecutionOrder(100)]
-    internal sealed class LoungeComicReader : MonoBehaviour
+    internal sealed partial class LoungeComicReader : MonoBehaviour
     {
         [Serializable]
         sealed class Bookmark
@@ -47,6 +47,7 @@ namespace ABPlayer
         Transform panelAnchor;
         FloatingOverlayHost comicHost;
         RectTransform comicContent;
+        LoungeComicPointerSurface pointerSurface;
         LoungeTextures pages;
 
         LoungeItem chapter;
@@ -338,6 +339,7 @@ namespace ABPlayer
                 out mode, out webtoon, out autoDecided);
 
             pages.Dispose();
+            ClearStereoChapterCaches();
             if (adoptedPages != null)
             {
                 pages = adoptedPages;
@@ -347,7 +349,6 @@ namespace ABPlayer
             {
                 pages = new LoungeTextures(this, () => dirty = true, ShouldDeferBackgroundUpload);
             }
-
             chapters = list;
             chapter = item;
             content = result;
@@ -401,6 +402,7 @@ namespace ABPlayer
             version++;
             ClearPrefetch();
             SavePosition(true);
+            ResetStereo(release: true);
             open = false;
             toolbarVisible = false;
             slideActive = false;
@@ -463,6 +465,7 @@ namespace ABPlayer
 
         void Changed()
         {
+            OnPageOrModeChangedStereo();
             dirty = true;
             pendingSave = true;
             saveAt = Time.unscaledTime + 0.85f;
@@ -535,6 +538,7 @@ namespace ABPlayer
             }
             page = next;
             ratio = 0f;
+            lastTurnDirection = direction > 0 ? 1 : -1;
             StartSlideTransition(page - prevPage);
             Changed();
             ToolbarChanged?.Invoke();
@@ -624,6 +628,9 @@ namespace ABPlayer
             Stretch(hitRect);
             HitPlate(hitRect);
             var surface = hitRect.gameObject.AddComponent<LoungeComicPointerSurface>();
+            pointerSurface = surface;
+            surface.DragBeyondTapThresholdPx = LoungeRules.ResolveComicSwipeThresholdPx(
+                CurrentCombinedScale(), LoungeRules.ComicTapDragBasePx, LoungeRules.ComicTapDragMinPx);
             surface.OnClickLocal = p =>
             {
                 if (p.x < -CenterTapHalfWidth) TurnPage(Rtl && !webtoon ? 1 : -1);
@@ -658,7 +665,8 @@ namespace ABPlayer
                     webtoonEndOverscroll = 0f;
                     return;
                 }
-                if (Mathf.Abs(total.x) > 72f)
+                float swipeThresholdPx = LoungeRules.ResolveComicSwipeThresholdPx(CurrentCombinedScale());
+                if (Mathf.Abs(total.x) > swipeThresholdPx)
                     TurnPage((total.x < 0f ? 1 : -1) * (Rtl ? -1 : 1));
             };
 
@@ -706,11 +714,20 @@ namespace ABPlayer
             dirty = true;
         }
 
+        float CurrentCombinedScale()
+        {
+            float worldScale = panelAnchor ? Mathf.Max(0.15f, panelAnchor.lossyScale.x / 0.001f) : LoungeRules.ComicSwipeReferenceScale;
+            return worldScale * readerScale;
+        }
+
         void SyncPoseToPanel()
         {
             if (comicHost == null || !panelAnchor) return;
             float worldScale = Mathf.Max(0.15f, panelAnchor.lossyScale.x / 0.001f);
             float combinedScale = worldScale * readerScale;
+            if (pointerSurface)
+                pointerSurface.DragBeyondTapThresholdPx = LoungeRules.ResolveComicSwipeThresholdPx(
+                    combinedScale, LoungeRules.ComicTapDragBasePx, LoungeRules.ComicTapDragMinPx);
             Vector3 pos = panelAnchor.position + panelAnchor.forward * (BehindPanelOffset * worldScale);
             if (Mathf.Abs(currentSlideOffset) > 0.0001f)
                 pos += panelAnchor.right * (currentSlideOffset * combinedScale);
@@ -790,7 +807,7 @@ namespace ABPlayer
             img.rectTransform.sizeDelta = size;
             img.uvRect = uv;
             img.color = Color.white;
-            img.enabled = true;
+            img.enabled = !stereoReady;
         }
 
         void UpdateAnimations()
@@ -856,6 +873,7 @@ namespace ABPlayer
             }
 
             UpdateAnimations();
+            if (StereoEnabled) TickStereo();
         }
 
         void RenderCurrentPages()
@@ -871,6 +889,7 @@ namespace ABPlayer
                     if (IsLongStrip() != webtoon)
                     {
                         webtoon = !webtoon;
+                        if (webtoon) ResetStereo(release: true);
                         BuildReaderCanvas();
                         pages.Window(content.Pages, page, webtoon, OnPageTextureLoaded);
                         ToolbarChanged?.Invoke();
@@ -962,18 +981,29 @@ namespace ABPlayer
             {
                 centerSeamRect.sizeDelta = new Vector2(3f, maxFittedH);
                 centerSeamRect.anchoredPosition = Vector2.zero;
-                centerSeamRect.gameObject.SetActive(true);
+                centerSeamRect.gameObject.SetActive(!stereoReady);
             }
         }
 
         void LateUpdate()
         {
-            if (open) SyncPoseToPanel();
+            if (open)
+            {
+                SyncPoseToPanel();
+                if (StereoEnabled) SyncStereoSurfacePose();
+            }
         }
 
         void OnApplicationPause(bool paused)
         {
-            if (paused) SavePosition(true);
+            if (!paused) return;
+            SavePosition(true);
+            if (StereoEnabled)
+            {
+                ResetStereo(release: true);
+                RenderCurrentPages();
+                ToolbarChanged?.Invoke();
+            }
         }
 
         void OnDestroy()

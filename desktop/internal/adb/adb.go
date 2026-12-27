@@ -45,7 +45,7 @@ type Client struct {
 var bundleFolder = embedded.ADBFolder()
 
 func bundledDir() string {
-	return filepath.Join(config.AppDataDir(), "runtime", bundleFolder)
+	return filepath.Join(config.RuntimeDir(), bundleFolder)
 }
 
 func InstallBundled() error {

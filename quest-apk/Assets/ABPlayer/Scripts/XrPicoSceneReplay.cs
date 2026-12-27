@@ -49,7 +49,7 @@ namespace ABPlayer
             var floating = Relighted.Instance.screenTransform.GetComponent<Renderer>();
             bool hidden = floating.forceRenderingOff;
             var required = new[] { "cloud-sea", "mist-meadow", "mist-meadow-wheat", "obsidian-lake",
-                "crystal-grotto", "exhibit-07", "table-08", "on-air", "rain-crossing", "lecture-301",
+                "crystal-grotto", "exhibit-07", "table-08", "ktv", "rain-crossing", "lecture-301",
                 "pelagic-mr", "pelagic", "starsea", "emberlake", "skyline", ScreeningRoom.Id };
             var scenes = env.Entries.Where(d => d && !d.isPassthrough).OrderBy(Env.IsFixedVenueDescriptor).ToArray();
             foreach (var id in required) Require(scenes.Count(d => d.id == id) == 1, "missing or duplicate scene " + id);

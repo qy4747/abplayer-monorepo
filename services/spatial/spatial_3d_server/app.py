@@ -221,24 +221,37 @@ def create_app(
     photo_busy = False
     photo_released: anyio.Event | None = None
     photo_waiters = 0
+    max_photo_upload_bytes = 24 * 1024 * 1024
 
-    def _prepare_photo_image(photo_id: int, library: str, max_edge: int) -> tuple[Path, Image.Image]:
-        path = lookup_photo(photo_id, library)
-        if not path:
-            raise HTTPException(404, "请刷新图片文件夹")
+    def _open_photo_image(source: Path | io.BytesIO, max_edge: int) -> Image.Image:
         try:
-            with Image.open(path, formats=("JPEG", "PNG", "WEBP", "BMP")) as src:
+            with Image.open(source, formats=("JPEG", "PNG", "WEBP", "BMP")) as src:
                 if src.width * src.height > 64_000_000 or min(src.size) < 64:
                     raise HTTPException(413, "图片尺寸不适合立体转换")
                 src.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
                 image = ImageOps.exif_transpose(src).convert("RGB")
                 if min(image.size) < 64:
                     raise HTTPException(413, "图片过窄")
+                return image
+        except HTTPException:
+            raise
         except (ValueError, OSError, SyntaxError, Image.DecompressionBombError):
             raise HTTPException(422, "图片损坏或格式不支持") from None
-        return path, image
 
-    def _render_photo_sbs(photo_id: int, library: str, path: Path, image: Image.Image) -> tuple[bytes, str]:
+    def _prepare_photo_image(photo_id: int, library: str, max_edge: int) -> tuple[Path, Image.Image]:
+        path = lookup_photo(photo_id, library)
+        if not path:
+            raise HTTPException(404, "请刷新图片文件夹")
+        return path, _open_photo_image(path, max_edge)
+
+    def _prepare_uploaded_image(raw: bytes, max_edge: int) -> Image.Image:
+        if not raw:
+            raise HTTPException(422, "图片为空")
+        if len(raw) > max_photo_upload_bytes:
+            raise HTTPException(413, "图片体积超过 24 MB 限制")
+        return _open_photo_image(io.BytesIO(raw), max_edge)
+
+    def _render_image_sbs(image: Image.Image) -> tuple[bytes, str]:
         try:
             model = photo_model()
             # Verify local photo weights BEFORE preempting an active background video job
@@ -256,13 +269,15 @@ def create_app(
             raise HTTPException(429, "PC 3D 正忙")
         out = io.BytesIO()
         pair.save(out, "JPEG", quality=95, subsampling=0)
-        if lookup_photo(photo_id, library) != path:
-            raise HTTPException(404, "图片已更改或共享已取消")
         return out.getvalue(), model
 
-    @app.get("/api/spatial/photos/{photo_id}")
-    async def stereo_photo(photo_id: int, library: str, request: Request,
-                           max_edge: int = 2048):
+    def _render_photo_sbs(photo_id: int, library: str, path: Path, image: Image.Image) -> tuple[bytes, str]:
+        body, model = _render_image_sbs(image)
+        if lookup_photo(photo_id, library) != path:
+            raise HTTPException(404, "图片已更改或共享已取消")
+        return body, model
+
+    async def _run_serialized_photo_sbs(request: Request, max_edge: int, prepare_and_render):
         nonlocal photo_busy, photo_released, photo_waiters
         if not 64 <= max_edge <= 4096:
             raise HTTPException(422, "单眼图片长边应在 64 到 4096 像素之间")
@@ -284,10 +299,10 @@ def create_app(
                     if wait_event is not None:
                         await wait_event.wait()
             photo_waiters -= 1
-            path, image = await run_in_threadpool(_prepare_photo_image, photo_id, library, max_edge)
-            if await request.is_disconnected():
+            result = await prepare_and_render()
+            if result is None:
                 return Response(status_code=499)
-            body, model = await run_in_threadpool(_render_photo_sbs, photo_id, library, path, image)
+            body, model = result
             return Response(body, media_type="image/jpeg",
                             headers={"Cache-Control": "private, no-store", "X-Photo-Model": model})
         finally:
@@ -299,6 +314,45 @@ def create_app(
                 photo_released = None
                 if done_event is not None:
                     done_event.set()
+
+    @app.get("/api/spatial/photos/{photo_id}")
+    async def stereo_photo(photo_id: int, library: str, request: Request,
+                           max_edge: int = 2048):
+        async def _work():
+            path, image = await run_in_threadpool(_prepare_photo_image, photo_id, library, max_edge)
+            if await request.is_disconnected():
+                return None
+            return await run_in_threadpool(_render_photo_sbs, photo_id, library, path, image)
+
+        return await _run_serialized_photo_sbs(request, max_edge, _work)
+
+    @app.post("/api/spatial/photos/render")
+    async def stereo_photo_render(request: Request, max_edge: int = 2048):
+        if not 64 <= max_edge <= 4096:
+            raise HTTPException(422, "单眼图片长边应在 64 到 4096 像素之间")
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > max_photo_upload_bytes:
+                    raise HTTPException(413, "图片体积超过 24 MB 限制")
+            except ValueError:
+                raise HTTPException(400, "无效的 Content-Length") from None
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > max_photo_upload_bytes:
+                raise HTTPException(413, "图片体积超过 24 MB 限制")
+        raw = bytes(buf)
+        if not raw:
+            raise HTTPException(422, "图片为空")
+
+        async def _work():
+            image = await run_in_threadpool(_prepare_uploaded_image, raw, max_edge)
+            if await request.is_disconnected():
+                return None
+            return await run_in_threadpool(_render_image_sbs, image)
+
+        return await _run_serialized_photo_sbs(request, max_edge, _work)
 
     @app.exception_handler(bili_http.BlockedURL)
     async def blocked_url(request: Request, exc: bili_http.BlockedURL):

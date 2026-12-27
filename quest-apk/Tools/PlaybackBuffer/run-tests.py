@@ -36,11 +36,12 @@ def run(out):
     log.write_text("package android.util; public class Log {"
                    "public static int i(String tag, String msg) { return 0; }}", encoding="utf-8")
     cp = os.pathsep.join(map(str, jars))
-    tests = [HERE / "VodLoadControlTest.java", HERE / "BilibiliMirrorTest.java",
-             HERE.parent / "BilibiliRange/BilibiliRangeTest.java"]
+    tests = [HERE / "VodLoadControlTest.java", HERE / "BilibiliMirrorTest.java", HERE / "CloudVideoRangeTest.java",
+             HERE / "WebSnifferTest.java", HERE.parent / "BilibiliRange/BilibiliRangeTest.java"]
     subprocess.run(["javac", "-encoding", "UTF-8", "-cp", cp, "-d", out, log,
-                    ANDROID / "VodLoadControl.java", ANDROID / "BilibiliMirror.java",
-                    ANDROID / "BilibiliRangeInterceptor.java", *tests], check=True)
+                    ANDROID / "VodLoadControl.java", ANDROID / "BilibiliMirror.java", ANDROID / "WebSniffer.java",
+                    ANDROID / "ExternalLaunchParser.java", ANDROID / "LoungeHttp.java",
+                    ANDROID / "BilibiliRangeInterceptor.java", ANDROID / "CloudVideoRange.java", *tests], check=True)
     for test in tests:
         subprocess.run(["java", "-ea", "-Xmx1g", "-cp", cp, "com.abplayer.xr." + test.stem],
                        check=True, timeout=60)

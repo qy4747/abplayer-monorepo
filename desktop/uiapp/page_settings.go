@@ -118,6 +118,7 @@ func (a *App) renderSettingsOverlay(c *ui.Context, pal Palette) {
 						ui.Text(c, "隔离验收使用独立服务目录和端口，连接设置已锁定").FontSize(12).TextColor(pal.TextMuted)
 						return
 					}
+					a.renderRuntimeStorage(c, pal, cfg)
 					a.renderMirrorSettings(c, pal, cfg)
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 						if config.IsPicoTest() {

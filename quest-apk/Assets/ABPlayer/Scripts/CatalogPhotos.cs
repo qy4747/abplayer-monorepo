@@ -20,6 +20,7 @@ namespace ABPlayer
 
         static readonly int PropPhotoFeather = Shader.PropertyToID("_PhotoFeather");
         static readonly int PropStereoLayout = Shader.PropertyToID("_StereoLayout");
+        static readonly int PropStereoConvergenceShift = Shader.PropertyToID("_StereoConvergenceShift");
         static readonly int PropOnDevice3D = Shader.PropertyToID("_OnDevice3D");
         static readonly int PropDepthTex = Shader.PropertyToID("_DepthTex");
         static readonly int PropDepthStrength = Shader.PropertyToID("_DepthStrength");
@@ -167,7 +168,7 @@ namespace ABPlayer
             public Texture2D BorderSampleSource;
             public Mesh Mesh;
             public Material Material;
-            public Texture2D Mono, Stereo;
+            public Texture2D Mono, Stereo, DeviceStereo;
             public UnityWebRequest Request;
             public int Generation;
             public OnDeviceDepthController Device;
@@ -179,10 +180,11 @@ namespace ABPlayer
             public float LastVirtualEnv = -1f;
             public float LastCornerNorm = -1f, LastFeatherNorm = -1f;
             public float LastOutward = -1f, LastImmersive = -1f, LastSlider = -1f, LastRelight = -1f, LastAlpha = -1f;
+            public float LastConvergenceShift = float.NaN;
             public float LastBackdropHalfW = -1f, LastBackdropHalfH = -1f, LastBackdropUiScale = -1f;
             public Vector3 LastBackdropPos = new(float.NaN, float.NaN, float.NaN);
             public Quaternion LastBackdropRot = new(0f, 0f, 0f, 0f);
-            public bool HasStereo => UseDevice ? Device && Device.HasValidDepth && Device.ActiveDepthTexture : Stereo != null;
+            public bool HasStereo => UseDevice ? (DeviceStereo != null || (Device && Device.HasValidDepth && Device.ActiveDepthTexture)) : Stereo != null;
             public string Status, StereoModel;
 
             public void ResetCachedShaderState()
@@ -192,6 +194,7 @@ namespace ABPlayer
                 LastVirtualEnv = -1f;
                 LastCornerNorm = LastFeatherNorm = -1f;
                 LastOutward = LastImmersive = LastSlider = LastRelight = LastAlpha = -1f;
+                LastConvergenceShift = float.NaN;
                 LastBackdropHalfW = LastBackdropHalfH = LastBackdropUiScale = -1f;
                 LastBackdropPos = new Vector3(float.NaN, float.NaN, float.NaN);
                 LastBackdropRot = new Quaternion(0f, 0f, 0f, 0f);
@@ -203,6 +206,11 @@ namespace ABPlayer
                 Queued = false;
                 Request?.Abort();
                 Request = null;
+                if (changingImage && DeviceStereo)
+                {
+                    Destroy(DeviceStereo);
+                    DeviceStereo = null;
+                }
                 if (Device && (changingImage || (Device.enabled && !Device.HasValidDepth))) Device.ClearPhoto();
                 Paging = false;
             }
@@ -395,6 +403,7 @@ namespace ABPlayer
             photo.Material.mainTexture = null;
             photo.Material.SetTexture(PropDepthTex, null);
             photo.Material.SetFloat(PropOnDevice3D, 0f);
+            photo.Material.SetFloat(PropStereoConvergenceShift, 0f);
             if (photo.Stereo) Destroy(photo.Stereo);
             photo.Stereo = null;
             photo.WantStereo = VideoPlayerManager.Flat3DEnabled;
@@ -587,6 +596,20 @@ namespace ABPlayer
             if (relightChanged) { photo.LastRelight = relight; mat.SetFloat(PropRelightBlend, relight); }
             bool alphaChanged = Mathf.Abs(alpha - photo.LastAlpha) > eps;
             if (alphaChanged) { photo.LastAlpha = alpha; mat.SetFloat(PropResolutionPaywallAlpha, alpha); }
+
+            bool deviceSbs = photoStereo && photo.UseDevice && photo.DeviceStereo != null;
+            float targetConvShift = 0f;
+            if (deviceSbs)
+            {
+                ResolvePhotoDepthSettings(out _, out float conv);
+                targetConvShift = (Mathf.Clamp(conv, OnDeviceDepthController.MinConvergence, OnDeviceDepthController.MaxConvergence)
+                    - OnDeviceDepthController.DefaultConvergence) * 0.04f;
+            }
+            if (float.IsNaN(photo.LastConvergenceShift) || Mathf.Abs(targetConvShift - photo.LastConvergenceShift) > eps)
+            {
+                photo.LastConvergenceShift = targetConvShift;
+                mat.SetFloat(PropStereoConvergenceShift, targetConvShift);
+            }
 
             // Use local height consistently with SpatialVideoGlowing / EnvironmentScreenHole
             // so foreground corner/feather geometry aligns with outward border extension across all scales.
@@ -954,11 +977,15 @@ namespace ABPlayer
             if (view.WantStereo && !view.HasStereo)
                 return view.UseDevice ? "2D · 头显正在生成 3D 图片…"
                     : view.Queued ? "2D · PC 3D 正在排队生成…" : "2D · 电脑正在生成 3D 图片…";
-            bool device = stereo && view.UseDevice;
-            bool pc = stereo && !device;
-            var image = pc ? view.Stereo : view.Mono;
-            string label = pc ? "PC 3D · " + view.StereoModel + "单眼 " : device ? "端侧 3D · " : "2D · ";
-            return label + (pc ? image.width / 2 : image.width) + " × " + image.height;
+            bool deviceSbs = stereo && view.UseDevice && view.DeviceStereo != null;
+            bool deviceDepth = stereo && view.UseDevice && !deviceSbs;
+            bool pc = stereo && !view.UseDevice;
+            var image = pc ? view.Stereo : (deviceSbs ? view.DeviceStereo : view.Mono);
+            string label = pc ? "PC 3D · " + view.StereoModel + "单眼 "
+                : deviceSbs ? "端侧 3D（原生 NPU）· 单眼 "
+                : deviceDepth ? "端侧 3D · "
+                : "2D · ";
+            return label + ((pc || deviceSbs) ? image.width / 2 : image.width) + " × " + image.height;
         }
 
         IEnumerator ChangePhotoPage(PhotoView view, AvmFolderBrowser next, int direction)
@@ -1067,6 +1094,105 @@ namespace ABPlayer
                 StartCoroutine(photo.UseDevice ? InferPhoto(photo) : FetchPhoto(photo, true));
         }
 
+        void ResolvePhotoDepthSettings(out float strength, out float convergence)
+        {
+            var ctrl = MyVulkanSurfacePlugin.Instance?.OnDeviceDepth ?? photo?.Device;
+            if (ctrl)
+            {
+                strength = ctrl.StereoStrength;
+                convergence = ctrl.Convergence;
+                return;
+            }
+            strength = PlayerPrefs.HasKey(OnDeviceDepthController.StrengthPrefsKey)
+                ? Mathf.Clamp(PlayerPrefs.GetFloat(OnDeviceDepthController.StrengthPrefsKey, OnDeviceDepthController.DefaultStereoStrength),
+                    OnDeviceDepthController.MinStereoStrength, OnDeviceDepthController.MaxStereoStrength)
+                : OnDeviceDepthController.DefaultStereoStrength;
+            convergence = PlayerPrefs.HasKey(OnDeviceDepthController.ConvergencePrefsKey)
+                ? Mathf.Clamp(PlayerPrefs.GetFloat(OnDeviceDepthController.ConvergencePrefsKey, OnDeviceDepthController.DefaultConvergence),
+                    OnDeviceDepthController.MinConvergence, OnDeviceDepthController.MaxConvergence)
+                : OnDeviceDepthController.DefaultConvergence;
+        }
+
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+        static bool TryExtractPhotoRgbaForMono2Stereo(Texture2D source, out sbyte[] rgba, out int width, out int height)
+        {
+            rgba = null;
+            width = 0;
+            height = 0;
+            if (!source || source.width <= 0 || source.height <= 0) return false;
+            float scale = 1f;
+            int maxSide = Mathf.Max(source.width, source.height);
+            if (maxSide > 1920) scale = 1920f / maxSide;
+            int w = Mathf.RoundToInt(source.width * scale);
+            int h = Mathf.RoundToInt(source.height * scale);
+            int minSide = Mathf.Min(w, h);
+            if (minSide < 100 && minSide > 0)
+            {
+                float up = 100f / minSide;
+                w = Mathf.RoundToInt(w * up);
+                h = Mathf.RoundToInt(h * up);
+            }
+            w = Mathf.Max(100, (w + 1) & ~1);
+            h = Mathf.Max(100, (h + 1) & ~1);
+            if (w > 2048 || h > 2048) return false;
+
+            RenderTexture prevActive = RenderTexture.active;
+            RenderTexture rt = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+            Texture2D readable = null;
+            try
+            {
+                Graphics.Blit(source, rt);
+                RenderTexture.active = rt;
+                readable = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false, linear: false);
+                readable.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+                readable.Apply(false, false);
+                rgba = readable.GetRawTextureData<sbyte>().ToArray();
+                if (rgba == null || rgba.Length < w * h * 4) return false;
+                width = w;
+                height = h;
+                return true;
+            }
+            catch (System.Exception e)
+            {
+                Debug.LogWarning("[PicoMono2Stereo] Photo RGBA extract failed: " + e.Message);
+                return false;
+            }
+            finally
+            {
+                RenderTexture.active = prevActive;
+                if (readable) Destroy(readable);
+                if (rt) RenderTexture.ReleaseTemporary(rt);
+            }
+        }
+
+        static bool TryDecodeMono2StereoPhotoPacket(sbyte[] packet, out Texture2D texture)
+        {
+            texture = null;
+            if (packet == null || packet.Length <= 8) return false;
+            int sbsW = (byte)packet[0] | ((byte)packet[1] << 8) | ((byte)packet[2] << 16) | ((byte)packet[3] << 24);
+            int sbsH = (byte)packet[4] | ((byte)packet[5] << 8) | ((byte)packet[6] << 16) | ((byte)packet[7] << 24);
+            if (sbsW < 200 || sbsH < 100 || sbsW > 4096 || sbsH > 2048 || (sbsW & 1) != 0) return false;
+            long expected = 8L + (long)sbsW * (long)sbsH * 4L;
+            if (packet.Length < expected) return false;
+            Texture2D tex = null;
+            try
+            {
+                tex = new Texture2D(sbsW, sbsH, TextureFormat.RGBA32, mipChain: false, linear: false);
+                tex.wrapMode = TextureWrapMode.Clamp;
+                tex.SetPixelData(packet, 0, 8);
+                tex.Apply(false, true);
+                texture = tex;
+                return true;
+            }
+            catch (System.Exception e)
+            {
+                if (tex) Destroy(tex);
+                Debug.LogWarning("[PicoMono2Stereo] Photo SBS upload failed: " + e.Message);
+                return false;
+            }
+        }
+#endif
+
         IEnumerator InferPhoto(PhotoView view)
         {
             int version = view.Generation;
@@ -1074,6 +1200,37 @@ namespace ABPlayer
             PhotoStatus("2D · 头显正在生成 3D 图片…");
             yield return new WaitForSecondsRealtime(.18f);
             if (photo != view || view.Generation != version) yield break;
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            var player = MyVulkanSurfacePlugin.Instance;
+            if (player && player.IsPicoMono2StereoAvailable)
+            {
+                ResolvePhotoDepthSettings(out float strength, out _);
+                if (TryExtractPhotoRgbaForMono2Stereo(view.Mono, out sbyte[] rgba, out int inW, out int inH))
+                {
+                    var task = System.Threading.Tasks.Task.Run(() =>
+                        player.InferPicoMono2StereoPhoto(rgba, inW, inH, strength));
+                    while (!task.IsCompleted)
+                    {
+                        yield return null;
+                        if (photo != view || view.Generation != version) yield break;
+                    }
+                    sbyte[] packet = !task.IsFaulted && !task.IsCanceled ? task.Result : null;
+                    if (TryDecodeMono2StereoPhotoPacket(packet, out Texture2D sbsTex))
+                    {
+                        if (photo != view || view.Generation != version)
+                        {
+                            Destroy(sbsTex);
+                            yield break;
+                        }
+                        if (view.DeviceStereo) Destroy(view.DeviceStereo);
+                        view.DeviceStereo = sbsTex;
+                        DisplayPhoto(true);
+                        yield break;
+                    }
+                    Debug.LogWarning("[PicoMono2Stereo] Photo inference unavailable or failed, falling back to ZipDepth");
+                }
+            }
+#endif
             bool started = false;
             try
             {
@@ -1222,9 +1379,10 @@ namespace ABPlayer
         void DisplayPhoto(bool stereo)
         {
             var mat = photo.Material;
-            bool device = stereo && photo.UseDevice;
-            bool pc = stereo && !device;
-            var image = pc ? photo.Stereo : photo.Mono;
+            bool deviceSbs = stereo && photo.UseDevice && photo.DeviceStereo != null;
+            bool deviceDepth = stereo && photo.UseDevice && !deviceSbs;
+            bool pc = stereo && !photo.UseDevice;
+            var image = pc ? photo.Stereo : (deviceSbs ? photo.DeviceStereo : photo.Mono);
             float aspect = (float)photo.Mono.width / photo.Mono.height;
             photo.Aspect = aspect;
             photo.Queued = false;
@@ -1246,23 +1404,27 @@ namespace ABPlayer
             }
 
             mat.mainTexture = image;
-            mat.SetFloat(PropStereoLayout, pc ? 1f : 0f);
-            mat.SetFloat(PropOnDevice3D, device ? 1f : 0f);
-            mat.SetTexture(PropDepthTex, device ? photo.Device.ActiveDepthTexture : null);
-            if (device)
+            mat.SetFloat(PropStereoLayout, (pc || deviceSbs) ? 1f : 0f);
+            mat.SetFloat(PropOnDevice3D, deviceDepth ? 1f : 0f);
+            mat.SetTexture(PropDepthTex, deviceDepth && photo.Device ? photo.Device.ActiveDepthTexture : null);
+            if (deviceDepth && photo.Device)
             {
                 mat.SetFloat(PropDepthStrength, photo.Device.StereoStrength);
                 mat.SetFloat(PropDepthConvergence, photo.Device.Convergence);
                 mat.SetFloat(PropDepthMix, 1f);
             }
+            photo.LastConvergenceShift = float.NaN;
             photo.LastLossyHeight = -1f;
             if (photo.Renderer) photo.Renderer.enabled = !photoFloatingSuppressed && !FixedVenueAdapter.IsSeated;
             photo.Screen.SetActive(true);
             SyncPhotoMaterialParameters();
             FixedVenueAdapter.SyncPhotoPresentation(mat, aspect, true);
 
-            string label = pc ? "PC 3D · " + photo.StereoModel + "单眼 " : device ? "端侧 3D · " : "2D · ";
-            PhotoStatus(label + (pc ? image.width / 2 : image.width) + " × " + image.height);
+            string label = pc ? "PC 3D · " + photo.StereoModel + "单眼 "
+                : deviceSbs ? "端侧 3D（原生 NPU）· 单眼 "
+                : deviceDepth ? "端侧 3D · "
+                : "2D · ";
+            PhotoStatus(label + ((pc || deviceSbs) ? image.width / 2 : image.width) + " × " + image.height);
         }
 
         void ClosePhoto(bool restore)
@@ -1305,6 +1467,7 @@ namespace ABPlayer
             Destroy(old.Material);
             if (old.Mono) Destroy(old.Mono);
             if (old.Stereo) Destroy(old.Stereo);
+            if (old.DeviceStereo) Destroy(old.DeviceStereo);
             photoToolbar?.ClearFeedback();
             if (body) body.gameObject.SetActive(true);
             Presentation?.SetPhotoMode(false);

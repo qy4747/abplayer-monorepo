@@ -57,6 +57,7 @@ namespace ABPlayer
             scene.SetContent(SceneManifest.Address, EnvironmentContentSource.AssetBundle);
             scene.supportsFilmLink = scene.usesAmbientFilmTint = spec.filmLink;
             scene.requiresFilmMirrorTexture = spec.mirror;
+            scene.foveation = spec.foveation;
             scene.hasReverb = spec.reverbSeconds > 0;
             scene.reverbName = spec.title;
             scene.reverbRoomDb = -24;
@@ -76,21 +77,49 @@ namespace ABPlayer
             return (freeOrder, fixedOrder);
         }
 
-        static SceneManifest ReadSpec(string path)
+        // Existing installs win over a second copy dropped beside catalog.json.
+        // Only localized single-file packages can be in the root. Legacy JSON
+        // and all canonical creator IDs still belong in Creators.
+        internal static IEnumerable<string> PackageFiles(string root, ScenePackCatalog index)
         {
+            int inspected = 0;
+            foreach (string folder in new[] { SceneManifest.Folder, "" })
+            {
+                var dir = Path.Combine(root, folder);
+                if (!Directory.Exists(dir)) continue;
+                foreach (var path in Directory.EnumerateFiles(dir, "*.abscene"))
+                {
+                    string stem = Path.GetFileNameWithoutExtension(path);
+                    if (folder.Length == 0)
+                    {
+                        if (!ScenePackage.HasChineseTitle(stem) ||
+                            Array.Exists(index.scenes, s => !s.creator && s.external && s.title == stem)) continue;
+                    }
+                    else if (!SceneManifest.IsValidDynamicId(stem) && !ScenePackage.HasChineseTitle(stem)) continue;
+                    if (new FileInfo(path).Length == 0) continue;
+                    yield return Path.Combine(folder, Path.GetFileName(path));
+                    if (++inspected >= 32) yield break;
+                }
+            }
+        }
+
+        static SceneManifest ReadSpec(string root, string file)
+        {
+            string path = Path.Combine(root, file);
             string stem = Path.GetFileNameWithoutExtension(path);
             bool canonical = SceneManifest.IsValidDynamicId(stem);
-            if (!canonical && !ScenePackage.HasChineseTitle(stem)) return null;
             var spec = ScenePackage.ReadHeader(path, canonical ? stem : null);
-            if (spec != null) return spec;
-            // Only a raw UnityFS file can fall back to a sibling JSON.
-            if (!canonical) return null;
-            var json = new FileInfo(Path.ChangeExtension(path, ".json"));
-            if (!json.Exists || json.Length > ScenePackage.MaxManifestBytes) return null;
-            spec = JsonUtility.FromJson<SceneManifest>(StripTrailingCommas(File.ReadAllText(json.FullName)));
-            spec.Validate(stem);
-            spec.bundleFile = Path.GetFileName(path);
-            spec.manifestDigest = ScenePackage.Digest(json.FullName);
+            if (spec == null)
+            {
+                // Only a raw UnityFS file can fall back to a sibling JSON.
+                if (!canonical) return null;
+                var json = new FileInfo(Path.ChangeExtension(path, ".json"));
+                if (!json.Exists || json.Length > ScenePackage.MaxManifestBytes) return null;
+                spec = JsonUtility.FromJson<SceneManifest>(StripTrailingCommas(File.ReadAllText(json.FullName)));
+                spec.Validate(stem);
+                spec.manifestDigest = ScenePackage.Digest(json.FullName);
+            }
+            spec.bundleFile = file;
             return spec;
         }
 
@@ -103,21 +132,17 @@ namespace ABPlayer
         public static VirtualEnvironmentCatalog Discover(string root, VirtualEnvironmentCatalog catalog,
             ScenePackCatalog index)
         {
-            var dir = Path.Combine(root, SceneManifest.Folder);
-            if (!Directory.Exists(dir)) return catalog;
             var result = catalog;
             var entries = new List<ScenePackCatalog.Scene>(index.scenes);
             // The picker groups the trailing fixed venues under a separate heading.
             var (freeOrder, fixedOrder) = ComputeOrderBounds(catalog);
             try
             {
-                int inspected = 0;
-                foreach (var path in Directory.EnumerateFiles(dir, "*.abscene"))
+                foreach (var file in PackageFiles(root, index))
                 {
-                    if (++inspected > 32 || entries.Count - index.scenes.Length >= 32) break;
                     try
                     {
-                        var spec = ReadSpec(path);
+                        var spec = ReadSpec(root, file);
                         if (spec == null || result.FindById(spec.id) || entries.Exists(e => e.id == spec.id)) continue;
                         if (result == catalog)
                         {
@@ -156,26 +181,20 @@ namespace ABPlayer
             }
 
             var liveSpecs = new Dictionary<string, SceneManifest>(StringComparer.Ordinal);
-            var dir = Path.Combine(root, SceneManifest.Folder);
-            if (Directory.Exists(dir))
+            try
             {
-                try
+                foreach (var file in PackageFiles(root, index))
                 {
-                    int inspected = 0;
-                    foreach (var path in Directory.EnumerateFiles(dir, "*.abscene"))
+                    try
                     {
-                        if (++inspected > 32 || liveSpecs.Count >= 32) break;
-                        try
-                        {
-                            var spec = ReadSpec(path);
-                            if (spec == null || officialIds.Contains(spec.id) || liveSpecs.ContainsKey(spec.id)) continue;
-                            liveSpecs[spec.id] = spec;
-                        }
-                        catch (Exception e) { Debug.LogWarning("[Scene Kit] Ignored manifest: " + e.Message); }
+                        var spec = ReadSpec(root, file);
+                        if (spec == null || officialIds.Contains(spec.id) || liveSpecs.ContainsKey(spec.id)) continue;
+                        liveSpecs[spec.id] = spec;
                     }
+                    catch (Exception e) { Debug.LogWarning("[Scene Kit] Ignored manifest: " + e.Message); }
                 }
-                catch (Exception e) { Debug.LogWarning("[Scene Kit] Unable to enumerate scenes: " + e.Message); }
             }
+            catch (Exception e) { Debug.LogWarning("[Scene Kit] Unable to enumerate scenes: " + e.Message); return false; }
 
             bool changed = false;
             var (freeOrder, fixedOrder) = ComputeOrderBounds(catalog);
@@ -271,6 +290,7 @@ namespace ABPlayer
             static readonly int Flash = Animator.StringToHash("ABPFlash");
             readonly List<(Transform point, int number)> targets = new();
             readonly bool look, touch;
+            readonly SceneDirector director;
             readonly System.Random random;
             int focus, pet, choice;
             float nextRoll, nextSample, heldUntil, lastLuma, darkTime, nextFlash, flashUntil;
@@ -299,6 +319,20 @@ namespace ABPlayer
                 if (targets.Count==0 || now<nextSample) return;
                 nextSample=now+.045f;
                 focus=0;
+                if (director)
+                {
+                    // The facial layer and body must agree even when the eyes turn without the head.
+                    pet=0;
+                    var watched = director.FocusHead;
+                    var touched = director.PetHead;
+                    foreach (var (point,number) in targets)
+                    {
+                        if (!point || !point.gameObject.activeInHierarchy) continue;
+                        if (watched && point.IsChildOf(watched)) focus=number;
+                        if (touched && point.IsChildOf(touched)) pet=number;
+                    }
+                    return;
+                }
                 if (now>=heldUntil) pet=0;
                 var rig=Interaction.CommonData.GetOVRCameraRig();
                 if (!rig || !rig.centerEyeAnchor) { pet=0; return; }
@@ -325,8 +359,9 @@ namespace ABPlayer
                 }
             }
 
-            public Motion(GameObject root)
+            public Motion(GameObject root, string bundled = null, string sidecar = null)
             {
+                director = SceneDirector.Attach(root, StripTrailingCommas(sidecar), fallback: StripTrailingCommas(bundled));
                 foreach (var a in root.GetComponentsInChildren<Animator>(true))
                 {
                     if (!a.runtimeAnimatorController) continue;
@@ -354,8 +389,32 @@ namespace ABPlayer
                     }
             }
 
+            void Direct(bool playing)
+            {
+                var rig = Interaction.CommonData.GetOVRCameraRig();
+                if (!rig || !rig.centerEyeAnchor) return;
+                var eye = rig.centerEyeAnchor;
+                var forward = eye.forward;
+#if ABPLAYER_PICO
+                if ((!Application.isEditor && !OVRManager.hasInputFocus) ||
+                    Interaction.CommonData.GetInputDetector()?.IsSuspended == true)
+                {
+                    director.Sense(eye.position, Vector3.zero, null, null, playing);
+                    return;
+                }
+                // Read the eye pose before cursor snapping or drag locking, even with both hands down.
+                var gaze = rig.leftPinch ? rig.leftPinch : rig.rightPinch;
+                if (gaze && gaze.TryEyeRotation(out var rotation)) forward = rotation * Vector3.forward;
+#endif
+                bool hands = !Interaction.CommonData.IsPanelGrabActive;
+                Vector3? left = hands && HandPoint(true, out var l) ? l : null;
+                Vector3? right = hands && HandPoint(false, out var r) ? r : null;
+                director.Sense(eye.position, forward, left, right, playing);
+            }
+
             public void Tick(in EnvironmentFilmFrame frame, bool playing, float seconds)
             {
+                if (director) Direct(playing);
                 if (links.Count==0) return;
                 float now=Time.unscaledTime;
                 if (random!=null && now>=nextRoll)

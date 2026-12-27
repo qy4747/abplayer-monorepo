@@ -770,8 +770,9 @@ Licensed under the Apache License, Version 2.0 (full license text reproduced abo
 
 ---
 
-Depth Anything V2 (teacher architecture for distilled monocular relative depth estimation)
+Depth Anything V2 (teacher architecture and static on-device depth estimation model)
 Source: https://github.com/DepthAnything/Depth-Anything-V2
+Bundled static image depth model: dav2_s_392x392_wi8.tflite (Depth Anything V2 Small WI8, native NHWC 392x392).
 Copyright 2024 Lihe Yang, Bingyi Kang, Zilong Huang, Zhen Zhao, Xiaogang Xu, Jiashi Feng, Hengshuang Zhao (Depth Anything V2 Authors).
 Licensed under the Apache License, Version 2.0 (full license text reproduced above).
 
@@ -826,3 +827,14 @@ Source: https://video.blender.org/w/d4d8cb28-21d7-4ddc-87bb-cc69ab10f16f
 Modifications: Cropped to 16:9, scaled to 1280x720 (24 fps), excerpted to 12.25s with silent audio track for on-device 3D calibration.
 License: Creative Commons Attribution 4.0 International (CC BY 4.0)
 https://creativecommons.org/licenses/by/4.0/
+
+---
+
+PureVideo B3110 Native Mono2Stereo Integration Reference
+Source: https://github.com/njzydark/PureVideo
+License: GNU General Public License v3.0 (GPL-3.0) with Section 7 linking exceptions for
+Qualcomm AI Engine Direct (QNN) runtime libraries and PICO Space Pro (B3110) native
+Mono2Stereo runtime libraries.
+Pretrained Mono2Stereo model assets are not bundled or redistributed in AB Player; on
+PICO Space Pro (B3110) devices they are extracted at runtime from the device's own
+read-only system video player APK (com.picoxr.videoplayer) into app-private storage.

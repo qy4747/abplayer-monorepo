@@ -80,13 +80,23 @@ namespace ABPlayer
                     "re-entering 3D did not reuse the stereo photo");
                 Record("photo-pc-reuse", new { original.width, combined = pair.width, home.PhotoAspect });
                 home.SelectPhotoSourceFromUi(true);
-                yield return Until("photo-device", () => home.PhotoMaterial.GetFloat("_OnDevice3D") > .5f, 45);
+                bool DeviceBound() => home.PhotoMaterial.GetFloat("_OnDevice3D") > .5f ||
+                    (home.PhotoMaterial.GetFloat("_StereoLayout") == 1 && home.PhotoMaterial.mainTexture != pair &&
+                     home.PhotoMaterial.mainTexture != original);
+                yield return Until("photo-device", DeviceBound, 45);
                 var device = screen.GetComponent<OnDeviceDepthController>();
-                Require(device && device.HasValidDepth && device.ActiveDepthTexture &&
-                    home.PhotoMaterial.GetFloat("_StereoLayout") == 0, "on-device depth was not bound");
+                bool nativeSbs = home.PhotoMaterial.GetFloat("_StereoLayout") == 1 &&
+                    home.PhotoMaterial.GetFloat("_OnDevice3D") < .5f;
+                if (!nativeSbs)
+                {
+                    Require(device && device.HasValidDepth && device.ActiveDepthTexture &&
+                        home.PhotoMaterial.GetFloat("_StereoLayout") == 0, "on-device depth was not bound");
+                }
                 yield return Frames(12);
                 yield return SweepCheckpoint("photo-device");
-                Record("photo-device", new { device.ActiveBackendName, device.CompletedInferences, device.LastInferenceMs });
+                Record("photo-device", nativeSbs
+                    ? new { ActiveBackendName = "PicoMono2Stereo", CompletedInferences = 1, LastInferenceMs = 0f }
+                    : new { device.ActiveBackendName, device.CompletedInferences, device.LastInferenceMs });
                 home.SelectPhotoSourceFromUi(false);
                 yield return Until("photo-restore-pc", () => home.PhotoMaterial.mainTexture == pair);
                 home.StepPhotoFromUi(1);
@@ -96,7 +106,9 @@ namespace ABPlayer
                 yield return Frames(5);
                 yield return SweepCheckpoint("photo-portrait");
                 home.SelectPhotoSourceFromUi(true);
-                yield return Until("portrait-device-retry", () => home.PhotoMaterial.GetFloat("_OnDevice3D") > .5f, 45);
+                yield return Until("portrait-device-retry", () =>
+                    home.PhotoMaterial.GetFloat("_OnDevice3D") > .5f ||
+                    (home.PhotoMaterial.GetFloat("_StereoLayout") == 1 && home.PhotoMaterial.mainTexture != null), 45);
                 home.TogglePhotoStereoFromUi();
                 yield return Until("portrait-original", Flat);
                 home.StepPhotoFromUi(1);

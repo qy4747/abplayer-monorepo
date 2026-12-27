@@ -186,10 +186,10 @@ internal static class AssetVerifier
             "uithemes/frostedui","OVROverlayCanvasSettings",
             "OculusRuntimeSettings","ImmersiveDebuggerSettings","InputActions"})
             Require(Resources.Load(key), "Missing Resources key: " + key);
-        foreach (string shKey in new[]{"Shaders/ABPlayerOnDeviceDepthPreprocess","Shaders/ABPlayerOnDeviceDepthPost"})
+        foreach (string shKey in new[]{"Shaders/ABPlayerOnDeviceDepthPreprocess","Shaders/ABPlayerOnDeviceDepthPost","Shaders/ABPlayerComicStereo","Shaders/ABPlayerComicStereoQuad"})
         {
             var sh = Resources.Load<Shader>(shKey);
-            Require(sh && !ShaderUtil.ShaderHasError(sh), "On-device depth shader failed to compile: " + shKey);
+            Require(sh && !ShaderUtil.ShaderHasError(sh), "On-device depth/comic stereo shader failed to compile: " + shKey);
         }
         Require(!Resources.Load("Depth/midas_v21_small_256") && !File.Exists("Assets/Resources/Depth/midas_v21_small_256.sentis"),
             "Retired Sentis MiDaS model must not remain in Assets/Resources/Depth");
@@ -198,6 +198,11 @@ internal static class AssetVerifier
             string modelPath = Path.Combine("Assets/StreamingAssets/Depth", modelFile);
             Require(File.Exists(modelPath) && new FileInfo(modelPath).Length > 4_000_000L,
                 "Missing or truncated ZipDepth TFLite model: " + modelPath);
+        }
+        {
+            string staticPath = Path.Combine("Assets/StreamingAssets/Depth", OnDeviceDepthController.StaticPhotoModelFile);
+            Require(File.Exists(staticPath) && new FileInfo(staticPath).Length > 20_000_000L,
+                "Missing or truncated static Depth Anything V2 TFLite model: " + staticPath);
         }
         string demoPath = Path.Combine("Assets/StreamingAssets/Depth", OnDeviceDepthController.CalibrationDemoFile);
         Require(File.Exists(demoPath) && new FileInfo(demoPath).Length > 100_000L,

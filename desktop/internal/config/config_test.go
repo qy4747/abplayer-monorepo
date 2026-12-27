@@ -183,6 +183,7 @@ func TestBundledStagingKeepsSeparateIdentityAndStorage(t *testing.T) {
 		t.Fatal("bundled executable inherited a source checkout", err)
 	}
 	id, desktopID := NewUUID(), cfg.DesktopID
+	cfg.RuntimeHome = t.TempDir()
 	cfg.AvmDir, cfg.SpatialDir, cfg.AvmDbPath, cfg.SpatialModelsDir = t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "other.db"), t.TempDir()
 	if err := Save(cfg); err != nil {
 		t.Fatal(err)
@@ -198,7 +199,7 @@ func TestBundledStagingKeepsSeparateIdentityAndStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	stage, err := LoadDesktop(true)
-	if err != nil || stage.StagingID != id || stage.DesktopID != desktopID ||
+	if err != nil || stage.StagingID != id || stage.DesktopID != desktopID || stage.RuntimeHome != "" ||
 		stage.AvmPort != 28770 || stage.SpatialPort != 28790 || stage.BindHost() != "127.0.0.1" ||
 		stage.AvmDir != filepath.Join(root, "services", "avm") || stage.SpatialDir != filepath.Join(root, "services", "spatial") ||
 		stage.AvmDbPath != AvmDB() || stage.SpatialModelsDir != filepath.Join(SpatialDir(), "models") ||

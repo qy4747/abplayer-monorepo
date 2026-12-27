@@ -48,6 +48,9 @@ namespace ABPlayer
     {
         const string RemotePrefsKey = "ABPlayer.ExternalSource.Remote.v1";
         const string ActiveEndpointPrefsKey = "ABPlayer.ExternalSource.ActiveId.v1";
+        const string EndpointOrderPrefsKey = "ABPlayer.ExternalSource.Order.v1";
+        const string ActiveModePrefsKey = "ABPlayer.ExternalSource.ActiveModeByEndpoint.v1";
+        const string ModeOrderPrefsKey = "ABPlayer.ExternalSource.ModeOrderByEndpoint.v1";
         const string PreviewCredentialKey = "fixture.ext.credential";
 
         readonly Dictionary<string, string> preview;
@@ -73,7 +76,6 @@ namespace ABPlayer
         internal ExternalSourceStore(Dictionary<string, string> preview = null)
         {
             this.preview = preview;
-            activeEndpointId = GetPref(ActiveEndpointPrefsKey);
             LoadRemoteFromPrefs();
             RebuildEndpointList(notify: false);
         }
@@ -91,16 +93,170 @@ namespace ABPlayer
         {
             var next = FindById(id);
             if (next == null) return;
-            if (string.Equals(activeEndpointId, next.Id, StringComparison.Ordinal)) return;
             var prev = ActiveEndpoint;
+            if (prev == next && GetPref(ActiveEndpointPrefsKey) == next.Id) return;
             if (prev != null && prev.Kind == ExternalEndpointKind.LocalBoundService && prev.Id != next.Id)
                 UnbindActiveLocal();
             activeEndpointId = next.Id;
             SetPref(ActiveEndpointPrefsKey, activeEndpointId);
             FlushPrefs();
+            if (prev == next) return;
             ClearSessionCookie();
             stateVersion++;
             Changed?.Invoke();
+        }
+
+        public void MoveEndpoint(string id, int step)
+        {
+            int from = endpoints.FindIndex(ep => ep.Id == id);
+            int to = from + step;
+            if (from < 0 || (step != -1 && step != 1) || to < 0 || to >= endpoints.Count) return;
+            (endpoints[from], endpoints[to]) = (endpoints[to], endpoints[from]);
+            SetPref(EndpointOrderPrefsKey, string.Join("\n", endpoints.ConvertAll(ep => ep.Id)));
+            FlushPrefs();
+        }
+
+        public string GetSavedMode(string endpointId)
+        {
+            if (string.IsNullOrEmpty(endpointId)) return "";
+            var map = ReadPrefObject(ActiveModePrefsKey);
+            return ((string)map[endpointId] ?? "").Trim();
+        }
+
+        public void SetSavedMode(string endpointId, string modeId)
+        {
+            if (string.IsNullOrEmpty(endpointId) || string.IsNullOrEmpty(modeId)) return;
+            var map = ReadPrefObject(ActiveModePrefsKey);
+            if (string.Equals((string)map[endpointId], modeId, StringComparison.Ordinal)) return;
+            map[endpointId] = modeId;
+            SetPref(ActiveModePrefsKey, map.ToString(Formatting.None));
+            FlushPrefs();
+        }
+
+        public bool HasSavedModeOrder(string endpointId)
+        {
+            if (string.IsNullOrEmpty(endpointId)) return false;
+            var map = ReadPrefObject(ModeOrderPrefsKey);
+            return map[endpointId] is JArray arr && arr.Count > 0;
+        }
+
+        public List<string> GetSavedModeOrder(string endpointId)
+        {
+            var list = new List<string>();
+            if (string.IsNullOrEmpty(endpointId)) return list;
+            var map = ReadPrefObject(ModeOrderPrefsKey);
+            if (map[endpointId] is JArray arr)
+            {
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    string id = ((string)arr[i] ?? "").Trim();
+                    if (id.Length > 0 && !list.Contains(id)) list.Add(id);
+                }
+            }
+            return list;
+        }
+
+        public List<string> OrderModeIds(string endpointId, IReadOnlyList<string> currentModeIds)
+        {
+            if (currentModeIds == null || currentModeIds.Count == 0) return new List<string>();
+            if (string.IsNullOrEmpty(endpointId)) return ExternalSourceRules.ApplySavedOrder(currentModeIds, null);
+            return ExternalSourceRules.ApplySavedOrder(currentModeIds, GetSavedModeOrder(endpointId));
+        }
+
+        public List<string> MoveModeId(string endpointId, IReadOnlyList<string> currentModeIds, string modeId, int targetIndex)
+        {
+            var ordered = OrderModeIds(endpointId, currentModeIds);
+            if (string.IsNullOrEmpty(endpointId) || ordered.Count <= 1 || string.IsNullOrEmpty(modeId))
+                return ordered;
+            var next = ExternalSourceRules.ReorderId(ordered, modeId, targetIndex);
+            bool changed = next.Count == ordered.Count;
+            if (changed)
+            {
+                changed = false;
+                for (int i = 0; i < next.Count; i++)
+                {
+                    if (!string.Equals(next[i], ordered[i], StringComparison.Ordinal))
+                    {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (changed) SaveModeOrder(endpointId, next);
+            return next;
+        }
+
+        internal void ApplyModeOrder(string endpointId, List<ExternalModeInfo> modes)
+        {
+            if (string.IsNullOrEmpty(endpointId) || modes == null || modes.Count <= 1) return;
+            var currentIds = new List<string>(modes.Count);
+            var byId = new Dictionary<string, ExternalModeInfo>(StringComparer.Ordinal);
+            for (int i = 0; i < modes.Count; i++)
+            {
+                var m = modes[i];
+                if (m == null || string.IsNullOrEmpty(m.Id) || byId.ContainsKey(m.Id)) continue;
+                currentIds.Add(m.Id);
+                byId[m.Id] = m;
+            }
+            var orderedIds = OrderModeIds(endpointId, currentIds);
+            modes.Clear();
+            for (int i = 0; i < orderedIds.Count; i++)
+                if (byId.TryGetValue(orderedIds[i], out var item))
+                    modes.Add(item);
+        }
+
+        internal bool MoveMode(string endpointId, List<ExternalModeInfo> modes, string modeId, int targetIndex)
+        {
+            if (string.IsNullOrEmpty(endpointId) || modes == null || modes.Count <= 1 || string.IsNullOrEmpty(modeId))
+                return false;
+            int from = modes.FindIndex(m => m != null && string.Equals(m.Id, modeId, StringComparison.Ordinal));
+            if (from < 0) return false;
+            int to = Mathf.Clamp(targetIndex, 0, modes.Count - 1);
+            if (from == to) return false;
+            var item = modes[from];
+            modes.RemoveAt(from);
+            modes.Insert(to, item);
+            var ids = new List<string>(modes.Count);
+            for (int i = 0; i < modes.Count; i++)
+                if (modes[i] != null && !string.IsNullOrEmpty(modes[i].Id))
+                    ids.Add(modes[i].Id);
+            SaveModeOrder(endpointId, ids);
+            return true;
+        }
+
+        public void ClearModeOrder(string endpointId)
+        {
+            if (string.IsNullOrEmpty(endpointId)) return;
+            var map = ReadPrefObject(ModeOrderPrefsKey);
+            if (!map.Remove(endpointId)) return;
+            SetPref(ModeOrderPrefsKey, map.ToString(Formatting.None));
+            FlushPrefs();
+        }
+
+        void SaveModeOrder(string endpointId, IReadOnlyList<string> orderedIds)
+        {
+            var map = ReadPrefObject(ModeOrderPrefsKey);
+            var arr = new JArray();
+            for (int i = 0; i < orderedIds.Count; i++)
+                if (!string.IsNullOrEmpty(orderedIds[i]))
+                    arr.Add(orderedIds[i]);
+            map[endpointId] = arr;
+            SetPref(ModeOrderPrefsKey, map.ToString(Formatting.None));
+            FlushPrefs();
+        }
+
+        JObject ReadPrefObject(string key)
+        {
+            string raw = GetPref(key);
+            if (string.IsNullOrWhiteSpace(raw)) return new JObject();
+            try
+            {
+                return JObject.Parse(raw);
+            }
+            catch (JsonException)
+            {
+                return new JObject();
+            }
         }
 
         internal string GetSessionCookieFor(string origin) =>
@@ -737,7 +893,18 @@ namespace ABPlayer
             endpoints.Clear();
             for (int i = 0; i < localEndpoints.Count; i++) endpoints.Add(localEndpoints[i]);
             if (remoteEndpoint != null) endpoints.Add(remoteEndpoint);
-            if (FindById(activeEndpointId) == null)
+            int slot = 0;
+            foreach (var id in GetPref(EndpointOrderPrefsKey).Split('\n'))
+            {
+                var ep = FindById(id);
+                if (ep == null || endpoints.IndexOf(ep) < slot) continue;
+                endpoints.Remove(ep);
+                endpoints.Insert(slot++, ep);
+            }
+            // Local plugins are discovered after construction. Recheck the saved ID once they arrive.
+            string preferred = GetPref(ActiveEndpointPrefsKey);
+            if (FindById(preferred) != null) activeEndpointId = preferred;
+            else if (FindById(activeEndpointId) == null)
                 activeEndpointId = endpoints.Count > 0 ? endpoints[0].Id : "";
             stateVersion++;
             if (notify) Changed?.Invoke();

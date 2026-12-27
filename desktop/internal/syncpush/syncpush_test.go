@@ -3,6 +3,8 @@ package syncpush
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -207,5 +209,204 @@ func TestVerifyCookieHeaderBackfillsAndCorrectsDedeUserID(t *testing.T) {
 	}
 	if sess2.Cookies["DedeUserID"] != "9527001" || sess2.Cookies["DedeUserID__ckMd5"] != "" || !strings.Contains(sess2.CookieHeader, "DedeUserID=9527001") {
 		t.Fatalf("expected mismatched DedeUserID corrected and stale ckMd5 dropped, got jar=%+v hdr=%q", sess2.Cookies, sess2.CookieHeader)
+	}
+}
+
+func assertValidAppSignedForm(t *testing.T, rawForm string) {
+	t.Helper()
+	idx := strings.LastIndex(rawForm, "&sign=")
+	if idx <= 0 {
+		t.Fatalf("missing trailing &sign= in signed form: %q", rawForm)
+	}
+	unsigned := rawForm[:idx]
+	gotSign := rawForm[idx+len("&sign="):]
+	if strings.Contains(unsigned, "+") {
+		t.Fatalf("RFC 3986 app form must not use '+' for spaces: %q", unsigned)
+	}
+	parts := strings.Split(unsigned, "&")
+	prevKey := ""
+	hasAppKey, hasTs := false, false
+	for _, p := range parts {
+		k, v, ok := strings.Cut(p, "=")
+		if !ok || k == "" {
+			t.Fatalf("malformed form pair %q in %q", p, rawForm)
+		}
+		if prevKey != "" && k < prevKey {
+			t.Fatalf("form keys not sorted: %q after %q in %q", k, prevKey, rawForm)
+		}
+		prevKey = k
+		if k == "appkey" && v == biliAppKey {
+			hasAppKey = true
+		}
+		if k == "ts" && v != "" {
+			hasTs = true
+		}
+	}
+	if !hasAppKey || !hasTs {
+		t.Fatalf("missing appkey or ts in signed form: %q", rawForm)
+	}
+	sum := md5.Sum([]byte(unsigned + biliAppSec))
+	wantSign := hex.EncodeToString(sum[:])
+	if gotSign != wantSign {
+		t.Fatalf("invalid app sign: got=%s want=%s unsigned=%q", gotSign, wantSign, unsigned)
+	}
+}
+
+func TestTVQRGenerateAndPollExtractsAccessKeyAndCookies(t *testing.T) {
+	pollStep := 0
+	cli := &BiliClient{
+		HTTP: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/x/passport-tv-login/qrcode/auth_code":
+					if r.Method != http.MethodPost {
+						t.Fatalf("expected POST for TV auth_code, got %s", r.Method)
+					}
+					bodyBytes, _ := io.ReadAll(r.Body)
+					q := string(bodyBytes)
+					assertValidAppSignedForm(t, q)
+					if !strings.Contains(q, "mobi_app=android_hd") {
+						t.Fatalf("unexpected signed TV auth_code body: %q", q)
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"url":"https://passport.bilibili.com/x/passport-tv-login/h5/qrcode/auth?auth_code=auth123","auth_code":"auth123"}}`)),
+					}, nil
+				case "/x/passport-tv-login/qrcode/poll":
+					bodyBytes, _ := io.ReadAll(r.Body)
+					q := string(bodyBytes)
+					assertValidAppSignedForm(t, q)
+					if !strings.Contains(q, "auth_code=auth123") {
+						t.Fatalf("unexpected signed TV poll body: %q", q)
+					}
+					pollStep++
+					var respBody string
+					switch pollStep {
+					case 1:
+						respBody = `{"code":86039,"message":"二维码尚未确认"}`
+					case 2:
+						respBody = `{"code":86090,"message":"已扫码"}`
+					case 3:
+						respBody = `{"code":86038,"message":"已过期"}`
+					default:
+						respBody = `{"code":0,"data":{"access_token":"app_tok_xyz","refresh_token":"ref_tok_123","expires_in":15552000,"cookie_info":{"cookies":[{"name":"SESSDATA","value":"abc,def"},{"name":"bili_jct","value":"jct999"},{"name":"DedeUserID","value":"9527001"}]}}}`
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(respBody)),
+					}, nil
+				case "/x/web-interface/nav":
+					if !strings.Contains(r.Header.Get("Cookie"), "SESSDATA=abc%2Cdef") {
+						t.Fatalf("expected escaped SESSDATA in nav verify, got %q", r.Header.Get("Cookie"))
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"isLogin":true,"mid":9527001,"uname":"App推荐测试"}}`)),
+					}, nil
+				default:
+					return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
+				}
+			}),
+		},
+	}
+
+	gen, err := cli.GenerateQR(context.Background())
+	if err != nil {
+		t.Fatalf("GenerateQR failed: %v", err)
+	}
+	if gen.QRCodeKey != "tv:auth123" || !strings.Contains(gen.URL, "auth_code=auth123") {
+		t.Fatalf("unexpected GenerateQR result: %+v", gen)
+	}
+
+	p1, err := cli.PollQR(context.Background(), gen.QRCodeKey)
+	if err != nil || p1.State != "waiting" {
+		t.Fatalf("expected waiting, got %+v err=%v", p1, err)
+	}
+	p2, err := cli.PollQR(context.Background(), gen.QRCodeKey)
+	if err != nil || p2.State != "scanned" {
+		t.Fatalf("expected scanned, got %+v err=%v", p2, err)
+	}
+	p3, err := cli.PollQR(context.Background(), gen.QRCodeKey)
+	if err != nil || p3.State != "expired" {
+		t.Fatalf("expected expired, got %+v err=%v", p3, err)
+	}
+	p4, err := cli.PollQR(context.Background(), gen.QRCodeKey)
+	if err != nil || p4.State != "confirmed" || p4.Session == nil {
+		t.Fatalf("expected confirmed session, got %+v err=%v", p4, err)
+	}
+	if p4.Session.AccessKey != "app_tok_xyz" || p4.Session.RefreshToken != "ref_tok_123" || p4.Session.Mid != 9527001 || !strings.Contains(p4.Session.CookieHeader, "SESSDATA=abc%2Cdef") {
+		t.Fatalf("unexpected TV QR session: %+v", p4.Session)
+	}
+}
+
+func TestGenerateQRFallsBackToWebWhenTVUnavailable(t *testing.T) {
+	cli := &BiliClient{
+		HTTP: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case "/x/passport-tv-login/qrcode/auth_code":
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Body:       io.NopCloser(strings.NewReader(`{"code":-503}`)),
+					}, nil
+				case "/x/passport-login/web/qrcode/generate":
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"url":"https://passport.bilibili.com/web/qr","qrcode_key":"webkey99"}}`)),
+					}, nil
+				default:
+					return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
+				}
+			}),
+		},
+	}
+	gen, err := cli.GenerateQR(context.Background())
+	if err != nil {
+		t.Fatalf("GenerateQR fallback failed: %v", err)
+	}
+	if gen.QRCodeKey != "webkey99" || gen.URL != "https://passport.bilibili.com/web/qr" {
+		t.Fatalf("unexpected fallback result: %+v", gen)
+	}
+}
+
+func TestPairingPayloadBilibiliAccessKeyContract(t *testing.T) {
+	// Reject orphan access_key without cookie
+	if _, err := StartPairing("127.0.0.1", "127.0.0.1", ConfigPayload{
+		DesktopID:         "550e8400-e29b-41d4-a716-446655440000",
+		DesktopName:       "Test PC",
+		BilibiliAccessKey: "orphan_key",
+	}, 10*time.Second); err == nil {
+		t.Fatal("expected StartPairing to reject BilibiliAccessKey without BilibiliCookie")
+	}
+
+	// Paired cookie + access_key round-trips cleanly
+	sess, err := StartPairing("127.0.0.1", "127.0.0.1", ConfigPayload{
+		DesktopID:         "550e8400-e29b-41d4-a716-446655440000",
+		DesktopName:       "Test PC",
+		BilibiliCookie:    "SESSDATA=sample_only; bili_jct=sample_jct",
+		BilibiliAccessKey: "app_access_tok",
+	}, 10*time.Second)
+	if err != nil {
+		t.Fatalf("StartPairing failed: %v", err)
+	}
+	defer sess.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/pair", sess.Port), nil)
+	req.Header.Set("X-Pair-Token", sess.Code)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got ConfigPayload
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.BilibiliCookie == "" || got.BilibiliAccessKey != "app_access_tok" {
+		t.Fatalf("expected bilibili_access_key in payload, got %+v", got)
 	}
 }

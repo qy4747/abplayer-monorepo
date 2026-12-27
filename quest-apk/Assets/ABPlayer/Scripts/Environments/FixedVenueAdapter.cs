@@ -13,11 +13,12 @@ namespace ABPlayer
         // are enlarged around the seated eye, preserving the centred field of view.
         public const float StreetScale = 2.65f;
         public static bool IsFixedVenueId(string id) =>
-            id == AudienceHall.Id || id == ScreeningRoom.Id || id == "exhibit-07" || id == "table-08" || id == "on-air" || id == "rain-crossing" ||
+            id == AudienceHall.Id || id == ScreeningRoom.Id || id == "exhibit-07" || id == "table-08" || id == "ktv" || id == "rain-crossing" ||
             id == "lecture-301" || id == "starsea" || id == "emberlake" || id == "skyline" || id == LastBell.Id || id == InkFrame.Id;
         public static float ScreenScaleFor(string id) => id switch
         {
             ScreeningRoom.Id => ScreeningRoom.Scale,
+            "ktv" => 3.2f / Width,
             AudienceHall.Id => AudienceHall.Scale,
             "starsea" => 5f,
             "rain-crossing" => StreetScale,
@@ -30,6 +31,7 @@ namespace ABPlayer
         public static Vector3 ScreenCenterFor(string id)
         {
             if (id == ScreeningRoom.Id) return ScreeningRoom.Centre;
+            if (id == "ktv") return new Vector3(0f, 1.53f, 3f);
             if (id == AudienceHall.Id) return AudienceHall.Centre;
             if (id == LastBell.Id) return LastBell.Centre;
             if (id == InkFrame.Id) return InkFrame.Centre;
@@ -76,6 +78,9 @@ namespace ABPlayer
         static readonly int HouseLights = Shader.PropertyToID("_HouseLights");
         static readonly int SkyMotion = Shader.PropertyToID("_SkyMotion");
         static readonly int DepthTest = Shader.PropertyToID("_ScreenZTest");
+        static readonly int HideScreenHousing = Shader.PropertyToID("_HideScreenHousing");
+        static readonly int ScreenHousingMin = Shader.PropertyToID("_ScreenHousingMin");
+        static readonly int ScreenHousingMax = Shader.PropertyToID("_ScreenHousingMax");
         Material video;
         Material photoMaterial;
         float originalTest;
@@ -113,7 +118,16 @@ namespace ABPlayer
         string descriptorId = "";
         bool isCreatorScene;
         VenueTuning tuning = VenueTuning.Identity;
-        Vector3 roomOffset;
+        Vector3 roomOffset, roam;
+
+        internal void SetRoam(Vector3 offset)
+        {
+            var seat = SeatPosition;
+            roomOffset += roam - offset;
+            roam = offset;
+            transform.position = seat + transform.rotation * roomOffset;
+            AlignControls();
+        }
         Vector3 basePanelLocalPos;
         Vector3 basePanelLocalScale;
         Vector3 baseSpeakersLocalPos;
@@ -180,7 +194,7 @@ namespace ABPlayer
         {
             tuning = next ?? VenueTuning.Identity;
             Vector3 seatPos = SeatPosition;
-            roomOffset = tuning.roomOffset != null ? tuning.roomOffset.ToVector3() : Vector3.zero;
+            roomOffset = (tuning.roomOffset != null ? tuning.roomOffset.ToVector3() : Vector3.zero) - roam;
             transform.position = seatPos + transform.rotation * roomOffset;
 
             float prefabScale = basePanelLocalScale.x > 0.1f
@@ -278,6 +292,7 @@ namespace ABPlayer
             if (Current.freeScreenUnlocked == unlocked) return true;
             Current.freeScreenUnlocked = unlocked;
             Current.Bind();
+            Current.ApplyScreenBackingPolicy();
             if (unlocked) Current.ClampUnlockedFreeScreenPlacement();
             if (Current.player) Current.player.HandleScreenTransformUpdated();
             SeatChanged?.Invoke();
@@ -547,13 +562,40 @@ namespace ABPlayer
             SteadyExposure *= windowLevel;
             lighting.SetVector(Lighting, new Vector4(tint.r, tint.g, tint.b, intensity));
             if (skyline) ApplySkylineLayers(lighting, skyTime, cinemaProgress);
-            if (studio)
-                lighting.SetFloat(BroadcastLive, venueActive && ((frame.HasVideo && player && player.IsPlaying.Value) || hasPhoto) ? 1f : 0f);
-            if (concert || camp || audience != null)
-                lighting.SetFloat(BroadcastLive, venueActive && (camp || hasMedia) ? 1f : 0f);
+            if (studio || concert || camp || audience != null)
+            {
+                bool live = ScreenCurvatureRules.ResolveVenueBroadcastLive(
+                    studio, camp, concert, audience != null,
+                    seated, venueActive, hasMedia,
+                    frame.HasVideo && player && player.IsPlaying.Value, hasPhoto);
+                lighting.SetFloat(BroadcastLive, live ? 1f : 0f);
+            }
+            ApplyScreenBackingProperties();
             audience?.Apply(lighting);
             Rooftop?.Tick(lighting, player, feed && !paused, seatedPhoto || (freeScreenUnlocked && photo && !feed));
             ink?.Tick(lighting, player, seated && feed && !paused && !seatedPhoto, in frame, tuning?.comic);
+            if (room) room.SetPropertyBlock(lighting);
+        }
+
+        void ApplyScreenBackingProperties()
+        {
+            if (lighting == null) return;
+            bool hide = ScreenCurvatureRules.ShouldHideVenueScreenBacking(freeScreenUnlocked, paused);
+            lighting.SetFloat(HideScreenHousing, hide ? 1f : 0f);
+            if (hide && ScreenCurvatureRules.TryGetCollapsibleScreenHousingBounds(
+                descriptorId, out float minX, out float minY, out float minZ, out float maxX, out float maxY, out float maxZ))
+            {
+                lighting.SetVector(ScreenHousingMin, new Vector4(minX, minY, minZ, 0f));
+                lighting.SetVector(ScreenHousingMax, new Vector4(maxX, maxY, maxZ, 0f));
+            }
+        }
+
+        void ApplyScreenBackingPolicy()
+        {
+            if (lighting == null || !room) return;
+            ApplyScreenBackingProperties();
+            if (camp) lighting.SetFloat(BroadcastLive, seated ? 1f : 0f);
+            else if (concert && !seated) lighting.SetFloat(BroadcastLive, 0f);
             room.SetPropertyBlock(lighting);
         }
 

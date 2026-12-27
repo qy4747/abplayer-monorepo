@@ -97,6 +97,8 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     {
         fistSuppressUntil = Time.unscaledTime + .10f;
         armed = false;
+        hasGazeDragGain = false;
+        gazeDragGain = GazeDragGain;
         if (!Pressed) return;
         Pressed = false;
 #if ABPLAYER_FIELD_DEBUG
@@ -110,14 +112,18 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 
     private InputAction rotation, tracking, eyeTracked;
     private XRHandSubsystem hands;
-    private bool armed, eyeAllowed, eyeGranted, handAllowed, handDragging;
+    private bool armed, eyeAllowed, eyeGranted, handAllowed, handDragging, gazeDragging;
     enum PressSource { Joints, AimActivate, Pinch }
     enum Contact { Open, Between, Closed }
     PressSource pressSource;
     PressSource? lastReportedSource;
-    bool systemAim, assistReady;
+    bool systemAim, assistReady, hasLastWorldGaze;
     int releasedFrame = -1;
-    float missingSince = -1;
+    float lastReleasedTime = float.NegativeInfinity;
+    float missingSince = -1f;
+    float lastSystemAimTime = float.NegativeInfinity;
+    float eyeRecoverySince = -1f;
+    Quaternion lastWorldGaze = Quaternion.identity;
 #if ABPLAYER_FIELD_DEBUG
     internal int DebugSource => (int)pressSource;
     internal bool DebugSystemAim => systemAim;
@@ -136,8 +142,11 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     private const string HandPermission = "com.picovr.permission.HAND_TRACKING";
     // A previous combined eye/hand prompt does not mean hand pointing was enabled.
     private const string HandPromptKey = "abplayer.pico.input.handPrompt.v1";
+    // Separate key so existing installs upgraded to eye-hand mode can still request eye permission once.
+    private const string EyePromptKey = "abplayer.pico.input.eyePrompt.v1";
+    private const string HideGazeCursorKey = "abplayer.pico.input.hideGazeCursor.v1";
     static volatile bool permissionRefresh;
-    static bool requested;
+    static bool requested, eyeRequested;
     public static event Action PermissionsUpdated;
 #if UNITY_ANDROID && !UNITY_EDITOR
     internal static bool HandGranted => UnityEngine.Android.Permission.HasUserAuthorizedPermission(HandPermission);
@@ -146,10 +155,32 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     internal static bool HandGranted => true;
     internal static bool EyeGranted => true;
 #endif
+    internal static bool NeedsEyePermission => systemMode == GazePinchMode && !EyeGranted;
+    internal static bool NeedsInputPermission => !HandGranted || NeedsEyePermission;
+    internal static bool HideGazeCursor
+    {
+        get => PlayerPrefs.GetInt(HideGazeCursorKey, 1) != 0;
+        set
+        {
+            PlayerPrefs.SetInt(HideGazeCursorKey, value ? 1 : 0);
+            PlayerPrefs.Save();
+        }
+    }
+    internal static bool IsGazeRay(RayInteractor ray)
+    {
+        if (!ray) return false;
+        var rig = ABPlayer.Interaction.CommonData.GetOVRCameraRig();
+        if (!rig) return false;
+        return (rig.leftPinch && rig.leftPinch.ray == ray && rig.leftPinch.GazeTracked) ||
+               (rig.rightPinch && rig.rightPinch.ray == ray && rig.rightPinch.GazeTracked);
+    }
+    internal static bool ShouldHideCursor(RayInteractor ray) => HideGazeCursor && IsGazeRay(ray);
     private Vector3 startPinch, lockedOrigin;
     private Quaternion lockedAim;
-    private Pose filteredHand;
+    private float gazeDragGain = GazeDragGain;
+    private bool hasGazeDragGain;
     private readonly PicoGazeAim gazeAim = new();
+    private readonly PicoHandAim handAim = new();
     private float lastEyeTime = float.NegativeInfinity;
     private float fistSuppressUntil = float.NegativeInfinity;
     // PICO OS 6.3 spatial runtime publishes its current input mode separately
@@ -157,6 +188,18 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     // Observed: 3 = gaze+pinch, 4 = controller, 5 = hand ray. Unknown modes
     // must not turn eye pointing on. Controllers retain their own selectors.
     private const int GazePinchMode = 3;
+    private const int ControllerMode = 4;
+    private const float EyeBlinkHoldSeconds = .40f;
+    private const float EyeRecoveryConfirmSeconds = .08f;
+    private const float HoverDropoutGraceSeconds = .06f;
+    private const float PressedDropoutGraceSeconds = .10f;
+    private const float GazeDragDeadzone = .006f;
+    private const float GazeDragGain = 2.5f;
+    private const float GazeDragMinGain = 1.0f;
+    private const float GazeDragMaxGain = 36.0f;
+    private const float OtherHandLockoutSeconds = .30f;
+    private const float TwoHandWristProximityMeters = .15f;
+    private const float TwoHandMidpointProximityMeters = .12f;
     private static int systemMode = -1;
     private static float nextModeRead;
     private static bool modeReadFailed;
@@ -187,6 +230,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         if (mode == systemMode) return;
         systemMode = mode;
         Debug.Log($"[PICO input] system mode={systemMode}");
+        PermissionsUpdated?.Invoke();
 #endif
     }
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
@@ -210,7 +254,8 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     private void HoverChanged(PointableCanvasEventArgs e)
     {
         if (!ray || e.PointerId != ray.Identifier) return;
-        gazeAim.Hover(e.Hovered ? e.Hovered.GetComponent<UnityEngine.UI.Selectable>() : null);
+        var control = e.Hovered ? e.Hovered.GetComponent<UnityEngine.UI.Selectable>() : null;
+        gazeAim.Hover(control);
     }
 
     // Leave the first projection and the system's space confirmation alone.
@@ -218,25 +263,55 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     private System.Collections.IEnumerator Start()
     {
 #if UNITY_ANDROID && !UNITY_EDITOR
-        if (!left || requested || HandGranted || PlayerPrefs.GetInt(HandPromptKey, 0) == 1) yield break;
+        if (!left) yield break;
         while (!OVRManager.CanSubmitLayers || !OVRManager.hasInputFocus) yield return null;
         yield return null;
-        if (isActiveAndEnabled && !requested) RequestHandPermission();
+        if (!isActiveAndEnabled) yield break;
+        nextModeRead = 0f;
+        RefreshSystemMode();
+        bool needHand = !HandGranted && !requested && PlayerPrefs.GetInt(HandPromptKey, 0) == 0;
+        bool needEye = systemMode == GazePinchMode && !EyeGranted && !eyeRequested &&
+            PlayerPrefs.GetInt(EyePromptKey, 0) == 0;
+        if (needHand || needEye) RequestPermissions(needHand, needEye);
 #else
         yield break;
 #endif
     }
 
-    internal static void RequestHandPermission()
+    internal static void RequestHandPermission() => RequestInputPermissions();
+
+    internal static void RequestInputPermissions()
     {
 #if UNITY_ANDROID && !UNITY_EDITOR
-        if (HandGranted || !OVRManager.hasInputFocus || !OVRManager.CanSubmitLayers) return;
-        requested = true;
-        PlayerPrefs.SetInt(HandPromptKey, 1);
+        nextModeRead = 0f;
+        RefreshSystemMode();
+        RequestPermissions(!HandGranted, systemMode == GazePinchMode && !EyeGranted);
+#endif
+    }
+
+    private static void RequestPermissions(bool requestHand, bool requestEye)
+    {
+#if UNITY_ANDROID && !UNITY_EDITOR
+        if (!OVRManager.hasInputFocus || !OVRManager.CanSubmitLayers) return;
+        var missing = new System.Collections.Generic.List<string>(2);
+        if (requestHand && !HandGranted)
+        {
+            requested = true;
+            PlayerPrefs.SetInt(HandPromptKey, 1);
+            missing.Add(HandPermission);
+        }
+        if (requestEye && !EyeGranted)
+        {
+            eyeRequested = true;
+            PlayerPrefs.SetInt(EyePromptKey, 1);
+            missing.Add(EyePermission);
+        }
+        if (missing.Count == 0) return;
         var callbacks = new UnityEngine.Android.PermissionCallbacks();
         callbacks.PermissionGranted += PermissionChanged;
         callbacks.PermissionDenied += PermissionChanged;
-        UnityEngine.Android.Permission.RequestUserPermission(HandPermission, callbacks);
+        if (missing.Count == 1) UnityEngine.Android.Permission.RequestUserPermission(missing[0], callbacks);
+        else UnityEngine.Android.Permission.RequestUserPermissions(missing.ToArray(), callbacks);
 #endif
     }
 
@@ -254,14 +329,23 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     private void RefreshAimSource()
     {
         RefreshSystemMode();
+#if UNITY_ANDROID && !UNITY_EDITOR
+        // If the user switches to system eye-hand mode after startup (or upgrades
+        // from a version that only prompted hand tracking), prompt eye permission once.
+        if (left && systemMode == GazePinchMode && handAllowed && !eyeGranted && !eyeRequested &&
+            OVRManager.hasInputFocus && OVRManager.CanSubmitLayers && PlayerPrefs.GetInt(EyePromptKey, 0) == 0)
+            RequestPermissions(false, true);
+#endif
         bool allow = AllowGaze(systemMode, handAllowed, eyeGranted);
         if (eyeAllowed == allow) return;
         eyeAllowed = allow;
+        eyeRecoverySince = -1f;
         if (allow) { tracking.Enable(); rotation.Enable(); eyeTracked.Enable(); }
         else
         {
             tracking.Disable(); rotation.Disable(); eyeTracked.Disable();
-            if (GazeTracked) ResetHand();
+            hasLastWorldGaze = false;
+            if (GazeTracked && !Pressed) ResetHand();
         }
     }
 
@@ -280,15 +364,29 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 
     private void ResetHand()
     {
-        Active = armed = GazeTracked = assistReady = false;
+        var other = rig ? (left ? rig.rightPinch : rig.leftPinch) : null;
+        if (GazeTracked && gazeAim.HasDirection && other && other.GazeTracked && !other.Active)
+            other.gazeAim.CopyFrom(gazeAim);
+        Active = armed = GazeTracked = assistReady = handDragging = gazeDragging = false;
+        hasGazeDragGain = false;
+        gazeDragGain = GazeDragGain;
+        hasLastWorldGaze = false;
         TipGap = float.NaN;
-        missingSince = -1;
+        missingSince = -1f;
         releasedFrame = -1;
+        lastSystemAimTime = float.NegativeInfinity;
+        eyeRecoverySince = -1f;
         ShowHandBeam(false);
         lastEyeTime = float.NegativeInfinity;
         gazeAim.Reset();
-        if (!Pressed) return;
+        handAim.Reset();
+        if (!Pressed)
+        {
+            lastReleasedTime = float.NegativeInfinity;
+            return;
+        }
         Pressed = false;
+        lastReleasedTime = Time.unscaledTime;
 #if ABPLAYER_FIELD_DEBUG
         ABPlayer.FieldDebug.PicoFieldTrace.Current?.Pinch(this, "pinch_cancel");
 #endif
@@ -298,68 +396,126 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 
     // Reject an already closed hand on acquisition. Hysteresis prevents multiple
     // clicks as the thumb and index fingertips move around the selection boundary.
-    public static bool PinchState(float gap, bool pressed) => gap >= 0 && gap < (pressed ? .036f : .022f);
+    public static bool PinchState(float gap, bool pressed) => gap >= 0 && gap < (pressed ? .032f : .022f);
 
-    // Space Pro hand-ray touch-up occurs at or below 0.70. Keep a separate
-    // closing threshold so a partial release can't immediately re-grab.
-    // Gaze still uses the XRI select thresholds.
+    // Follow PICO SDK 6.3.2 XR Origin official PXR_ReleaseThresholdButtonReader standard
+    // (0.75 press / 0.65 release) for crisp zero-stickiness pinch release.
+    // Space Pro hand-ray aimActivateValue touch-up occurs at or below 0.70, so keep
+    // raw closing at 0.90 against partial-release bounces while allowing fresh verified
+    // hand-ray pinches at 0.80.
     static Contact Strength(float value, bool handRay = false) =>
-        value >= (handRay ? .9f : .8f) ? Contact.Closed :
-        value <= (handRay ? .7f : .25f) ? Contact.Open : Contact.Between;
+        value >= (handRay ? .9f : .75f) ? Contact.Closed :
+        value <= (handRay ? .7f : .65f) ? Contact.Open : Contact.Between;
     static Contact Fingertips(float gap) => PinchState(gap, false) ? Contact.Closed :
         PinchState(gap, true) ? Contact.Between : Contact.Open;
+
+    // Only ramp pre-pinch damping during deliberate closing toward 0.75, never on a
+    // relaxed resting hand (avoid gluing hover to buttons).
+    static float ComputePinchTension(float activate, float pinch, bool useGaze)
+    {
+        float tension = 0f;
+        if (pinch is >= 0f and <= 1f)
+            tension = Mathf.Max(tension, Mathf.InverseLerp(.55f, .75f, pinch));
+        if (!useGaze && activate is >= 0f and <= 1f)
+            tension = Mathf.Max(tension, Mathf.InverseLerp(.65f, .85f, activate));
+        return Mathf.Clamp01(tension);
+    }
 
     bool TryContact(float activate, float pinch, float gap, bool useGaze, out Contact contact)
     {
         TipGap = gap;
         bool hasAim = !useGaze && activate is >= 0 and <= 1;
         bool hasPinch = pinch is >= 0 and <= 1;
+        bool tipsClosed = PinchState(gap, false);
+        bool tipsWideOpen = float.IsFinite(gap) && gap >= .034f;
+        bool fingersOpened = (hasPinch && pinch <= .65f && (!float.IsFinite(gap) || gap >= .028f)) ||
+                             (!hasAim && !hasPinch && tipsWideOpen);
         // Only the measurement that started a press can release it.
         if (!Pressed)
         {
-            if (hasPinch && pinch <= .7f) assistReady = true;
-            pressSource = hasAim ? PressSource.AimActivate : hasPinch ? PressSource.Pinch : PressSource.Joints;
+            if (fingersOpened) assistReady = true;
+            if (hasAim)
+            {
+                // When the OS is in eye-hand mode or the wrist is tilted upward (e.g. aiming at
+                // top-right controls), aimActivateValue can stay below 0.75 while pinchValue and
+                // fingertips show a deliberate official 0.75 pinch. Promote to PressSource.Pinch
+                // so the same channel releases it cleanly without a [0.50, 0.75) deadzone.
+                pressSource = activate < .75f && assistReady && hasPinch && pinch >= .75f && tipsClosed
+                    ? PressSource.Pinch : PressSource.AimActivate;
+            }
+            else
+            {
+                pressSource = hasPinch ? PressSource.Pinch : PressSource.Joints;
+            }
         }
+        bool ok;
         switch (pressSource)
         {
             case PressSource.AimActivate:
                 contact = Strength(activate, handRay: true);
-                if (!hasAim) return false;
-                // A weak aim signal needs both a fresh pinch and closed fingertips.
-                if (assistReady && activate >= .8f && pinch is >= .9f and <= 1 && PinchState(gap, false))
+                ok = hasAim;
+                // A fresh hand-ray pinch (after fingers clearly opened) triggers at PICO SDK 6.3.2
+                // official 0.75 activate + 0.75 pinch + closed fingertips, while a partial-release
+                // bounce stays gated at 0.90.
+                if (ok && assistReady && contact != Contact.Closed &&
+                    activate >= .75f && hasPinch && pinch >= .75f && tipsClosed)
                     contact = Contact.Closed;
-                return true;
+                break;
             case PressSource.Pinch:
-                contact = Strength(pinch, handRay: !useGaze);
-                return hasPinch;
+                contact = Strength(pinch, handRay: false);
+                ok = hasPinch;
+                break;
             default:
                 contact = Fingertips(gap);
-                return float.IsFinite(gap);
+                ok = float.IsFinite(gap);
+                break;
         }
+        // Re-arm assist immediately on a full-finger release so rapid double-taps never miss.
+        if (ok && contact == Contact.Open && fingersOpened) assistReady = true;
+        return ok;
     }
 
     bool AcceptSample(bool complete, float now)
     {
-        // A tracked hand can briefly lose an OpenXR action. Freeze the ray, never synthesize an up.
-        if (!complete && missingSince < 0) missingSince = now;
-        if (missingSince >= 0 && (!Pressed || now - missingSince >= .06f))
+        // A tracked hand can briefly lose an OpenXR action or optical frame.
+        // Freeze the ray across brief dropouts without clearing armed or synthesizing an up.
+        if (!complete)
         {
-            ResetHand();
+            if (!Active && !Pressed) return false;
+            if (missingSince < 0f) missingSince = now;
+            float limit = Pressed ? PressedDropoutGraceSeconds : HoverDropoutGraceSeconds;
+            if (now - missingSince >= limit) ResetHand();
             return false;
         }
-        if (complete) missingSince = -1;
-        return complete;
+        missingSince = -1f;
+        return true;
     }
 
     private static bool AimValid(bool allowed, InputTrackingState state, Quaternion aim) =>
         allowed && (state & InputTrackingState.Rotation) != 0 && Quaternion.Dot(aim, aim) is > .5f and < 1.5f;
+
+    internal bool TryEyeRotation(out Quaternion worldGaze)
+    {
+        worldGaze = lastWorldGaze;
+        if (!eyeAllowed || !rig || !rig.trackingSpace || !OVRManager.hasInputFocus) return false;
+        var gaze = rotation.ReadValue<Quaternion>();
+        if (!AimValid(eyeTracked.IsPressed(), (InputTrackingState)tracking.ReadValue<int>(), gaze)) return false;
+        worldGaze = rig.trackingSpace.rotation * gaze.normalized;
+        return true;
+    }
 
     private void SetPressed(bool down)
     {
         if (Pressed == down) return;
         Pressed = down;
         if (down) assistReady = false;
-        else releasedFrame = Time.frameCount;
+        else
+        {
+            hasGazeDragGain = false;
+            gazeDragGain = GazeDragGain;
+            releasedFrame = Time.frameCount;
+            lastReleasedTime = Time.unscaledTime;
+        }
 #if ABPLAYER_FIELD_DEBUG
         ABPlayer.FieldDebug.PicoFieldTrace.Current?.Pinch(this, down ? "pinch_down" : "pinch_up");
 #endif
@@ -402,9 +558,10 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
                 Quaternion simulated = ReplayGazeTarget is Vector3 target
                     ? Quaternion.LookRotation(target - head.position, head.up) : default;
                 bool allowGaze = AllowGaze(ReplayMode, true, true);
-                if (!allowGaze && GazeTracked) ResetHand();
-                AimAndPinch(Strength(closed ? 1 : 0), pointer.position, head, allowGaze && ReplayGazeTarget.HasValue,
-                    simulated, pointer);
+                if (!allowGaze && GazeTracked && !Pressed) ResetHand();
+                bool replayUseGaze = Pressed ? GazeTracked : (allowGaze && ReplayGazeTarget.HasValue);
+                AimAndPinch(Strength(closed ? 1 : 0), pointer.position, head, replayUseGaze,
+                    replayUseGaze && !(allowGaze && ReplayGazeTarget.HasValue), simulated, pointer);
                 return;
             }
         }
@@ -417,28 +574,28 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         if (hands == null || !hands.running)
             hands = XRGeneralSettings.Instance?.Manager?.activeLoader?.GetLoadedSubsystem<XRHandSubsystem>();
         var side = left ? OVRInput.Controller.LTouch : OVRInput.Controller.RTouch;
-        if (hands == null || !hands.running ||
-            (OVRInput.GetControllerPositionTracked(side) && OVRInput.GetControllerOrientationTracked(side)))
+        bool controllerBlocking = (OVRInput.GetControllerPositionTracked(side) && OVRInput.GetControllerOrientationTracked(side)) ||
+            (systemMode == ControllerMode && OVRInput.GetConnectedControllers() != OVRInput.Controller.None);
+        if (hands == null || !hands.running || controllerBlocking)
         {
             ResetHand();
             return;
         }
+        float now = Time.unscaledTime;
         var hand = left ? hands.leftHand : hands.rightHand;
         if (!hand.isTracked || hand.handedness != (left ? Handedness.Left : Handedness.Right) ||
             !float.IsFinite(hand.rootPose.position.sqrMagnitude))
         {
-            ResetHand();
+            if (Active || Pressed) AcceptSample(false, now);
+            else ResetHand();
             return;
         }
         var space = rig.trackingSpace;
         var eye = rig.centerEyeAnchor;
         Wrist = new Pose(space.TransformPoint(hand.rootPose.position), space.rotation * hand.rootPose.rotation);
-        var gaze = eyeAllowed ? rotation.ReadValue<Quaternion>() : default;
-        var state = eyeAllowed ? (InputTrackingState)tracking.ReadValue<int>() : InputTrackingState.None;
-        bool valid = AimValid(eyeAllowed && eyeTracked.IsPressed(), state, gaze);
+        bool valid = TryEyeRotation(out var worldGaze);
+        ResolveGazeMode(valid, worldGaze, now, out bool useGaze, out bool eyeFrozen, out Quaternion effectiveGaze);
         var gestures = left ? hands.leftHandCommonGestures : hands.rightHandCommonGestures;
-        if (!Pressed && !valid && GazeTracked && Time.unscaledTime - lastEyeTime < .09f) return;
-        bool useGaze = Pressed ? GazeTracked : valid;
         var midpoint = Wrist.position;
         float gap = float.NaN;
         if (hand.GetJoint(XRHandJointID.IndexTip).TryGetPose(out var finger) &&
@@ -457,20 +614,33 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
             DebugGap = gap;
         }
 #endif
-        Pose? pointerPose = useGaze ? null : HandPointer(hand, gestures, space);
+        Pose? pointerPose = useGaze ? null : HandPointer(hand, gestures, space, now);
         bool measured = TryContact(activate, pinchValue, gap, useGaze, out var contact);
-        if (!AcceptSample(measured && (useGaze || pointerPose.HasValue), Time.unscaledTime)) return;
-        bool fistSuppress = Time.unscaledTime < fistSuppressUntil;
+        if (!AcceptSample(measured && (useGaze || pointerPose.HasValue), now)) return;
+        bool suppressPress = now < fistSuppressUntil;
         var vm = ABPlayer.PlayerApp.GetViewModel();
-        if (!fistSuppress && !Pressed && vm?.CurrentView.Value?.IsFeedStream == true &&
+        if (!suppressPress && !Pressed && vm?.CurrentView.Value?.IsFeedStream == true &&
             !vm.SettingsOverlayOpen.Value && ABPlayer.GlobalHandGestures.Enabled &&
             ReadFistPose(hand, space, out var fw, out var fi1, out var fm1, out var fr1,
                 out var fiTip, out var fmTip, out var frTip))
         {
             var fs = ABPlayer.Interaction.InputDetector.EvaluateFistPose(eye, fw, fi1, fm1, fr1, fiTip, fmTip, frTip);
-            if (fs.tracked && fs.inArmZone && fs.fistEnter) fistSuppress = true;
+            if (fs.tracked && fs.inArmZone && fs.fistEnter) suppressPress = true;
         }
-        if (fistSuppress)
+        // Two-hand shielding: prevent phantom clicks when hands are clasped or overlapping,
+        // or when both armed hands pinch simultaneously. Do not guess palm-facing-eye in app
+        // code: PICO OS already steals focus for its Home gesture, while a wide palm cone
+        // falsely swallows right-hand pinches when looking or aiming up-right.
+        if (!suppressPress && !Pressed)
+        {
+            var otherRawHand = left ? hands.rightHand : hands.leftHand;
+            var otherGestures = left ? hands.rightHandCommonGestures : hands.leftHandCommonGestures;
+            var otherComp = rig ? (left ? rig.rightPinch : rig.leftPinch) : null;
+            if (AreHandsOverlapping(hand, otherRawHand) ||
+                IsSimultaneousFreshPinch(otherComp, otherRawHand, otherGestures, useGaze))
+                suppressPress = true;
+        }
+        if (suppressPress)
         {
             contact = Contact.Between;
             armed = false;
@@ -478,19 +648,115 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         if (useGaze && gestures != null && gestures.TryGetPinchPose(out var pinch) &&
             (pinch.position - hand.rootPose.position).sqrMagnitude < .09f)
             midpoint = space.TransformPoint(pinch.position);
-        AimAndPinch(contact, midpoint, eye, valid, space.rotation * gaze.normalized, pointerPose);
+        float tension = Pressed ? 0f : ComputePinchTension(activate, pinchValue, useGaze);
+        AimAndPinch(contact, midpoint, eye, useGaze, eyeFrozen, effectiveGaze, pointerPose, tension);
     }
 
-    Pose? HandPointer(XRHand hand, XRCommonHandGestures gestures, Transform space)
+    static bool TryRawMidpoint(XRHand hand, out Vector3 mid)
+    {
+        mid = default;
+        if (!hand.GetJoint(XRHandJointID.IndexTip).TryGetPose(out var i) ||
+            !hand.GetJoint(XRHandJointID.ThumbTip).TryGetPose(out var t)) return false;
+        mid = (i.position + t.position) * .5f;
+        return float.IsFinite(mid.sqrMagnitude);
+    }
+
+    static bool AreHandsOverlapping(XRHand a, XRHand b)
+    {
+        if (!a.isTracked || !b.isTracked) return false;
+        if (!float.IsFinite(a.rootPose.position.sqrMagnitude) || !float.IsFinite(b.rootPose.position.sqrMagnitude))
+            return false;
+        if ((a.rootPose.position - b.rootPose.position).sqrMagnitude <
+            TwoHandWristProximityMeters * TwoHandWristProximityMeters)
+            return true;
+        return TryRawMidpoint(a, out var ma) && TryRawMidpoint(b, out var mb) &&
+               (ma - mb).sqrMagnitude < TwoHandMidpointProximityMeters * TwoHandMidpointProximityMeters;
+    }
+
+    static bool IsSimultaneousFreshPinch(PicoGazePinch other, XRHand otherHand,
+        XRCommonHandGestures otherGestures, bool useGaze)
+    {
+        if (!other || !other.armed || other.Pressed || !otherHand.isTracked || otherGestures == null)
+            return false;
+        if (otherGestures.TryGetPinchValue(out float op) && op >= .75f) return true;
+        return !useGaze && otherGestures.TryGetAimActivateValue(out float oa) && oa >= .75f;
+    }
+
+    // Prevent hand-eye fighting across human blinks (150-350ms) and flaky eye frames:
+    // keep gaze frozen (while still accepting pinches!) for up to EyeBlinkHoldSeconds,
+    // and require brief continuous confirmation before leaving sustained hand-ray fallback.
+    void ResolveGazeMode(bool rawEyeValid, Quaternion rawWorldGaze, float now,
+        out bool useGaze, out bool eyeFrozen, out Quaternion effectiveGaze)
+    {
+        var other = rig ? (left ? rig.rightPinch : rig.leftPinch) : null;
+        if (!eyeAllowed)
+        {
+            eyeRecoverySince = -1f;
+            hasLastWorldGaze = false;
+            useGaze = Pressed && GazeTracked;
+            eyeFrozen = useGaze;
+            effectiveGaze = lastWorldGaze;
+            return;
+        }
+        if (rawEyeValid)
+        {
+            lastEyeTime = now;
+            lastWorldGaze = rawWorldGaze;
+            hasLastWorldGaze = true;
+            if (!GazeTracked && !Pressed && Active)
+            {
+                if (eyeRecoverySince < 0f) eyeRecoverySince = now;
+                bool recovered = now - eyeRecoverySince >= EyeRecoveryConfirmSeconds;
+                useGaze = recovered;
+                eyeFrozen = false;
+                effectiveGaze = rawWorldGaze;
+                return;
+            }
+            eyeRecoverySince = -1f;
+            useGaze = Pressed ? GazeTracked : true;
+            eyeFrozen = false;
+            effectiveGaze = rawWorldGaze;
+            return;
+        }
+        eyeRecoverySince = -1f;
+        if (other && other.hasLastWorldGaze && other.lastEyeTime > lastEyeTime)
+        {
+            lastEyeTime = other.lastEyeTime;
+            lastWorldGaze = other.lastWorldGaze;
+            hasLastWorldGaze = true;
+        }
+        bool withinBlinkHold = hasLastWorldGaze && (now - lastEyeTime) < EyeBlinkHoldSeconds;
+        if (Pressed)
+        {
+            useGaze = GazeTracked;
+            eyeFrozen = GazeTracked;
+        }
+        else if (withinBlinkHold)
+        {
+            useGaze = true;
+            eyeFrozen = true;
+        }
+        else
+        {
+            useGaze = false;
+            eyeFrozen = false;
+        }
+        effectiveGaze = lastWorldGaze;
+    }
+
+    Pose? HandPointer(XRHand hand, XRCommonHandGestures gestures, Transform space, float now)
     {
         if ((!Pressed || systemAim) && gestures != null && gestures.TryGetAimPose(out var aim) &&
             (aim.position - hand.rootPose.position).sqrMagnitude < .09f &&
             Quaternion.Dot(aim.rotation, aim.rotation) is > .5f and < 1.5f)
         {
             systemAim = true;
+            lastSystemAimTime = now;
             return new Pose(space.TransformPoint(aim.position), space.rotation * aim.rotation.normalized);
         }
         if (Pressed && systemAim) return null;
+        // Hold across brief OpenXR aim dropouts instead of snapping ~20 deg to joint fallback.
+        if (systemAim && now - lastSystemAimTime < .15f) return null;
         systemAim = false;
 
         // Some runtimes provide joints without XR_EXT_hand_interaction. Use
@@ -509,46 +775,41 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         return new Pose(knuckle, Quaternion.LookRotation(forward));
     }
 
-    private void AimAndPinch(Contact contact, Vector3 midpoint, Transform eye, bool valid, Quaternion gaze, Pose? pointer)
+    private void AimAndPinch(Contact contact, Vector3 midpoint, Transform eye, bool useGaze, bool eyeFrozen,
+        Quaternion gaze, Pose? pointer, float pinchTension = 0f)
     {
-        if (valid) lastEyeTime = Time.unscaledTime;
         // The source that began a drag owns it through release.
-        if (!Pressed && GazeTracked != valid)
+        if (!Pressed && GazeTracked != useGaze)
         {
             gazeAim.Reset();
-            GazeTracked = valid;
+            handAim.Reset();
+            GazeTracked = useGaze;
             ShowHandBeam(false);
             armed = false;
             Active = false;
         }
         if (GazeTracked)
         {
-            var aim = Pressed ? lockedAim : gazeAim.Sample(eye.position, gaze, Time.unscaledDeltaTime);
+            var aim = Pressed ? lockedAim
+                : eyeFrozen ? gazeAim.Hold(eye.position, gaze, Time.unscaledDeltaTime, pinchTension)
+                : gazeAim.Sample(eye.position, gaze, Time.unscaledDeltaTime, pinchTension);
             ApplyPinch(contact, midpoint, eye.position, aim);
             return;
         }
-        if (pointer is not Pose handAim) { ResetHand(); return; }
-        ApplyHand(contact, handAim, Time.unscaledDeltaTime);
+        if (pointer is not Pose handPose) { ResetHand(); return; }
+        ApplyHand(contact, handPose, Time.unscaledDeltaTime, pinchTension);
     }
 
-    private void ApplyHand(Contact contact, Pose handAim, float dt)
+    private void ApplyHand(Contact contact, Pose handPose, float dt, float pinchTension = 0f)
     {
         // Keep tracking while the visible pointer is locked for a click. Reusing
         // the locked transform here would enlarge the drag dead zone at high Hz.
-        if (!Active) filteredHand = handAim;
-        else
-        {
-            // Stabilize hover and clicks, but don't add a second smoothing
-            // window on top of the runtime's moving hand ray during a drag.
-            float response = Pressed && handDragging ? .008f : .022f;
-            float blend = 1 - Mathf.Exp(-dt / response);
-            filteredHand.position = Vector3.Lerp(filteredHand.position, handAim.position, blend);
-            filteredHand.rotation = Quaternion.Slerp(filteredHand.rotation, handAim.rotation, blend);
-        }
-        ApplyPinch(contact, filteredHand.position, filteredHand.position, filteredHand.rotation);
+        if (!Active) handAim.Reset();
+        var filtered = handAim.Sample(handPose, dt, Pressed, Pressed && handDragging, pinchTension);
+        ApplyPinch(contact, filtered.position, filtered.position, filtered.rotation);
 #if ABPLAYER_FIELD_DEBUG
         if (ABPlayer.FieldDebug.PicoFieldTrace.Current != null)
-            DebugFilterAngle = Quaternion.Angle(handAim.rotation, filteredHand.rotation);
+            DebugFilterAngle = handAim.LastFilterAngle;
 #endif
     }
 
@@ -557,20 +818,35 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         if (contact == Contact.Open) armed = true;
         bool down = armed && (contact == Contact.Closed || (Pressed && contact == Contact.Between));
         var other = rig ? (left ? rig.rightPinch : rig.leftPinch) : null;
-        if (!Pressed && other && other.Active && (GazeTracked || other.GazeTracked))
+        float now = Time.unscaledTime;
+        bool otherBusy = other && (other.Pressed || other.releasedFrame == Time.frameCount ||
+                                   now - other.lastReleasedTime < OtherHandLockoutSeconds);
+        if (!Pressed && other && (otherBusy || (other.Active && (GazeTracked || other.GazeTracked))))
         {
-            // Keep a single gaze hover. Either hand can take its snapped target on pinch.
-            if (other.Pressed || other.releasedFrame == Time.frameCount || !GazeTracked ||
-                (other.GazeTracked && !down))
+            // Keep a single gaze hover, and shield against the idle hand clicking or
+            // stealing focus while the operating hand is pinching/dragging or in its
+            // post-release cooldown (in BOTH gaze and hand-ray modes).
+            if (otherBusy || !GazeTracked || (other.GazeTracked && !down))
             {
                 if (contact == Contact.Closed) armed = false;
-                Active = false;
-                ShowHandBeam(false);
-                return;
+                if (other.Pressed || GazeTracked || other.GazeTracked)
+                {
+                    Active = false;
+                    ShowHandBeam(false);
+                    return;
+                }
+                down = false;
             }
-            if (other.GazeTracked) aim = other.transform.rotation;
-            other.Active = false;
-            other.ShowHandBeam(false);
+            else if (other.Active && (GazeTracked || other.GazeTracked))
+            {
+                if (other.GazeTracked)
+                {
+                    gazeAim.CopyFrom(other.gazeAim);
+                    aim = other.transform.rotation;
+                }
+                other.Active = false;
+                other.ShowHandBeam(false);
+            }
         }
         Active = true;
         ShowHandBeam(!GazeTracked);
@@ -583,20 +859,88 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
                 lockedOrigin = origin;
                 lockedAim = aim;
                 handDragging = false;
+                gazeDragging = false;
+                hasGazeDragGain = TryResolveGazeDragGain(out gazeDragGain);
             }
         }
         else if (GazeTracked && down)
         {
-            // Maintain the ray across saccades. Move it with the pinch until release.
-            transform.SetPositionAndRotation(lockedOrigin + (midpoint - startPinch), lockedAim);
+            // Maintain the ray across saccades and small pinch recoil; amplify planar hand
+            // travel past the 6mm click-lock deadzone proportionally to the hovered panel's
+            // world scale so scrolling/sliders keep uniform leverage across small and giant
+            // screens, while keeping panel grab/resize 1:1 in 3D.
+            Vector3 handMove = midpoint - startPinch;
+            bool panelGrab = ABPlayer.Interaction.CommonData.IsPanelGrabActive;
+            if (panelGrab)
+            {
+                gazeDragging |= handMove.sqrMagnitude > GazeDragDeadzone * GazeDragDeadzone;
+                if (gazeDragging)
+                    transform.SetPositionAndRotation(lockedOrigin + handMove, lockedAim);
+            }
+            else
+            {
+                if (!hasGazeDragGain)
+                    hasGazeDragGain = TryResolveGazeDragGain(out gazeDragGain);
+                Vector3 delta = ComputeGazeDragDelta(handMove, lockedAim, gazeDragGain);
+                gazeDragging |= delta.sqrMagnitude > 0f;
+                if (gazeDragging)
+                    transform.SetPositionAndRotation(lockedOrigin + delta, lockedAim);
+            }
         }
         else if (down)
         {
             handDragging |= (origin - lockedOrigin).sqrMagnitude > .000064f ||
-                Vector3.Angle(lockedAim * Vector3.forward, aim * Vector3.forward) > .55f;
+                Vector3.Angle(lockedAim * Vector3.forward, aim * Vector3.forward) > .90f;
             if (handDragging) transform.SetPositionAndRotation(origin, aim);
         }
         SetPressed(down);
+    }
+
+    internal static float ComputeGazeDragGain(float surfaceScale)
+    {
+        float reference = ABPlayer.Interaction.ScreenSpatialLimits.DefaultScale;
+        if (!(surfaceScale > 0f) || !float.IsFinite(surfaceScale) || !(reference > 0f))
+            return GazeDragGain;
+        return Mathf.Clamp(GazeDragGain * (surfaceScale / reference), GazeDragMinGain, GazeDragMaxGain);
+    }
+
+    internal static float ResolveGazeDragGain(Transform surfaceTransform)
+    {
+        if (!surfaceTransform) return GazeDragGain;
+        Vector3 scale = surfaceTransform.lossyScale;
+        float surfaceScale = Mathf.Max(Mathf.Abs(scale.x), Mathf.Abs(scale.y));
+        return ComputeGazeDragGain(surfaceScale);
+    }
+
+    internal static Vector3 ComputeGazeDragDelta(Vector3 handMove, Quaternion aim, float gain)
+    {
+        // Project out motion along the locked gaze ray: shifting the ray origin along its
+        // own direction never moves the hit point on a plane, whereas amplifying depth drift
+        // at large screen scales can push the origin past the panel and break the drag.
+        Vector3 aimForward = aim * Vector3.forward;
+        Vector3 planar = aimForward.sqrMagnitude > 1e-6f
+            ? Vector3.ProjectOnPlane(handMove, aimForward.normalized)
+            : handMove;
+        float distSq = planar.sqrMagnitude;
+        float deadSq = GazeDragDeadzone * GazeDragDeadzone;
+        if (distSq <= deadSq) return Vector3.zero;
+        float dist = Mathf.Sqrt(distSq);
+        return planar * (((dist - GazeDragDeadzone) / dist) * gain);
+    }
+
+    private bool TryResolveGazeDragGain(out float gain)
+    {
+        gain = GazeDragGain;
+        if (!ray) return false;
+        var target = ray.SelectedInteractable ? ray.SelectedInteractable
+            : ray.Interactable ? ray.Interactable
+            : ray.Candidate;
+        if (!target) return false;
+        Vector3 scale = target.transform.lossyScale;
+        float surfaceScale = Mathf.Max(Mathf.Abs(scale.x), Mathf.Abs(scale.y));
+        if (!(surfaceScale > 0f) || !float.IsFinite(surfaceScale)) return false;
+        gain = ComputeGazeDragGain(surfaceScale);
+        return true;
     }
 
     void ShowHandBeam(bool show)
@@ -627,13 +971,60 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         if (Pressed) throw new InvalidOperationException("Partial release re-grabbed.");
         Step(.95f, 1, .01f, .08f);
         Step(-1, 1, .01f, .09f);
-        Step(-1, 1, .01f, .16f);
+        Step(-1, 1, .01f, .20f);
         if (Active || Pressed) throw new InvalidOperationException("Missing aim did not cancel.");
-        Step(-1, 0, .05f, .17f);
-        Step(-1, 1, .01f, .18f);
-        Step(0, 1, .01f, .19f);
+        Step(-1, 0, .05f, .21f);
+        Step(-1, 1, .01f, .22f);
+        Step(0, 1, .01f, .23f);
         if (!Pressed || pressSource != PressSource.Pinch)
             throw new InvalidOperationException("Returning aim stole a held pinch.");
+        ResetHand();
+        // OS eye-hand mode or angled hand where aimActivateValue stays 0 while fingers pinch.
+        Step(0f, .1f, .05f, .30f);
+        Step(0f, .76f, .020f, .31f);
+        if (!Pressed || pressSource != PressSource.Pinch)
+            throw new InvalidOperationException("Dead aimActivateValue blocked confirmed fingertip pinch.");
+        Step(0f, .64f, .045f, .32f);
+        if (Pressed) throw new InvalidOperationException("Fallback pinch did not release crisply at 0.65.");
+        // Tilted upward wrist (e.g. top-right corner) where aimActivateValue sits in [0.50, 0.75).
+        Step(.62f, .76f, .020f, .324f);
+        if (!Pressed || pressSource != PressSource.Pinch)
+            throw new InvalidOperationException("Tilted-wrist aimActivateValue blocked official 0.75 pinch.");
+        Step(.60f, .25f, .045f, .328f);
+        // Fresh hand-ray pinch at official 0.75 activate + 0.75 pinch + closed fingertips.
+        Step(.75f, .76f, .020f, .33f);
+        if (!Pressed || pressSource != PressSource.AimActivate)
+            throw new InvalidOperationException("Official 0.75 hand-ray pinch missed.");
+        Step(.65f, .25f, .045f, .34f);
+        // Brief hover dropout (<60ms) must preserve Active & armed without resetting.
+        Step(-1, -1, float.NaN, .35f);
+        if (!Active || !armed) throw new InvalidOperationException("Single-frame hover dropout reset hand.");
+        Step(-1, -1, float.NaN, .42f);
+        if (Active || armed) throw new InvalidOperationException("Sustained hover dropout did not reset hand.");
+        ResetHand();
+    }
+
+    void CheckBlinkAndRecovery()
+    {
+        ResetHand();
+        eyeAllowed = true;
+        var q0 = Quaternion.Euler(0, 5, 0);
+        ResolveGazeMode(true, q0, 1.0f, out bool useGaze, out bool frozen, out _);
+        GazeTracked = useGaze;
+        Active = true;
+        if (!useGaze || frozen) throw new InvalidOperationException("Valid gaze did not activate.");
+        // 250ms human blink must stay in gaze (frozen) without popping hand rays.
+        ResolveGazeMode(false, Quaternion.identity, 1.25f, out useGaze, out frozen, out _);
+        if (!useGaze || !frozen) throw new InvalidOperationException("Normal blink triggered hand-ray fighting.");
+        // Sustained >400ms eye loss falls back to hand ray; single valid frame must not ping-pong.
+        ResolveGazeMode(false, Quaternion.identity, 1.45f, out useGaze, out frozen, out _);
+        if (useGaze) throw new InvalidOperationException("Sustained eye loss did not fall back to hand ray.");
+        GazeTracked = false;
+        ResolveGazeMode(true, q0, 1.50f, out useGaze, out frozen, out _);
+        if (useGaze) throw new InvalidOperationException("Single valid eye frame ping-ponged out of hand ray.");
+        ResolveGazeMode(true, q0, 1.59f, out useGaze, out frozen, out _);
+        if (!useGaze || frozen) throw new InvalidOperationException("Sustained eye recovery did not restore gaze.");
+        eyeAllowed = false;
         ResetHand();
     }
 
@@ -664,15 +1055,32 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
             Step(other, Contact.Open);
             other.releasedFrame = -1;
             GazeTracked = true;
+            // Immediately after other hand releases, cooldown must block stray opposite-hand clicks.
+            Step(this, Contact.Open);
+            Step(this, Contact.Closed);
+            if (Active || Pressed) throw new InvalidOperationException("Opposite hand bypassed post-release lockout.");
+            other.lastReleasedTime = float.NegativeInfinity;
             Step(this, Contact.Closed);
             if (Active || Pressed) throw new InvalidOperationException("Suppressed pinch leaked on release.");
             Step(this, Contact.Open);
             Step(this, Contact.Closed);
             if (!Pressed || other.Active) throw new InvalidOperationException("Opposite hand did not rearm.");
             Step(this, Contact.Open);
+            lastReleasedTime = float.NegativeInfinity;
+            releasedFrame = -1;
             GazeTracked = other.GazeTracked = false;
+            Step(this, Contact.Open);
             Step(other, Contact.Open);
             if (!Active || !other.Active) throw new InvalidOperationException("Hand-only pointing was restricted.");
+            // While one hand presses in hand-ray mode, the idle hand must be shielded.
+            Step(other, Contact.Closed);
+            Step(this, Contact.Closed);
+            if (Active || Pressed || !other.Pressed) throw new InvalidOperationException("Idle hand interfered during hand-ray press.");
+            Step(other, Contact.Open);
+            other.releasedFrame = -1;
+            Step(this, Contact.Open);
+            Step(this, Contact.Closed);
+            if (Pressed) throw new InvalidOperationException("Idle hand pressed during hand-ray post-release cooldown.");
         }
         finally
         {
@@ -763,6 +1171,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         {
             var pinch = go.AddComponent<PicoGazePinch>();
             pinch.CheckHandContact();
+            pinch.CheckBlinkAndRecovery();
             pinch.CheckGazeHands();
             pinch.CheckSingleHandWave();
             pinch.GazeTracked = true;
@@ -773,19 +1182,46 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
             Step(.01f); Step(.045f); Step(.01f); Step(.028f);
             pinch.ApplyPinch(Fingertips(.02f), Vector3.right * .1f, Vector3.zero, Quaternion.Euler(0, 60, 0));
             if (downs != 1 || ups != 0 || !pinch.Pressed || go.transform.rotation != Quaternion.identity ||
-                go.transform.position != Vector3.up + .1f * Vector3.right)
+                Vector3.Distance(go.transform.position, Vector3.up + ((.1f - GazeDragDeadzone) * GazeDragGain) * Vector3.right) > 1e-4f)
                 throw new InvalidOperationException("PICO pinch drag failed");
+            // Verify scale-aware gaze drag leverage and depth-axis projection.
+            float defScale = ScreenSpatialLimits.DefaultScale;
+            if (Mathf.Abs(ComputeGazeDragGain(defScale) - GazeDragGain) > 1e-4f ||
+                Mathf.Abs(ComputeGazeDragGain(defScale * 5f) - GazeDragGain * 5f) > 1e-4f ||
+                Mathf.Abs(ComputeGazeDragGain(ScreenSpatialLimits.MinScale) - GazeDragMinGain) > 1e-4f ||
+                ComputeGazeDragGain(ScreenSpatialLimits.MaxScaleForDistance(ScreenSpatialLimits.MaxDistance)) > GazeDragMaxGain + 1e-4f ||
+                Mathf.Abs(ComputeGazeDragGain(0f) - GazeDragGain) > 1e-4f ||
+                Mathf.Abs(ComputeGazeDragGain(float.NaN) - GazeDragGain) > 1e-4f)
+                throw new InvalidOperationException("PICO gaze drag scale leverage failed");
+            var scaledPanel = new GameObject("Scaled panel check");
+            try
+            {
+                scaledPanel.transform.localScale = Vector3.one * (defScale * 5f);
+                if (Mathf.Abs(ResolveGazeDragGain(scaledPanel.transform) - GazeDragGain * 5f) > 1e-4f)
+                    throw new InvalidOperationException("PICO gaze drag transform scale resolution failed");
+            }
+            finally { DestroyImmediate(scaledPanel); }
+            float bigGain = ComputeGazeDragGain(defScale * 5f);
+            if (ComputeGazeDragDelta(Vector3.forward * .15f, Quaternion.identity, bigGain) != Vector3.zero)
+                throw new InvalidOperationException("PICO gaze drag did not reject pure depth movement");
+            var combinedDelta = ComputeGazeDragDelta(new Vector3(0f, .1f, .08f), Quaternion.identity, bigGain);
+            if (Vector3.Distance(combinedDelta, ((.1f - GazeDragDeadzone) * bigGain) * Vector3.up) > 1e-4f)
+                throw new InvalidOperationException("PICO gaze drag failed to scale vertical travel without depth shift");
+            var tiltedAim = Quaternion.Euler(25f, -30f, 0f);
+            var tiltedDelta = ComputeGazeDragDelta(new Vector3(.05f, -.1f, .07f), tiltedAim, bigGain);
+            if (tiltedDelta.sqrMagnitude <= 1e-4f || Mathf.Abs(Vector3.Dot(tiltedDelta, tiltedAim * Vector3.forward)) > 1e-4f)
+                throw new InvalidOperationException("PICO gaze drag leaked depth drift on a tilted ray");
             Step(.045f); Step(.01f);
             pinch.ResetHand();
             pinch.ResetHand();
             Step(.01f);
             if (downs != 2 || ups != 2 || pinch.Pressed) throw new InvalidOperationException("PICO pinch rearm failed");
             void Pressure(float p) => pinch.ApplyPinch(Strength(p), Vector3.zero, Vector3.up, Quaternion.identity);
-            Pressure(.98f); Pressure(.2f); Pressure(.79f);
+            Pressure(.98f); Pressure(.60f); Pressure(.74f);
             if (pinch.Pressed || downs != 2) throw new InvalidOperationException("Early PICO press.");
-            Pressure(.8f); Pressure(.26f);
+            Pressure(.75f); Pressure(.66f);
             if (!pinch.Pressed || downs != 3) throw new InvalidOperationException("PICO pressure hold failed.");
-            Pressure(.25f);
+            Pressure(.65f);
             if (pinch.Pressed || ups != 3) throw new InvalidOperationException("PICO pressure release failed.");
             foreach (float hz in new[] { 45f, 72f, 90f, 120f })
             {

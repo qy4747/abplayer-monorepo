@@ -988,6 +988,16 @@ namespace ABPlayer.Interaction
                     return;
                 }
             }
+            if (isFeed && playbackBar && playbackBar.PartsPopup is { IsOpen: true } parts)
+            {
+                if (!suspended && !CommonData.IsPanelGrabActive && !switchModifierHeld &&
+                    y > ScrollViewJoystickController.Deadzone && y >= x)
+                    parts.ScrollBy(ScrollViewJoystickController.ScrollDelta(stick.y));
+                // Closing the picker with a held stick must not seek or change volume.
+                waitForStickRelease = Mathf.Max(x, y) >= release;
+                heldDirection = Vector2Int.zero;
+                return;
+            }
             if (Mathf.Max(x, y) < release)
             {
                 heldDirection = Vector2Int.zero;

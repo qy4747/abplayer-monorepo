@@ -496,3 +496,59 @@ func TestSyncPickerIncrementalOverwriteSkipsOfflineSpatialAndMergesReceipt(t *te
 		t.Fatalf("incremental Bilibili push must merge into existing LastPairing: %+v", a.settings.LastPairing)
 	}
 }
+
+func TestBilibiliAccessKeyForwardedStrippedAndInvalidatesDigest(t *testing.T) {
+	a := newPairingTestApp(t)
+	a.devices = []adb.Device{{Model: "Meta Quest 3", Serial: "usb-bili-ak", State: "device", Installed: true}}
+	a.settings.PushAvm = true
+	a.settings.PushSpatial = false
+	a.settings.PushBilibili = true
+	a.biliSession = syncpush.BiliSession{
+		LoggedIn:     true,
+		Mid:          9527001,
+		Username:     "tester",
+		CookieHeader: "SESSDATA=web_tok; DedeUserID=9527001",
+		AccessKey:    "",
+	}
+	webSel := a.pairSelectionLocked()
+
+	a.biliSession.AccessKey = "app_access_key_v1"
+	appSel := a.pairSelectionLocked()
+	if webSel.cookie == appSel.cookie {
+		t.Fatalf("adding AccessKey must change Bilibili pairing digest so desktop prompts re-sync")
+	}
+
+	biliPayload, err := a.checkedPayloadWithSelectionLocked("bilibili", nil)
+	if err != nil {
+		t.Fatalf("bilibili payload failed: %v", err)
+	}
+	if biliPayload.BilibiliCookie != a.biliSession.CookieHeader || biliPayload.BilibiliAccessKey != "app_access_key_v1" {
+		t.Fatalf("expected BilibiliAccessKey forwarded on bilibili push, got %+v", biliPayload)
+	}
+
+	avmPayload, err := a.checkedPayloadWithSelectionLocked("avm", nil)
+	if err != nil {
+		t.Fatalf("avm payload failed: %v", err)
+	}
+	if avmPayload.BilibiliCookie != "" || avmPayload.BilibiliAccessKey != "" {
+		t.Fatalf("avm-only payload must strip both cookie and access_key, got %+v", avmPayload)
+	}
+
+	customNoBili := syncSelection{avm: true, bilibili: false}
+	customPayload, err := a.checkedPayloadWithSelectionLocked("", &customNoBili)
+	if err != nil {
+		t.Fatalf("custom non-bilibili payload failed: %v", err)
+	}
+	if customPayload.BilibiliCookie != "" || customPayload.BilibiliAccessKey != "" {
+		t.Fatalf("custom non-bilibili payload must omit cookie and access_key, got %+v", customPayload)
+	}
+
+	a.settings.PushSpatial = true
+	spatialPayload, err := a.checkedPayloadWithSelectionLocked("spatial", nil)
+	if err != nil {
+		t.Fatalf("spatial payload failed: %v", err)
+	}
+	if spatialPayload.BilibiliCookie != "" || spatialPayload.BilibiliAccessKey != "" {
+		t.Fatalf("spatial-only payload must strip both cookie and access_key, got %+v", spatialPayload)
+	}
+}

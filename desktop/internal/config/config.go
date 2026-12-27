@@ -82,6 +82,7 @@ type Settings struct {
 	SpatialDir         string `json:"spatial_dir,omitempty"`
 	SpatialModelsDir   string `json:"spatial_models_dir,omitempty"`
 	SpatialCacheDir    string `json:"spatial_cache_dir,omitempty"`
+	RuntimeHome        string `json:"runtime_home,omitempty"`
 	StorageConfirmed   bool   `json:"storage_confirmed,omitempty"`
 	SpatialPort        int    `json:"spatial_port,omitempty"`
 	AvmDir             string `json:"avm_dir,omitempty"`
@@ -210,7 +211,8 @@ func ConfigDir() string          { return filepath.Join(AppDataDir(), "config") 
 func AvmDir() string             { return filepath.Join(AppDataDir(), "avm") }
 func AvmDB() string              { return filepath.Join(AvmDir(), "library.db") }
 func SpatialDir() string         { return filepath.Join(AppDataDir(), "spatial") }
-func VenvDir(name string) string { return filepath.Join(AppDataDir(), "venvs", name) }
+func RuntimeDir() string         { return filepath.Join(RuntimeHome(), "runtime") }
+func VenvDir(name string) string { return filepath.Join(RuntimeHome(), "venvs", name) }
 
 // SettingsPath returns the full path of the non-sensitive JSON settings file.
 func SettingsPath() string {
@@ -286,6 +288,7 @@ func LoadDesktop(bundled bool) (Settings, error) {
 		if filepath.IsAbs(disk.SpatialCacheDir) {
 			s.SpatialCacheDir = filepath.Clean(disk.SpatialCacheDir)
 		}
+		s.RuntimeHome = disk.RuntimeHome
 		s.StorageConfirmed = disk.StorageConfirmed
 		// The old guide wrote Videos even when the user never chose a folder.
 		if filepath.IsAbs(disk.LibraryFolder) && !strings.EqualFold(filepath.Clean(disk.LibraryFolder), DefaultLibraryFolder()) {

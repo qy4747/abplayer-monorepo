@@ -233,16 +233,53 @@ namespace ABPlayer
             return field;
         }
     }
-    internal sealed class QuestInputFieldKeyboardHelper : MonoBehaviour, IPointerDownHandler, IPointerClickHandler
+    internal sealed class QuestInputFieldKeyboardHelper : MonoBehaviour, IPointerDownHandler, IPointerUpHandler, IPointerClickHandler
     {
         static bool questDeviceFlagPatched;
         static bool questDevicePatchWarned;
+        static QuestInputFieldKeyboardHelper activeOwner;
+
         TMP_InputField field;
         float lastActivateAt = -10f;
         bool suppressEndEditClear;
+        bool pointerDownActive;
+        bool wasFocused;
+        bool openPending;
+        bool closingSession;
 
-        internal bool IsActivationPending =>
-            field && !field.isFocused && (Time.unscaledTime - lastActivateAt) < 0.25f;
+#if UNITY_ANDROID && !UNITY_EDITOR
+        bool openForceReopen;
+        bool openIsAutoRetry;
+        int openScheduledFrame = -1;
+        TouchScreenKeyboard managedKeyboard;
+        string originalText = "";
+        string lastSyncedText = "";
+        float sessionOpenedAt = -10f;
+        bool sawOverlayVisible;
+        bool sawFocusLoss;
+        bool sawFocusReturn;
+        bool textChangedInSession;
+        bool imeNudgedInSession;
+        int sessionRetryCount;
+        bool ovrEventsSubscribed;
+
+        static bool UseManagedSystemKeyboard => TouchScreenKeyboard.isSupported;
+#else
+        static bool UseManagedSystemKeyboard => false;
+#endif
+
+        internal bool IsActivationPending
+        {
+            get
+            {
+                if (!field) return false;
+                if (openPending || pointerDownActive) return true;
+#if UNITY_ANDROID && !UNITY_EDITOR
+                if (managedKeyboard != null) return true;
+#endif
+                return !field.isFocused && (Time.unscaledTime - lastActivateAt) < 0.35f;
+            }
+        }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         static void EnsureQuestTmpKeyboardSupport()
@@ -287,21 +324,88 @@ namespace ABPlayer
 
         void Awake() => EnsureQuestTmpKeyboardSupport();
 
+        void Start() => EnforceManagedKeyboardMode();
+
+        void OnEnable()
+        {
+            EnforceManagedKeyboardMode();
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (UseManagedSystemKeyboard && !ovrEventsSubscribed)
+            {
+                OVRManager.InputFocusLost += OnOvrInputFocusLost;
+                OVRManager.InputFocusAcquired += OnOvrInputFocusAcquired;
+                ovrEventsSubscribed = true;
+            }
+#endif
+        }
+
+        void OnDisable()
+        {
+            pointerDownActive = false;
+            openPending = false;
+            wasFocused = false;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            openForceReopen = false;
+            openIsAutoRetry = false;
+            if (ovrEventsSubscribed)
+            {
+                OVRManager.InputFocusLost -= OnOvrInputFocusLost;
+                OVRManager.InputFocusAcquired -= OnOvrInputFocusAcquired;
+                ovrEventsSubscribed = false;
+            }
+            CloseManagedKeyboardHandleOnly();
+#endif
+        }
+
         internal void Bind(TMP_InputField target)
         {
             if (field == target) return;
-            if (field) field.onEndEdit.RemoveListener(OnFieldEndEdit);
+            if (field)
+            {
+                field.onSelect.RemoveListener(OnFieldSelect);
+                field.onEndEdit.RemoveListener(OnFieldEndEdit);
+            }
             field = target;
-            if (field) field.onEndEdit.AddListener(OnFieldEndEdit);
+            if (field)
+            {
+                field.onSelect.AddListener(OnFieldSelect);
+                field.onEndEdit.AddListener(OnFieldEndEdit);
+                EnforceManagedKeyboardMode();
+            }
         }
 
         void OnDestroy()
         {
-            if (field) field.onEndEdit.RemoveListener(OnFieldEndEdit);
+            OnDisable();
+            if (field)
+            {
+                field.onSelect.RemoveListener(OnFieldSelect);
+                field.onEndEdit.RemoveListener(OnFieldEndEdit);
+            }
+        }
+
+        void EnforceManagedKeyboardMode()
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (field && UseManagedSystemKeyboard && !field.shouldHideSoftKeyboard)
+                field.shouldHideSoftKeyboard = true;
+#endif
+        }
+
+        void OnFieldSelect(string _)
+        {
+            if (!UseManagedSystemKeyboard) return;
+            EnforceManagedKeyboardMode();
+            if (pointerDownActive || closingSession) return;
+            ScheduleManagedOpen(forceReopen: false);
         }
 
         void OnFieldEndEdit(string _)
         {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (!closingSession && managedKeyboard != null)
+                CloseManagedKeyboardHandleOnly();
+#endif
             if (!field || field.isFocused || suppressEndEditClear) return;
             var es = EventSystem.current;
             if (es && !es.alreadySelecting && es.currentSelectedGameObject == field.gameObject)
@@ -311,18 +415,122 @@ namespace ABPlayer
         public void OnPointerDown(PointerEventData eventData)
         {
             if (eventData == null || eventData.button != PointerEventData.InputButton.Left) return;
-            EnsureKeyboardOnInteraction(forceReopenIfHidden: false);
+            if (!CanInteract()) return;
+            EnforceManagedKeyboardMode();
+            lastActivateAt = Time.unscaledTime;
+            if (UseManagedSystemKeyboard)
+            {
+                // Defer opening the OS keyboard until trigger release so Horizon OS focus loss
+                // does not interrupt PointableCanvasModule's press/release lifecycle.
+                pointerDownActive = true;
+                return;
+            }
+            EnsureFallbackKeyboardOnInteraction(forceReopenIfHidden: false);
+        }
+
+        public void OnPointerUp(PointerEventData eventData)
+        {
+            if (eventData == null || eventData.button != PointerEventData.InputButton.Left) return;
+            bool hadPress = pointerDownActive;
+            pointerDownActive = false;
+            if (!UseManagedSystemKeyboard || !hadPress || eventData.dragging || !CanInteract()) return;
+            ActivateFieldOnly();
+            ScheduleManagedOpen(forceReopen: true);
         }
 
         public void OnPointerClick(PointerEventData eventData)
         {
             if (eventData == null || eventData.button != PointerEventData.InputButton.Left) return;
-            EnsureKeyboardOnInteraction(forceReopenIfHidden: false);
+            pointerDownActive = false;
+            if (!CanInteract()) return;
+            if (UseManagedSystemKeyboard)
+            {
+                ActivateFieldOnly();
+                ScheduleManagedOpen(forceReopen: true);
+                return;
+            }
+            EnsureFallbackKeyboardOnInteraction(forceReopenIfHidden: false);
         }
 
-        internal void FocusAndOpenKeyboard() => EnsureKeyboardOnInteraction(forceReopenIfHidden: true);
+        internal void FocusAndOpenKeyboard()
+        {
+            if (!CanInteract()) return;
+            pointerDownActive = false;
+            if (UseManagedSystemKeyboard)
+            {
+                ActivateFieldOnly();
+                ScheduleManagedOpen(forceReopen: true);
+                return;
+            }
+            EnsureFallbackKeyboardOnInteraction(forceReopenIfHidden: true);
+        }
 
-        void EnsureKeyboardOnInteraction(bool forceReopenIfHidden)
+        bool CanInteract() =>
+            field && field.IsActive() && field.IsInteractable() && !field.readOnly &&
+            (UseManagedSystemKeyboard || !field.shouldHideSoftKeyboard);
+
+        void ActivateFieldOnly()
+        {
+            EnforceManagedKeyboardMode();
+            lastActivateAt = Time.unscaledTime;
+            var es = EventSystem.current;
+            if (es && !es.alreadySelecting && es.currentSelectedGameObject != field.gameObject)
+                es.SetSelectedGameObject(field.gameObject);
+            if (!field.isFocused)
+                field.ActivateInputField();
+        }
+
+        void ScheduleManagedOpen(bool forceReopen)
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (!UseManagedSystemKeyboard || !CanInteract()) return;
+            lastActivateAt = Time.unscaledTime;
+            if (managedKeyboard != null && !forceReopen)
+                return;
+            openPending = true;
+            openForceReopen |= forceReopen;
+            openIsAutoRetry = false;
+            openScheduledFrame = Time.frameCount;
+#endif
+        }
+
+        void Update()
+        {
+            if (!field) return;
+            EnforceManagedKeyboardMode();
+
+            bool focusedNow = field.isFocused;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (UseManagedSystemKeyboard)
+            {
+                // Detect programmatic ActivateInputField() calls (e.g. comment reply button or web login).
+                if (focusedNow && !wasFocused && !pointerDownActive && !openPending && managedKeyboard == null && !closingSession)
+                    ScheduleManagedOpen(forceReopen: false);
+
+                // Detect external DeactivateInputField() calls while our managed keyboard is open.
+                if (!focusedNow && wasFocused && managedKeyboard != null && !openPending && !closingSession)
+                    CloseManagedKeyboardHandleOnly();
+
+                wasFocused = focusedNow;
+
+                if (openPending && Time.frameCount > openScheduledFrame)
+                {
+                    bool force = openForceReopen;
+                    bool retry = openIsAutoRetry;
+                    openPending = false;
+                    openForceReopen = false;
+                    openIsAutoRetry = false;
+                    TryOpenManagedKeyboard(force, isAutoRetry: retry);
+                }
+
+                TickManagedKeyboard();
+                return;
+            }
+#endif
+            wasFocused = focusedNow;
+        }
+
+        void EnsureFallbackKeyboardOnInteraction(bool forceReopenIfHidden)
         {
             if (!field || !field.IsActive() || !field.IsInteractable() || field.readOnly || field.shouldHideSoftKeyboard)
                 return;
@@ -361,6 +569,343 @@ namespace ABPlayer
             field.Select();
             field.ActivateInputField();
         }
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+        void OnOvrInputFocusLost()
+        {
+            if (managedKeyboard != null)
+                sawFocusLoss = true;
+        }
+
+        void OnOvrInputFocusAcquired()
+        {
+            if (managedKeyboard != null && sawFocusLoss)
+                sawFocusReturn = true;
+        }
+
+        void TryOpenManagedKeyboard(bool forceReopen, bool isAutoRetry)
+        {
+            if (!CanInteract())
+                return;
+
+            if (activeOwner && activeOwner != this)
+                activeOwner.CloseManagedKeyboardHandleOnly();
+
+            if (managedKeyboard != null)
+            {
+                bool alreadyConfirmedVisible = TouchScreenKeyboard.visible && managedKeyboard.active &&
+                    managedKeyboard.status == TouchScreenKeyboard.Status.Visible;
+                if (!isAutoRetry && alreadyConfirmedVisible && !forceReopen)
+                    return;
+                if (!isAutoRetry && alreadyConfirmedVisible && (Time.unscaledTime - sessionOpenedAt) < 0.45f)
+                    return;
+                CloseManagedKeyboardHandleOnly();
+            }
+
+            ActivateFieldOnly();
+            if (!isAutoRetry)
+                sessionRetryCount = 0;
+
+            originalText = field.text ?? "";
+            lastSyncedText = originalText;
+            sessionOpenedAt = Time.unscaledTime;
+            sawOverlayVisible = false;
+            sawFocusLoss = false;
+            sawFocusReturn = false;
+            textChangedInSession = false;
+            imeNudgedInSession = false;
+
+            bool secure = field.contentType == TMP_InputField.ContentType.Password ||
+                          field.inputType == TMP_InputField.InputType.Password;
+            bool multiline = field.multiLine;
+            bool autocorrect = !secure && field.inputType == TMP_InputField.InputType.AutoCorrect;
+            string placeholder = field.placeholder is TMP_Text ph ? (ph.text ?? "") : "";
+            int limit = Math.Max(0, field.characterLimit);
+
+            try
+            {
+                TouchScreenKeyboard.hideInput = false;
+                // Meta Horizon OS documents TouchScreenKeyboardType.Default as the supported overlay type.
+                managedKeyboard = TouchScreenKeyboard.Open(
+                    originalText,
+                    TouchScreenKeyboardType.Default,
+                    autocorrect,
+                    multiline,
+                    secure,
+                    false,
+                    placeholder,
+                    limit);
+            }
+            catch (Exception ex)
+            {
+                managedKeyboard = null;
+                Debug.LogWarning($"[QuestKeyboard] TouchScreenKeyboard.Open failed: {ex.GetType().Name}: {ex.Message}");
+            }
+
+            if (managedKeyboard != null)
+            {
+                activeOwner = this;
+                Debug.Log($"[QuestKeyboard] open field={field.name} model={SystemInfo.deviceModel} supported={TouchScreenKeyboard.isSupported} inPlace={TouchScreenKeyboard.isInPlaceEditingAllowed} status={managedKeyboard.status} retry={sessionRetryCount}");
+                if (isAutoRetry)
+                    NudgeAndroidSoftInput();
+            }
+            else
+            {
+                Debug.LogWarning($"[QuestKeyboard] open returned null field={field.name} model={SystemInfo.deviceModel} supported={TouchScreenKeyboard.isSupported} inPlace={TouchScreenKeyboard.isInPlaceEditingAllowed} retry={sessionRetryCount}");
+            }
+        }
+
+        void TickManagedKeyboard()
+        {
+            if (managedKeyboard == null || !field) return;
+
+            // Keep keyboard buffer in sync if caller updated field.text via SetTextWithoutNotify.
+            string fieldNow = field.text ?? "";
+            if (!string.Equals(fieldNow, lastSyncedText, StringComparison.Ordinal))
+            {
+                lastSyncedText = fieldNow;
+                originalText = fieldNow;
+                try { managedKeyboard.text = fieldNow; }
+                catch { }
+            }
+
+            bool inlineNewlineSubmit = SyncKeyboardTextToField();
+            if (inlineNewlineSubmit)
+            {
+                FinishManagedSession(ManagedKeyboardTickAction.CommitAndClose);
+                return;
+            }
+
+            bool globalVisible = TouchScreenKeyboard.visible;
+            if (globalVisible)
+                sawOverlayVisible = true;
+
+            var status = MapStatus(managedKeyboard.status);
+            float elapsed = Time.unscaledTime - sessionOpenedAt;
+            var action = CatalogPaginationRules.EvaluateManagedKeyboardTick(
+                elapsedSeconds: elapsed,
+                status: status,
+                keyboardActive: managedKeyboard.active,
+                globalVisible: globalVisible,
+                sawOverlayVisible: sawOverlayVisible,
+                sawFocusLoss: sawFocusLoss,
+                sawFocusReturn: sawFocusReturn,
+                textChanged: textChangedInSession,
+                imeNudged: imeNudgedInSession,
+                retryCount: sessionRetryCount);
+
+            switch (action)
+            {
+                case ManagedKeyboardTickAction.KeepOpen:
+                    return;
+                case ManagedKeyboardTickAction.NudgeIme:
+                    imeNudgedInSession = true;
+                    NudgeAndroidSoftInput();
+                    return;
+                case ManagedKeyboardTickAction.RetryReopen:
+                    sessionRetryCount++;
+                    Debug.Log($"[QuestKeyboard] cold-start retry field={field.name} elapsed={elapsed:F2}s status={status} active={managedKeyboard.active} visible={globalVisible} focusLost={sawFocusLoss} retry={sessionRetryCount}");
+                    CloseManagedKeyboardHandleOnly();
+                    openPending = true;
+                    openForceReopen = true;
+                    openIsAutoRetry = true;
+                    openScheduledFrame = Time.frameCount;
+                    return;
+                default:
+                    FinishManagedSession(action);
+                    return;
+            }
+        }
+
+        bool SyncKeyboardTextToField()
+        {
+            if (managedKeyboard == null || !field) return false;
+            string raw;
+            try { raw = managedKeyboard.text ?? ""; }
+            catch { return false; }
+
+            bool submitOnNewline = false;
+            if (!field.multiLine && (raw.IndexOf('\n') >= 0 || raw.IndexOf('\r') >= 0))
+            {
+                submitOnNewline = true;
+                raw = raw.Replace("\r", "").Replace("\n", "");
+            }
+
+            if (field.characterLimit > 0 && raw.Length > field.characterLimit)
+            {
+                raw = raw.Substring(0, field.characterLimit);
+                try { managedKeyboard.text = raw; }
+                catch { }
+            }
+
+            if (!string.Equals(raw, lastSyncedText, StringComparison.Ordinal))
+            {
+                lastSyncedText = raw;
+                textChangedInSession = true;
+                if (!string.Equals(field.text ?? "", raw, StringComparison.Ordinal))
+                    field.text = raw;
+            }
+            return submitOnNewline;
+        }
+
+        void FinishManagedSession(ManagedKeyboardTickAction action)
+        {
+            if (closingSession) return;
+            closingSession = true;
+            try
+            {
+                if (action == ManagedKeyboardTickAction.CancelAndClose)
+                {
+                    if (field && field.restoreOriginalTextOnEscape)
+                    {
+                        lastSyncedText = originalText;
+                        if (!string.Equals(field.text ?? "", originalText, StringComparison.Ordinal))
+                            field.text = originalText;
+                    }
+                    else
+                    {
+                        SyncKeyboardTextToField();
+                    }
+                }
+                else
+                {
+                    SyncKeyboardTextToField();
+                }
+
+                CloseManagedKeyboardHandleOnly();
+
+                if (!field) return;
+                if (action == ManagedKeyboardTickAction.CommitAndClose && !field.multiLine)
+                {
+                    field.onSubmit?.Invoke(field.text ?? "");
+                }
+
+                if (field && field.isFocused)
+                    field.DeactivateInputField(clearSelection: true);
+
+                var es = EventSystem.current;
+                if (es && !es.alreadySelecting && field && es.currentSelectedGameObject == field.gameObject)
+                    es.SetSelectedGameObject(null);
+            }
+            finally
+            {
+                closingSession = false;
+                wasFocused = field && field.isFocused;
+            }
+        }
+
+        void CloseManagedKeyboardHandleOnly()
+        {
+            if (activeOwner == this)
+                activeOwner = null;
+            if (managedKeyboard == null) return;
+            var kb = managedKeyboard;
+            managedKeyboard = null;
+            try { kb.active = false; }
+            catch { }
+        }
+
+        static ManagedKeyboardStatus MapStatus(TouchScreenKeyboard.Status status) => status switch
+        {
+            TouchScreenKeyboard.Status.Done => ManagedKeyboardStatus.Done,
+            TouchScreenKeyboard.Status.Canceled => ManagedKeyboardStatus.Canceled,
+            TouchScreenKeyboard.Status.LostFocus => ManagedKeyboardStatus.LostFocus,
+            _ => ManagedKeyboardStatus.Visible
+        };
+
+        /// <summary>
+        /// Unity's SoftInputDialog calls InputMethodManager.showSoftInput(edit, 0) once and discards
+        /// the boolean result. On Quest 3S / cold or third-party IMEs this can leave the dialog open
+        /// with no visible keyboard. Restarting input on the focused editor view wakes the IME service.
+        /// </summary>
+        static void NudgeAndroidSoftInput()
+        {
+            try
+            {
+                using var unity = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
+                using var activity = unity.GetStatic<AndroidJavaObject>("currentActivity");
+                if (activity == null) return;
+                activity.Call("runOnUiThread", new AndroidJavaRunnable(() =>
+                {
+                    try
+                    {
+                        using var uiUnity = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
+                        using var uiActivity = uiUnity.GetStatic<AndroidJavaObject>("currentActivity");
+                        if (uiActivity == null) return;
+                        using var inspector = new AndroidJavaClass("android.view.inspector.WindowInspector");
+                        using var roots = inspector.CallStatic<AndroidJavaObject>("getGlobalWindowViews");
+                        using var imm = uiActivity.Call<AndroidJavaObject>("getSystemService", "input_method");
+                        if (roots == null || imm == null) return;
+                        using var viewGroupClass = new AndroidJavaClass("android.view.ViewGroup");
+                        IntPtr viewGroupRawClass = viewGroupClass.GetRawClass();
+                        int count = roots.Call<int>("size");
+                        for (int i = count - 1; i >= 0; i--)
+                        {
+                            using var root = roots.Call<AndroidJavaObject>("get", i);
+                            if (root == null) continue;
+                            var edit = FindTextEditorView(root, viewGroupRawClass, depth: 0);
+                            if (edit == null) continue;
+                            try
+                            {
+                                edit.Call<bool>("requestFocus");
+                                imm.Call("restartInput", edit);
+                                bool shown = imm.Call<bool>("showSoftInput", edit, 0);
+                                if (!shown)
+                                    shown = imm.Call<bool>("showSoftInput", edit, 1);
+                                Debug.Log($"[QuestKeyboard] IME nudge restartInput+showSoftInput shown={shown}");
+                                return;
+                            }
+                            finally
+                            {
+                                if (!ReferenceEquals(edit, root)) edit.Dispose();
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning($"[QuestKeyboard] IME nudge failed: {ex.GetType().Name}");
+                    }
+                }));
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[QuestKeyboard] IME nudge dispatch failed: {ex.GetType().Name}");
+            }
+        }
+
+        static AndroidJavaObject FindTextEditorView(AndroidJavaObject view, IntPtr viewGroupRawClass, int depth)
+        {
+            if (view == null || depth > 8) return null;
+            if (depth == 0)
+            {
+                var focused = view.Call<AndroidJavaObject>("findFocus");
+                if (focused != null)
+                {
+                    if (focused.Call<bool>("onCheckIsTextEditor"))
+                        return focused;
+                    focused.Dispose();
+                }
+            }
+            if (view.Call<bool>("onCheckIsTextEditor"))
+                return view;
+            if (viewGroupRawClass == IntPtr.Zero || !AndroidJNI.IsInstanceOf(view.GetRawObject(), viewGroupRawClass))
+                return null;
+            int childCount = view.Call<int>("getChildCount");
+            for (int i = 0; i < childCount; i++)
+            {
+                var child = view.Call<AndroidJavaObject>("getChildAt", i);
+                if (child == null) continue;
+                var found = FindTextEditorView(child, viewGroupRawClass, depth + 1);
+                if (found != null)
+                {
+                    if (!ReferenceEquals(found, child)) child.Dispose();
+                    return found;
+                }
+                child.Dispose();
+            }
+            return null;
+        }
+#endif
     }
     internal sealed class CatalogTagInk : MonoBehaviour
     {

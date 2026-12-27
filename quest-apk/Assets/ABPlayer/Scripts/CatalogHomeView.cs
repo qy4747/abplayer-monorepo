@@ -159,6 +159,7 @@ namespace ABPlayer
             CloseSearchSuggestions();
             CloseComicReader(false);
             CleanupLoungeState();
+            CloseBrowser(refreshRail: false);
             ClosePhoto(false);
             DisposePhotoResources();
             CleanupExternalPopupState();
@@ -319,6 +320,12 @@ namespace ABPlayer
             Remember();
             var vm=PlayerApp.GetViewModel();
             if(route=="settings"){ vm.SwitchToSettingsView(); return; }
+            if (route == "browser")
+            {
+                if (!visible) vm.SwitchToSearchView();
+                OpenBrowser();
+                return;
+            }
             var caps = Repository.Capabilities;
             if(route=="tasks" && !caps.CanShowTasks) route="bilibili";
             if(route=="local" && !caps.CanShowAvmLibrary)
@@ -408,6 +415,7 @@ namespace ABPlayer
         }
         internal void InvalidateAccountFavorites()
         {
+            InvalidateBiliMusic();
             if (!states.TryGetValue("bilibili/favorite", out var favorites)) return;
             favorites.Invalidate();
             if (!InTasks && Source == "bilibili" && ReferenceEquals(State, favorites))
@@ -429,6 +437,8 @@ namespace ABPlayer
             lastBiliMid = bili.Mid;
             if (identityChanged)
             {
+                LoungeAudioController.Instance?.OnBiliAccountChanged();
+                InvalidateBiliMusic();
                 if (Drawer && Drawer.CommentsOpen) Drawer.Close();
                 InvalidateBilibiliStates(resetFavFolder: true);
             }
@@ -1256,6 +1266,7 @@ namespace ABPlayer
             if (IsComicReaderOpen) { CloseComicReader(true); return true; }
             if (photo != null) { ClosePhoto(true); return true; }
             if (suggestBar) { DismissSearchSuggestions(); return true; }
+            if (ExitBrowserHtml5Fullscreen()) return true;
             if(popover){ ClosePopup(); return true; }
             if (DismissLoungeOverlay()) return true;
             if (DismissEmbyOverlay()) return true;
@@ -1302,6 +1313,7 @@ namespace ABPlayer
         }
         public void ClosePopup()
         {
+            CloseBrowser();
             CleanupExternalPopupState();
             CleanupCloudDrivePopupState();
             CleanupEmbyPopupState();

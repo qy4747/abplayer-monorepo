@@ -170,7 +170,7 @@ public static class ABPlayerPicoRig
             fields.FindProperty("_activeState").objectReferenceValue != selector ||
             fields.FindProperty("_selector").objectReferenceValue != selector ||
             tracker.FindProperty("_activeState").objectReferenceValue != selector ||
-            (selector is PicoGazePinch && origin != selector.transform))
+            (selector is PicoGazePinch && (origin != selector.transform || fields.FindProperty("_maxIterationsPerFrame").intValue < 3)))
             throw new InvalidOperationException($"Invalid PICO input binding on {ray.name}.");
     }
 
@@ -180,6 +180,19 @@ public static class ABPlayerPicoRig
         InputDetector.CheckControllerRecovery();
         PicoGazePinch.CheckSelection();
         PicoScrollMotion.Check();
+        // Verify gaze video single-tap menu toggle vs rapid double-tap play/pause.
+        float lastTap = float.NegativeInfinity;
+        bool preTapImmersive = false;
+        if (UIController.ResolveGazeVideoClick(true, true, true, 1.0f, ref lastTap, ref preTapImmersive) != UIController.GazeVideoClickAction.ShowMenu)
+            throw new InvalidOperationException("First gaze screen tap while immersive must show menu.");
+        if (UIController.ResolveGazeVideoClick(false, true, true, 1.25f, ref lastTap, ref preTapImmersive) != UIController.GazeVideoClickAction.TogglePlayPauseRestoreImmersive)
+            throw new InvalidOperationException("Rapid double gaze tap on screen must toggle play/pause and restore immersive.");
+        if (UIController.ResolveGazeVideoClick(true, true, true, 1.45f, ref lastTap, ref preTapImmersive) != UIController.GazeVideoClickAction.ShowMenu)
+            throw new InvalidOperationException("Third tap after double-tap must not chain into another double-tap.");
+        if (UIController.ResolveGazeVideoClick(false, true, true, 2.2f, ref lastTap, ref preTapImmersive) != UIController.GazeVideoClickAction.HideMenu)
+            throw new InvalidOperationException("Slow second gaze screen tap must hide menu without pausing.");
+        if (UIController.ResolveGazeVideoClick(true, true, true, 2.4f, ref lastTap, ref preTapImmersive) != UIController.GazeVideoClickAction.TogglePlayPauseKeepChrome)
+            throw new InvalidOperationException("Rapid double gaze tap from visible chrome must pause and keep chrome.");
         CheckRoomMask();
         Debug.Log("[ABPlayerPicoRig] Input checks passed: controller bindings/relock, gaze jitter/saccades/fallback, pinch/drag/rearm, scroll release and flick travel.");
         if (PicoGazePinch.PinchState(.028f, false) || !PicoGazePinch.PinchState(.028f, true) ||
@@ -276,6 +289,11 @@ public static class ABPlayerPicoRig
         else if (dependents.arraySize != 0)
             throw new InvalidOperationException("Unexpected PICO hand ray dependents: " + ray.name);
         Assign(ray, "_rayOrigin", node);
+        var serializedRay = new SerializedObject(ray);
+        // Allow Disabled -> Normal -> Hover -> Select in one frame so gaze handoff
+        // and quick hand pinches never stall across multiple frames.
+        serializedRay.FindProperty("_maxIterationsPerFrame").intValue = 3;
+        serializedRay.ApplyModifiedPropertiesWithoutUndo();
         EditorUtility.SetDirty(pinch);
         return pinch;
     }

@@ -42,8 +42,9 @@ namespace ABPlayer
         Slider strengthSlider, convergenceSlider, contrastSlider, adaptiveSlider;
         TMP_Text strengthValue, convergenceValue, contrastValue, adaptiveValue;
         Button filterToggleButton, smoothToggleButton, edgeBlendToggleButton;
+        CanvasGroup contrastRowGroup, adaptiveRowGroup, filterRowGroup, smoothRowGroup, edgeBlendRowGroup;
         Button resetButton, finishDemoButton;
-        TMP_Text footerHint;
+        TMP_Text rightHint, footerHint;
 
         OnDeviceDepthController subscribedDepth;
         bool syncing;
@@ -186,7 +187,7 @@ namespace ABPlayer
                 });
 
             // Depth Contrast slider: 50..160 (0.50x..1.60x, default 100 = 1.00x)
-            BuildSliderRow(
+            contrastRowGroup = BuildSliderRow(
                 "深度对比度", "DepthContrast",
                 LeftLabelX, LeftControlX, 280f, 94f, 182f, 64f,
                 minVal: 50, maxVal: 160, neutralVal: 100, step: 5, style,
@@ -211,7 +212,7 @@ namespace ABPlayer
             Box(leftHint.rectTransform, LeftLabelX, 328f, 424f, 40f);
 
             // ---- Right Column: Adaptive Contrast & Post Filters ----
-            BuildSliderRow(
+            adaptiveRowGroup = BuildSliderRow(
                 "自适应对比度", "DepthAdaptive",
                 RightLabelX, RightControlX, 78f, 118f, 134f, 54f,
                 minVal: 0, maxVal: 100, neutralVal: 50, step: 5, style,
@@ -231,7 +232,7 @@ namespace ABPlayer
 
             filterToggleButton = BuildToggleRow(
                 "深度滤镜", "时域防抖", "DepthFilterToggle",
-                132f, style, () =>
+                132f, style, out filterRowGroup, () =>
                 {
                     var ctrl = ResolveDepthController();
                     if (!ctrl) return;
@@ -241,7 +242,7 @@ namespace ABPlayer
 
             smoothToggleButton = BuildToggleRow(
                 "平滑", "柔化边缘", "DepthSmoothToggle",
-                184f, style, () =>
+                184f, style, out smoothRowGroup, () =>
                 {
                     var ctrl = ResolveDepthController();
                     if (!ctrl) return;
@@ -251,7 +252,7 @@ namespace ABPlayer
 
             edgeBlendToggleButton = BuildToggleRow(
                 "边缘融合", "画框防双影", "DepthEdgeBlendToggle",
-                236f, style, () =>
+                236f, style, out edgeBlendRowGroup, () =>
                 {
                     var ctrl = ResolveDepthController();
                     if (!ctrl) return;
@@ -259,7 +260,7 @@ namespace ABPlayer
                     ctrl.SetEdgeBlendEnabled(!ctrl.EdgeBlendEnabled, persist: true);
                 });
 
-            var rightHint = PanelText(front, "Advanced filter hint",
+            rightHint = PanelText(front, "Advanced filter hint",
                 "右侧滤镜与融合项默认开启，可保持静止字幕稳定与轮廓顺滑；关闭后边缘更锐利，但可能出现轻微抖动或折痕。",
                 13.5f, style.muted);
             rightHint.textWrappingMode = TextWrappingModes.Normal;
@@ -286,48 +287,72 @@ namespace ABPlayer
             finishDemoButton.gameObject.SetActive(false);
         }
 
-        void BuildSliderRow(
+        CanvasGroup BuildSliderRow(
             string label, string idPrefix,
             float labelX, float controlX, float y, float labelWidth, float sliderWidth, float readoutWidth,
             int minVal, int maxVal, int neutralVal, int step, CatalogAppearance style,
             out Slider slider, out TMP_Text readout,
             Action<float> onValueChanged, Action<int> onStep)
         {
-            RowLabel(front, label, labelX, y + 2f, labelWidth);
-
             const float btnW = 30f;
             const float gap = 5f;
-            var minus = PillButton(front, "-", () => onStep?.Invoke(-step), style, false, false, 20f);
+            float relControlX = controlX - labelX;
+            float rowWidth = relControlX + btnW * 2f + gap * 2f + sliderWidth + 4f + readoutWidth;
+            var row = Rect(front, idPrefix + "Row");
+            Box(row, labelX, y, rowWidth, 36f);
+            var group = row.gameObject.AddComponent<CanvasGroup>();
+
+            RowLabel(row, label, 0f, 2f, labelWidth);
+
+            var minus = PillButton(row, "-", () => onStep?.Invoke(-step), style, false, false, 20f);
             minus.name = idPrefix + "-";
             var minusTxt = minus.GetComponentInChildren<TMP_Text>(true);
             if (minusTxt) minusTxt.fontStyle = FontStyles.Bold;
-            Box((RectTransform)minus.transform, controlX, y + 1f, btnW, 34f);
+            Box((RectTransform)minus.transform, relControlX, 1f, btnW, 34f);
 
-            slider = BuildSlider(front, idPrefix + "Slider",
-                controlX + btnW + gap, y + 1f, sliderWidth, 34f,
+            slider = BuildSlider(row, idPrefix + "Slider",
+                relControlX + btnW + gap, 1f, sliderWidth, 34f,
                 minVal, maxVal, neutralVal, onValueChanged);
 
-            var plus = PillButton(front, "+", () => onStep?.Invoke(step), style, false, false, 20f);
+            var plus = PillButton(row, "+", () => onStep?.Invoke(step), style, false, false, 20f);
             plus.name = idPrefix + "+";
             var plusTxt = plus.GetComponentInChildren<TMP_Text>(true);
             if (plusTxt) plusTxt.fontStyle = FontStyles.Bold;
-            Box((RectTransform)plus.transform, controlX + btnW + gap + sliderWidth + gap, y + 1f, btnW, 34f);
+            Box((RectTransform)plus.transform, relControlX + btnW + gap + sliderWidth + gap, 1f, btnW, 34f);
 
-            readout = PanelText(front, idPrefix + "Value", "", 15.5f, new Color(1f, 1f, 1f, .94f));
+            readout = PanelText(row, idPrefix + "Value", "", 15.5f, new Color(1f, 1f, 1f, .94f));
             readout.alignment = TextAlignmentOptions.MidlineRight;
-            Box(readout.rectTransform, controlX + btnW * 2f + gap * 2f + sliderWidth + 4f, y + 1f, readoutWidth, 34f);
+            Box(readout.rectTransform, relControlX + btnW * 2f + gap * 2f + sliderWidth + 4f, 1f, readoutWidth, 34f);
+            return group;
         }
 
-        Button BuildToggleRow(string label, string subCaption, string buttonName, float y, CatalogAppearance style, Action onClick)
+        Button BuildToggleRow(string label, string subCaption, string buttonName, float y, CatalogAppearance style,
+            out CanvasGroup rowGroup, Action onClick)
         {
-            RowLabel(front, label, RightLabelX, y + 4f, 108f);
-            var sub = PanelText(front, buttonName + "Sub", subCaption, 14f, style.muted);
-            Box(sub.rectTransform, RightLabelX + 110f, y + 6f, 136f, 26f);
+            float rowWidth = PanelSize.x - PadX - RightLabelX;
+            var row = Rect(front, buttonName + "Row");
+            Box(row, RightLabelX, y, rowWidth, 38f);
+            rowGroup = row.gameObject.AddComponent<CanvasGroup>();
 
-            var btn = PillButton(front, "开", onClick, style, true, false, 16f);
+            RowLabel(row, label, 0f, 4f, 108f);
+            var sub = PanelText(row, buttonName + "Sub", subCaption, 14f, style.muted);
+            Box(sub.rectTransform, 110f, 6f, 136f, 26f);
+
+            var btn = PillButton(row, "开", onClick, style, true, false, 16f);
             btn.name = buttonName;
-            Box((RectTransform)btn.transform, PanelSize.x - PadX - 106f, y, 106f, 38f);
+            Box((RectTransform)btn.transform, rowWidth - 106f, 0f, 106f, 38f);
             return btn;
+        }
+
+        static void SetRowEnabled(CanvasGroup group, bool enabled)
+        {
+            if (!group) return;
+            group.alpha = enabled ? 1f : 0.36f;
+            group.interactable = enabled;
+            group.blocksRaycasts = enabled;
+            var selectables = group.GetComponentsInChildren<Selectable>(true);
+            for (int i = 0; i < selectables.Length; i++)
+                selectables[i].interactable = enabled;
         }
 
         static void RowLabel(RectTransform parent, string text, float x, float y, float width)
@@ -468,6 +493,7 @@ namespace ABPlayer
             try
             {
                 bool onDeviceActive = manager && manager.IsOnDevice3DActive;
+                bool nativeMono = player && player.UsesPicoMono2StereoMode;
                 if (toggle3DButton)
                 {
                     SetToggleButtonState(toggle3DButton, onDeviceActive);
@@ -476,7 +502,7 @@ namespace ABPlayer
                 if (toggle3DStatus)
                 {
                     toggle3DStatus.text = onDeviceActive
-                        ? $"当前：{ctrl.ActivePresetSummaryLabel()}"
+                        ? (nativeMono ? $"原生 NPU · {ctrl.ActivePresetSummaryLabel()}" : $"当前：{ctrl.ActivePresetSummaryLabel()}")
                         : "当前：2D 对比中";
                 }
 
@@ -504,6 +530,19 @@ namespace ABPlayer
                 SetToggleButtonState(filterToggleButton, ctrl.DepthFilterEnabled);
                 SetToggleButtonState(smoothToggleButton, ctrl.SmoothingEnabled);
                 SetToggleButtonState(edgeBlendToggleButton, ctrl.EdgeBlendEnabled);
+
+                SetRowEnabled(contrastRowGroup, !nativeMono);
+                SetRowEnabled(adaptiveRowGroup, !nativeMono);
+                SetRowEnabled(filterRowGroup, !nativeMono);
+                SetRowEnabled(smoothRowGroup, !nativeMono);
+                SetRowEnabled(edgeBlendRowGroup, !nativeMono);
+
+                if (rightHint)
+                {
+                    rightHint.text = nativeMono
+                        ? "当前使用 Space Pro 原生 NPU 引擎：深度对比度、自适应对比度与右侧后处理滤镜由 NPU 内置管理，已置灰；左侧预设、强度与会聚实时生效。"
+                        : "右侧滤镜与融合项默认开启，可保持静止字幕稳定与轮廓顺滑；关闭后边缘更锐利，但可能出现轻微抖动或折痕。";
+                }
 
                 if (resetButton) resetButton.interactable = !ctrl.IsAllDefaults;
 

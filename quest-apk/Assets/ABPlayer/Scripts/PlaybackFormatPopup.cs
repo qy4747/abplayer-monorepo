@@ -74,6 +74,7 @@ namespace ABPlayer
         RectTransform vrViewRow, vrZoomRow, ai3DRow, depthPresetRow, disparityRow, partRow, partPillsHost, bottomDivider, viewModeRow;
 #if ABPLAYER_PICO
         RectTransform picoSharpnessRow;
+        CanvasGroup picoSharpnessGroup;
         readonly Button[] picoSharpnessButtons = new Button[OnDeviceDepthController.PicoSharpnessCount];
 #endif
         TMP_Text zoomReadout, disparityReadout, bottomHint;
@@ -305,6 +306,7 @@ namespace ABPlayer
             Box((RectTransform)advancedDepthButton.transform, ControlX + 350f, 2f, ControlWidth - 350f, 38f);
 #if ABPLAYER_PICO
             picoSharpnessRow = CreateRowContainer("PICO深度边缘行", 42f);
+            picoSharpnessGroup = picoSharpnessRow.gameObject.AddComponent<CanvasGroup>();
             RowLabel(picoSharpnessRow, "深度边缘", PadX, 5f);
             float psGap = 10f;
             float psW = (ControlWidth - psGap * (OnDeviceDepthController.PicoSharpnessCount - 1)) / OnDeviceDepthController.PicoSharpnessCount;
@@ -1108,7 +1110,9 @@ namespace ABPlayer
                         : showPacking
                             ? (sourceStereo == 2 ? "画面偏扁时选半高，偏高时选全高" : "画面偏窄时选半宽，偏宽时选全宽")
                         : showAi3D
-                            ? (onDeviceActive ? "当前：端侧 3D（头显本地推理，离线可用）"
+                            ? (onDeviceActive ? (player.IsPicoMono2StereoActive
+                                    ? "当前：端侧 3D（Space Pro 原生 NPU，离线可用；深度边缘由 NPU 内置管理）"
+                                    : "当前：端侧 3D（头显本地推理，离线可用）")
                                 : rtxActive ? (manager.IsPcRealtimePlayback
                                     ? "当前：电脑实时 3D（边转边看，支持拖动，完成后自动转为缓存 3D）"
                                     : "当前：缓存 3D（电脑完整离线缓存，拖动零等待）")
@@ -1118,9 +1122,20 @@ namespace ABPlayer
             }
 
 #if ABPLAYER_PICO
+            bool nativeMono = player.UsesPicoMono2StereoMode;
             int activeSharpness = OnDeviceDepthController.PicoDepthSharpness;
             for (int i = 0; i < picoSharpnessButtons.Length; i++)
-                if (picoSharpnessButtons[i]) SetPillSelected(picoSharpnessButtons[i], i == activeSharpness);
+            {
+                if (!picoSharpnessButtons[i]) continue;
+                SetPillSelected(picoSharpnessButtons[i], !nativeMono && i == activeSharpness);
+                picoSharpnessButtons[i].interactable = !nativeMono;
+            }
+            if (picoSharpnessGroup)
+            {
+                picoSharpnessGroup.alpha = nativeMono ? 0.36f : 1f;
+                picoSharpnessGroup.interactable = !nativeMono;
+                picoSharpnessGroup.blocksRaycasts = !nativeMono;
+            }
 #endif
 
             UpdateDynamicLayout(inPano, showCurvature, showAi3D, showDepthPreset, showAi3D && onDeviceActive, showDisparity, showPacking);

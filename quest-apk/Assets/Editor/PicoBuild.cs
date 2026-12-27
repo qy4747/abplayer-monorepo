@@ -11,6 +11,7 @@ using UnityEditor.Build.Reporting;
 using UnityEditor.SceneManagement;
 using UnityEngine.XR.OpenXR;
 using Newtonsoft.Json.Linq;
+using ABPlayer.SceneKit;
 
 namespace ABPlayer.Editor
 {
@@ -77,6 +78,62 @@ namespace ABPlayer.Editor
             {
                 UnityEngine.Object.DestroyImmediate(panel.gameObject);
                 UnityEngine.Object.DestroyImmediate(root);
+            }
+        }
+
+        // No ABP animator parameters or eye-tracking hardware. Head gaze must still reach the cast.
+        static void CheckCreatorMotion()
+        {
+            var room = new GameObject("PICO creator motion check");
+            var controller = new UnityEditor.Animations.AnimatorController();
+            var idle = new AnimationClip { name = "Idle" };
+            try
+            {
+                var eye = Interaction.CommonData.GetOVRCameraRig().centerEyeAnchor;
+                room.transform.SetPositionAndRotation(eye.position - Vector3.up * .06f, eye.rotation);
+                var actor = new GameObject("Actor");
+                actor.transform.SetParent(room.transform, false);
+                new GameObject("Head").transform.SetParent(actor.transform, false);
+                controller.AddLayer("Base Layer");
+                controller.AddMotion(idle);
+                var animator = actor.AddComponent<Animator>();
+                animator.runtimeAnimatorController = controller;
+                animator.Update(0);
+                _ = new CreatorScenes.Motion(room, "{}");
+                if (room.GetComponent<SceneDirector>()) throw new BuildFailedException("Unexpected director on legacy room");
+
+                const string cast = @"{""director"":{""version"":1,""gap"":12,
+                    ""actors"":[{""id"":""a"",""path"":""Actor"",""head"":""Head"",""z"":1,""posture"":""rest""}],
+                    ""postures"":[{""id"":""rest"",""actor"":""a"",""clip"":""idle""}],
+                    ""clips"":[{""id"":""idle"",""actor"":""a"",""animation"":""Idle"",""seconds"":2,""loop"":true}],
+                    ""acts"":[{""id"":""noticed"",""on"":""look:a"",""priority"":1,""cast"":[{""actor"":""a"",""steps"":[{""hold"":1}]}]},
+                              {""id"":""visit"",""visit"":true,""cast"":[{""actor"":""a"",""steps"":[{""hold"":1.3}]}]}]}}";
+                var motion = new CreatorScenes.Motion(room, cast, cast.Replace("Head", "Missing"));
+                var director = room.GetComponent<SceneDirector>();
+                if (!director || director.Stage.Actors.Length != 1)
+                    throw new BuildFailedException("Failed to recover the bundled director");
+                motion.Tick(default, false, 0);
+                for (int i = 0; i < 4; i++) director.Step(.08f);
+                var a = director.Stage.Actors[0];
+                if (!director.FocusHead || a.Act != null || director.PetHead)
+                    throw new BuildFailedException("A glance should acknowledge the viewer before a larger reaction");
+                director.Sense(eye.position, eye.forward, eye.position + eye.forward * .48f, null, false);
+                for (int i = 0; i < 4; i++) director.Step(.08f);
+                if (!director.PetHead || a.Act != "visit") throw new BuildFailedException("Missed seated reach");
+                director.Sense(eye.position, -eye.forward, null, null, false);
+                for (int i = 0; i < 4; i++) director.Step(.08f);
+                motion.Tick(default, false, 0);
+                for (int i = 0; i < 8; i++) director.Step(.08f);
+                if (a.Act != "visit") throw new BuildFailedException("Gaze interrupted an active visit");
+                for (int i = 0; i < 5; i++) director.Step(.08f);
+                if (a.Act != "noticed") throw new BuildFailedException("Lost gaze at the end of a visit");
+                Debug.Log("[ABPlayerPICO] Creator scene fallback, gaze and seated reach verified");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(room);
+                UnityEngine.Object.DestroyImmediate(controller);
+                UnityEngine.Object.DestroyImmediate(idle);
             }
         }
 
@@ -182,6 +239,7 @@ namespace ABPlayer.Editor
             EditorUtility.SetDirty(camera);
             PicoCameraFeature.CheckCalibration();
             DanmakuController.CheckPicoDanmakuClock();
+            SubtitleFont.CheckCatalogFallback();
             var features = settings.GetFeatures().Where(f => f && f.enabled).Select(f => f.GetType().Name).ToArray();
             if (features.Contains("PICOSceneCapture") || features.Contains("PICOSpatialAnchor"))
                 throw new BuildFailedException("Spatial permission must be deferred until room lighting is requested");
@@ -192,6 +250,7 @@ namespace ABPlayer.Editor
                 if (!features.Contains(name)) throw new BuildFailedException("Missing feature " + name);
             var scene = EditorSceneManager.OpenScene(Scene);
             ABPlayerPicoRig.Configure(scene);
+            CheckCreatorMotion();
             CheckAmbience();
             CheckMusicStageStraightAlpha();
             if (scene.GetRootGameObjects().SelectMany(root => root.GetComponentsInChildren<AudioListener>())

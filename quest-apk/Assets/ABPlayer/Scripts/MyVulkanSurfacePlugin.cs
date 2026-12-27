@@ -157,7 +157,83 @@ namespace ABPlayer
         public bool OnDevice3DMeshActive { get; private set; }
         private bool onDevice3DOverlayPresenting;
         private bool stereoUpgradeHandoffActive;
+        private bool picoMono2StereoSupportResolved;
+        private bool picoMono2StereoSupported;
+        static readonly int PropStereoConvergenceShift = Shader.PropertyToID("_StereoConvergenceShift");
         public bool OnDevice3DActive => OnDevice3DOverlayActive || OnDevice3DMeshActive;
+        public bool IsPicoMono2StereoAvailable
+        {
+            get
+            {
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+                if (!picoMono2StereoSupportResolved)
+                {
+                    var api = PlayerAPI;
+                    if (api != null)
+                    {
+                        try
+                        {
+                            picoMono2StereoSupported = api.Call<bool>("IsPicoMono2StereoSupported");
+                            picoMono2StereoSupportResolved = true;
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogWarning($"[MyVulkanSurfacePlugin] PlayerAPI.IsPicoMono2StereoSupported failed: {e.Message}");
+                            picoMono2StereoSupported = false;
+                        }
+                    }
+                }
+                return picoMono2StereoSupported;
+#else
+                return false;
+#endif
+            }
+        }
+        public bool IsPicoMono2StereoActive =>
+            OnDevice3DActive && onDeviceDepth &&
+            string.Equals(onDeviceDepth.ActiveBackendName, "PicoMono2Stereo", StringComparison.Ordinal);
+        public bool UsesPicoMono2StereoMode
+        {
+            get
+            {
+#if ABPLAYER_PICO
+                if (IsPicoMono2StereoActive) return true;
+                if (!IsPicoMono2StereoAvailable) return false;
+                if (OnDevice3DActive && onDeviceDepth &&
+                    !string.Equals(onDeviceDepth.ActiveBackendName, "PicoMono2Stereo", StringComparison.Ordinal) &&
+                    !string.Equals(onDeviceDepth.ActiveBackendName, "Initializing", StringComparison.Ordinal) &&
+                    !string.Equals(onDeviceDepth.ActiveBackendName, "None", StringComparison.Ordinal))
+                    return false;
+                return true;
+#else
+                return false;
+#endif
+            }
+        }
+        public sbyte[] InferPicoMono2StereoPhoto(sbyte[] rgbaBytes, int width, int height, float strength)
+        {
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            if (rgbaBytes == null || width < 100 || height < 100) return null;
+            var api = _playerAPI;
+            if (api == null) return null;
+            if (AndroidJNI.AttachCurrentThread() != 0) return null;
+            try
+            {
+                return api.Call<sbyte[]>("InferMono2StereoPhoto", rgbaBytes, width, height, strength);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[MyVulkanSurfacePlugin] PlayerAPI.InferMono2StereoPhoto failed: {e.Message}");
+                return null;
+            }
+            finally
+            {
+                try { AndroidJNI.DetachCurrentThread(); } catch { }
+            }
+#else
+            return null;
+#endif
+        }
         bool UsesNativeDepthOverlay => IsAndroidPlayer
 #if ABPLAYER_PICO
             && !picoMeshOutput
@@ -2277,6 +2353,7 @@ namespace ABPlayer
         {
             if (IsAndroidPlayer && (onDevice3DRequested || OnDevice3DOverlayActive))
                 CallPlayerApi("SetOnDevice3DParams", strength, convergence);
+            SyncVideoMaterialConvergenceShift();
         }
 
         internal void SyncAndroidOnDevice3DParams(
@@ -2295,6 +2372,18 @@ namespace ABPlayer
             {
                 CallPlayerApi("SetOnDevice3DParams", strength, convergence);
             }
+            SyncVideoMaterialConvergenceShift();
+        }
+
+        void SyncVideoMaterialConvergenceShift()
+        {
+            var mat = Relighted.GetSpaitalVideoMaterial();
+            if (!mat || !mat.HasProperty(PropStereoConvergenceShift)) return;
+            float shift = IsPicoMono2StereoActive && onDeviceDepth
+                ? (Mathf.Clamp(onDeviceDepth.Convergence, OnDeviceDepthController.MinConvergence, OnDeviceDepthController.MaxConvergence)
+                    - OnDeviceDepthController.DefaultConvergence) * 0.04f
+                : 0f;
+            mat.SetFloat(PropStereoConvergenceShift, shift);
         }
 
         void UpdateQuestGpuBoostForOnDevice3D(bool boost)
@@ -2456,6 +2545,7 @@ namespace ABPlayer
 #endif
                 UpdateQuestGpuBoostForOnDevice3D(false);
                 onDeviceDepth?.SyncAndroidNativeState(false, false, "None", "None", "");
+                SyncVideoMaterialConvergenceShift();
                 SyncFlatOverlayGeometryParameters(false);
                 if (changed)
                 {
@@ -2560,6 +2650,7 @@ namespace ABPlayer
                 onDevice3DExitDeadline = double.PositiveInfinity;
                 onDevice3DWarmupDeadline = double.PositiveInfinity;
                 onDeviceDepth?.SyncAndroidNativeState(true, true, backend, profile, "");
+                SyncVideoMaterialConvergenceShift();
                 SyncFlatOverlayGeometryParameters(false);
                 if (changed)
                 {
@@ -2572,12 +2663,14 @@ namespace ABPlayer
                 Debug.LogError($"[OnDeviceDepth] Android native Overlay 3D error: {detail}");
                 ForceAbortOnDevice3D();
                 onDeviceDepth?.SyncAndroidNativeState(false, false, backend, profile, detail);
+                SyncVideoMaterialConvergenceShift();
             }
             else if (string.Equals(state, "off", StringComparison.Ordinal))
             {
                 if (!shouldSyncOverlayGeometry) return;
                 onDevice3DExitDeadline = double.PositiveInfinity;
                 onDeviceDepth?.SyncAndroidNativeState(false, false, "None", "None", "");
+                SyncVideoMaterialConvergenceShift();
                 SyncFlatOverlayGeometryParameters(false);
                 if (changed)
                 {

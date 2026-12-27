@@ -13,6 +13,7 @@ namespace ABPlayer
         internal Action<Vector2> OnClickLocal;
         internal Action<Vector2> OnDragDelta;
         internal Action<Vector2> OnSwipeEnd;
+        internal float DragBeyondTapThresholdPx = LoungeRules.ComicTapDragBasePx;
         Vector2 startLocal;
         Vector2 lastLocal;
         bool dragging;
@@ -35,7 +36,8 @@ namespace ABPlayer
         public void OnDrag(PointerEventData e)
         {
             if (!dragging || !ToLocal(e, out var p)) return;
-            if (!draggedBeyondTap && (p - startLocal).sqrMagnitude > 225f)
+            float tapPx = Mathf.Max(1f, DragBeyondTapThresholdPx);
+            if (!draggedBeyondTap && (p - startLocal).sqrMagnitude > tapPx * tapPx)
                 draggedBeyondTap = true;
             Vector2 delta = p - lastLocal;
             lastLocal = p;

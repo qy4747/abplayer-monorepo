@@ -11,6 +11,9 @@ Shader "ABPlayer/RegisteredVenue"
         _Projection ("Focal length and principal point", Vector) = (1,1,.5,.5)
         _VenueLighting ("Film tint and exposure", Vector) = (0,0,0,1)
         _BroadcastLive ("Programme live", Float) = 0
+        _HideScreenHousing ("Hide fixed screen housing", Float) = 0
+        _ScreenHousingMin ("Screen housing min", Vector) = (0,0,0,0)
+        _ScreenHousingMax ("Screen housing max", Vector) = (0,0,0,0)
     }
     SubShader
     {
@@ -28,7 +31,8 @@ Shader "ABPlayer/RegisteredVenue"
             half _UseWalls, _Street;
             float4 _SeatDepth_TexelSize, _Projection;
             half4 _VenueLighting;
-            half _BroadcastLive;
+            half _BroadcastLive, _HideScreenHousing;
+            float4 _ScreenHousingMin, _ScreenHousingMax;
 
             struct Input
             {
@@ -56,8 +60,17 @@ Shader "ABPlayer/RegisteredVenue"
             {
                 Output o;
                 UNITY_SETUP_INSTANCE_ID(v);
+                UNITY_INITIALIZE_OUTPUT(Output,o);
                 UNITY_TRANSFER_INSTANCE_ID(v,o);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+                if (_HideScreenHousing > 0.5h &&
+                    v.p.x >= _ScreenHousingMin.x && v.p.x <= _ScreenHousingMax.x &&
+                    v.p.y >= _ScreenHousingMin.y && v.p.y <= _ScreenHousingMax.y &&
+                    v.p.z >= _ScreenHousingMin.z && v.p.z <= _ScreenHousingMax.z)
+                {
+                    o.p = float4(0,0,-2,1);
+                    return o;
+                }
                 o.p = UnityObjectToClipPos(v.p);
                 o.uv = v.uv;
                 o.world = mul(unity_ObjectToWorld,v.p).xyz;

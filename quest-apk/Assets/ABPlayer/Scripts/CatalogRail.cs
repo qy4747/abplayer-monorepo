@@ -21,6 +21,7 @@ namespace ABPlayer
         static readonly RailEntry[] DefaultEntries =
         {
             new("bilibili", "B站", 0),
+            new("browser", "网页浏览器", -1),
             new(AvmFolderBrowser.Tab, "PC 文件夹", -1),
             new("local", "AVM 片匣", 2),
             new(RemoteMediaRules.CloudDriveSourceId, RemoteMediaRules.CloudDriveDisplayName, -1),
@@ -72,8 +73,7 @@ namespace ABPlayer
             }
             var size = Vector2.Max(initialCanvasSize, Vector2.Scale(rail.sizeDelta, rail.localScale));
             canvasRect.sizeDelta = size;
-            var collider = canvas.transform.parent.GetComponentInChildren<BoxCollider>(true);
-            if (collider) collider.size = new Vector3(size.x, size.y, collider.size.z);
+            UpdateRailCollider(size);
             var stock = (RectTransform)rail.GetChild(0);
             var atlas = Resources.Load<Texture2D>("CatalogNavigation");
             for (int i = 0; i < entries.Count; i++)
@@ -87,6 +87,12 @@ namespace ABPlayer
                 rect.anchoredPosition = new Vector2(0, -currentCenters[i]);
                 var b = rect.GetComponentInChildren<Button>(true);
                 b.name = entry.Name;
+#if ABPLAYER_PICO
+                // Give small left-edge rail icons horizontal invisible hit margin inside
+                // the existing 0.28-wide LeftBar collider (~175 rail px), with zero vertical
+                // expansion so adjacent icons never feel sticky.
+                if (b.targetGraphic) b.targetGraphic.raycastPadding = new Vector4(-24f, 0f, -14f, 0f);
+#endif
                 effects[i] = b.GetComponent<ButtonHoverAlphaEffect>();
                 b.onClick.AddListener(() =>
                 {
@@ -98,9 +104,10 @@ namespace ABPlayer
                 stripes[i] = Surface(stripe, style.accent, false);
                 var icon = b.transform.Find("icon").GetComponent<Image>();
                 icon.enabled = false;
-                if (entry.Route == "lounge")
+                if (entry.Route == "lounge" || entry.Route == "browser")
                 {
-                    var label = Text(icon.transform, "漫听", "漫听", 11, Color.white, true);
+                    string badgeLabel = entry.Route == "browser" ? "网页" : "漫听";
+                    var label = Text(icon.transform, badgeLabel, badgeLabel, 11, Color.white, true);
                     Stretch(label.rectTransform);
                     label.rectTransform.sizeDelta = new Vector2(12, 0);
                 }
@@ -214,14 +221,13 @@ namespace ABPlayer
                     var baseSize = hasInitialCanvasSize ? initialCanvasSize : canvasRect.sizeDelta;
                     var size = Vector2.Max(baseSize, Vector2.Scale(rail.sizeDelta, rail.localScale));
                     canvasRect.sizeDelta = size;
-                    var collider = canvas.transform.parent.GetComponentInChildren<BoxCollider>(true);
-                    if (collider) collider.size = new Vector3(size.x, size.y, collider.size.z);
+                    UpdateRailCollider(size);
                 }
             }
 
             var type = PlayerApp.GetViewModel()?.CurrentView.Value?.ViewType;
             string selected = type == ViewModel.PlayerViewType.Settings
-                ? "settings" : home.InTasks ? "tasks" : home.Source;
+                ? "settings" : home.BrowserOpen ? "browser" : home.InTasks ? "tasks" : home.Source;
 
             int vIdx = 0;
             for (int i = 0; i < entries.Count; i++)
@@ -255,6 +261,13 @@ namespace ABPlayer
                     Box(badge, home.Style.railWidth * .5f + 9, currentCenters[tasksSlot] - 24, 20, 16);
                 count.text = jobs > 99 ? "99+" : jobs.ToString();
             }
+        }
+
+        void UpdateRailCollider(Vector2 size)
+        {
+            var collider = canvas.transform.parent.GetComponentInChildren<BoxCollider>(true);
+            if (!collider) return;
+            collider.size = new Vector3(size.x, size.y, collider.size.z);
         }
     }
 }

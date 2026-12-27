@@ -251,4 +251,38 @@ public class PhotoViewerRegressions
         }
         Assert.Equal(1.0f, PhotoViewerRules.ComputePhotoPassthroughBaseBrightness(1.0f, 0.4f), 3);
     }
+
+    [Fact]
+    public void ZoomedScreenSwipeThresholdsStayScaleInvariantAcrossMagnification()
+    {
+        PhotoViewerRules.ComputeEffectiveSwipeLocalThresholds(
+            0.14f, 0.125f, 1.12f, 0.63f, 1.15f, out float defX, out float defY);
+        Assert.Equal(0.14f, defX, 4);
+        Assert.Equal(0.125f, defY, 4);
+
+        PhotoViewerRules.ComputeEffectiveSwipeLocalThresholds(
+            0.14f, 0.125f, 0.56f, 0.315f, 1.15f, out float smallX, out float smallY);
+        Assert.Equal(0.14f, smallX, 4);
+        Assert.Equal(0.125f, smallY, 4);
+
+        PhotoViewerRules.ComputeEffectiveSwipeLocalThresholds(
+            0.14f, 0.125f, 3.36f, 1.89f, 1.15f, out float zoom3X, out float zoom3Y);
+        PhotoViewerRules.ComputeEffectiveSwipeLocalThresholds(
+            0.14f, 0.125f, 5.60f, 3.15f, 1.15f, out float zoom5X, out float zoom5Y);
+        Assert.Equal(1.15f * PhotoViewerRules.SwipeMaxAngularHorizTan, zoom3X * 3.36f, 4);
+        Assert.Equal(1.15f * PhotoViewerRules.SwipeMaxAngularVertTan, zoom3Y * 1.89f, 4);
+        Assert.Equal(zoom3X * 3.36f, zoom5X * 5.60f, 4);
+        Assert.Equal(zoom3Y * 1.89f, zoom5Y * 3.15f, 4);
+        Assert.True(zoom5X < zoom3X && zoom3X < defX);
+
+        PhotoViewerRules.ComputeEffectiveSwipeLocalThresholds(
+            0.14f, 0.125f, 2.0f, 1.125f, 0.20f, out float closeX, out float closeY);
+        Assert.Equal(PhotoViewerRules.SwipeMinWorldThresholdMeters, closeX * 2.0f, 4);
+        Assert.Equal(PhotoViewerRules.SwipeMinWorldThresholdMeters, closeY * 1.125f, 4);
+
+        PhotoViewerRules.ComputeEffectiveSwipeLocalThresholds(
+            0.14f, 0.125f, 3.36f, 1.89f, float.NaN, out float fbX, out float fbY);
+        Assert.Equal(0.14f, fbX, 4);
+        Assert.Equal(0.125f, fbY, 4);
+    }
 }

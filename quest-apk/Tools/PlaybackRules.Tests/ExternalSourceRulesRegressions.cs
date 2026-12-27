@@ -333,4 +333,26 @@ public class ExternalSourceRulesRegressions
         Assert.Equal(123, ExternalSourceRules.TryParseBoundedInt(" 123 "));
         Assert.Equal(-4, ExternalSourceRules.TryParseBoundedInt("-4"));
     }
+
+    [Fact]
+    public void SubSourceOrderAndActiveResolutionPreserveSavedOrderAndHandleAdditionsOrRemovals()
+    {
+        var ordered = ExternalSourceRules.ApplySavedOrder(
+            new[] { "douyin", "iyingshi", "iduanju", "newsite" },
+            new[] { "iduanju", "removed", "douyin", "iduanju" });
+        Assert.Equal(new[] { "iduanju", "douyin", "iyingshi", "newsite" }, ordered);
+
+        var movedTop = ExternalSourceRules.ReorderId(ordered, "newsite", 0);
+        Assert.Equal(new[] { "newsite", "iduanju", "douyin", "iyingshi" }, movedTop);
+
+        var movedDown = ExternalSourceRules.ReorderId(movedTop, "newsite", 1);
+        Assert.Equal(new[] { "iduanju", "newsite", "douyin", "iyingshi" }, movedDown);
+
+        // Current mode wins while valid; empty current restores saved mode; missing saved falls back to first ordered.
+        Assert.Equal("douyin", ExternalSourceRules.ResolveActiveModeId(ordered, "douyin", "iyingshi"));
+        Assert.Equal("iyingshi", ExternalSourceRules.ResolveActiveModeId(ordered, "", "iyingshi"));
+        Assert.Equal("iduanju", ExternalSourceRules.ResolveActiveModeId(ordered, "", "removed"));
+        Assert.Equal("iyingshi", ExternalSourceRules.ResolveActiveModeId(ordered, "removed", "iyingshi"));
+        Assert.Equal("", ExternalSourceRules.ResolveActiveModeId(System.Array.Empty<string>(), "douyin", "iyingshi"));
+    }
 }

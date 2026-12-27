@@ -17,12 +17,33 @@ namespace ABPlayer
 {
     internal sealed class CloudBrowseResult
     {
-        public readonly List<CatalogMedia> Items = new();
+        public List<CatalogMedia> Items = new();
+        public IReadOnlyList<CatalogMedia> Directory;
+        public readonly Dictionary<string, long> Modified = new(StringComparer.Ordinal);
+        public CloudSort Order = CloudSort.Provider;
+        public int Page = 1;
         public int Total;
-        public int PageSize = 100;
+        public int PageSize = CloudDriveRules.PageSize;
         public bool HasNext;
         public bool Truncated;
         public string Error = "";
+
+        public CloudBrowseResult Slice(int page, CloudSort sort)
+        {
+            if (sort == CloudSort.Provider || !string.IsNullOrEmpty(Error)) return this;
+            if (Order != sort)
+            {
+                Items = CloudDriveRules.OrderDirectory(Items, sort,
+                    m => m.Group == RemoteMediaRules.CloudDriveFolderGroup, m => m.Title, m => m.Value, Modified);
+                Order = sort;
+            }
+            var range = CloudDriveRules.PageRange(Items.Count, page);
+            return new CloudBrowseResult
+            {
+                Directory = Items, Items = Items.GetRange(range.Start, range.Count),
+                Page = range.Page, Total = Items.Count, HasNext = range.HasNext, Truncated = Truncated
+            };
+        }
     }
 
     internal sealed class Cloud115QrSession
@@ -42,7 +63,7 @@ namespace ABPlayer
     /// </summary>
     internal sealed class CloudDriveClient
     {
-        const int PageSize = 100;
+        const int PageSize = CloudDriveRules.PageSize;
         const float DirCacheTtlSeconds = 60f;
         const int HttpTimeoutSeconds = 15;
 
@@ -206,35 +227,52 @@ namespace ABPlayer
             yield return ProbeOpenList(clean, 5, done);
         }
 
-        public IEnumerator Browse(CloudDriveEntry drive, string folderId, int page, bool forceRefresh, Action<CloudBrowseResult> done)
+        public IEnumerator Browse(CloudDriveEntry drive, string folderId, int page, bool forceRefresh, Action<CloudBrowseResult> done,
+            CloudSort sort = CloudSort.Provider, Func<bool> cancelled = null)
         {
             if (drive == null)
             {
                 done?.Invoke(new CloudBrowseResult { Error = "未选择网盘连接" });
                 yield break;
             }
-            string cacheKey = $"{drive.Id}|{folderId}|{page}";
+            // The lounge keeps its existing server-page walk. A complete directory is reusable for every sort.
+            if (drive.Kind == RemoteMediaRules.KindWebDav && sort == CloudSort.Provider) sort = CloudSort.NameAscending;
+            int serverPage = sort == CloudSort.Provider ? Math.Max(page, 1) : 0;
+            string cacheKey = $"{drive.Id}|{serverPage}|{folderId}";
             if (!forceRefresh && dirCache.TryGetValue(cacheKey, out var cached) &&
                 cached.AuthVersion == store.AuthVersion &&
-                Time.unscaledTime - cached.CachedAt < DirCacheTtlSeconds)
+                Time.unscaledTime - cached.CachedAt < DirCacheTtlSeconds &&
+                !(cached.Result.Truncated && drive.Kind == RemoteMediaRules.Kind115Open && cached.Result.Order != sort))
             {
-                done?.Invoke(cached.Result);
+                done?.Invoke(cached.Result.Slice(page, sort));
                 yield break;
             }
 
+            int listingAuth = store.AuthVersion;
             CloudBrowseResult result = null;
             if (drive.Kind == RemoteMediaRules.KindWebDav)
-                yield return BrowseWebDav(drive, folderId, page, r => result = r);
+                yield return BrowseWebDav(drive, folderId, r => result = r);
             else if (drive.Kind == RemoteMediaRules.KindOpenList)
-                yield return BrowseOpenList(drive, folderId, page, r => result = r);
+                yield return BrowseOpenList(drive, folderId, page, r => result = r, sort, cancelled);
             else if (drive.Kind == RemoteMediaRules.Kind115Open)
-                yield return Browse115(drive, folderId, page, r => result = r);
+                yield return Browse115(drive, folderId, page, r => result = r, sort: sort, cancelled: cancelled);
             else
                 result = new CloudBrowseResult { Error = "不支持的网盘协议" };
 
+            if (cancelled?.Invoke() == true) yield break;
             result ??= new CloudBrowseResult { Error = "读取目录失败" };
+            // A directory returned after account replacement must not populate the new account's cache.
+            if (drive.Kind != RemoteMediaRules.Kind115Open && store.AuthVersion != listingAuth)
+                result = new CloudBrowseResult { Error = "网盘连接已更改，请刷新" };
             if (string.IsNullOrEmpty(result.Error))
             {
+                if (dirCache.Count >= 6 && !dirCache.ContainsKey(cacheKey))
+                {
+                    string oldest = null;
+                    foreach (var pair in dirCache)
+                        if (oldest == null || pair.Value.CachedAt < dirCache[oldest].CachedAt) oldest = pair.Key;
+                    if (oldest != null) dirCache.Remove(oldest);
+                }
                 dirCache[cacheKey] = new CachedListing
                 {
                     CachedAt = Time.unscaledTime,
@@ -242,7 +280,7 @@ namespace ABPlayer
                     Result = result
                 };
             }
-            done?.Invoke(result);
+            done?.Invoke(result.Slice(page, sort));
         }
 
         public IEnumerator ResolvePlayback(CatalogMedia media, bool forceRefresh, Action<PlaybackSourceDescriptor> done)
@@ -292,7 +330,7 @@ namespace ABPlayer
             done?.Invoke(false, $"WebDAV 返回 HTTP {r.code}");
         }
 
-        IEnumerator BrowseWebDav(CloudDriveEntry drive, string folderPath, int page, Action<CloudBrowseResult> done)
+        IEnumerator BrowseWebDav(CloudDriveEntry drive, string folderPath, Action<CloudBrowseResult> done)
         {
             string rel = CloudDriveRules.NormalizePath(folderPath);
             string url = WebDavXmlParser.BuildItemUrl(drive.BaseUrl, rel);
@@ -322,9 +360,11 @@ namespace ABPlayer
             var imagesByStem = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string folderPosterPath = "";
             CatalogMedia folderCoverMedia = null;
+            var res = new CloudBrowseResult { Truncated = truncated };
             for (int i = 0; i < parsed.Count; i++)
             {
                 var e = parsed[i];
+                if (e.ModifiedUtcMs > 0) res.Modified[e.RelativePath] = e.ModifiedUtcMs;
                 if (e.IsCollection)
                 {
                     folders.Add(new CatalogMedia
@@ -373,10 +413,9 @@ namespace ABPlayer
             }
             for (int i = 0; i < videos.Count; i++)
             {
-                string stem = Path.GetFileNameWithoutExtension(videos[i].Title ?? "");
-                string imgRel = (!string.IsNullOrEmpty(stem) && imagesByStem.TryGetValue(stem, out var exact))
+                string imgRel = CloudDriveRules.TryFindPoster(imagesByStem, videos[i].Title, out var exact)
                     ? exact
-                    : ((videos.Count == 1 || LoungeRules.IsMusic(videos[i].Title)) ? folderPosterPath : "");
+                    : ((!truncated && videos.Count == 1 || LoungeRules.IsMusic(videos[i].Title)) ? folderPosterPath : "");
                 if (!string.IsNullOrEmpty(imgRel))
                     videos[i].Cover = WebDavXmlParser.BuildItemUrl(drive.BaseUrl, imgRel);
             }
@@ -392,24 +431,8 @@ namespace ABPlayer
                 images.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
                 videos.AddRange(images);
             }
-            folders.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
-            if (images.Count == 0 || videos.Count == images.Count)
-                videos.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
-
-            var all = new List<CatalogMedia>(folders.Count + videos.Count);
-            all.AddRange(folders);
-            all.AddRange(videos);
-            int p = Math.Max(1, page);
-            int start = (p - 1) * PageSize;
-            var res = new CloudBrowseResult
-            {
-                Total = all.Count,
-                PageSize = PageSize,
-                HasNext = start + PageSize < all.Count,
-                Truncated = truncated
-            };
-            for (int i = start; i < all.Count && res.Items.Count < PageSize; i++)
-                res.Items.Add(all[i]);
+            res.Items.AddRange(folders);
+            res.Items.AddRange(videos);
             done?.Invoke(res);
         }
 
@@ -480,6 +503,76 @@ namespace ABPlayer
 
         #endregion
 
+        // Fetch raw rows before filtering. A server page can contain only subtitles or artwork.
+        sealed class DirectoryRows
+        {
+            public readonly List<JToken> Rows = new();
+            public string Error = "";
+            public JObject Response;
+            public int Total;
+            public bool HasNext, Truncated;
+            public ulong RemainingBytes = WebDavXmlParser.MaxResponseBytes;
+        }
+
+        static long ModifiedTime(JToken field)
+        {
+            if (field is not JValue value) return 0;
+            return CloudDriveRules.ModifiedUtcMs(value.Value is DateTime date
+                ? date.ToString("O", CultureInfo.InvariantCulture)
+                : Convert.ToString(value.Value, CultureInfo.InvariantCulture));
+        }
+
+        IEnumerator ReadDirectory(CloudDriveEntry drive, string path, int page, CloudSort sort,
+            DirectoryRows listing, Func<bool> cancelled, int timeoutSec = HttpTimeoutSeconds)
+        {
+            bool is115 = drive.Kind == RemoteMediaRules.Kind115Open;
+            bool singlePage = sort == CloudSort.Provider;
+            int limit = singlePage ? PageSize : CloudDriveRules.RequestSize;
+            int offset = singlePage ? (Math.Max(1, page) - 1) * PageSize : 0;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int request = 1; ; request++)
+            {
+                if (cancelled?.Invoke() == true) yield break;
+                listing.Response = null;
+                if (is115)
+                    yield return Request115Page(drive, path, offset, limit, sort, listing, timeoutSec);
+                else
+                    yield return RequestOpenListPage(drive, path, singlePage ? page : request, limit, listing);
+                if (cancelled?.Invoke() == true || !string.IsNullOrEmpty(listing.Error)) yield break;
+                var response = listing.Response;
+                var batch = response?[is115 ? "data" : "content"];
+                var rows = batch as JArray;
+                int received = rows?.Count ?? 0;
+                var countField = is115 ? response?["count"] : response?["filtered_total"] ?? response?["total"];
+                int? reported = int.TryParse(countField?.ToString(), out int count) && count >= 0 ? count : null;
+                bool? more = bool.TryParse(response?["has_more"]?.ToString(), out bool flag) ? flag : null;
+                if (rows == null && batch?.Type != JTokenType.Null && reported != 0 && more != false)
+                {
+                    listing.Error = "网盘未返回有效目录";
+                    yield break;
+                }
+                int before = listing.Rows.Count;
+                int take = Math.Min(received, singlePage ? limit : CloudDriveRules.MaxDirectoryEntries - offset);
+                for (int i = 0; i < take; i++)
+                {
+                    if (rows[i] is not JObject row) continue;
+                    string key = is115 ? (string)row["fid"] : (string)row["name"];
+                    if (is115 && string.IsNullOrEmpty(key)) key = (string)row["pc"];
+                    if (is115 && string.IsNullOrEmpty(key)) key = (string)row["cid"];
+                    if (string.IsNullOrEmpty(key) || !seen.Add(key)) continue;
+                    listing.Rows.Add(row);
+                }
+                offset += received;
+                if (!singlePage && request > 1 && reported.HasValue && listing.Total != reported.Value) listing.Truncated = true;
+                listing.Total = Math.Max(offset, reported ?? 0);
+                listing.HasNext = more ?? (reported.HasValue ? offset < reported.Value : received >= limit);
+                if (singlePage) yield break;
+                var action = CloudDriveRules.NextBatch(request, offset, received, listing.Rows.Count - before, reported, more);
+                listing.Truncated |= action.Incomplete;
+                if (!action.Continue) yield break;
+            }
+        }
+
         #region OpenList / AList
 
         IEnumerator ProbeOpenList(CloudDriveEntry drive, int timeoutSec, Action<bool, string> done)
@@ -532,39 +625,43 @@ namespace ABPlayer
             done?.Invoke(token, "");
         }
 
-        IEnumerator BrowseOpenList(CloudDriveEntry drive, string folderPath, int page, Action<CloudBrowseResult> done)
+        IEnumerator RequestOpenListPage(CloudDriveEntry drive, string rel, int page, int limit, DirectoryRows listing)
         {
             string jwt = "";
             string authErr = "";
             yield return EnsureOpenListToken(drive, forceLogin: false, HttpTimeoutSeconds, (t, e) => { jwt = t; authErr = e; });
-            if (!string.IsNullOrEmpty(authErr)) { done?.Invoke(new CloudBrowseResult { Error = authErr }); yield break; }
+            if (!string.IsNullOrEmpty(authErr)) { listing.Error = authErr; yield break; }
 
-            string rel = CloudDriveRules.NormalizePath(folderPath);
-            int p = Math.Max(1, page);
-            var body = new JObject { ["path"] = rel, ["page"] = p, ["per_page"] = PageSize, ["refresh"] = false };
+            var body = new JObject { ["path"] = rel, ["page"] = page, ["per_page"] = limit, ["refresh"] = false };
             JObject resp = null;
             long code = 0;
             string err = "";
-            yield return PostJson(drive.BaseUrl + "/api/fs/list", body, jwt, HttpTimeoutSeconds, (j, c, e) => { resp = j; code = c; err = e; });
+            yield return PostJson(drive.BaseUrl + "/api/fs/list", body, jwt, HttpTimeoutSeconds, (j, c, e) => { resp = j; code = c; err = e; }, listing);
             int apiCode = (int?)resp?["code"] ?? (int)code;
             if ((apiCode == 401 || code == 401) && drive.AuthMode == RemoteMediaRules.AuthPassword)
             {
                 openListJwt.Remove(drive.Id);
                 yield return EnsureOpenListToken(drive, forceLogin: true, HttpTimeoutSeconds, (t, e) => { jwt = t; authErr = e; });
                 if (string.IsNullOrEmpty(authErr))
-                    yield return PostJson(drive.BaseUrl + "/api/fs/list", body, jwt, HttpTimeoutSeconds, (j, c, e) => { resp = j; code = c; err = e; });
+                    yield return PostJson(drive.BaseUrl + "/api/fs/list", body, jwt, HttpTimeoutSeconds, (j, c, e) => { resp = j; code = c; err = e; }, listing);
                 apiCode = (int?)resp?["code"] ?? (int)code;
             }
-            if (!string.IsNullOrEmpty(err)) { done?.Invoke(new CloudBrowseResult { Error = err }); yield break; }
-            if (apiCode != 200)
-            {
-                done?.Invoke(new CloudBrowseResult { Error = (string)resp?["message"] ?? $"OpenList 返回 {apiCode}" });
-                yield break;
-            }
+            if (!string.IsNullOrEmpty(err)) listing.Error = err;
+            else if (apiCode != 200) listing.Error = (string)resp?["message"] ?? $"OpenList 返回 {apiCode}";
+            else listing.Response = resp["data"] as JObject;
+        }
 
-            var data = resp["data"] as JObject;
-            var content = data?["content"] as JArray;
-            int total = (int?)data?["total"] ?? (content?.Count ?? 0);
+        IEnumerator BrowseOpenList(CloudDriveEntry drive, string folderPath, int page, Action<CloudBrowseResult> done,
+            CloudSort sort, Func<bool> cancelled)
+        {
+            string rel = CloudDriveRules.NormalizePath(folderPath);
+            var listing = new DirectoryRows();
+            yield return ReadDirectory(drive, rel, page, sort, listing, cancelled);
+            if (cancelled?.Invoke() == true) yield break;
+            if (!string.IsNullOrEmpty(listing.Error)) { done?.Invoke(new CloudBrowseResult { Error = listing.Error }); yield break; }
+            var content = listing.Rows;
+            int total = listing.Truncated ? Math.Max(listing.Total, content.Count + 1) : listing.Total;
+            var res = new CloudBrowseResult { Page = page, Total = total, HasNext = listing.HasNext, Truncated = listing.Truncated };
             var folders = new List<CatalogMedia>();
             var videos = new List<CatalogMedia>();
             var images = new List<CatalogMedia>();
@@ -582,6 +679,8 @@ namespace ABPlayer
                     if (name.Length == 0) continue;
                     bool isDir = (bool?)row["is_dir"] == true;
                     string childPath = CloudDriveRules.JoinPath(rel, name);
+                    long modified = ModifiedTime(row["modified"]);
+                    if (modified > 0) res.Modified[childPath] = modified;
                     string sign = (string)row["sign"] ?? "";
                     long size = (long?)row["size"] ?? 0L;
                     if (isDir)
@@ -597,7 +696,7 @@ namespace ABPlayer
                     }
                     else if (IncludeFile(name))
                     {
-                        string thumb = ResolveOpenListThumbUrl(drive.BaseUrl, (string)row["thumb"] ?? "");
+                        string thumb = CloudDriveRules.ThumbnailUrl((string)row["thumb"], drive.BaseUrl);
                         videos.Add(BuildVideoMedia(drive.Id, childPath, name, size, sign, thumb));
                     }
                     else if (IsLyricsFilename(name))
@@ -610,7 +709,7 @@ namespace ABPlayer
                     }
                     else if (RemoteMediaRules.IsImageFilename(name))
                     {
-                        string thumb = ResolveOpenListThumbUrl(drive.BaseUrl, (string)row["thumb"] ?? "");
+                        string thumb = CloudDriveRules.ThumbnailUrl((string)row["thumb"], drive.BaseUrl);
                         if (string.IsNullOrEmpty(thumb))
                             thumb = CloudDriveRules.BuildOpenListDownloadUrl(drive.BaseUrl, childPath, sign);
                         var imgMedia = BuildVideoMedia(drive.Id, childPath, name, size, sign, thumb);
@@ -635,12 +734,13 @@ namespace ABPlayer
             }
             for (int i = 0; i < videos.Count; i++)
             {
-                if (!string.IsNullOrEmpty(videos[i].Cover)) continue;
-                string stem = Path.GetFileNameWithoutExtension(videos[i].Title ?? "");
-                if (!string.IsNullOrEmpty(stem) && imagesByStem.TryGetValue(stem, out var img))
-                    videos[i].Cover = CloudDriveRules.BuildOpenListDownloadUrl(drive.BaseUrl, img.Path, img.Sign);
-                else if ((videos.Count == 1 || LoungeRules.IsMusic(videos[i].Title)) && !string.IsNullOrEmpty(folderPosterUrl))
-                    videos[i].Cover = folderPosterUrl;
+                string poster = "";
+                if (CloudDriveRules.TryFindPoster(imagesByStem, videos[i].Title, out var img))
+                    poster = CloudDriveRules.BuildOpenListDownloadUrl(drive.BaseUrl, img.Path, img.Sign);
+                else if ((videos.Count == 1 && total == content?.Count) || LoungeRules.IsMusic(videos[i].Title))
+                    poster = folderPosterUrl;
+                if (string.IsNullOrEmpty(videos[i].Cover)) videos[i].Cover = poster;
+                else if (poster != videos[i].Cover) videos[i].CloudPoster = poster;
             }
             string dirKey = drive.Id + "|" + rel;
             dirSubtitles[dirKey] = subs;
@@ -652,12 +752,6 @@ namespace ABPlayer
                 images.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
                 videos.AddRange(images);
             }
-            var res = new CloudBrowseResult
-            {
-                Total = total,
-                PageSize = PageSize,
-                HasNext = p * PageSize < total
-            };
             res.Items.AddRange(folders);
             res.Items.AddRange(videos);
             done?.Invoke(res);
@@ -936,28 +1030,27 @@ namespace ABPlayer
             done?.Invoke(ok, err);
         }
 
-        IEnumerator Browse115(CloudDriveEntry drive, string cid, int page, Action<CloudBrowseResult> done, int timeoutSec = HttpTimeoutSeconds)
+        IEnumerator Request115Page(CloudDriveEntry drive, string folderCid, int offset, int limit, CloudSort sort,
+            DirectoryRows listing, int timeoutSec)
         {
             string token = "";
             string authErr = "";
             yield return Ensure115AccessToken(drive, forceRefresh: false, (t, e) => { token = t; authErr = e; });
-            if (!string.IsNullOrEmpty(authErr)) { done?.Invoke(new CloudBrowseResult { Error = authErr }); yield break; }
+            if (!string.IsNullOrEmpty(authErr)) { listing.Error = authErr; yield break; }
 
-            string folderCid = string.IsNullOrWhiteSpace(cid) ? "0" : cid.Trim();
-            int p = Math.Max(1, page);
-            int offset = (p - 1) * PageSize;
-            string url = $"{CloudDriveRules.Open115ApiBase}/open/ufile/files?cid={Uri.EscapeDataString(folderCid)}&limit={PageSize}&offset={offset}&show_dir=1";
+            string url = $"{CloudDriveRules.Open115ApiBase}/open/ufile/files?cid={Uri.EscapeDataString(folderCid)}&limit={limit}&offset={offset}&show_dir=1"
+                         + CloudDriveRules.SortQuery115(sort);
 
             JObject resp = null;
             long code = 0;
             string err = "";
             for (int attempt = 0; attempt < 2; attempt++)
             {
-                yield return Get115Json(url, token, timeoutSec, (j, c, e) => { resp = j; code = c; err = e; });
+                yield return Get115Json(url, token, timeoutSec, (j, c, e) => { resp = j; code = c; err = e; }, listing);
                 if (code == 401 && attempt == 0)
                 {
                     yield return Ensure115AccessToken(drive, forceRefresh: true, (t, e) => { token = t; authErr = e; });
-                    if (!string.IsNullOrEmpty(authErr)) { done?.Invoke(new CloudBrowseResult { Error = authErr }); yield break; }
+                    if (!string.IsNullOrEmpty(authErr)) { listing.Error = authErr; yield break; }
                     continue;
                 }
                 if (code == 429 && attempt == 0)
@@ -967,16 +1060,23 @@ namespace ABPlayer
                 }
                 break;
             }
-            if (!string.IsNullOrEmpty(err)) { done?.Invoke(new CloudBrowseResult { Error = err }); yield break; }
-            if (code == 429) { done?.Invoke(new CloudBrowseResult { Error = "115 请求过于频繁，请稍后再试" }); yield break; }
-            bool stateOk = (bool?)resp?["state"] == true;
-            if (!stateOk)
-            {
-                done?.Invoke(new CloudBrowseResult { Error = (string)resp?["message"] ?? "读取 115 目录失败" });
-                yield break;
-            }
-            var data = resp["data"] as JArray;
-            int total = (int?)resp["count"] ?? (data?.Count ?? 0);
+            if (!string.IsNullOrEmpty(err)) listing.Error = err;
+            else if (code == 429) listing.Error = "115 请求过于频繁，请稍后再试";
+            else if ((bool?)resp?["state"] != true) listing.Error = (string)resp?["message"] ?? "读取 115 目录失败";
+            else listing.Response = resp;
+        }
+
+        IEnumerator Browse115(CloudDriveEntry drive, string cid, int page, Action<CloudBrowseResult> done,
+            int timeoutSec = HttpTimeoutSeconds, CloudSort sort = CloudSort.Provider, Func<bool> cancelled = null)
+        {
+            string folderCid = string.IsNullOrWhiteSpace(cid) ? "0" : cid.Trim();
+            var listing = new DirectoryRows();
+            yield return ReadDirectory(drive, folderCid, page, sort, listing, cancelled, timeoutSec);
+            if (cancelled?.Invoke() == true) yield break;
+            if (!string.IsNullOrEmpty(listing.Error)) { done?.Invoke(new CloudBrowseResult { Error = listing.Error }); yield break; }
+            var data = listing.Rows;
+            int total = listing.Truncated ? Math.Max(listing.Total, data.Count + 1) : listing.Total;
+            var res = new CloudBrowseResult { Page = page, Total = total, HasNext = listing.HasNext, Truncated = listing.Truncated };
             var folders = new List<CatalogMedia>();
             var videos = new List<CatalogMedia>();
             var images = new List<CatalogMedia>();
@@ -991,6 +1091,10 @@ namespace ABPlayer
                     if (name.Length == 0) continue;
                     string fc = (string)row["fc"] ?? "";
                     bool isDir = fc == "0" || string.IsNullOrEmpty((string)row["pc"]);
+                    string value = isDir ? (string)row["fid"] ?? (string)row["cid"] : (string)row["pc"];
+                    long modified = ModifiedTime(row["upt"]);
+                    if (modified == 0) modified = ModifiedTime(row["uet"]);
+                    if (modified > 0 && !string.IsNullOrEmpty(value)) res.Modified[value] = modified;
                     if (isDir)
                     {
                         string id = (string)row["fid"] ?? (string)row["cid"] ?? "";
@@ -1009,10 +1113,11 @@ namespace ABPlayer
                         string pickCode = (string)row["pc"] ?? "";
                         if (string.IsNullOrEmpty(pickCode)) continue;
                         long size = (long?)row["fs"] ?? (long?)row["s"] ?? 0L;
-                        string rawThumb = ((string)row["thumb"] ?? (string)row["u"] ?? "").Trim();
-                        string thumb = (rawThumb.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-                                        rawThumb.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) ? rawThumb : "";
-                        videos.Add(BuildVideoMedia(drive.Id, pickCode, name, size, "", thumb));
+                        string thumb = CloudDriveRules.ThumbnailUrl((string)row["thumb"]);
+                        string alternate = CloudDriveRules.ThumbnailUrl((string)row["u"]);
+                        var video = BuildVideoMedia(drive.Id, pickCode, name, size, "", thumb.Length > 0 ? thumb : alternate);
+                        if (alternate != video.Cover) video.CloudPoster = alternate;
+                        videos.Add(video);
                     }
                     else if (IsLyricsFilename(name))
                     {
@@ -1026,9 +1131,8 @@ namespace ABPlayer
                         string pickCode = (string)row["pc"] ?? "";
                         if (string.IsNullOrEmpty(pickCode)) continue;
                         long size = (long?)row["fs"] ?? (long?)row["s"] ?? 0L;
-                        string rawThumb = ((string)row["thumb"] ?? (string)row["u"] ?? "").Trim();
-                        string thumb = (rawThumb.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-                                        rawThumb.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) ? rawThumb : "";
+                        string thumb = CloudDriveRules.ThumbnailUrl((string)row["thumb"]);
+                        if (thumb.Length == 0) thumb = CloudDriveRules.ThumbnailUrl((string)row["u"]);
                         var imgMedia = BuildVideoMedia(drive.Id, pickCode, name, size, "", thumb);
                         string stem = Path.GetFileNameWithoutExtension(name);
                         bool isCoverSidecar = !string.IsNullOrEmpty(stem) && IsCoverSidecarStem(stem);
@@ -1046,12 +1150,6 @@ namespace ABPlayer
                 images.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
                 videos.AddRange(images);
             }
-            var res = new CloudBrowseResult
-            {
-                Total = total,
-                PageSize = PageSize,
-                HasNext = offset + PageSize < total
-            };
             res.Items.AddRange(folders);
             res.Items.AddRange(videos);
             done?.Invoke(res);
@@ -1147,14 +1245,15 @@ namespace ABPlayer
             return "";
         }
 
-        static IEnumerator Get115Json(string url, string token, int timeoutSec, Action<JObject, long, string> done)
+        static IEnumerator Get115Json(string url, string token, int timeoutSec, Action<JObject, long, string> done, DirectoryRows listing)
         {
             using var req = UnityWebRequest.Get(url);
             req.timeout = timeoutSec;
             req.redirectLimit = 0;
             req.SetRequestHeader("Authorization", "Bearer " + token);
             req.SetRequestHeader("User-Agent", CloudDriveRules.Open115UserAgent);
-            yield return req.SendWebRequest();
+            yield return SendDirectoryRequest(req, listing);
+            if (!string.IsNullOrEmpty(listing.Error)) { done(null, 0, listing.Error); yield break; }
             long code = req.responseCode;
             if (req.result == UnityWebRequest.Result.ConnectionError || req.result == UnityWebRequest.Result.DataProcessingError)
             {
@@ -1190,24 +1289,12 @@ namespace ABPlayer
 
         #region Shared helpers
 
-        static string ResolveOpenListThumbUrl(string baseUrl, string rawThumb)
-        {
-            string t = (rawThumb ?? "").Trim();
-            if (t.Length == 0) return "";
-            if (t.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                t.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                return t;
-            if (t.StartsWith("/", StringComparison.Ordinal))
-                return (baseUrl ?? "").TrimEnd('/') + t;
-            return "";
-        }
-
         CatalogMedia BuildVideoMedia(string driveId, string itemId, string name, long size, string sign, string coverUrl = "")
         {
             string uri = RemoteMediaRules.BuildCloudItemUri(driveId, itemId);
             itemMeta[uri] = new CachedMediaMeta { DriveId = driveId, ItemId = itemId, Name = name, Sign = sign, FileBytes = size };
             bool vrOr3D = RemoteMediaRules.TryDetectVrAndStereoFromFilename(name, out string proj, out string layout);
-            return new CatalogMedia
+            var media = new CatalogMedia
             {
                 Source = RemoteMediaRules.CloudDriveSourceId,
                 Uri = uri,
@@ -1219,6 +1306,16 @@ namespace ABPlayer
                 Layout = layout,
                 Native = vrOr3D && (layout == "sbs" || layout == "tb")
             };
+            if (!lounge && RemoteMediaRules.IsVideoFilename(name))
+            {
+                media.CloudAuthVersion = store.AuthVersion;
+                var drive = store.FindById(driveId);
+                if (drive?.Kind == RemoteMediaRules.KindWebDav)
+                    media.CloudVideoUrl = WebDavXmlParser.BuildItemUrl(drive.BaseUrl, itemId);
+                else if (drive?.Kind == RemoteMediaRules.KindOpenList)
+                    media.CloudVideoUrl = CloudDriveRules.BuildOpenListDownloadUrl(drive.BaseUrl, itemId, sign);
+            }
+            return media;
         }
 
         static void ApplyVrMetadata(PlaybackSourceDescriptor desc, CatalogMedia media)
@@ -1257,7 +1354,21 @@ namespace ABPlayer
             }
         }
 
-        static IEnumerator PostJson(string url, JObject body, string authHeader, int timeoutSec, Action<JObject, long, string> done)
+        static IEnumerator SendDirectoryRequest(UnityWebRequest req, DirectoryRows listing)
+        {
+            var operation = req.SendWebRequest();
+            while (!operation.isDone && req.downloadedBytes <= listing.RemainingBytes) yield return null;
+            if (req.downloadedBytes > listing.RemainingBytes)
+            {
+                if (!operation.isDone) req.Abort();
+                listing.Error = "目录响应超过 8 MiB 上限，请切换到服务分页";
+                yield break;
+            }
+            listing.RemainingBytes -= req.downloadedBytes;
+        }
+
+        static IEnumerator PostJson(string url, JObject body, string authHeader, int timeoutSec, Action<JObject, long, string> done,
+            DirectoryRows listing = null)
         {
             using var req = new UnityWebRequest(url, UnityWebRequest.kHttpVerbPOST);
             req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body?.ToString(Formatting.None) ?? "{}"));
@@ -1266,7 +1377,12 @@ namespace ABPlayer
             req.redirectLimit = 0;
             req.SetRequestHeader("Content-Type", "application/json");
             if (!string.IsNullOrEmpty(authHeader)) req.SetRequestHeader("Authorization", authHeader);
-            yield return req.SendWebRequest();
+            if (listing == null) yield return req.SendWebRequest();
+            else
+            {
+                yield return SendDirectoryRequest(req, listing);
+                if (!string.IsNullOrEmpty(listing.Error)) { done(null, 0, listing.Error); yield break; }
+            }
             long code = req.responseCode;
             if (req.result == UnityWebRequest.Result.ConnectionError || req.result == UnityWebRequest.Result.DataProcessingError)
             {

@@ -26,7 +26,11 @@ namespace ABPlayer
             if (LiveRoomId(uri) > 0 || TryExtractPgcId(uri, out _, out _)) { done(0); yield break; }
             yield return FetchViewInfo(uri, (info, _) =>
             {
-                if (info != null && media.Uri == uri) media.BilibiliDescription = info.Description;
+                if (info != null && media.Uri == uri)
+                {
+                    media.BilibiliDescription = info.Description;
+                    media.MergeBilibiliStats(info.Stats);
+                }
                 done(info?.Aid ?? 0);
             });
         }

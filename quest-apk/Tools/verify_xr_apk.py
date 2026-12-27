@@ -26,7 +26,22 @@ NOTICE_TERMS = ("Twemoji", "Twitter, Inc.", "jdecked/twemoji", "CC BY 4.0",
                 "ISC License", "Lucide Icons and Contributors", "Permission to use, copy, modify, and/or distribute",
                 "LiteRT", "Depth Anything V2", "ZipDepth", "MIT License", "Apache License")
 DEPTH_LIBS = ("libLiteRt.so", "libLiteRtClGlAccelerator.so", "libabplayer_depth.so")
-DEPTH_MODELS = ("zipdepth_192x320_wi8.tflite", "zipdepth_320x192_wi8.tflite")
+PICO_MONO2STEREO_LIBS = (
+    "libmono2stereo_jni.so",
+    "libmono2stereo_module.so",
+    "libQnnHtp.so",
+    "libQnnHtpV81Stub.so",
+    "libQnnSystem.so",
+    "libc++.so",
+    "libdmabufheap.so",
+)
+PICO_MONO2STEREO_JNI_EXPORTS = {
+    "Java_com_ss_android_spatial_videoplayer_mono2stereo_Mono2StereoJNI_tryStartMono2StereoPipeline",
+    "Java_com_ss_android_spatial_videoplayer_mono2stereo_Mono2StereoJNI_procMono2StereoPipeline",
+    "Java_com_ss_android_spatial_videoplayer_mono2stereo_Mono2StereoJNI_setupSurface",
+    "Java_com_ss_android_spatial_videoplayer_mono2stereo_Mono2StereoJNI_threadSafeResetQueue",
+}
+DEPTH_MODELS = ("zipdepth_192x320_wi8.tflite", "zipdepth_320x192_wi8.tflite", "dav2_s_392x392_wi8.tflite")
 DEPTH_CALIBRATION_DEMO = "depth_calibration_demo.mp4"
 DEPTH_ENGINE_EXPORTS = {
     "abp_depth_create_async",
@@ -51,7 +66,7 @@ DEPTH_ENGINE_EXPORTS = {
 }
 JNI = "Java_com_abplayer_xr_PlayerAPI_SendHardwareBufferToNative"
 CORE = {"PlayerAPI", "VideoOutput", "HardwareFrames", "NativeDepthPipeline", "AbPlayerActivity", "ExternalLaunchParser", "ExternalProviderBridge", "BiliAccountBridge",
-        "BiliWebLoginBridge", "SpatialAudio", "SpatialAudioProcessor", "SpatialDsp"}
+        "BiliWebLoginBridge", "HardwareSurfaceWebView", "WebBrowserBridge", "SpatialAudio", "SpatialAudioProcessor", "SpatialDsp"}
 MEDIA3 = {"androidx.media3.exoplayer.ExoPlayer", "androidx.media3.exoplayer.hls.HlsMediaSource",
           "androidx.media3.exoplayer.dash.DashMediaSource",
           "androidx.media3.exoplayer.source.MergingMediaSource",
@@ -315,6 +330,16 @@ def check_manifest(apk, debug, expected_code=None, expected_name=None, pico=Fals
     for lib_name in ("libOpenCL.so", "libvndksupport.so"):
         require(native_libs.get(lib_name) == "false",
                 f"AndroidManifest missing optional <uses-native-library android:name='{lib_name}' android:required='false'/> for API 31+ LiteRT OpenCL")
+    if pico:
+        require(native_libs.get("libcdsprpc.so") == "false",
+                "PICO AndroidManifest missing optional <uses-native-library android:name='libcdsprpc.so' android:required='false'/> for QNN HTP V81")
+        queried_pkgs = {
+            p.get(ANDROID + "name")
+            for q in root.findall("queries")
+            for p in q.findall("package")
+        }
+        require("com.picoxr.videoplayer" in queried_pkgs,
+                "PICO AndroidManifest <queries> missing com.picoxr.videoplayer for B3110 Mono2Stereo model extraction")
     return name, label, app, permissions, code, version_name
 
 
@@ -681,14 +706,19 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
         expected = {bridge, SHADER, NOTICES, UNITY + "level0", UNITY + "globalgamemanagers", UNITY + "globalgamemanagers.assets",
                     UNITY + "RuntimeInitializeOnLoads.json", UNITY + "Managed/Metadata/global-metadata.dat"}
         meta_libs = {"libOVRPlugin.so", "libmrutilitykitshared.so"}
-        pico_libs = {"libPxrPlatform.so"}
+        pico_libs = {"libPxrPlatform.so", *PICO_MONO2STEREO_LIBS}
         expected.update(ABI + n for n in ("libil2cpp.so", "libunity.so", "libUnityOpenXR.so", "libopenxr_loader.so",
                                            *(pico_libs if pico else meta_libs), *DEPTH_LIBS))
         require(not ({Path(n).name for n in names} & (meta_libs if pico else pico_libs)), "cross-platform XR plugin")
+        require(not any(n.startswith("assets/mono2stereo/") for n in names),
+                "pretrained B3110 Mono2Stereo models must never be bundled in APK")
         expected.update("assets/Depth/" + m for m in DEPTH_MODELS)
         expected.add("assets/Depth/" + DEPTH_CALIBRATION_DEMO)
         require(not expected - names, "missing APK members: " + str(sorted(expected - names)))
-        leaked = [n for n in names if n.lower().endswith(".dll") or "x86_64" in n.lower() or "midas_v21_small_256" in n.lower() or "dav2_s_" in n.lower()]
+        leaked = [n for n in names if n.lower().endswith(".dll") or "x86_64" in n.lower()
+                  or "midas_v21_small_256" in n.lower()
+                  or "dav2_s_196x336" in n.lower()
+                  or "dav2_s_336x196" in n.lower()]
         require(not leaked, "unexpected Windows DLL, x86_64 plugin, or retired depth asset in APK: " + str(sorted(leaked)))
         depth_exports = elf_exports(apk.read(ABI + "libabplayer_depth.so"))
         require(DEPTH_ENGINE_EXPORTS <= depth_exports,
@@ -700,6 +730,17 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
             lib_source = PROJECT / "Assets/Plugins/Android" / depth_lib
             if lib_source.is_file():
                 require(packaged_lib == lib_source.read_bytes(), f"packaged {depth_lib} differs from Assets/Plugins/Android")
+        if pico:
+            for mono_lib in PICO_MONO2STEREO_LIBS:
+                packaged_mono = apk.read(ABI + mono_lib)
+                mono_exports = elf_exports(packaged_mono)  # validates ARM64 ELF integrity & 16KB PT_LOAD alignment
+                if mono_lib == "libmono2stereo_jni.so":
+                    require(PICO_MONO2STEREO_JNI_EXPORTS <= mono_exports,
+                            "missing libmono2stereo_jni.so exports: " + str(sorted(PICO_MONO2STEREO_JNI_EXPORTS - mono_exports)))
+                mono_source = PROJECT / "Tools/PicoMono2Stereo/arm64-v8a" / mono_lib
+                if mono_source.is_file():
+                    require(packaged_mono == mono_source.read_bytes(),
+                            f"packaged {mono_lib} differs from Tools/PicoMono2Stereo/arm64-v8a")
         for model_name in DEPTH_MODELS:
             member = "assets/Depth/" + model_name
             info = apk.getinfo(member)
@@ -785,7 +826,13 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
         require(has_replay == debug, "replay startup registration mismatch")
         required = {JAVA_NAMESPACE + "." + name for name in CORE} | MEDIA3
         if pico:
-            required |= {"com.psmart.aosoperation.SysActivity", JAVA_NAMESPACE + ".DecodeCapabilities"}
+            required |= {
+                "com.psmart.aosoperation.SysActivity",
+                JAVA_NAMESPACE + ".DecodeCapabilities",
+                JAVA_NAMESPACE + ".Mono2StereoModelStore",
+                JAVA_NAMESPACE + ".PicoMono2StereoPipeline",
+                "com.ss.android.spatial.videoplayer.mono2stereo.Mono2StereoJNI",
+            }
         classes = set()
         words = RETIRED + ("performancetestruninfo", "performancetestrunsettings") + (() if debug else ("abplayer-loopback-fixture", ":18791", ":18792"))
         markers = [(w, w.lower().encode(enc)) for w in words for enc in ("utf8", "utf-16le", "utf-16be")]

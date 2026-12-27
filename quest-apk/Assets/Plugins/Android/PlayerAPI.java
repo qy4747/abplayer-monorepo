@@ -1073,7 +1073,10 @@ public final class PlayerAPI implements VideoOutput.Events {
 
         Call.Factory taggedFactory = request ->
             trackClient.newCall(request.newBuilder().tag(Slot.class, s).build());
-        DefaultDataSource.Factory upstream = new DefaultDataSource.Factory(context, new OkHttpDataSource.Factory(taggedFactory));
+        OkHttpDataSource.Factory http = new OkHttpDataSource.Factory(taggedFactory);
+        // Web manifests may reference arbitrary child URIs. Keep local files, assets and content providers out.
+        if ("web".equals(d.source)) return http;
+        DefaultDataSource.Factory upstream = new DefaultDataSource.Factory(context, http);
 
         HttpUrl parsed = activeUrl == null ? null : HttpUrl.parse(activeUrl);
         if (bypassCache || parsed == null || isLoopbackHost(parsed)) {
@@ -1677,6 +1680,10 @@ public final class PlayerAPI implements VideoOutput.Events {
                     if (format.width > 0 && format.height > 0) {
                         input.width = format.width; input.height = format.height; input.pixelRatio = format.pixelWidthHeightRatio;
                     }
+                    if (format.frameRate > 0f && Float.isFinite(format.frameRate)) {
+                        input.frameRate = format.frameRate;
+                    }
+                    input.colorSpace = format.colorInfo != null ? format.colorInfo.colorSpace : -1;
                     s.frameFormat = format;
                     int source = format.colorInfo != null ? format.colorInfo.colorTransfer : -1;
                     int output = picoPlayer && codec != null && codec.containsKey(android.media.MediaFormat.KEY_COLOR_TRANSFER)
@@ -1845,6 +1852,28 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     @Override public void presentedUnityRgb(VideoOutput.Input i, long pts, boolean switched) {
         main.post(() -> handlePresented(i, false, true, pts, switched));
+    }
+    @Override public void swapVideoSurface(VideoOutput.Input input, Surface surface, boolean mono2Stereo) {
+        main.post(() -> {
+            Slot s = find(input);
+            if (s == null || s.player == null || !input.live || surface == null || !surface.isValid()) return;
+            try {
+                s.player.setVideoSurface(surface);
+                if (picoPlayer) {
+                    Log.i("PicoVideo", "swapVideoSurface mono2Stereo=" + mono2Stereo
+                        + " playing=" + s.player.isPlaying() + " state=" + s.player.getPlaybackState());
+                }
+                if (!s.player.isPlaying() && s.player.getPlaybackState() == Player.STATE_READY
+                        && s.descriptor.seekable && s.player.isCurrentMediaItemSeekable()) {
+                    long pos = s.player.getCurrentPosition();
+                    if (pos >= 0L) {
+                        s.player.seekTo(pos);
+                    }
+                }
+            } catch (RuntimeException e) {
+                Log.w("PlayerAPI", "swapVideoSurface failed", e);
+            }
+        });
     }
     @Override public void depthStateChanged(VideoOutput.Input owner, String state, String backend, String profile, String detail) {
         main.post(() -> {
@@ -2253,6 +2282,13 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     public String GetOnDevice3DStatus() {
         return output.getOnDevice3DStatusSync();
+    }
+    public boolean IsPicoMono2StereoSupported() {
+        return !IsPicoEmulator() && PicoMono2StereoPipeline.isSupportedOnDevice(context);
+    }
+    public byte[] InferMono2StereoPhoto(byte[] rgbaBytes, int width, int height, float strength) {
+        if (IsPicoEmulator()) return null;
+        return PicoMono2StereoPipeline.inferPhotoSbs(context, rgbaBytes, width, height, strength);
     }
     public void SetFlatCornerUV(float v) { output.geometry(v, 0); }
     public void SetFlatFeatherWidth(float v) { output.geometry(v, 1); }

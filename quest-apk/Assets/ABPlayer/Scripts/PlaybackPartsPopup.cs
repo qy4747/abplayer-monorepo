@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -17,6 +18,7 @@ namespace ABPlayer
         static readonly Vector2 PanelSize = new(640f, 520f);
         const float PadX = 28f;
         const float HeaderHeight = 76f;
+        const float TabHeight = 50f;
         const float FooterPad = 20f;
         const float RowHeight = 48f;
         const float RowGap = 8f;
@@ -43,6 +45,13 @@ namespace ABPlayer
         FloatingOverlayHost host;
         RectTransform front;
         TMP_Text headingText, countText, emptyHint;
+        Button order;
+        RectTransform tabs;
+        readonly List<(string name, List<int> indices)> sections = new();
+        int sectionIndex, latestTrailer;
+        List<int> SectionParts => sections.Count > 0 ? sections[sectionIndex].indices : null;
+        int DisplayCount => SectionParts?.Count ?? (manager ? manager.PartCount : 0);
+        bool descending;
         ScrollRect listScroll;
         RectTransform listContent;
 
@@ -85,10 +94,21 @@ namespace ABPlayer
             headingText = PanelText(front, "Parts heading", "选集与分段", 22f, style.ink);
             headingText.font = style.cardTemplate.Title.font;
             headingText.fontStyle = FontStyles.Bold;
-            Box(headingText.rectTransform, PadX, 20f, 220f, 34f);
+            Box(headingText.rectTransform, PadX, 20f, 136f, 34f);
 
             countText = PanelText(front, "Parts count", "", 15.5f, style.muted);
-            Box(countText.rectTransform, 256f, 25f, 220f, 26f);
+            Box(countText.rectTransform, 168f, 25f, 216f, 26f);
+
+            order = PillButton(front, "倒序", () =>
+            {
+                Haptics.Click();
+                descending = !descending;
+                listScroll.StopMovement();
+                listContent.anchoredPosition = Vector2.zero;
+                RefreshList(centerSelection: false);
+            }, style, false, false, 16.5f);
+            order.name = "选集排序";
+            Box((RectTransform)order.transform, w - PadX - 216f, 18f, 108f, 36f);
 
             var closeBtn = PillButton(front, "× 关闭", () => { Haptics.Click(); Close(); }, style, false, false, 16.5f);
             closeBtn.name = "关闭";
@@ -99,6 +119,8 @@ namespace ABPlayer
             Surface(divider, new Color(1f, 1f, 1f, .22f), false, null);
 
             float viewportW = w - PadX * 2f;
+            tabs = Rect(front, "Episode sections");
+            Box(tabs, PadX, HeaderHeight, viewportW, TabHeight);
             var viewport = Rect(front, "Parts viewport");
             Box(viewport, PadX, HeaderHeight, viewportW, ViewportHeight);
             Surface(viewport, Color.clear, true);
@@ -124,13 +146,13 @@ namespace ABPlayer
 
         void OnPartsChanged()
         {
-            if (IsOpen) RefreshList(centerSelection: false);
+            if (IsOpen) RefreshParts(opening: false);
         }
 
         public void Open(Transform customAnchor = null, bool placeAbove = false)
         {
             if (host == null) return;
-            RefreshList(centerSelection: true);
+            RefreshParts(opening: true);
             host.Open(this, player, customAnchor, placeAbove);
         }
 
@@ -141,31 +163,94 @@ namespace ABPlayer
             if (IsOpen) host.PlaceAtAnchor(player);
         }
 
-        void RefreshList(bool centerSelection)
+        void RefreshParts(bool opening)
         {
-            int count = manager ? manager.PartCount : 0;
-            int activeIndex = manager ? manager.SelectedPartIndex : -1;
-            countText.text = count > 1 ? $"当前第 {Mathf.Clamp(activeIndex + 1, 1, count)} / {count} 集" : "单集视频";
+            string selected = !opening && sections.Count > 0 ? sections[sectionIndex].name : null;
+            sections.Clear();
+            latestTrailer = -1;
             if (manager && manager.ActiveSourceDescriptor?.IsPgc == true)
             {
+                // Group source indices only. Playback and resume still use the original episode order.
                 var parts = manager.OnlineParts;
-                int main = 0;
-                while (main < parts.Count && parts[main].PgcSection == "") main++;
-                countText.text = main == 0 ? $"共 {count} 条" : main == count ? $"正片 {main} 集" :
-                    $"正片 {main} 集 · 附加 {count - main} 条";
+                int active = manager.SelectedPartIndex;
+                if (selected == null && active >= 0 && active < parts.Count) selected = parts[active].PgcSection;
+                foreach (var group in Enumerable.Range(0, parts.Count).GroupBy(i => parts[i].PgcSection ?? ""))
+                {
+                    var indices = group.Key == "预告"
+                        ? group.OrderByDescending(i => parts[i].PgcPublishTime).ThenByDescending(i => parts[i].EpisodeId).ToList()
+                        : group.ToList();
+                    if (group.Key == "预告") latestTrailer = indices[0];
+                    sections.Add((group.Key, indices));
+                }
+                if (latestTrailer >= 0 && sections[0].name == "") sections[0].indices.Add(latestTrailer);
+                sectionIndex = Mathf.Max(0, sections.FindIndex(s => s.name == selected));
             }
+            RefreshList(centerSelection: opening);
+        }
+
+        void RefreshTabs()
+        {
+            Clear(tabs);
+            bool show = sections.Count > 1;
+            float offset = show ? TabHeight : 0f;
+            Box(listScroll.viewport, PadX, HeaderHeight + offset, tabs.rect.width, ViewportHeight - offset);
+            if (!show) return;
+
+            bool paged = sections.Count > 6;
+            int first = paged ? sectionIndex / 4 * 4 : 0;
+            int count = paged ? Mathf.Min(4, sections.Count - first) : sections.Count;
+            float inset = paged ? 52f : 0f;
+            float step = (tabs.rect.width - 2f * inset + 8f) / count;
+            void Tab(string caption, int target, float x, float width)
+            {
+                var button = PillButton(tabs, caption, () =>
+                {
+                    Haptics.Click();
+                    sectionIndex = target;
+                    RefreshList(centerSelection: true);
+                }, cachedStyle, target == sectionIndex, fontSize: 16f);
+                button.name = "选集分类_" + caption;
+                Box((RectTransform)button.transform, x, 0f, width, 38f);
+            }
+            if (first > 0) Tab("◀", first - 1, 0f, 44f);
+            for (int i = 0; i < count; i++)
+            {
+                string name = sections[first + i].name;
+                Tab(name == "" ? "正片" : name, first + i, inset + step * i, step - 8f);
+            }
+            if (first + count < sections.Count) Tab("▶", first + count, tabs.rect.width - 44f, 44f);
+        }
+
+        int MapOrder(int i) => descending && order.gameObject.activeSelf && i >= 0 ? DisplayCount - 1 - i : i;
+
+        void RefreshList(bool centerSelection)
+        {
+            RefreshTabs();
+            int count = DisplayCount;
+            int activeIndex = manager ? manager.SelectedPartIndex : -1;
+            countText.text = count > 1 ? $"当前第 {Mathf.Clamp(activeIndex + 1, 1, count)} / {count} 集" : "单集视频";
+            if (SectionParts != null)
+            {
+                activeIndex = SectionParts.IndexOf(activeIndex);
+                string name = sections[sectionIndex].name;
+                countText.text = name != "" ? $"{name} · {count} 条" :
+                    latestTrailer < 0 ? $"正片 {count} 集" : $"正片 {count - 1} 集 · 最新预告";
+            }
+            order.gameObject.SetActive(manager && manager.ActiveSourceDescriptor?.Source == "bilibili" && count > 1);
+            order.GetComponentInChildren<TMP_Text>(true).text = descending ? "恢复正序" : "倒序查看";
             emptyHint.gameObject.SetActive(count == 0);
 
             // Keep the full scroll range even though only a few buttons exist.
-            float height = Mathf.Max(ViewportHeight, ListInset + count * RowStep + 4f);
+            float viewportHeight = listScroll.viewport.rect.height;
+            float height = Mathf.Max(viewportHeight, ListInset + count * RowStep + 4f);
             listContent.sizeDelta = new Vector2(PanelSize.x - PadX * 2f, height);
             float top = listContent.anchoredPosition.y;
             if (centerSelection)
             {
                 listScroll.StopMovement();
-                top = ListInset + activeIndex * RowStep + (RowHeight - ViewportHeight) * .5f;
+                top = ListInset + MapOrder(activeIndex) * RowStep + (RowHeight - viewportHeight) * .5f;
             }
-            listContent.anchoredPosition = new Vector2(0f, Mathf.Clamp(top, 0f, height - ViewportHeight));
+            listContent.anchoredPosition = new Vector2(0f, Mathf.Clamp(top, 0f, height - viewportHeight));
 
             int needed = Mathf.Min(count, RowCapacity);
             while (rows.Count < needed) rows.Add(CreateRow());
@@ -179,10 +264,17 @@ namespace ABPlayer
             if (IsOpen) BindVisibleRows(force: false);
         }
 
+        internal void ScrollBy(float delta)
+        {
+            listScroll.StopMovement();
+            float limit = listContent.rect.height - listScroll.viewport.rect.height;
+            listContent.anchoredPosition = new Vector2(0f, Mathf.Clamp(listContent.anchoredPosition.y + delta, 0f, limit));
+        }
+
         void BindVisibleRows(bool force)
         {
             if (!manager) return;
-            int count = manager.PartCount;
+            int count = DisplayCount;
             int firstVisible = Mathf.FloorToInt((listContent.anchoredPosition.y - ListInset) / RowStep);
             int first = Mathf.Clamp(firstVisible - 1, 0, Mathf.Max(0, count - RowCapacity));
             if (!force && first == firstBoundIndex) return;
@@ -192,15 +284,17 @@ namespace ABPlayer
             {
                 // A one-row scroll reuses just the departing row. The others stay under the pointer.
                 var row = rows[i % RowCapacity];
-                if (!force && row.Index == i) continue;
-                if (row.Index != i) row.Hover.isHovering = false;
-                row.Index = i;
-                row.Rect.name = "PartRow_" + (i + 1);
+                int position = MapOrder(i);
+                int index = SectionParts?[position] ?? position;
+                if (!force && row.Index == index) continue;
+                if (row.Index != index) row.Hover.isHovering = false;
+                row.Index = index;
+                row.Rect.name = "PartRow_" + (index + 1);
                 row.Rect.anchoredPosition = new Vector2(0f, -(ListInset + i * RowStep));
-                manager.GetPartSummary(i, out string title, out double seconds);
-                bool selected = i == manager.SelectedPartIndex;
+                manager.GetPartSummary(index, out string title, out double seconds);
+                bool selected = index == manager.SelectedPartIndex;
                 bool timed = seconds > .5;
-                row.Title.text = title;
+                row.Title.text = index == latestTrailer ? "最新" + title : title;
                 row.Title.fontStyle = selected ? FontStyles.Bold : FontStyles.Normal;
                 row.Title.color = selected ? new Color32(24, 24, 30, 255) : Color.white;
                 row.Title.rectTransform.offsetMax = new Vector2(timed ? -102f : -18f, 0f);

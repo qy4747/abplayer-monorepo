@@ -62,6 +62,15 @@ namespace ABPlayer
         public float EffectiveFreeScreenMaxDistance =>
             Creator != null && Creator.freeScreenMaxDistance > 0f ? Creator.freeScreenMaxDistance : freeScreenMaxDistance;
 
+        [Header("Rendering")]
+        [Tooltip("Per-scene Fixed Foveated Rendering (FFR) policy (Default = host default).")]
+        public SceneKit.SceneFoveation foveation;
+
+        public SceneKit.SceneFoveation EffectiveFoveation =>
+            Creator != null
+                ? SceneFoveationRules.Sanitize(Creator.foveation)
+                : SceneFoveationRules.Sanitize(foveation);
+
         [Header("Frosted Glass Capture")]
         [Range(0.25f, 2.5f)] public float glassExposure = 1.0f;
 

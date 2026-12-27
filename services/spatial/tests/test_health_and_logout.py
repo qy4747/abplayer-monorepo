@@ -396,6 +396,58 @@ def test_rapid_photo_flip_queues_latest_and_drops_disconnected_without_gpu(isola
         assert rendered[1][0] > 150 and rendered[1][1] > 150
 
 
+def test_stereo_photo_render_upload_endpoint(isolated, tmp_path, monkeypatch):
+    _, cfg = isolated
+    monkeypatch.setenv("ABPLAYER_DATA_DIR", str(tmp_path))
+    settings = tmp_path / "config" / "settings.json"
+    settings.parent.mkdir()
+    app = _app(cfg)
+    url = "/api/spatial/photos/render"
+
+    buf = io.BytesIO()
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (180, 120), "coral").save(buf, format="JPEG", exif=exif)
+    jpeg_bytes = buf.getvalue()
+
+    small_buf = io.BytesIO()
+    Image.new("RGB", (32, 32), "blue").save(small_buf, format="PNG")
+
+    with local_client(app) as client:
+        assert client.post(url, content=b"").status_code == 422
+        assert client.post(url, content=b"not-an-image").status_code == 422
+        assert client.post(url, content=small_buf.getvalue()).status_code == 413
+        assert client.post(url, params={"max_edge": 4097}, content=jpeg_bytes).status_code == 422
+        assert client.post(url, headers={"Content-Length": str(25 * 1024 * 1024)}, content=b"x").status_code == 413
+
+        app.state.engine.photo_sbs = lambda im, model: None
+        assert client.post(url, content=jpeg_bytes).status_code == 429
+
+        def missing(im, model):
+            raise FileNotFoundError(model)
+
+        app.state.engine.photo_sbs = missing
+        assert client.post(url, content=jpeg_bytes).status_code == 424
+
+        seen = []
+
+        def convert(im, model):
+            seen.append((im.size, model))
+            return im.resize((im.width * 2, im.height))
+
+        app.state.engine.photo_sbs = convert
+        res = client.post(url, content=jpeg_bytes, headers={"Content-Type": "image/jpeg"}).raise_for_status()
+        assert res.headers["X-Photo-Model"] == "v3"
+        assert res.headers["Cache-Control"] == "private, no-store"
+        assert Image.open(io.BytesIO(res.content)).size == (240, 180)
+
+        settings.write_text('{"photo_model":"v2"}', "utf-8")
+        res = client.post(url, params={"max_edge": 144}, content=jpeg_bytes).raise_for_status()
+        assert res.headers["X-Photo-Model"] == "v2"
+        assert Image.open(io.BytesIO(res.content)).size == (192, 144)
+        assert seen == [((120, 180), "v3"), ((96, 144), "v2")]
+
+
 def test_independent_photo_stereo_on_gpu(isolated):
     import torch
     from spatial_3d_server.pipeline.engine import Spatial3DEngine

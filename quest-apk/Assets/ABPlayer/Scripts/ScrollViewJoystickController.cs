@@ -48,7 +48,7 @@ namespace ABPlayer
             var vm = ABPlayer.PlayerApp.GetViewModel();
             if (vm != null && vm.CurrentView.Value != null && vm.CurrentView.Value.ViewType != ViewModel.PlayerViewType.Search) return;
             var home = ABPlayer.CatalogHomeView.Instance;
-            if (home && (home.HasPopupOpen || home.IsPhotoOpen)) return;
+            if (home && ((home.HasPopupOpen && !home.BrowserOpen) || home.IsPhotoOpen)) return;
 
             Vector2 stick = Vector2.zero;
             if (ABPlayer.Interaction.CommonData.Instance != null)
@@ -77,11 +77,13 @@ namespace ABPlayer
             }
             if (waitForStickRelease) return;
 
-            // Strictly linear velocity after deadzone remap; stick down scrolls down (increasing offset.y).
-            float linear = Mathf.Sign(stick.y) * ((absY - Deadzone) / (1f - Deadzone));
-            float speed = joystickScrollSpeed > 0f ? joystickScrollSpeed : 1350f;
-            float dt = Mathf.Min(Time.unscaledDeltaTime, 1f / 30f);
-            float deltaY = -linear * speed * dt;
+            if (home && home.BrowserOpen)
+            {
+                home.ScrollBrowserThumbstick(stick.y);
+                return;
+            }
+
+            float deltaY = ScrollDelta(stick.y, joystickScrollSpeed);
             var drawer = home?.Drawer;
             if (drawer && drawer.IsOpen) drawer.ScrollBy(deltaY);
             else if (home && home.InTasks) home.ScrollTasksBy(deltaY);
@@ -90,6 +92,13 @@ namespace ABPlayer
                 DiscoveryScrollView.velocity = Vector2.zero;
                 DiscoveryScrollView.ScrollByDelta(new Vector2(0, deltaY));
             }
+        }
+
+        internal static float ScrollDelta(float axis, float speed = 1350f)
+        {
+            // Stick down increases the content offset. Remap the deadzone for fine scrolling.
+            float linear = Mathf.Sign(axis) * Mathf.InverseLerp(Deadzone, 1f, Mathf.Abs(axis));
+            return -linear * (speed > 0f ? speed : 1350f) * Mathf.Min(Time.unscaledDeltaTime, 1f / 30f);
         }
     }
 }

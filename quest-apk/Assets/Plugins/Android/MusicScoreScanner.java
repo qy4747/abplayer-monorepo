@@ -87,27 +87,35 @@ final class MusicScoreScanner {
         final String url;
         final String mime;
         final String headerJson;
+        final String[] biliUrls;
+        final boolean rangeCompat;
         volatile boolean prefetch;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         volatile Call activeCall;
+        volatile LoungeHttp activeHttp;
         volatile int state = STATE_DOWNLOADING;
         volatile float progress = 0f;
         volatile String playbackUrl = "";
         volatile byte[] scoreBytes = null;
         volatile String error = "";
 
-        Job(int id, String keyHash, String url, String mime, String headerJson, boolean prefetch) {
+        Job(int id, String keyHash, String url, String mime, String headerJson, boolean prefetch,
+            String[] biliUrls, boolean rangeCompat) {
             this.id = id;
             this.keyHash = keyHash;
             this.url = url;
             this.mime = mime != null ? mime : "";
             this.headerJson = headerJson != null ? headerJson : "";
+            this.biliUrls = biliUrls;
+            this.rangeCompat = rangeCompat;
             this.prefetch = prefetch;
             this.playbackUrl = url != null ? url : "";
         }
 
         void cancel() {
             if (cancelled.compareAndSet(false, true)) {
+                LoungeHttp http = activeHttp;
+                if (http != null) http.close();
                 Call c = activeCall;
                 if (c != null) {
                     try { c.cancel(); } catch (Throwable ignored) {}
@@ -125,7 +133,8 @@ final class MusicScoreScanner {
         activePlaybackPath = path != null ? path : "";
     }
 
-    static int prepare(Context context, String cacheKey, String url, String mime, String headerJson, boolean prefetch) {
+    static int prepare(Context context, String cacheKey, String url, String mime, String headerJson, boolean prefetch,
+                       String[] biliUrls, boolean rangeCompat) {
         if (context == null || url == null || url.trim().isEmpty()) return 0;
         String cleanUrl = url.trim();
         String keySeed = (cacheKey != null && !cacheKey.trim().isEmpty()) ? cacheKey.trim() : cleanUrl;
@@ -147,7 +156,7 @@ final class MusicScoreScanner {
 
         trimRetainedJobs();
         int id = NEXT_JOB_ID.getAndIncrement();
-        Job job = new Job(id, keyHash, cleanUrl, mime, headerJson, prefetch);
+        Job job = new Job(id, keyHash, cleanUrl, mime, headerJson, prefetch, biliUrls, rangeCompat);
         JOBS.put(id, job);
         IN_FLIGHT_BY_KEY.put(keyHash, job);
 
@@ -250,7 +259,7 @@ final class MusicScoreScanner {
                     job.progress = 0.65f;
                 } else {
                     job.state = STATE_DOWNLOADING;
-                    localAudio = downloadToCache(audioDir, job, origin);
+                    localAudio = downloadToCache(audioDir, job);
                     if (job.cancelled.get()) {
                         job.state = STATE_CANCELLED;
                         return;
@@ -317,6 +326,7 @@ final class MusicScoreScanner {
             }
         } finally {
             job.activeCall = null;
+            job.activeHttp = null;
             if (job.state == STATE_FAILED || job.state == STATE_CANCELLED) {
                 IN_FLIGHT_BY_KEY.remove(job.keyHash, job);
             }
@@ -360,26 +370,15 @@ final class MusicScoreScanner {
         return null;
     }
 
-    private static File downloadToCache(File audioDir, Job job, String origin) throws IOException {
+    private static File downloadToCache(File audioDir, Job job) throws IOException {
         Map<String, String> headers = ExternalLaunchParser.parseHeadersJson(job.headerJson);
-        OkHttpClient client = DOWNLOAD_HTTP.newBuilder().addNetworkInterceptor(chain -> {
-            Request req = chain.request();
-            Request.Builder next = req.newBuilder();
-            for (Map.Entry<String, String> h : headers.entrySet()) {
-                next.removeHeader(h.getKey());
-                if (ExternalLaunchParser.isSameOrigin(origin, req.url().toString()) &&
-                    ExternalLaunchParser.isHeaderAllowedForTarget(h.getKey(), true, origin, req.url().toString())) {
-                    next.header(h.getKey(), h.getValue());
-                }
-            }
-            return chain.proceed(next.build());
-        }).build();
-
+        LoungeHttp http = new LoungeHttp(DOWNLOAD_HTTP, job.url, headers, job.biliUrls, job.rangeCompat);
         Request req = new Request.Builder().url(job.url).get().build();
-        Call call = client.newCall(req);
+        Call call = http.client.newCall(req);
+        job.activeHttp = http;
         job.activeCall = call;
-
-        try (Response resp = call.execute()) {
+        if (job.cancelled.get()) call.cancel();
+        try (http; Response resp = call.execute()) {
             if (!resp.isSuccessful()) {
                 job.error = "HTTP " + resp.code();
                 return null;

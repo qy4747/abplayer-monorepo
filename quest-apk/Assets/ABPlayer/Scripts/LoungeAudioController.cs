@@ -166,8 +166,26 @@ namespace ABPlayer
 
         void OnViewChanged(ViewModel.PlayerView view)
         {
-            if (view != null && view.IsFeedStream && state is 1 or 2)
-                Pause(true);
+            if (view == null || !view.IsFeedStream) return;
+            CancelPendingSong();
+            if (state is 1 or 2) Pause(true);
+        }
+
+        void CancelPendingSong()
+        {
+            if (pendingTrack == null) return;
+            audioVersion++;
+            CancelActivePrepare();
+            pendingTrack = null;
+            pendingQuality = "";
+            lastNotice = "";
+            StateChanged?.Invoke();
+        }
+
+        internal void OnBiliAccountChanged()
+        {
+            if (pendingTrack?.Source is BilibiliClient.FavoriteMusic) CancelPendingSong();
+            if (track?.Source is BilibiliClient.FavoriteMusic) Stop();
         }
 
         void SetNotice(string text)
@@ -232,7 +250,7 @@ namespace ABPlayer
                 return "local|" + url;
             }
             string workKey = item != null ? item.WorkKey : url;
-            string ep = item?.Episode ?? "";
+            string ep = item?.Source is BilibiliClient.FavoriteMusic ? resolved.Audio.Id : item?.Episode ?? "";
             string q = !string.IsNullOrEmpty(resolved?.Quality) ? resolved.Quality : (requestedQuality ?? "");
             return $"remote|{workKey}|ep:{ep}|q:{q}";
         }
@@ -305,8 +323,18 @@ namespace ABPlayer
             LoungeSong resolved = null;
             string error = "";
             var musicSource = (ILoungeMusicSource)item.Source;
-            yield return musicSource.Play(item, quality, (s, e) => { resolved = s; error = e; });
-            if (id != audioVersion) yield break;
+            int index = nextQueue.IndexOf(item);
+            while (true)
+            {
+                yield return musicSource.Play(item, quality, (s, e) => { resolved = s; error = e; });
+                if (id != audioVersion) yield break;
+                if (resolved != null || musicSource is not BilibiliClient.FavoriteMusic bili || !bili.Current ||
+                    error != BilibiliClient.FavoriteMusic.Unavailable || index < 0 || index + 1 >= nextQueue.Count) break;
+                SetNotice("已跳过不可播放的视频：" + item.Label);
+                pendingTrack = item = nextQueue[++index];
+                musicSource = (ILoungeMusicSource)item.Source;
+                startMs = 0;
+            }
             if (resolved == null)
             {
                 pendingTrack = null;
@@ -331,7 +359,8 @@ namespace ABPlayer
                 string cacheKey = ComputeScoreCacheKey(item, resolved, quality);
                 // Free upstream bandwidth from obsolete prefetches while preserving an exact-match prefetch.
                 try { audioApi.CallStatic("cancelScorePrefetchesExcept", cacheKey); } catch { }
-                prepareJobId = audioApi.CallStatic<int>("prepareScore", cacheKey, resolved.Audio.Url, playbackMime, playbackHeadersJson, false);
+                prepareJobId = audioApi.CallStatic<int>("prepareScore", cacheKey, resolved.Audio.Url, playbackMime, playbackHeadersJson,
+                    false, resolved.BilibiliUrls, resolved.BilibiliRangeCompat);
                 activePrepareJobId = prepareJobId;
             }
             catch (Exception ex)
@@ -351,6 +380,9 @@ namespace ABPlayer
                     {
                         jState = audioApi.CallStatic<int>("getScoreState", prepareJobId);
                         jProg = audioApi.CallStatic<float>("getScoreProgress", prepareJobId);
+                        // Retry this track with bounded ranges if all score-download routes were denied.
+                        if (jState < 0 && resolved.BilibiliUrls.Length != 0 && !resolved.BilibiliRangeCompat)
+                            resolved.BilibiliRangeCompat = audioApi.CallStatic<string>("getScoreError", prepareJobId) is "HTTP 403" or "HTTP 567";
                     }
                     catch { jState = -1; }
 
@@ -458,7 +490,8 @@ namespace ABPlayer
 #if UNITY_ANDROID && !UNITY_EDITOR
                 audioApi ??= new AndroidJavaClass("com.abplayer.xr.LoungeMedia");
                 audioApi.CallStatic("setVolume", volume);
-                audioApi.CallStatic("play", playbackUrl, playbackMime, playbackHeadersJson, startMs);
+                audioApi.CallStatic("play", playbackUrl, playbackMime, playbackHeadersJson, startMs,
+                    resolved.BilibiliUrls, resolved.BilibiliRangeCompat);
 #endif
                 ok = true;
             }
@@ -538,7 +571,8 @@ namespace ABPlayer
                 audioApi ??= new AndroidJavaClass("com.abplayer.xr.LoungeMedia");
                 string cacheKey = ComputeScoreCacheKey(nextItem, resolved, quality);
                 string headersJson = JsonConvert.SerializeObject(resolved.Audio.Headers);
-                audioApi.CallStatic<int>("prepareScore", cacheKey, resolved.Audio.Url, resolved.Mime ?? "", headersJson, true);
+                audioApi.CallStatic<int>("prepareScore", cacheKey, resolved.Audio.Url, resolved.Mime ?? "", headersJson,
+                    true, resolved.BilibiliUrls, resolved.BilibiliRangeCompat);
             }
             catch { }
 #endif
@@ -666,6 +700,7 @@ namespace ABPlayer
 #endif
             song = null;
             lyrics = null;
+            if (track?.Source is BilibiliClient.FavoriteMusic) queue.Clear();
             track = null;
             pendingTrack = null;
             pendingQuality = "";
@@ -689,6 +724,7 @@ namespace ABPlayer
 
         void OnApplicationPause(bool paused)
         {
+            if (paused) CancelPendingSong();
             if (song == null) return;
             if (paused)
             {

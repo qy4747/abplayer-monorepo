@@ -253,6 +253,18 @@ namespace ABPlayer
             return Math.Clamp((smoothPosMs - startMs) / (float)span, 0f, 1f);
         }
 
+        // The projection is authored around 3.5 m. Keep room for the outgoing strokes behind it.
+        public static (float uiScale, float depth, float size, float travel) FitVenueLyrics(
+            float distance, float width, float radius)
+        {
+            float curve = ScreenCurvatureRules.ResolveFixedVenueRadius(radius, width);
+            ScreenCurvatureRules.EvaluateCylinderSurfaceLocal(width * .5f, 0, curve, out _, out _, out float wing);
+            float clear = Math.Max(.35f, distance + wing);
+            float depth = Math.Min(3.5f, clear * .76f);
+            float size = Math.Min(1f, depth * Math.Clamp(width / distance / 4.6f, .18f, .28f));
+            return (Math.Min(1f, clear / 3.8f), depth, size, Math.Min(size, (clear - depth) * .5f));
+        }
+
         /// <summary>
         /// Computes 3D vertical offset, Z depth curvature, scale, and opacity for a lyric slot relative
         /// to the active line (0 = active line, negative = past above, positive = upcoming below).

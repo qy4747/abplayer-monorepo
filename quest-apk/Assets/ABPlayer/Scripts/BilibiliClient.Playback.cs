@@ -89,6 +89,7 @@ namespace ABPlayer
                     Cid = p.Cid,
                     EpisodeId = p.EpisodeId,
                     PgcSection = p.PgcSection,
+                    PgcPublishTime = p.PgcPublishTime,
                     AvmFileId = 0,
                     Label = p.Label,
                     DurationSeconds = p.DurationSeconds,
@@ -168,9 +169,10 @@ namespace ABPlayer
                 yield break;
             }
 
-            // Keep the full view description (or season synopsis) with this item.
-            // The comment drawer can then show it without another network request.
+            // Keep the full view description (or season synopsis) and statistics with this item.
+            // The comment drawer and toolbar counter can then show them without another network request.
             media.BilibiliDescription = info.Description;
+            media.MergeBilibiliStats(info.Stats);
             if (info.IsPgc)
             {
                 yield return ResolvePgcSourceDescriptor(media, info, partPage, requestedEpId, preferredQuality, forceRefresh, done);
@@ -400,6 +402,7 @@ namespace ABPlayer
                     Cid = p.Cid,
                     EpisodeId = p.EpisodeId,
                     PgcSection = p.PgcSection,
+                    PgcPublishTime = p.PgcPublishTime,
                     AvmFileId = 0,
                     Label = p.Label,
                     DurationSeconds = p.DurationSeconds,
@@ -515,7 +518,7 @@ namespace ABPlayer
             return request;
         }
 
-        IEnumerator FetchViewInfo(string uriOrId, Action<ViewInfo, string> done)
+        IEnumerator FetchViewInfo(string uriOrId, Action<ViewInfo, string> done, bool music = false)
         {
             string bvid = "";
             string aidStr = "";
@@ -555,7 +558,7 @@ namespace ABPlayer
             if (code != 0 || data == null)
             {
                 string msg = (string)json["message"] ?? $"code={code}";
-                done?.Invoke(null, "B站视频不可用：" + msg);
+                done?.Invoke(null, music && code == -404 ? FavoriteMusic.Unavailable : "B站视频不可用：" + msg);
                 yield break;
             }
 
@@ -584,7 +587,8 @@ namespace ABPlayer
                 CoverUrl = NormalizeImageUrl((string)data["pic"]),
                 AvatarUrl = NormalizeImageUrl((string)owner?["face"] ?? (string)data["pic"]),
                 DurationSeconds = ParseDuration(data["duration"]),
-                Description = (string)data["desc"] ?? ""
+                Description = (string)data["desc"] ?? "",
+                Stats = ParseArchiveStats(data["stat"] as JObject, data)
             };
 
             var pages = data["pages"] as JArray;
@@ -678,6 +682,20 @@ namespace ABPlayer
             string avatar = NormalizeImageUrl((string)upInfo?["avatar"] ?? (string)result["cover"]);
             string evaluate = (string)result["evaluate"] ?? "";
 
+            var pgcStatObj = result["stat"] as JObject;
+            var pgcRatingObj = result["rating"] as JObject;
+            var pgcStats = new BilibiliMediaStats
+            {
+                IsPgc = true,
+                Views = ReadStatCount(pgcStatObj?["views"]),
+                Danmaku = ReadStatCount(pgcStatObj?["danmakus"]),
+                Replies = ReadStatCount(pgcStatObj?["reply"]),
+                Likes = ReadStatCount(pgcStatObj?["likes"]),
+                Coins = ReadStatCount(pgcStatObj?["coins"]),
+                Favorites = ReadStatCount(pgcStatObj?["favorites"] ?? pgcStatObj?["favorite"]),
+                Shares = ReadStatCount(pgcStatObj?["share"]),
+                ScoreText = TryReadString(pgcRatingObj?["score"]).Trim()
+            };
             var info = new ViewInfo
             {
                 IsPgc = true,
@@ -686,7 +704,8 @@ namespace ABPlayer
                 Author = string.IsNullOrEmpty(author) ? "哔哩哔哩番剧" : author,
                 CoverUrl = cover,
                 AvatarUrl = avatar,
-                Description = evaluate
+                Description = evaluate,
+                Stats = pgcStats.HasAny ? pgcStats : null
             };
 
             void AppendPgcEpisodes(JArray epArray, string sectionTitle, bool inlineExtras = false)
@@ -739,6 +758,7 @@ namespace ABPlayer
                         Cid = eCid,
                         EpisodeId = eId,
                         PgcSection = group,
+                        PgcPublishTime = TryReadLong(epObj["pub_time"], out long published) ? published : 0L,
                         AvmFileId = 0,
                         Label = label,
                         DurationSeconds = epDurSec,
@@ -999,7 +1019,7 @@ namespace ABPlayer
             return IsStandard4k(BestDashTrack(shared, "4k")) ? shared : null;
         }
 
-        IEnumerator FetchDashPlayUrl(string bvid, long cid, string preferredQuality, bool forceRefresh, Action<JObject, string> done)
+        IEnumerator FetchDashPlayUrl(string bvid, long cid, string preferredQuality, bool forceRefresh, Action<JObject, string> done, bool audioOnly = false)
         {
             bool request4k = MyVulkanSurfacePlugin.NormalizeQualityKey(preferredQuality) is "4k" or "120";
             string cacheKey = $"{AuthVersion}|{bvid}|{cid}";
@@ -1027,7 +1047,15 @@ namespace ABPlayer
             var data = json["data"] as JObject;
             if (code != 0 || data == null)
             {
-                done?.Invoke(null, $"B站取流返回错误 ({code}: {(string)json["message"] ?? ""})");
+                done?.Invoke(null, audioOnly && code == -404 ? FavoriteMusic.Unavailable :
+                    $"B站取流返回错误 ({code}: {(string)json["message"] ?? ""})");
+                yield break;
+            }
+
+            // Music needs no supplemental video qualities and must not cache a partial video result.
+            if (audioOnly)
+            {
+                done?.Invoke(data, null);
                 yield break;
             }
 
@@ -1549,7 +1577,8 @@ namespace ABPlayer
         // On-Device Bilibili Official & AI Subtitles
         // ---------------------------------------------------------------------
 
-        public IEnumerator FetchPlayerSubtitles(string bvid, long aid, long cid, Action<List<PlaybackSubtitleOption>> done)
+        public IEnumerator FetchPlayerSubtitles(string bvid, long aid, long cid, Action<List<PlaybackSubtitleOption>> done,
+            Action<string> musicTitle = null)
         {
             var results = new List<PlaybackSubtitleOption>();
             if (cid <= 0 || (string.IsNullOrWhiteSpace(bvid) && aid <= 0))
@@ -1570,6 +1599,8 @@ namespace ABPlayer
             JObject json = null;
             yield return GetWbiJson("/x/player/wbi/v2", "/x/player/v2", qParams, (j, _) => json = j, timeoutSec: 8);
 
+            if (musicTitle != null && json?["data"]?["bgm_info"] is JObject bgm)
+                musicTitle(LoungeRules.RecognizedSongTitle((string)bgm["music_title"]));
             var subtitles = json?["data"]?["subtitle"]?["subtitles"] as JArray;
             if (subtitles != null)
             {

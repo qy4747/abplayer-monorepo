@@ -13,6 +13,7 @@ namespace ABPlayer.SceneKit
         TextAsset tuning;
         string sceneId = "user-my-cinema", sceneTitle = "我的影院", subtitle = "";
         CommentPlacement comments;
+        SceneFoveation foveation;
         bool link = true, mirror;
         float decay = .45f;
         float screenCurveRadius;
@@ -43,6 +44,7 @@ namespace ABPlayer.SceneKit
             tuning = (TextAsset)EditorGUILayout.ObjectField("Tuning JSON (optional)",tuning,typeof(TextAsset),false);
             link = EditorGUILayout.Toggle("Film light",link);
             if (link) mirror=EditorGUILayout.Toggle("Film reflection",mirror);
+            foveation = (SceneFoveation)EditorGUILayout.EnumPopup("Foveated rendering", foveation);
             decay = EditorGUILayout.Slider("Reverb (s)",decay,0,3);
             accent = EditorGUILayout.ColorField("Accent",accent);
             EditorGUILayout.HelpBox("导出为「中文场景名.abscene」。ID 用于更新同一场景。用新版桌面端导入，或直接复制到支持单文件的头显 Creators 目录。",MessageType.Info);
@@ -57,7 +59,8 @@ namespace ABPlayer.SceneKit
                         id=sceneId, title=sceneTitle, subtitle=subtitle, accent=accent,
                         comments=fixedScreen ? comments : CommentPlacement.Standard,
                         reverbSeconds=decay, filmLink=link, mirror=link && mirror,
-                        screenCurveRadius=fixedScreen ? Mathf.Max(0f, screenCurveRadius) : 0f
+                        screenCurveRadius=fixedScreen ? Mathf.Max(0f, screenCurveRadius) : 0f,
+                        foveation=foveation
                     },ambience,tuning);
                     ShowNotification(new GUIContent("Scene exported"));
                 }

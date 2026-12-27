@@ -102,7 +102,17 @@
 | `Audience` | 固定屏下方观众气泡 |
 
 - **`AudienceRow` 节点**（仅 `Audience` 需要）：根下空节点，局部坐标 `(0, 头顶高度, 排距)`，旋转归零、缩放 `(1,1,1)`，`z ∈ (1, screenZ)`、`|x| < 0.001`；10 位发言者 `x = (i - 4.5) × 0.72m`（`i = 0..9`），气泡在节点前 `0.14m`，须满足头顶上方至少留 `0.82m` 且不遮挡从眼点 `(0, 1.25, 0)` 看向银幕底边的视线。
-- **`tuning.json` 三层覆盖与热重载**（固定屏场地）：按「内置默认 → 包内 `tuning` 资产 → 旁路 `Creators/<id>.tuning.json`」逐层合并（上限 32 KiB，容忍尾随逗号，数值由宿主自动安全夹紧），旁路文件在头显运行时热生效无需重打 `.abscene`。支持顶层字段：`roomOffset`（`{x,y,z}`）、`screenPosition`（`{x,y,z}`）、`screenScale`（倍率），以及分组 `comic`、`audience`、`wing` 参数。
+- **`tuning.json` 三层覆盖与热重载**：按「内置默认 → 包内 `tuning` 资产 → 旁路 `Creators/<id>.tuning.json`」逐层合并（上限 32 KiB，容忍尾随逗号，数值由宿主自动安全夹紧），旁路文件在头显运行时热生效无需重打 `.abscene`。固定屏场地支持顶层字段 `roomOffset`（`{x,y,z}`）、`screenPosition`（`{x,y,z}`）、`screenScale`（倍率）、`screenCurveRadius`、`freeScreenMaxDistance` 及分组 `comic`、`audience`、`wing` 参数；所有虚拟环境（浮屏与固定屏）均支持通过清单字段 `foveation`（`SceneFoveation`：`Default` / `Off` / `Low` / `Medium` / `High` / `LowDynamic` / `MediumDynamic` / `HighDynamic`）或 `tuning.json` 顶层字段 `"foveation"`（如 `"off"` / `"low"` / `"medium"` / `"lowDynamic"` / `"default"`）指定并热调当前场景的 FFR 注视点渲染策略（未指定时沿用宿主默认）。
+
+### 5.5 导演模块（`director`，可选）
+
+让小人演员在房间里自主生活、互相打闹并回应观众的数据驱动模块。导演数据写在 `tuning.json` 顶层 `"director"` 对象里（旁路 `Creators/<id>.tuning.json` 优先于包内，同样计入 32 KiB 上限、可热重载），场景包本身仍然只含白名单组件，禁脚本原则不变：宿主检测到 `"director"` 且 `version` 为 1 时，在房间实例上运行时挂 `SceneDirector`（SceneKit 自带），读不出数据时只警告、房间照常可用。
+
+- **数据结构**（房间局部空间，米/度）：`gap`/`quietGap`（平时与观影时的演出间隔）、`area`（`y` 站立面高、`minX/maxX/minZ/maxZ` 活动范围、`blocked` 禁入圆盘）、`spots`（朝向观众的互动点）、`actors`（`id`、`path`、初始 `posture`/`x/z/yaw`、`radius`、`turnSpeed`、`head`/`neck` 骨骼路径、`face` 渲染器路径）、`props`（`path`、初始位姿、`symmetry` 对称数、`holder`/`slot` 初始持有者）、`postures`（姿势 = 动画 + 手持道具集合）、`clips`（动画名、时长、循环、`look` 看人强度、`from/to` 进出场姿势、`cues` 道具事件、`cuts` 姿势切换、`faces` 表情格时间表、`path` 位移关键点）、`gaits`/`links`（步态与衔接）、`acts`（`weight`/`cooldown`/`timeout`/`priority`、`when` 条件、`cast` 角色与步骤序列；步骤含 `go` 走位（`back` 倒走、`freeze` 被盯姿势）、`play` 播段、`sync`/`wait` 齐步走、`mark` 同步点）。
+- **包内配套要求**：`actors[].path` 下须有 Animator 且 Controller 含 `clips[].animation` 同名状态；`head`/`neck` 为骨骼路径（供注视观众时转头叠加）；`face` 为使用 `_FaceCell` 表情格材质的 Renderer；可手持道具的角色在骨骼下放空节点 `Slot.<slot>`；道具根在 `props[].path`。道具放下后留在原地，不自动归位。
+- **运行时感知**：宿主每帧传入眼点位置、视线方向、双手位置与观影状态；演员被注视数秒会定格（手里东西一致时保持当前姿势），被一直盯着会放弃恶作剧；手伸到演员头附近 16 厘米内算摸头。
+- **房间回正与烘焙光照**：演员/道具 Shader 的探针光与纸灯位置烘在房间空间。房间被宿主回正或转向时，`SceneDirector` 逐渲染器写入 `_QuietRoomPose`（`xyz` 房间原点世界坐标，`w` 房间 yaw 弧度；全零表示烘焙原位），相关 Shader 用它把世界坐标换回房间空间取光。房间本体使用光照贴图，不受影响。
+- **验证**：纯逻辑由 `Tools/PlaybackRules.Tests` 的 `StageDirectorTests` 覆盖；整包可用批处理入口 `ABPlayer.Editor.SceneKitChecks.VerifyPackages`（设 `ABPLAYER_TEST_SCENES` 指向 `.abscene` 所在目录）加载并在平移旋转后的房间里排演十分钟，检查演员不出活动区、道具不飞、演出能推进。
 
 ## 6. 交付前验收
 

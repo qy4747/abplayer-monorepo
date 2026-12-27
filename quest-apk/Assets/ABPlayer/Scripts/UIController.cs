@@ -28,6 +28,51 @@ namespace ABPlayer
         float lastHandleW = -1f, lastHandleH = -1f, lastHandleLocalR = -1f;
         readonly Tween fade = new();
         bool inFeed, photoViewing, comicViewing, comicTopBarVisible, pressedOnUI, pressedOnScreen, suppressNextPinchClick;
+#if ABPLAYER_PICO
+        const float GazeDoubleTapWindowSeconds = 0.40f;
+        const float GazeVideoSwipeThreshold = 0.06f;
+        bool IsGazeVideoSwipe => pressedWithGaze && !photoViewing;
+        bool pressedWithGaze, gazePreTapImmersive;
+        float lastGazeScreenClickAt = float.NegativeInfinity;
+
+        public enum GazeVideoClickAction
+        {
+            ShowMenu,
+            HideMenu,
+            TogglePlayPauseRestoreImmersive,
+            TogglePlayPauseKeepChrome
+        }
+
+        // Single tap on screen/blank toggles chrome with zero latency; a rapid second tap
+        // on the screen toggles play/pause and restores the pre-tap chrome visibility.
+        public static GazeVideoClickAction ResolveGazeVideoClick(
+            bool isImmersive, bool pressedOnScreen, bool stillOnScreen, float now,
+            ref float lastScreenTapAt, ref bool preTapImmersive)
+        {
+            bool onScreen = pressedOnScreen && stillOnScreen;
+            if (onScreen && now - lastScreenTapAt <= GazeDoubleTapWindowSeconds)
+            {
+                lastScreenTapAt = float.NegativeInfinity;
+                return preTapImmersive
+                    ? GazeVideoClickAction.TogglePlayPauseRestoreImmersive
+                    : GazeVideoClickAction.TogglePlayPauseKeepChrome;
+            }
+            if (onScreen)
+            {
+                lastScreenTapAt = now;
+                preTapImmersive = isImmersive;
+            }
+            else
+            {
+                lastScreenTapAt = float.NegativeInfinity;
+            }
+            return isImmersive ? GazeVideoClickAction.ShowMenu : GazeVideoClickAction.HideMenu;
+        }
+
+        void OnAnyUiSelected(PointableCanvasEventArgs _) => lastGazeScreenClickAt = float.NegativeInfinity;
+#else
+        bool IsGazeVideoSwipe => false;
+#endif
         bool settingsOverlay, restoreChrome, hideOnFirstFrame, swipeHidden;
         enum ResumeControls { KeepVisible, Immersive, SwipeHidden }
         ResumeControls resumeControls;
@@ -36,6 +81,7 @@ namespace ABPlayer
         Vector3 swipeStartWorldHand;
         Vector3 swipePlaneOrigin, swipePlaneRight, swipePlaneUp, swipePlaneNormal;
         Vector2 swipePlaneScale = Vector2.one;
+        float swipePlaneHitDistance;
         int screenSwipePreviewDir, screenSwipePreloadDir;
         bool hasRestScreenPose, swipeTiltActive;
         Vector3 restScreenLocalPos;
@@ -51,8 +97,8 @@ namespace ABPlayer
         const float ScreenSwipeVertLocalThreshold = 0.125f;
         const float ScreenSwipeHandThreshold = 0.10f;
         const float ScreenSwipePreloadRatio = 0.35f;
+        const float ScreenRayMaxDistance = 60f;
         TopBarPanelView topBar;
-        RayInteractable topbarHoverSurface;
         readonly Tween topbarFade = new();
         readonly System.Collections.Generic.Dictionary<CanvasGroup, Tween> handleFades = new();
         public bool ChromeVisible { get; private set; } = true;
@@ -79,7 +125,6 @@ namespace ABPlayer
             topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
             if (!myVulkanSurfacePlugin) myVulkanSurfacePlugin = FindFirstObjectByType<MyVulkanSurfacePlugin>(FindObjectsInactive.Include);
             chrome = new[] { LeftTabPanelTransform, SizeControllerTransform, LeftSizeControllerTransform, TopbarTransform, PositionControllerTransform };
-            topbarHoverSurface = TopbarTransform ? TopbarTransform.GetComponent<RayInteractable>() : null;
             standard = new Vector3[chrome.Length];
             standardRot = new Quaternion[chrome.Length];
             groups = new CanvasGroup[chrome.Length];
@@ -108,6 +153,9 @@ namespace ABPlayer
                 detector.OnControllerAButtonPressed.AddListener(OnControllerClick);
                 detector.GestureCancelled += CancelScreenSwipe;
             }
+#if ABPLAYER_PICO
+            PointableCanvasModule.WhenSelected += OnAnyUiSelected;
+#endif
             viewSubscription = PlayerApp.GetViewModel()?.CurrentView.Subscribe(OnViewChanged);
             if (myVulkanSurfacePlugin) aspectSubscription = myVulkanSurfacePlugin.AspectRatio.Subscribe(ApplyAspect);
             ScreenCurvature.Changed += OnScreenCurvatureChanged;
@@ -130,6 +178,9 @@ namespace ABPlayer
                 detector.OnControllerAButtonPressed.RemoveListener(OnControllerClick);
                 detector.GestureCancelled -= CancelScreenSwipe;
             }
+#if ABPLAYER_PICO
+            PointableCanvasModule.WhenSelected -= OnAnyUiSelected;
+#endif
             if (instance == this) instance = null;
         }
 
@@ -484,7 +535,7 @@ namespace ABPlayer
                 Vector3 rd = invRot * dir;
                 if (ScreenCurvatureRules.TryIntersectRayCylinderScreen(
                     ro.x, ro.y, ro.z, rd.x, rd.y, rd.z,
-                    w, h, radius, 0.05f, 25f, requireBounds: false,
+                    w, h, radius, 0.05f, ScreenRayMaxDistance, requireBounds: false,
                     out float nx, out float ny, out _))
                 {
                     localXY = new Vector2(nx, ny);
@@ -496,7 +547,7 @@ namespace ABPlayer
             float denom = Vector3.Dot(dir, normal);
             if (Mathf.Abs(denom) < 1e-4f) return false;
             float t = Vector3.Dot(screen.position - ray.origin, normal) / denom;
-            if (t <= 0.05f || t > 25f) return false;
+            if (t <= 0.05f || t > ScreenRayMaxDistance) return false;
             Vector3 local = screen.InverseTransformPoint(ray.origin + dir * t);
             localXY = new Vector2(local.x, local.y);
             return true;
@@ -696,9 +747,13 @@ namespace ABPlayer
             ApplyTiltPose();
         }
 
-        bool TryProjectRayOnLockedSwipePlane(Ray ray, out Vector2 normLocalXY)
+        bool TryProjectRayOnLockedSwipePlane(Ray ray, out Vector2 normLocalXY) =>
+            TryProjectRayOnLockedSwipePlane(ray, out normLocalXY, out _);
+
+        bool TryProjectRayOnLockedSwipePlane(Ray ray, out Vector2 normLocalXY, out float hitDistance)
         {
             normLocalXY = Vector2.zero;
+            hitDistance = 0f;
             Vector3 dir = ray.direction;
             if (dir.sqrMagnitude < 1e-6f) return false;
             if (swipeCylinderRadius > 0f)
@@ -713,10 +768,11 @@ namespace ABPlayer
                 if (ScreenCurvatureRules.TryIntersectRayCylinderScreen(
                     roX, roY, roZ, rdX, rdY, rdZ,
                     Mathf.Max(0.2f, swipePlaneScale.x), Mathf.Max(0.2f, swipePlaneScale.y),
-                    swipeCylinderRadius, 0.05f, 25f, requireBounds: false,
-                    out float nx, out float ny, out _))
+                    swipeCylinderRadius, 0.05f, ScreenRayMaxDistance, requireBounds: false,
+                    out float nx, out float ny, out float cylHitT))
                 {
                     normLocalXY = new Vector2(nx, ny);
+                    hitDistance = cylHitT;
                     return true;
                 }
                 return false;
@@ -724,11 +780,12 @@ namespace ABPlayer
             float denom = Vector3.Dot(dir, swipePlaneNormal);
             if (Mathf.Abs(denom) < 1e-4f) return false;
             float t = Vector3.Dot(swipePlaneOrigin - ray.origin, swipePlaneNormal) / denom;
-            if (t <= 0.05f || t > 25f) return false;
+            if (t <= 0.05f || t > ScreenRayMaxDistance) return false;
             Vector3 offset = (ray.origin + dir * t) - swipePlaneOrigin;
             normLocalXY = new Vector2(
                 Vector3.Dot(offset, swipePlaneRight) / Mathf.Max(0.2f, swipePlaneScale.x),
                 Vector3.Dot(offset, swipePlaneUp) / Mathf.Max(0.2f, swipePlaneScale.y));
+            hitDistance = t;
             return true;
         }
 
@@ -738,6 +795,7 @@ namespace ABPlayer
             screenSwipeHasStartLocal = false;
             swipeHasStartWorldHand = false;
             swipeWasArmed = false;
+            swipePlaneHitDistance = 0f;
             screenSwipePreviewDir = 0;
             screenSwipePreloadDir = 0;
             screenSwipeHandDelta = Vector2.zero;
@@ -753,6 +811,11 @@ namespace ABPlayer
             pressedOnUI = PointingAtUI();
             var activeRay = detector ? detector.ActiveGestureRay : null;
             pressedOnScreen = !pressedOnUI && PointingAtScreen(activeRay);
+#if ABPLAYER_PICO
+            pressedWithGaze = PicoGazePinch.IsGazeRay(activeRay);
+            if (pressedOnUI || ABPlayer.Interaction.CommonData.IsPanelGrabActive || (topBar && topBar.Adjusting))
+                lastGazeScreenClickAt = float.NegativeInfinity;
+#endif
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
             if (FieldDebug.PicoFieldTrace.Current != null)
                 FieldDebug.FieldDebugRecorder.RecordCustomEvent("pinch_target", new {
@@ -793,9 +856,11 @@ namespace ABPlayer
             }
 
             screenSwipeTracking = true;
-            if (activeRay && activeRay.isActiveAndEnabled && TryProjectRayOnLockedSwipePlane(activeRay.Ray, out Vector2 startLocal))
+            swipePlaneHitDistance = activeRay ? Vector3.Distance(activeRay.Ray.origin, swipePlaneOrigin) : 0f;
+            if (activeRay && activeRay.isActiveAndEnabled && TryProjectRayOnLockedSwipePlane(activeRay.Ray, out Vector2 startLocal, out float startHitDistance))
             {
                 screenSwipeStartLocal = startLocal;
+                swipePlaneHitDistance = startHitDistance;
                 screenSwipeHasStartLocal = true;
             }
         }
@@ -821,20 +886,37 @@ namespace ABPlayer
             out bool commitReady,
             out bool returnedToCenter)
         {
+            float handThreshold = ScreenSwipeHandThreshold;
+            float preloadRatio = ScreenSwipePreloadRatio;
+            bool useRay = screenSwipeHasStartLocal;
+#if ABPLAYER_PICO
+            // The gaze ray amplifies fingertip motion for scrolling. Measure video swipes at the wrist.
+            if (IsGazeVideoSwipe)
+            {
+                handThreshold = GazeVideoSwipeThreshold;
+                preloadRatio = 0.70f;
+                useRay = false;
+            }
+#endif
             bool hasScreenDelta = false;
             Vector2 screenDelta = Vector2.zero;
             var activeRay = detector ? detector.ActiveGestureRay : null;
-            if (screenSwipeHasStartLocal && activeRay && activeRay.isActiveAndEnabled &&
+            if (useRay && activeRay && activeRay.isActiveAndEnabled &&
                 TryProjectRayOnLockedSwipePlane(activeRay.Ray, out Vector2 curLocal))
             {
                 screenDelta = curLocal - screenSwipeStartLocal;
                 hasScreenDelta = true;
             }
 
-            float handNormX = handPlaneDelta.x / ScreenSwipeHandThreshold;
-            float handNormY = handPlaneDelta.y / ScreenSwipeHandThreshold;
-            float scrNormX = hasScreenDelta ? screenDelta.x / ScreenSwipeLocalThreshold : 0f;
-            float scrNormY = hasScreenDelta ? screenDelta.y / ScreenSwipeVertLocalThreshold : 0f;
+            PhotoViewerRules.ComputeEffectiveSwipeLocalThresholds(
+                ScreenSwipeLocalThreshold, ScreenSwipeVertLocalThreshold,
+                swipePlaneScale.x, swipePlaneScale.y, swipePlaneHitDistance,
+                out float effLocalX, out float effLocalY);
+
+            float handNormX = handPlaneDelta.x / handThreshold;
+            float handNormY = handPlaneDelta.y / handThreshold;
+            float scrNormX = hasScreenDelta ? screenDelta.x / effLocalX : 0f;
+            float scrNormY = hasScreenDelta ? screenDelta.y / effLocalY : 0f;
 
             float nx = hasScreenDelta && Mathf.Abs(scrNormX) >= Mathf.Abs(handNormX) ? scrNormX : handNormX;
             float ny = hasScreenDelta && Mathf.Abs(scrNormY) >= Mathf.Abs(handNormY) ? scrNormY : handNormY;
@@ -854,9 +936,16 @@ namespace ABPlayer
                 candidateDir = ny > 0f ? 1 : -1;
 
             bool axisClear = dominantMag >= orthoMag * 1.18f;
-            preloadReady = candidateDir != 0 && dominantMag >= ScreenSwipePreloadRatio && dominantMag >= orthoMag * 1.12f;
+            preloadReady = candidateDir != 0 && dominantMag >= preloadRatio && dominantMag >= orthoMag * 1.12f;
             commitReady = candidateDir != 0 && dominantMag >= 1.0f && axisClear;
-            returnedToCenter = dominantMag < 0.30f;
+            returnedToCenter = IsGazeVideoSwipe
+                ? dominantMag < 0.50f || (!commitReady && screenSwipePreviewDir != 0 && candidateDir != screenSwipePreviewDir)
+                : dominantMag < 0.30f;
+#if ABPLAYER_PICO && UNITY_ASSERTIONS
+            if (commitReady && IsGazeVideoSwipe)
+                Debug.Assert(Mathf.Max(Mathf.Abs(handPlaneDelta.x), Mathf.Abs(handPlaneDelta.y)) >= GazeVideoSwipeThreshold,
+                    "Gaze pointer travel alone must not switch videos");
+#endif
         }
 
         void UpdateSwipeTiltTarget(Vector2 normXY, float dominantMag, bool hasAdjacentTarget)
@@ -913,7 +1002,8 @@ namespace ABPlayer
                 {
                     if (photoViewing) home.PreloadAdjacentPhoto(candidateDir);
                     else vpm.PreloadAdjacentMedia(candidateDir);
-                    ShowScreenSwipePreview(candidateDir, committed: false, previewTarget, boundaryHint);
+                    if (!IsGazeVideoSwipe)
+                        ShowScreenSwipePreview(candidateDir, committed: false, previewTarget, boundaryHint);
                 }
             }
 
@@ -924,7 +1014,7 @@ namespace ABPlayer
                 Haptics.Tick();
                 ShowScreenSwipePreview(candidateDir, committed: true, previewTarget, boundaryHint);
             }
-            else if (!commitReady && screenSwipePreviewDir != 0 && dominantMag < 0.72f)
+            else if (!IsGazeVideoSwipe && !commitReady && screenSwipePreviewDir != 0 && dominantMag < 0.72f)
             {
                 screenSwipePreviewDir = 0;
                 if (!returnedToCenter && hasTarget)
@@ -933,10 +1023,12 @@ namespace ABPlayer
 
             if (returnedToCenter && (screenSwipePreloadDir != 0 || screenSwipePreviewDir != 0))
             {
+                bool showCancel = !IsGazeVideoSwipe || screenSwipePreviewDir != 0;
                 screenSwipePreviewDir = 0;
                 screenSwipePreloadDir = 0;
                 if (!photoViewing) vpm?.CancelAdjacentSwipePreview();
-                topBar?.ShowFeedback(photoViewing ? "已取消切张" : "已取消切集", 0.9f);
+                if (showCancel)
+                    topBar?.ShowFeedback(photoViewing ? "已取消切张" : "已取消切集", 0.9f);
             }
         }
 
@@ -979,7 +1071,10 @@ namespace ABPlayer
             if (!screenSwipeTracking) return;
             int dir = screenSwipePreviewDir;
             bool valid = CanRunScreenSwipe();
-            if (valid)
+            if (!valid) dir = 0;
+            // A held gaze swipe can still be withdrawn. Opening the fingers must not
+            // undo a preview that was confirmed on the last held frame.
+            else if (!IsGazeVideoSwipe || dir == 0)
             {
                 Vector2 handPlaneDelta = ResolveSwipeHandPlaneDelta(totalHandDelta);
                 EvaluateScreenSwipeState(
@@ -993,16 +1088,15 @@ namespace ABPlayer
                 dir = PhotoViewerRules.ResolveSwipeReleaseDirection(
                     screenSwipePreviewDir, cand, dominantMag, commitReady, returnedToCenter);
             }
-            else
-            {
-                dir = 0;
-            }
             bool inPhoto = photoViewing;
             CancelScreenSwipe();
             if (valid && dir != 0)
             {
                 // Suppress any follow-up OnPinchClick from the same short wrist-flick release.
                 suppressNextPinchClick = true;
+#if ABPLAYER_PICO
+                lastGazeScreenClickAt = float.NegativeInfinity;
+#endif
                 if (inPhoto) CatalogHomeView.Instance?.SwitchAdjacentPhoto(dir);
                 else PlayerApp.GetVideoPlayerManager()?.SwitchAdjacentMedia(dir);
                 return;
@@ -1032,12 +1126,47 @@ namespace ABPlayer
             if (!inFeed || !myVulkanSurfacePlugin || myVulkanSurfacePlugin.IsPanoMode.Value)
                 return;
             if (!topBar) topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
-            if (topBar && topBar.CloseAdjustment()) return;
+            if (topBar && topBar.CloseAdjustment())
+            {
+#if ABPLAYER_PICO
+                lastGazeScreenClickAt = float.NegativeInfinity;
+#endif
+                return;
+            }
             if (!myVulkanSurfacePlugin.HasFrame)
             {
                 if (swipeHidden && !pressedOnScreen) ExitImmersiveUIMode();
                 return;
             }
+#if ABPLAYER_PICO
+            var activeRay = detector ? detector.ActiveGestureRay : null;
+            if (pressedWithGaze || PicoGazePinch.IsGazeRay(activeRay))
+            {
+                if (detector && !detector.ConfirmedScreenClick) return;
+                bool stillOnScreen = PointingAtScreen(activeRay);
+                var action = ResolveGazeVideoClick(isImmersiveUIMode, pressedOnScreen, stillOnScreen,
+                    Time.unscaledTime, ref lastGazeScreenClickAt, ref gazePreTapImmersive);
+                switch (action)
+                {
+                    case GazeVideoClickAction.ShowMenu:
+                        ExitImmersiveUIMode();
+                        break;
+                    case GazeVideoClickAction.HideMenu:
+                        EnterImmersiveUIMode();
+                        break;
+                    case GazeVideoClickAction.TogglePlayPauseRestoreImmersive:
+                    case GazeVideoClickAction.TogglePlayPauseKeepChrome:
+                        var vpm = PlayerApp.GetVideoPlayerManager();
+                        if (vpm != null) vpm.TogglePlayPause();
+                        else myVulkanSurfacePlugin.TogglePlayPause();
+                        Haptics.Click();
+                        if (action == GazeVideoClickAction.TogglePlayPauseRestoreImmersive) EnterImmersiveUIMode();
+                        else ExitImmersiveUIMode();
+                        break;
+                }
+                return;
+            }
+#endif
             if (pressedOnScreen && PointingAtScreen(detector ? detector.ActiveGestureRay : null))
             {
                 if (detector && !detector.ConfirmedScreenClick) return;
@@ -1095,7 +1224,7 @@ namespace ABPlayer
             if (!show) topBar?.videoProgressController?.CancelSliderInteraction();
             var bar = groups[3];
             bar.blocksRaycasts = bar.interactable = show;
-            foreach (var ray in surfaces[3]) ray.enabled = show || (!swipeHidden && ray == topbarHoverSurface);
+            foreach (var ray in surfaces[3]) ray.enabled = show;
             float start = bar.alpha;
             topbarFade.Play(this, .15f, t => bar.alpha = Mathf.Lerp(start, show ? 1f : 0f, t));
         }
@@ -1112,6 +1241,9 @@ namespace ABPlayer
             LoungeMusicDockButton.Instance?.ClosePopup();
             if (open)
             {
+#if ABPLAYER_PICO
+                lastGazeScreenClickAt = float.NegativeInfinity;
+#endif
                 restoreChrome = ChromeVisible;
                 CancelScreenSwipe();
                 topBar?.CloseAllAdjustments();
@@ -1135,8 +1267,7 @@ namespace ABPlayer
                 bool handle = handleFades.ContainsKey(groups[i]);
                 if (handle) FadeHandle(groups[i], itemVisible || (positionController && positionController.IsHoveredHandle(groups[i])), duration);
                 foreach (var ray in surfaces[i])
-                    ray.enabled = !settingsOverlay && !hideLeftRail && !hideComicTopBar && (itemVisible || (handle && ray.transform == chrome[i]) ||
-                        (InMediaView && isImmersiveUIMode && !swipeHidden && ray == topbarHoverSurface));
+                    ray.enabled = !settingsOverlay && !hideLeftRail && !hideComicTopBar && (itemVisible || (handle && ray.transform == chrome[i]));
             }
             float from = ChromeAlpha;
             float target = visible ? 1f : 0f;

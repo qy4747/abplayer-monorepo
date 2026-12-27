@@ -43,9 +43,13 @@ namespace ABPlayer
         Button recenterButton;
         Button closeButton;
         Button filmLinkButton;
+        Button roamButton;
+        readonly Button[] steps = new Button[8];
+        bool roaming;
         Button codeRainButton;
         Button venueFreeScreenButton;
         Button optionalButton;
+        Button fireworks;
         RectTransform topDivider, bottomDivider;
         VirtualEnvironmentManager manager;
         bool showingOptional;
@@ -129,6 +133,7 @@ namespace ABPlayer
             dismissAt = 0f;
             hoveredCard = null;
             if (showingOptional) ShowPage(false);
+            roaming = false;
             RefreshVisuals();
             host.Open(this, player, anchor, placeAbove: true);
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
@@ -244,6 +249,15 @@ namespace ABPlayer
             }, style, false, false, 15.5f);
             optionalButton.name = "EnvOptional";
             Box((RectTransform)optionalButton.transform, PadX + 106f, HeaderBtnY, 120f, HeaderBtnH);
+            fireworks = PillButton(front, "烟花", () =>
+            {
+                if (!manager || !manager.SupportsLakeFireworks) return;
+                Haptics.Click();
+                manager.SetLakeFireworks(!manager.LakeFireworks);
+                topBar?.ShowFeedback(manager.LakeFireworks ? "烟花已开 · 仅在空闲时燃放" : "烟花已关", 2f);
+                RefreshVisuals();
+            }, style, false, false, 15.5f);
+            fireworks.name = "EnvLakeFireworks";
 
 #if !ABPLAYER_PICO
             returnFreeScreenButton = PillButton(front, "返回自由屏幕", OnReturnFreeScreenClicked, style, true, false, 15.5f);
@@ -311,6 +325,23 @@ namespace ABPlayer
             Box((RectTransform)venueFreeScreenButton.transform, PadX + 278f, footerY, 134f, 36f);
             venueFreeScreenButton.gameObject.SetActive(false);
 
+            roamButton = PillButton(front, "漫游", () => { roaming = true; RefreshVisuals(); }, style, false, false, 16);
+            roamButton.name = "EnvRoam";
+            string[] actions = { "前进", "后退", "左移", "右移", "升高", "降低", "原位", "完成" };
+            Vector3[] directions = { Vector3.forward, Vector3.back, Vector3.left, Vector3.right,
+                Vector3.up, Vector3.down, Vector3.zero };
+            for (int i = 0; i < steps.Length; i++)
+            {
+                int action = i;
+                steps[i] = PillButton(front, actions[i], () =>
+                {
+                    if (!roaming) return;
+                    Haptics.Click();
+                    if (action == directions.Length) { roaming = false; RefreshVisuals(); }
+                    else if (manager) manager.StepViewer(directions[action]);
+                }, style, i == steps.Length - 1, false, 16);
+                steps[i].name = "EnvStep" + i;
+            }
             footerStatus = PanelText(front, "EnvFooterStatus", "", 14.5f, muted);
             footerStatus.alignment = TextAlignmentOptions.MidlineRight;
             Box(footerStatus.rectTransform, PadX + 280f, footerY, w - PadX * 2f - 280f, 36f);
@@ -599,7 +630,11 @@ namespace ABPlayer
 #endif
         }
 
-        void OnEnvironmentStateChanged(VirtualEnvironmentDescriptor _) => RefreshVisuals();
+        void OnEnvironmentStateChanged(VirtualEnvironmentDescriptor _)
+        {
+            roaming = false;
+            RefreshVisuals();
+        }
         void OnFilmLinkStateChanged(bool _) => RefreshVisuals();
         void OnSeatStateChanged() => RefreshVisuals();
 
@@ -616,6 +651,16 @@ namespace ABPlayer
             var current = mgr ? mgr.TargetDescriptor : null;
             string currentId = current ? current.id : VirtualEnvironmentDescriptor.PassthroughId;
             bool inVirtualEnv = current && !current.isPassthrough;
+            if (fireworks)
+            {
+                bool lake = !showingOptional && mgr && mgr.SupportsLakeFireworks;
+                fireworks.gameObject.SetActive(lake);
+                bool compact = lake && currentPanelSize.x < 820f;
+                Box((RectTransform)optionalButton.transform, PadX + 106f, HeaderBtnY, compact ? 98f : 120f, HeaderBtnH);
+                Box((RectTransform)fireworks.transform, PadX + (compact ? 210f : 236f), HeaderBtnY,
+                    compact ? 52f : 80f, HeaderBtnH);
+                SetPillSelected(fireworks, lake && mgr.LakeFireworks);
+            }
             bool inFixedVenue = inVirtualEnv &&
                 (VirtualEnvironmentManager.IsFixedVenueDescriptor(current) ||
                  (FixedVenueAdapter.Current != null && current == mgr.ActiveDescriptor));
@@ -645,9 +690,11 @@ namespace ABPlayer
             if (codeRainButton) SetPillSelected(codeRainButton, mgr && mgr.CodeRainEnabled);
 
             bool showVenueUnlock = !showingOptional && inFixedVenue && FixedVenueAdapter.IsInFixedVenue;
+            bool available = !showingOptional && mgr && mgr.CanRoam;
+            if (!available) roaming = false;
             if (venueFreeScreenButton)
             {
-                venueFreeScreenButton.gameObject.SetActive(showVenueUnlock);
+                venueFreeScreenButton.gameObject.SetActive(showVenueUnlock && !roaming);
                 if (showVenueUnlock)
                 {
                     bool unlocked = FixedVenueAdapter.IsFreeScreenUnlocked;
@@ -660,6 +707,21 @@ namespace ABPlayer
             {
                 float footerY = -((RectTransform)filmLinkButton.transform).anchoredPosition.y;
                 float statusX = PadX + (showVenueUnlock ? 422f : 280f);
+                filmLinkButton.gameObject.SetActive(!roaming);
+                codeRainButton.gameObject.SetActive(!roaming);
+                footerStatus.gameObject.SetActive(!roaming);
+                roamButton.gameObject.SetActive(available && !roaming);
+                if (available)
+                {
+                    Box((RectTransform)roamButton.transform, statusX, footerY, 84f, 36f);
+                    statusX += 94f;
+                }
+                float pitch = (currentPanelSize.x - PadX * 2f + 8f) / steps.Length;
+                for (int i = 0; i < steps.Length; i++)
+                {
+                    steps[i].gameObject.SetActive(roaming);
+                    if (roaming) Box((RectTransform)steps[i].transform, PadX + i * pitch, footerY, pitch - 8f, 36f);
+                }
                 float statusW = Mathf.Max(120f, currentPanelSize.x - PadX - statusX);
                 Box(footerStatus.rectTransform, statusX, footerY, statusW, 36f);
             }
