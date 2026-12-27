@@ -29,6 +29,8 @@ namespace ABPlayer
             if (!HasAuthCookie(cookies))
             {
                 FlushPendingPersistedClear();
+                int removedOrphans = cookies.RemoveAll(c => c != null && BilibiliAppFeedRules.IsInternalTokenCookie(c.name, c.domain));
+                if (removedOrphans > 0) SavePersistedCookies();
                 SessionVerified = true;
                 if (LoggedIn || IsVip || Mid != 0)
                 {
@@ -204,8 +206,10 @@ namespace ABPlayer
             viewCache.Clear();
             dashCache.Clear();
             regionRankCache.Clear();
+            recommendRecentAids.Clear();
             recommendFreshIdx = 0;
             regionFeedDisplayId = 0;
+            ResetAppRecommendBackoff();
             AuthChanged?.Invoke();
             return persistCleared;
         }
@@ -214,6 +218,50 @@ namespace ABPlayer
         {
             int opGen = ++authOpGeneration;
             var res = new BilibiliQrStartResult();
+
+            // Prefer Bilibili TV/HD QR login so one scan yields BOTH App access_key (mobile recommendation feed)
+            // and full Web cookies; automatically fall back to Web QR if the TV endpoint is unavailable.
+            string tvUrl = PassportOrigin + "/x/passport-tv-login/qrcode/auth_code";
+            string tvForm = BilibiliAppFeedRules.SignAppParams(
+                BilibiliAppFeedRules.BuildTvQrAuthCodeParams(),
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                out _);
+            JObject tvJson = null;
+            long tvHttpCode = 0;
+            yield return SendRawFormPost(
+                tvUrl,
+                tvForm,
+                (j, c, _, __) => { tvJson = j; tvHttpCode = c; },
+                timeoutSec: 8,
+                sendCookies: false,
+                sendOrigin: false,
+                trackAsInteractiveAuth: true,
+                refererOverride: "",
+                userAgentOverride: BilibiliAppFeedRules.AppUserAgent);
+
+            if (opGen != authOpGeneration)
+            {
+                res.Ok = false;
+                res.Error = "登录已取消";
+                done?.Invoke(res);
+                yield break;
+            }
+
+            if (tvJson != null && TryReadInt(tvJson["code"], out int tvApiCode) && tvApiCode == 0)
+            {
+                var tvData = tvJson["data"] as JObject;
+                string authCode = TryReadString(tvData?["auth_code"]).Trim();
+                string scanUrl = TryReadString(tvData?["url"]).Trim();
+                if (!string.IsNullOrEmpty(authCode) && !string.IsNullOrEmpty(scanUrl))
+                {
+                    res.Ok = true;
+                    res.QrCodeKey = BilibiliAppFeedRules.FormatTvQrKey(authCode);
+                    res.Url = scanUrl;
+                    done?.Invoke(res);
+                    yield break;
+                }
+            }
+
             string url = PassportOrigin + "/x/passport-login/web/qrcode/generate";
             JObject json = null;
             long code = 0;
@@ -239,8 +287,9 @@ namespace ABPlayer
             else
             {
                 res.Ok = false;
-                string msg = (string)json?["message"] ?? "";
-                res.Error = !string.IsNullOrEmpty(msg) ? msg : (code == 0 ? "无法连接 B站登录服务，请检查网络" : $"登录码获取失败 (HTTP {code})");
+                string msg = (string)json?["message"] ?? (string)tvJson?["message"] ?? "";
+                long errCode = code != 0 ? code : tvHttpCode;
+                res.Error = !string.IsNullOrEmpty(msg) ? msg : (errCode == 0 ? "无法连接 B站登录服务，请检查网络" : $"登录码获取失败 (HTTP {errCode})");
             }
             done?.Invoke(res);
         }
@@ -253,6 +302,13 @@ namespace ABPlayer
             {
                 res.Status = "expired";
                 res.Message = "登录码已失效，请重新获取";
+                done?.Invoke(res);
+                yield break;
+            }
+
+            if (BilibiliAppFeedRules.IsTvQrKey(qrcodeKey, out string authCode))
+            {
+                yield return PollTvQrLogin(authCode, opGen, res);
                 done?.Invoke(res);
                 yield break;
             }
@@ -378,6 +434,144 @@ namespace ABPlayer
             done?.Invoke(res);
         }
 
+        IEnumerator PollTvQrLogin(string authCode, int opGen, BilibiliQrPollResult res)
+        {
+            string pollUrl = PassportOrigin + "/x/passport-tv-login/qrcode/poll";
+            string pollForm = BilibiliAppFeedRules.SignAppParams(
+                BilibiliAppFeedRules.BuildTvQrPollParams(authCode),
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                out _);
+            JObject json = null;
+            long httpCode = 0;
+            List<string> setCookies = null;
+            yield return SendRawFormPost(
+                pollUrl,
+                pollForm,
+                (j, c, sc, _) => { json = j; httpCode = c; setCookies = sc; },
+                timeoutSec: 8,
+                sendCookies: false,
+                sendOrigin: false,
+                captureSetCookies: true,
+                trackAsInteractiveAuth: true,
+                refererOverride: "",
+                userAgentOverride: BilibiliAppFeedRules.AppUserAgent);
+
+            if (opGen != authOpGeneration)
+            {
+                res.Status = "cancelled";
+                res.Message = "登录已取消";
+                yield break;
+            }
+
+            if (json == null)
+            {
+                res.Status = "error";
+                res.Message = httpCode == 0 ? "网络连接异常，请稍候" : $"状态查询失败 (HTTP {httpCode})";
+                yield break;
+            }
+
+            int apiCode = TryReadInt(json["code"], out int parsedCode) ? parsedCode : -1;
+            string msg = TryReadString(json["message"]);
+            string kind = BilibiliAppFeedRules.ClassifyTvQrPollCode(apiCode);
+            if (kind == "waiting")
+            {
+                res.Status = "waiting";
+                res.Message = "请用哔哩哔哩手机客户端扫码";
+                yield break;
+            }
+            if (kind == "scanned")
+            {
+                res.Status = "scanned";
+                res.Message = "已扫码，请在手机上确认";
+                yield break;
+            }
+            if (kind == "expired")
+            {
+                res.Status = "expired";
+                res.Message = "登录码已过期，请重新获取";
+                yield break;
+            }
+            if (kind != "confirmed")
+            {
+                res.Status = "waiting";
+                res.Message = string.IsNullOrEmpty(msg) ? $"等待确认 ({apiCode})" : msg;
+                yield break;
+            }
+
+            var data = json["data"] as JObject;
+            var candidateJar = new List<BilibiliCookieEntry>();
+            foreach (var existing in cookies)
+            {
+                if (existing != null && IsVisitorCookieName(existing.name))
+                    UpsertCookie(candidateJar, existing);
+            }
+
+            long nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            long defaultExp = nowSec + 180L * 86400L;
+            var cookieList = (data?["cookie_info"] as JObject)?["cookies"] as JArray;
+            if (cookieList != null)
+            {
+                for (int i = 0; i < cookieList.Count; i++)
+                {
+                    if (cookieList[i] is not JObject item) continue;
+                    string ckName = TryReadString(item["name"]).Trim();
+                    string ckVal = TryReadString(item["value"]).Trim();
+                    if (string.IsNullOrEmpty(ckName) || string.IsNullOrEmpty(ckVal)) continue;
+                    if (BilibiliAppFeedRules.IsInternalTokenCookie(ckName, ".bilibili.com")) continue;
+                    if (ckName.Equals("SESSDATA", StringComparison.OrdinalIgnoreCase) && ckVal.IndexOf(',') >= 0)
+                        ckVal = ckVal.Replace(",", "%2C");
+                    long exp = TryReadLong(item["expires"], out long parsedExp) && parsedExp > nowSec ? parsedExp : defaultExp;
+                    bool isSec = (TryReadInt(item["secure"], out int secInt) && secInt != 0) ||
+                                 (TryReadBool(item["secure"], out bool secBool) && secBool);
+                    UpsertCookie(candidateJar, new BilibiliCookieEntry
+                    {
+                        name = ckName,
+                        value = ckVal,
+                        domain = ".bilibili.com",
+                        path = "/",
+                        secure = isSec,
+                        expiresAtEpochSec = exp
+                    });
+                }
+            }
+
+            if (setCookies != null)
+            {
+                for (int i = 0; i < setCookies.Count; i++)
+                {
+                    var parsed = ParseSetCookie(setCookies[i], ".bilibili.com");
+                    if (parsed != null && !BilibiliAppFeedRules.IsInternalTokenCookie(parsed.name, parsed.domain) &&
+                        string.IsNullOrEmpty(GetCookieValue(candidateJar, parsed.name)))
+                        UpsertCookie(candidateJar, parsed);
+                }
+            }
+
+            var tokenInfo = data?["token_info"] as JObject;
+            string accessToken = TryReadString(data?["access_token"]).Trim();
+            if (string.IsNullOrEmpty(accessToken))
+                accessToken = TryReadString(tokenInfo?["access_token"]).Trim();
+            string refreshToken = TryReadString(data?["refresh_token"]).Trim();
+            if (string.IsNullOrEmpty(refreshToken))
+                refreshToken = TryReadString(tokenInfo?["refresh_token"]).Trim();
+            long expiresIn = TryReadLong(data?["expires_in"], out long topExp) && topExp > 0L
+                ? topExp
+                : (TryReadLong(tokenInfo?["expires_in"], out long nestedExp) && nestedExp > 0L ? nestedExp : 180L * 86400L);
+            long tokenExp = nowSec + expiresIn;
+            if (!string.IsNullOrEmpty(accessToken))
+                UpsertInternalToken(candidateJar, BilibiliAppFeedRules.InternalAccessKeyName, accessToken, tokenExp);
+            if (!string.IsNullOrEmpty(refreshToken))
+                UpsertInternalToken(candidateJar, BilibiliAppFeedRules.InternalRefreshTokenName, refreshToken, tokenExp);
+
+            if (!HasAuthCookie(candidateJar))
+            {
+                res.Status = "failed";
+                res.Message = "未收到有效登录凭据，请重试";
+                yield break;
+            }
+
+            yield return VerifyAndCommitCandidateJar(candidateJar, res, "登录态校验未通过，请重试", opGen);
+        }
+
         /// <summary>
         /// Builds a semicolon-delimited visitor cookie header (buvid3/buvid4/b_nut) to pre-seed
         /// the offscreen login WebView so Bilibili's passport risk checks see a consistent device session.
@@ -400,7 +594,14 @@ namespace ABPlayer
         /// Validates and commits a semicolon-delimited Cookie header captured from the in-headset
         /// Bilibili WebView login flow, encrypting verified cookies into Android Keystore.
         /// </summary>
-        public IEnumerator CompleteCookieHeaderLogin(string rawCookieHeader, Action<BilibiliQrPollResult> done)
+        public IEnumerator CompleteCookieHeaderLogin(string rawCookieHeader, Action<BilibiliQrPollResult> done) =>
+            CompleteCookieHeaderLogin(rawCookieHeader, "", done);
+
+        /// <summary>
+        /// Validates and commits a semicolon-delimited Cookie header plus an optional App access_key
+        /// (from desktop TV QR sync), encrypting verified credentials atomically into Android Keystore.
+        /// </summary>
+        public IEnumerator CompleteCookieHeaderLogin(string rawCookieHeader, string accessKey, Action<BilibiliQrPollResult> done)
         {
             int opGen = ++authOpGeneration;
             var res = new BilibiliQrPollResult();
@@ -429,6 +630,7 @@ namespace ABPlayer
                 string ckName = part.Substring(0, eq).Trim();
                 string ckVal = part.Substring(eq + 1).Trim();
                 if (string.IsNullOrEmpty(ckName) || string.IsNullOrEmpty(ckVal)) continue;
+                if (BilibiliAppFeedRules.IsInternalTokenCookie(ckName, ".bilibili.com")) continue;
                 if (ckName.Equals("Domain", StringComparison.OrdinalIgnoreCase) ||
                     ckName.Equals("Path", StringComparison.OrdinalIgnoreCase) ||
                     ckName.Equals("Expires", StringComparison.OrdinalIgnoreCase) ||
@@ -449,6 +651,10 @@ namespace ABPlayer
                     expiresAtEpochSec = defaultExp
                 });
             }
+
+            string trimmedAccessKey = (accessKey ?? "").Trim();
+            if (!string.IsNullOrEmpty(trimmedAccessKey))
+                UpsertInternalToken(candidateJar, BilibiliAppFeedRules.InternalAccessKeyName, trimmedAccessKey, defaultExp);
 
             if (!HasAuthCookie(candidateJar))
             {
@@ -495,7 +701,11 @@ namespace ABPlayer
             if (!string.Equals(existingUid, verifiedMidStr, StringComparison.Ordinal))
             {
                 if (!string.IsNullOrEmpty(existingUid))
-                    candidateJar.RemoveAll(c => c != null && string.Equals(c.name, "DedeUserID__ckMd5", StringComparison.OrdinalIgnoreCase));
+                {
+                    candidateJar.RemoveAll(c => c != null &&
+                        (string.Equals(c.name, "DedeUserID__ckMd5", StringComparison.OrdinalIgnoreCase) ||
+                         BilibiliAppFeedRules.IsInternalTokenCookie(c.name, c.domain)));
+                }
                 UpsertCookie(candidateJar, new BilibiliCookieEntry
                 {
                     name = "DedeUserID",
@@ -535,8 +745,10 @@ namespace ABPlayer
             viewCache.Clear();
             dashCache.Clear();
             regionRankCache.Clear();
+            recommendRecentAids.Clear();
             recommendFreshIdx = 0;
             regionFeedDisplayId = 0;
+            ResetAppRecommendBackoff();
             AuthChanged?.Invoke();
 
             res.Status = "confirmed";

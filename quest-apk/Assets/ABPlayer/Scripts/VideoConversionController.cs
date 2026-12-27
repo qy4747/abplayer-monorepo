@@ -303,6 +303,7 @@ namespace ABPlayer
                 Uri = partUri,
                 BilibiliCid = targetEpisode?.Cid ?? CurrentPartCid,
                 BilibiliDescription = media.BilibiliDescription,
+                BilibiliStats = media.BilibiliStats?.Clone(),
                 Title = media.Title,
                 Author = media.Author,
                 AuthorMid = media.AuthorMid,
@@ -1116,12 +1117,13 @@ namespace ABPlayer
             PreferFlatPreviewForCurrentFeed = false;
             pendingExplicitForce2D = false;
             var desc = request.ToDescriptor();
+            string author = request.FromBrowser ? "网页视频" : "外部视频";
             var feed = new Feed
             {
                 uuid = desc.ContentKey,
                 title = desc.Title,
-                author = "外部视频",
-                user_name = "外部视频",
+                author = author,
+                user_name = author,
                 video_url = desc.PrimaryVideoUrl,
                 seekable = desc.Seekable,
                 view_type = string.IsNullOrWhiteSpace(desc.ViewType) ? "flat" : desc.ViewType,

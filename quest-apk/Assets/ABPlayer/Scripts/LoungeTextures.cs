@@ -20,10 +20,12 @@ namespace ABPlayer
         {
             internal readonly CancellationTokenSource Cancel = new();
             internal Texture2D Image;
+            internal byte[] RawBytes;
             internal string Error;
             public void Dispose()
             {
                 Cancel.Cancel();
+                RawBytes = null;
                 if (Image) UnityEngine.Object.Destroy(Image);
             }
         }
@@ -38,6 +40,7 @@ namespace ABPlayer
         }
 
         internal Texture2D Get(int index) => slots.TryGetValue(index, out var slot) ? slot.Image : null;
+        internal byte[] GetRawBytes(int index) => slots.TryGetValue(index, out var slot) ? slot.RawBytes : null;
         internal string Error(int index) => slots.TryGetValue(index, out var slot) ? slot.Error : null;
 
         internal void Window(List<LoungeFile> pages, int current)
@@ -69,15 +72,15 @@ namespace ABPlayer
         }
 
 #if UNITY_ANDROID && !UNITY_EDITOR
-        static sbyte[] DecodeRgbaOnWorker(LoungeFile file, int limit, IntPtr cls, IntPtr mid, CancellationToken token)
+        static (sbyte[] packet, byte[] raw) DecodeRgbaOnWorker(LoungeFile file, int limit, int maxHeight, IntPtr cls, IntPtr mid, CancellationToken token)
         {
-            if (cls == IntPtr.Zero || mid == IntPtr.Zero) return null;
+            if (cls == IntPtr.Zero || mid == IntPtr.Zero) return (null, null);
             var bytes = LoungeIO.Bytes(file, true, token);
             token.ThrowIfCancellationRequested();
-            return DecodeRgbaOnWorker(bytes, limit, cls, mid);
+            return (DecodeRgbaOnWorker(bytes, limit, maxHeight, cls, mid), bytes);
         }
 
-        internal static sbyte[] DecodeRgbaOnWorker(byte[] bytes, int limit, IntPtr cls, IntPtr mid)
+        internal static sbyte[] DecodeRgbaOnWorker(byte[] bytes, int limit, int maxHeight, IntPtr cls, IntPtr mid)
         {
             if (bytes == null || bytes.Length == 0) return null;
 
@@ -91,9 +94,10 @@ namespace ABPlayer
                 jSrc = AndroidJNI.ToSByteArray(srcSBytes);
                 if (jSrc == IntPtr.Zero) return null;
 
-                var args = new jvalue[2];
+                var args = new jvalue[3];
                 args[0].l = jSrc;
                 args[1].i = limit;
+                args[2].i = maxHeight;
                 jRes = AndroidJNI.CallStaticObjectMethod(cls, mid, args);
                 IntPtr exc = AndroidJNI.ExceptionOccurred();
                 if (exc != IntPtr.Zero)
@@ -123,9 +127,11 @@ namespace ABPlayer
 
 #if UNITY_ANDROID && !UNITY_EDITOR
             sbyte[] rgbaPacket = null;
+            byte[] rawBytes = null;
+            int maxHeight = !album && SystemInfo.maxTextureSize >= LoungeRules.MaxEdge ? LoungeRules.MaxEdge : limit;
             if (resolved != null && CoverTextureCache.TryGetLoungeMediaDecodeRgba(out IntPtr cls, out IntPtr mid))
-                yield return LoungeIO.Run(() => DecodeRgbaOnWorker(resolved, limit, cls, mid, token),
-                    (packet, e) => { rgbaPacket = packet; slot.Error = e; }, token);
+                yield return LoungeIO.Run(() => DecodeRgbaOnWorker(resolved, limit, maxHeight, cls, mid, token),
+                    (decoded, e) => { rgbaPacket = decoded.packet; rawBytes = decoded.raw; slot.Error = e; }, token);
 
             // Never interrupt an active 90Hz slide animation with background prefetch uploads,
             // and space GPU texture uploads across frames so VrApi stays locked at 90/90 Stale=0.
@@ -134,7 +140,7 @@ namespace ABPlayer
                 yield return null;
             if (token.IsCancellationRequested) yield break;
 
-            if (LoungeRules.TryParseRawRgbaHeader(rgbaPacket, limit, out int w, out int h))
+            if (LoungeRules.TryParseRawRgbaHeader(rgbaPacket, limit, out int w, out int h, maxHeight))
             {
                 lastUploadFrame = Time.frameCount;
                 var texture = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: album, linear: false)
@@ -151,7 +157,11 @@ namespace ABPlayer
                     valid = true;
                 }
                 catch (Exception) { }
-                if (valid) slot.Image = texture;
+                if (valid)
+                {
+                    slot.Image = texture;
+                    if (!album) slot.RawBytes = rawBytes;
+                }
                 else UnityEngine.Object.Destroy(texture);
             }
 #else
@@ -177,7 +187,11 @@ namespace ABPlayer
                 bool valid = false;
                 try { valid = texture.LoadImage(data, !album) && texture.width <= LoungeRules.MaxEdge && texture.height <= LoungeRules.MaxEdge; }
                 catch (Exception) { }
-                if (valid) slot.Image = texture;
+                if (valid)
+                {
+                    slot.Image = texture;
+                    if (!album) slot.RawBytes = data;
+                }
                 else UnityEngine.Object.Destroy(texture);
             }
 #endif

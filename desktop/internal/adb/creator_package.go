@@ -119,17 +119,27 @@ func decodeSceneFilename(encoded string) string {
 	}
 	data, err := base64.StdEncoding.DecodeString(encoded)
 	name := string(data)
-	if err != nil || !utf8.Valid(data) || len(data) > 255 || !strings.HasSuffix(name, ".abscene") ||
-		strings.ContainsAny(name, "/\\") || !validCreatorText(name) ||
-		strings.IndexFunc(name, func(r rune) bool { return unicode.Is(unicode.Han, r) }) < 0 {
+	if err != nil || !localizedSceneFile(name) {
 		return ""
 	}
 	return name
 }
 
-func (s Scene) creatorShellPath() string {
+func localizedSceneFile(name string) bool {
+	return utf8.ValidString(name) && len(name) <= 255 && strings.HasSuffix(name, ".abscene") &&
+		!strings.ContainsAny(name, "/\\:") && validCreatorText(name) &&
+		strings.IndexFunc(name, func(r rune) bool { return unicode.Is(unicode.Han, r) }) >= 0
+}
+
+func (s Scene) shellPath() string {
 	if s.deviceFile != "" {
+		if !s.Creator || s.rootCopy {
+			return shellQuote("./" + s.deviceFile)
+		}
 		return shellQuote(creatorFolder + "/" + s.deviceFile)
+	}
+	if !s.Creator {
+		return s.ID + ".abscene"
 	}
 	return creatorFolder + "/" + s.ID + ".abscene"
 }
@@ -152,7 +162,7 @@ func (st sceneStore) packedStatus(item Scene, sizeText, header, unity string) Sc
 	item.Title = p.spec.Title
 	item.Bytes = p.spec.Bytes
 	// The offset and ID are validated locally before use in the device command.
-	out, err := st.shell(fmt.Sprintf("tail -c +%d %s | sha256sum", p.offset()+1, item.creatorShellPath()))
+	out, err := st.shell(fmt.Sprintf("tail -c +%d %s | sha256sum", p.offset()+1, item.shellPath()))
 	fields := strings.Fields(out)
 	if err == nil && len(fields) > 0 && fields[0] == p.spec.SHA256 {
 		item.SHA256 = p.spec.SHA256
@@ -206,7 +216,11 @@ func (st sceneStore) installPacked(item importPlanItem, native bool) error {
 	err := st.push(item.bundlePath, part)
 	if err == nil {
 		// Publish atomically after the complete USB transfer has been verified.
-		_, err = st.shell("sum=$(sha256sum " + part + ") && [ \"${sum%% *}\" = " + p.fileDigest + " ] && touch " + part + " && mv -f " + part + " " + item.target.creatorShellPath() + " && rm -f " + base + ".json")
+		publish := "sum=$(sha256sum " + part + ") && [ \"${sum%% *}\" = " + p.fileDigest + " ] && touch " + part + " && mv -f " + part + " " + item.target.shellPath()
+		if item.target.deviceFile == "" {
+			publish += " && rm -f " + base + ".json"
+		}
+		_, err = st.shell(publish)
 	}
 	if err != nil {
 		_, _ = st.shell("rm -f " + part)

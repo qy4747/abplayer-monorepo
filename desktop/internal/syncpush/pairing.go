@@ -31,9 +31,10 @@ type ConfigPayload struct {
 	AvmOrigin       string `json:"avm_origin,omitempty"`
 	AvmToken        string `json:"avm_token,omitempty"`
 	AvmEnabled      *bool  `json:"avm_enabled,omitempty"`
-	SpatialOrigin   string `json:"spatial_origin,omitempty"`
-	BilibiliCookie  string `json:"bilibili_cookie,omitempty"`
-	ExtSourceName   string `json:"ext_source_name,omitempty"`
+	SpatialOrigin     string `json:"spatial_origin,omitempty"`
+	BilibiliCookie    string `json:"bilibili_cookie,omitempty"`
+	BilibiliAccessKey string `json:"bilibili_access_key,omitempty"`
+	ExtSourceName     string `json:"ext_source_name,omitempty"`
 	ExtSourceOrigin string `json:"ext_source_origin,omitempty"`
 	ExtSourceDial   string `json:"ext_source_dialect,omitempty"`
 	ExtSourceAuth   string `json:"ext_source_auth_mode,omitempty"`
@@ -128,6 +129,9 @@ func StartPairing(bindHost, advertiseHost string, payload ConfigPayload, ttl tim
 	}
 	if payload.AvmOrigin == "" && payload.AvmToken != "" {
 		return nil, errors.New("缺少令牌对应的 AVM 片匣地址")
+	}
+	if payload.BilibiliCookie == "" && payload.BilibiliAccessKey != "" {
+		return nil, errors.New("缺少 B 站 Cookie 对应的授权凭据")
 	}
 	if payload.ExtSourceOrigin == "" && payload.ExtSourceSecret != "" {
 		return nil, errors.New("缺少外部源地址")

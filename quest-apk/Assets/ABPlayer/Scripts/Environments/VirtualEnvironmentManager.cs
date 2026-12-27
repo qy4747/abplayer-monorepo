@@ -22,6 +22,7 @@ namespace ABPlayer
 
         public static event Action<VirtualEnvironmentDescriptor> EnvironmentChanged;
         public static event Action<bool> FilmLinkChanged;
+        public static event Action TuningChanged;
 
         VirtualEnvironmentCatalog catalog;
         List<VirtualEnvironmentDescriptor> orderedEntries = new List<VirtualEnvironmentDescriptor>();
@@ -46,6 +47,7 @@ namespace ABPlayer
 
         GameObject activeEnvironmentInstance;
         VirtualEnvironmentAdapter activeAdapter;
+        VenueTuning activeTuning;
         CreatorScenes.Motion creatorMotion;
         EnvironmentFilmSampler filmSampler;
         readonly EnvironmentFilmLight filmLight = new();
@@ -68,6 +70,7 @@ namespace ABPlayer
         public IReadOnlyList<VirtualEnvironmentDescriptor> Entries => orderedEntries;
         public VirtualEnvironmentDescriptor ActiveDescriptor => activeDescriptor;
         public VirtualEnvironmentDescriptor TargetDescriptor => targetDescriptor ? targetDescriptor : activeDescriptor;
+        public VenueTuning ActiveTuning => activeTuning;
         public string LastFreeScreenEnvironmentId => lastFreeScreenEnvironmentId;
         public bool IsTargetFixedVenue => IsFixedVenueDescriptor(TargetDescriptor);
         public bool IsTransitioning => targetDescriptor != activeDescriptor || (transition && transition.IsTransitioning);
@@ -207,6 +210,7 @@ namespace ABPlayer
 
             catalog = VirtualEnvironmentCatalog.LoadOrCreateFallback();
             packages = EnvironmentPackages.Open(ref catalog);
+            LakeFireworks = PlayerPrefs.GetInt(FireworksKey, 1) != 0;
             RefreshEntries();
             activeDescriptor = catalog.GetDefaultPassthrough();
             targetDescriptor = activeDescriptor;
@@ -238,9 +242,10 @@ namespace ABPlayer
             {
                 string savedId = PlayerPrefs.GetString(ActiveEnvPrefsKey, VirtualEnvironmentDescriptor.PassthroughId);
                 var saved = catalog.FindById(savedId);
+                if (!saved && savedId == "on-air") saved = catalog.FindById("ktv");
                 if (saved && saved.IsExternal && packages != null) restoreAfterScan = saved;
                 else if (saved && !saved.isPassthrough && Available(saved))
-                    SelectEnvironment(saved.id, immediate: true, persist: false);
+                    SelectEnvironment(saved.id, immediate: true, persist: saved.id != savedId);
                 else if (!saved || !Available(saved))
                     PlayerPrefs.SetString(ActiveEnvPrefsKey, activeDescriptor.id);
             }
@@ -297,13 +302,18 @@ namespace ABPlayer
                     SelectEnvironment(reloadId, immediate: true, persist: false);
             }
             if (packages != null && packages.TakeTuningChanged(tuningChangedPackages) &&
-                activeDescriptor && tuningChangedPackages.Contains(activeDescriptor.id) &&
-                activeAdapter is FixedVenueAdapter liveVenue)
+                activeDescriptor && !activeDescriptor.isPassthrough &&
+                tuningChangedPackages.Contains(activeDescriptor.id))
             {
                 var updated = VenueTuning.LoadEffective(packages.Root, activeDescriptor, activeContent?.BundledTuningJson);
-                liveVenue.ApplyTuning(updated);
-                if (glassCapture && IsVirtualEnvironmentEffectivelyVisible && !RoomWindowsVisible)
-                    glassCapture.BeginRefresh(ResolveEyePosition());
+                activeTuning = updated;
+                if (activeAdapter is FixedVenueAdapter liveVenue)
+                {
+                    liveVenue.ApplyTuning(updated);
+                    if (glassCapture && IsVirtualEnvironmentEffectivelyVisible && !RoomWindowsVisible)
+                        glassCapture.BeginRefresh(ResolveEyePosition());
+                }
+                TuningChanged?.Invoke();
                 Debug.Log($"[ABPlayerEnv] Hot-applied tuning for '{activeDescriptor.id}'");
             }
             if (restoreAfterScan)
@@ -323,6 +333,21 @@ namespace ABPlayer
             ApplyPackageChanges();
         }
 #endif
+
+        const string FireworksKey = "ABPlayer.StarryLake.Fireworks";
+        public bool LakeFireworks { get; private set; }
+        public bool SupportsLakeFireworks => activeContent?.Lake != null && !IsTransitioning;
+
+        internal void SetLakeFireworks(bool enabled)
+        {
+            LakeFireworks = enabled;
+            if (!enabled) activeContent?.Lake?.Stop();
+            if (!IsPreviewSession())
+            {
+                PlayerPrefs.SetInt(FireworksKey, enabled ? 1 : 0);
+                PlayerPrefs.Save();
+            }
+        }
 
         public void SetCodeRainEnabled(bool enabled)
         {
@@ -527,6 +552,36 @@ namespace ABPlayer
         public bool ReturnToPassthrough(bool immediate = false, bool persist = true) =>
             SelectEnvironment(VirtualEnvironmentDescriptor.PassthroughId, immediate, persist);
 
+        Vector3 roam;
+        public bool CanRoam => activeEnvironmentInstance && activeDescriptor && !activeDescriptor.isPassthrough &&
+            !activeDescriptor.usesRoomWindows && !hiddenForPano && !IsTransitioning;
+
+        // Move the scenery in local increments. Never move tracking space or the input surface.
+        internal void StepViewer(Vector3 direction)
+        {
+            if (!CanRoam) return;
+            var next = direction == Vector3.zero ? Vector3.zero : roam + direction * .2f;
+            next.x = Mathf.Clamp(next.x, -1.4f, 1.4f);
+            next.y = Mathf.Clamp(next.y, -.6f, .6f);
+            next.z = Mathf.Clamp(next.z, -1.4f, 1.4f);
+            if (next == roam) return;
+            if (activeAdapter is FixedVenueAdapter venue)
+            {
+                if (next.z > roam.z && next.z > 0 && venue.panel &&
+                    venue.panel.transform.localPosition.z + venue.RoomOffset.z - (next.z - roam.z)
+                    < FixedVenueAdapter.ControlsDistance + .1f) return;
+                venue.SetRoam(next);
+            }
+            else
+            {
+                var root = activeEnvironmentInstance.transform;
+                root.position += root.rotation * (roam - next);
+            }
+            roam = next;
+            if (glassCapture && IsVirtualEnvironmentEffectivelyVisible)
+                glassCapture.BeginRefresh(ResolveEyePosition());
+        }
+
         public void RefreshAnchorToCurrentViewer()
         {
             if (!activeEnvironmentInstance) return;
@@ -555,6 +610,7 @@ namespace ABPlayer
             UnloadActiveInstance();
             activeContent = next.isPassthrough ? null : prefabLoad;
             activeDescriptor = next;
+            roam = Vector3.zero;
             hiddenForPano = IsInPanoMode();
 
             if (next.isPassthrough)
@@ -585,15 +641,19 @@ namespace ABPlayer
                 activeAdapter = activeEnvironmentInstance.GetComponentInChildren<VirtualEnvironmentAdapter>(true);
             if (!activeAdapter)
                 activeAdapter = activeEnvironmentInstance.AddComponent<GenericVirtualEnvironmentAdapter>();
-            if (next.Creator!=null)
+            var bundled = activeContent?.BundledTuningJson;
+            var sidecar = VenueTuning.TryReadSidecar(packages?.Root, next);
+            // The built-in KTV uses SceneKit's media and mirror uniforms.
+            if (next.Creator!=null || next.id == "ktv")
             {
-                activeAdapter.bundledAmbience = activeContent.CreatorLoop;
-                creatorMotion = new CreatorScenes.Motion(activeEnvironmentInstance);
+                activeAdapter.bundledAmbience = activeContent?.CreatorLoop;
+                creatorMotion = new CreatorScenes.Motion(activeEnvironmentInstance, bundled, sidecar);
             }
 
             activeAdapter.NormalizeRenderQueuesAndLayers(EnvironmentRenderLayer);
 
-            var tuning = VenueTuning.LoadEffective(packages?.Root, next, activeContent?.BundledTuningJson);
+            var tuning = VenueTuning.Resolve(bundled, sidecar);
+            activeTuning = tuning;
             var ctx = new EnvironmentEnterContext(next, activeEnvironmentInstance.transform, this, tuning);
             activeAdapter.OnEnvironmentEnter(in ctx);
             activeAdapter.OnFilmLinkChanged(filmLinkEnabled);
@@ -614,6 +674,7 @@ namespace ABPlayer
             }
 
             ApplyVisibleReverb();
+            TuningChanged?.Invoke();
 
             glassSuppressedForWindows = RoomWindowsVisible;
             if (!hiddenForPano && glassCapture && !glassSuppressedForWindows)
@@ -639,6 +700,7 @@ namespace ABPlayer
                 catch (Exception ex) { Debug.LogException(ex); }
                 activeAdapter = null;
             }
+            activeTuning = null;
             if (activeEnvironmentInstance)
             {
                 activeEnvironmentInstance.SetActive(false);
@@ -746,6 +808,7 @@ namespace ABPlayer
             if (!initialized) return;
             if (hiddenForPano)
             {
+                activeContent?.Lake?.Stop();
                 if (skipReveal && IsTransitioning) TickTransition();
                 return;
             }
@@ -759,6 +822,16 @@ namespace ABPlayer
             // Track the first frame even in passthrough, so entering a venue
             // midway through a film does not flash the catalog lights.
             bool inViewer = photoOpen || PlayerApp.GetViewModel()?.CurrentView.Value?.IsFeedStream == true;
+            if (activeEnvironmentInstance && activeContent?.Lake is StarryLakeShow lake)
+            {
+                var session = PlayerApp.GetVideoPlayerManager();
+                bool busy = !IsVirtualEnvironmentEffectivelyVisible || IsTransitioning ||
+                    (session && (session.HasPlaybackIntent || session.IsSuspended)) || (player && player.IsPlaying.Value);
+                bool idle = StarryLakeShow.CanPlay(LakeFireworks, inViewer, hasVideo || photoSource, busy);
+                float gain = SpatialAudioBridge.AmbienceEnabled && !LoungeHost.IsPlayingAudio
+                    ? SpatialAudioBridge.AmbienceGain * (player ? player.PlaybackVolume : 1f) : 0f;
+                lake.Tick(activeEnvironmentInstance.transform, LakeFireworks, idle, gain, Time.unscaledDeltaTime, activeContent);
+            }
             float playback = playbackLighting.Step(inViewer, hasVideo || photoSource, Time.unscaledDeltaTime);
             if (!IsVirtualEnvironmentEffectivelyVisible || !activeDescriptor)
             {
@@ -891,7 +964,7 @@ namespace ABPlayer
             if (envRoot.TryGetComponent(out FixedVenueAdapter venue)) floorY = headPos.y - FixedVenueAdapter.EyeHeight;
             else if (envRoot.TryGetComponent(out VirtualEnvironmentAdapter envAdapter) && envAdapter.MinimumEyeHeight > 0f)
                 floorY = Mathf.Min(floorY, headPos.y - envAdapter.MinimumEyeHeight);
-            Vector3 offset = venue ? yaw * venue.RoomOffset : Vector3.zero;
+            Vector3 offset = yaw * (venue ? venue.RoomOffset : -roam);
             envRoot.SetPositionAndRotation(new Vector3(headPos.x, floorY, headPos.z) + offset, yaw);
             if (venue) venue.AlignControls();
             envRoot.localScale = Vector3.one;
@@ -936,6 +1009,7 @@ namespace ABPlayer
 
         void OnDisable()
         {
+            activeContent?.Lake?.Stop();
             ambience.Stop();
             filmLight.Dispose();
             if (instance == this) SpatialAudioBridge.ClearEnvironmentReverb();

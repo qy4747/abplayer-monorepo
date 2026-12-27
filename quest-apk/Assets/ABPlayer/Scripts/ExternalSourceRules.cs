@@ -571,5 +571,66 @@ namespace ABPlayer
                 ? parsed
                 : fallback;
         }
+
+        public static List<string> ApplySavedOrder(IReadOnlyList<string> currentIds, IReadOnlyList<string> savedOrder)
+        {
+            var result = new List<string>();
+            if (currentIds == null || currentIds.Count == 0) return result;
+            var present = new HashSet<string>(StringComparer.Ordinal);
+            var uniqueCurrent = new List<string>(currentIds.Count);
+            for (int i = 0; i < currentIds.Count; i++)
+            {
+                string id = currentIds[i];
+                if (!string.IsNullOrEmpty(id) && present.Add(id))
+                    uniqueCurrent.Add(id);
+            }
+            var emitted = new HashSet<string>(StringComparer.Ordinal);
+            if (savedOrder != null)
+            {
+                for (int i = 0; i < savedOrder.Count; i++)
+                {
+                    string id = savedOrder[i];
+                    if (!string.IsNullOrEmpty(id) && present.Contains(id) && emitted.Add(id))
+                        result.Add(id);
+                }
+            }
+            for (int i = 0; i < uniqueCurrent.Count; i++)
+            {
+                if (emitted.Add(uniqueCurrent[i]))
+                    result.Add(uniqueCurrent[i]);
+            }
+            return result;
+        }
+
+        public static List<string> ReorderId(IReadOnlyList<string> currentIds, string targetId, int targetIndex)
+        {
+            var result = ApplySavedOrder(currentIds, null);
+            if (string.IsNullOrEmpty(targetId) || result.Count <= 1) return result;
+            int from = result.IndexOf(targetId);
+            if (from < 0) return result;
+            int to = Math.Max(0, Math.Min(result.Count - 1, targetIndex));
+            if (from == to) return result;
+            result.RemoveAt(from);
+            result.Insert(to, targetId);
+            return result;
+        }
+
+        public static string ResolveActiveModeId(IReadOnlyList<string> orderedIds, string currentModeId, string savedModeId)
+        {
+            if (orderedIds == null || orderedIds.Count == 0) return "";
+            if (!string.IsNullOrEmpty(currentModeId))
+            {
+                for (int i = 0; i < orderedIds.Count; i++)
+                    if (string.Equals(orderedIds[i], currentModeId, StringComparison.Ordinal))
+                        return currentModeId;
+            }
+            if (!string.IsNullOrEmpty(savedModeId))
+            {
+                for (int i = 0; i < orderedIds.Count; i++)
+                    if (string.Equals(orderedIds[i], savedModeId, StringComparison.Ordinal))
+                        return savedModeId;
+            }
+            return orderedIds[0] ?? "";
+        }
     }
 }

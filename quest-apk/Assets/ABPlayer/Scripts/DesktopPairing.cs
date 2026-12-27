@@ -27,7 +27,7 @@ namespace ABPlayer
         }
 
         readonly Item avm = new(), spatial = new(), bili = new(), external = new(), cloud = new(), emby = new();
-        string desktopId, desktopName, sessionId, avmOrigin, spatialOrigin, token, cookie;
+        string desktopId, desktopName, sessionId, avmOrigin, spatialOrigin, token, cookie, biliAccessKey;
         string extName, extOrigin, extDialect, extAuthMode, extSecret;
         readonly List<(CloudDriveEntry Entry, string Secret)> cloudDrives = new();
         readonly List<(EmbyServerEntry Entry, string Secret)> embyServers = new();
@@ -81,7 +81,7 @@ namespace ABPlayer
             {
                 sessionId = Read("session_id"), desktopId = Read("desktop_id"), desktopName = Read("desktop_name"),
                 avmOrigin = Read("avm_origin"), spatialOrigin = Read("spatial_origin"),
-                token = Read("avm_token"), cookie = Read("bilibili_cookie"),
+                token = Read("avm_token"), cookie = Read("bilibili_cookie"), biliAccessKey = Read("bilibili_access_key"),
                 extName = Read("ext_source_name"), extOrigin = Read("ext_source_origin"),
                 extDialect = Read("ext_source_dialect"), extAuthMode = Read("ext_source_auth_mode"),
                 extSecret = Read("ext_source_secret"),
@@ -97,6 +97,7 @@ namespace ABPlayer
                 || !ValidField(packet.desktopName, 128) || string.IsNullOrWhiteSpace(packet.desktopName)
                 || !ValidField(packet.avmOrigin, 512) || !ValidField(packet.spatialOrigin, 512)
                 || !ValidField(packet.token, 4096) || !ValidField(packet.cookie, 32768)
+                || !ValidField(packet.biliAccessKey, 512)
                 || !ValidField(packet.extName, 64) || !ValidField(packet.extOrigin, 512)
                 || !ValidField(packet.extDialect, 64) || !ValidField(packet.extAuthMode, 32)
                 || !ValidField(packet.extSecret, 4096)) return null;
@@ -106,6 +107,8 @@ namespace ABPlayer
             packet.external.Requested = packet.extOrigin.Length > 0;
             packet.cloud.Requested = packet.cloudDrives.Count > 0 || packet.cloudDriveEnabled.HasValue;
             packet.emby.Requested = packet.embyServers.Count > 0 || packet.embyEnabled.HasValue;
+            if (!packet.bili.Requested && packet.biliAccessKey.Length > 0)
+                return null;
             if (!packet.external.Requested && packet.extSecret.Length > 0)
                 return null;
             if (!packet.avm.Requested && (packet.token.Length > 0 || !(packet.spatial.Requested || packet.bili.Requested || packet.external.Requested || packet.cloud.Requested || packet.emby.Requested)))
@@ -237,7 +240,7 @@ namespace ABPlayer
             if (bili.Requested)
             {
                 BilibiliQrPollResult login = null;
-                yield return network.Catalog.Bilibili.CompleteCookieHeaderLogin(cookie, result => login = result);
+                yield return network.Catalog.Bilibili.CompleteCookieHeaderLogin(cookie, biliAccessKey, result => login = result);
                 bili.Verified = login?.Verified == true;
                 bili.Saved = login?.Status == "confirmed";
                 if (bili.Failed) bili.Message = bili.Verified ? "B站登录态加密保存失败" : "B站登录态验证失败";

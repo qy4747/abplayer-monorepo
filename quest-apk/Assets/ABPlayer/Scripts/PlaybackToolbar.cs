@@ -176,7 +176,8 @@ namespace ABPlayer
             view.TopBarCreatorName = (TextMeshProUGUI)PanelText(authorLine, "CreatorName", "", style.playerCaptionSize, style.muted);
             Stretch(view.TopBarCreatorName.rectTransform);
             commentsButton = PillButton(transport, "评论", OpenComments, style, false, false, 16f);
-            Box((RectTransform)commentsButton.transform, titleStart, 9f, 64f, 40f);
+            commentsLabel = commentsButton.GetComponentInChildren<TMP_Text>(true);
+            Box((RectTransform)commentsButton.transform, titleStart, 9f, commentsButtonWidth, 40f);
             commentsButton.gameObject.SetActive(false);
             var creatorBg = root.Find("CreatorProfileBackground");
             if (creatorBg) creatorBg.gameObject.SetActive(false);
@@ -1007,7 +1008,7 @@ namespace ABPlayer
                 if (hoverTipText.text != lastTipText) hoverTipText.text = lastTipText;
                 preferredW = hoverTipText.GetPreferredValues(lastTipText).x;
             }
-            float start = titleStart + (commentsButton && commentsButton.gameObject.activeSelf ? 74f : 0f);
+            float start = titleStart + (commentsButton && commentsButton.gameObject.activeSelf ? commentsButtonWidth + 10f : 0f);
             TopBarPanelView.ComputeTitleAndTooltipLayout(
                 BrightnessController.StandardTopBarWidth, start, currentBaseTitleRight, currentTipRight,
                 showTip, preferredW,

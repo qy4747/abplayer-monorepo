@@ -13,6 +13,7 @@ namespace ABPlayer
         AssetBundle bundle;
         GameObject prefab;
         internal AudioClip CreatorLoop { get; private set; }
+        internal StarryLakeShow Lake { get; private set; }
         internal string BundledTuningJson { get; private set; }
         bool retained, loading;
 
@@ -68,9 +69,8 @@ namespace ABPlayer
                 return;
             }
             if (loading || prefab) return;
-            if (descriptor.Creator!=null) directory = Path.Combine(directory, SceneKit.SceneManifest.Folder);
             loading = true;
-            var open = AssetBundle.LoadFromFileAsync(Path.Combine(directory, descriptor.Creator?.bundleFile ?? descriptor.id + ".abscene"),
+            var open = AssetBundle.LoadFromFileAsync(ScenePackCatalog.BundlePath(directory, descriptor.id, descriptor.displayName, descriptor.Creator?.bundleFile),
                 0, (ulong)(descriptor.Creator?.bundleOffset ?? 0));
             open.completed += _ =>
             {
@@ -95,6 +95,7 @@ namespace ABPlayer
             try
             {
                 spec.CheckPrefab(root);
+                if (spec.id == StarryLakeShow.Id) Lake = StarryLakeShow.Open(root, bundle);
                 if (!spec.ambience) { Complete(root); return; }
                 var request = bundle.LoadAssetAsync<AudioClip>("ambience");
                 request.completed += _ =>
@@ -110,6 +111,24 @@ namespace ABPlayer
             }
         }
 
+        // Keep the bundle alive through the last read if the viewer leaves during re-enable.
+        internal void ReloadLakeMaps(Material[] maps)
+        {
+            loading = true;
+            int pending = maps.Length;
+            for (int i = 0; i < maps.Length; i++)
+            {
+                var material = maps[i];
+                var request = bundle.LoadAssetAsync<Texture2D>("burst" + i);
+                request.completed += _ =>
+                {
+                    // A quick return can retain this same prefab before the last read finishes.
+                    material.SetTexture("_Burst", request.asset as Texture2D);
+                    if (--pending == 0) Complete(prefab);
+                };
+            }
+        }
+
         void Complete(GameObject result)
         {
             loading = false;
@@ -120,8 +139,10 @@ namespace ABPlayer
         internal void Release()
         {
             retained = false;
+            Lake?.Stop();
             if (loading) return;
             resource = null;
+            Lake = null;
             CreatorLoop = null;
             BundledTuningJson = null;
             prefab = null;

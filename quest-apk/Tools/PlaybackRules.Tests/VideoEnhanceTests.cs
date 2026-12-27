@@ -338,6 +338,7 @@ namespace PlaybackRules.Tests
                 "http://127.0.0.1:8080/secret.m4s",
                 "https://198.51.100.5/internal.m4s",
                 "https://router.local/a.m4s",
+                "https://untrusted.invalid/media/a.m3u8",
                 "http://unknown-third-party.example.com/a.m4s",
                 "https://user:pass@b-baaac34qq3xtu6cut7jmqpb0kzc.edge.mountaintoys.cn:4483/a.m4s"
             });

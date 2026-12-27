@@ -21,7 +21,6 @@ import java.io.File;
 import java.nio.ByteBuffer;
 import java.util.Map;
 import okhttp3.OkHttpClient;
-import okhttp3.Request;
 
 /** Audio on the Android main looper. No VideoOutput, Surface, or video decoder slot. */
 public final class LoungeMedia {
@@ -30,6 +29,7 @@ public final class LoungeMedia {
     private static final OkHttpClient HTTP = new OkHttpClient();
     private static final MusicSpectrumTap SPECTRUM = new MusicSpectrumTap();
     private static ExoPlayer player;
+    private static LoungeHttp playbackHttp;
     private static volatile int state;
     private static volatile long position, duration, positionNs;
     private static volatile int generation;
@@ -54,15 +54,18 @@ public final class LoungeMedia {
 
     private static void release() {
         MAIN.removeCallbacks(sample);
+        if (playbackHttp != null) { playbackHttp.close(); playbackHttp = null; }
         SPECTRUM.flush();
         MusicScoreScanner.setActivePlaybackPath("");
         if (player != null) { player.release(); player = null; }
     }
 
-    public static int prepareScore(String cacheKey, String url, String mime, String headerJson, boolean prefetch) {
+    public static int prepareScore(String cacheKey, String url, String mime, String headerJson, boolean prefetch,
+                                   String[] biliUrls, boolean rangeCompat) {
         android.app.Activity act = UnityPlayer.currentActivity;
         if (act == null) return 0;
-        return MusicScoreScanner.prepare(act.getApplicationContext(), cacheKey, url, mime, headerJson, prefetch);
+        return MusicScoreScanner.prepare(act.getApplicationContext(), cacheKey, url, mime, headerJson, prefetch,
+            biliUrls, rangeCompat);
     }
 
     public static int getScoreState(int jobId) { return MusicScoreScanner.state(jobId); }
@@ -74,7 +77,8 @@ public final class LoungeMedia {
     public static void cancelScorePrefetches() { MusicScoreScanner.cancelPrefetches(); }
     public static void cancelScorePrefetchesExcept(String keepCacheKey) { MusicScoreScanner.cancelPrefetchesExcept(keepCacheKey); }
 
-    public static void play(String url, String mime, String headerJson, long startMs) {
+    public static void play(String url, String mime, String headerJson, long startMs,
+                            String[] biliUrls, boolean rangeCompat) {
         final int request = ++generation;
         final Map<String, String> headers = ExternalLaunchParser.parseHeadersJson(headerJson);
         final String origin = ExternalLaunchParser.extractOrigin(url);
@@ -87,20 +91,9 @@ public final class LoungeMedia {
             state = 1;
             try {
                 android.content.Context context = UnityPlayer.currentActivity.getApplicationContext();
-                OkHttpClient client = HTTP.newBuilder().addNetworkInterceptor(chain -> {
-                    Request req = chain.request();
-                    Request.Builder next = req.newBuilder();
-                    for (Map.Entry<String, String> h : headers.entrySet()) {
-                        next.removeHeader(h.getKey());
-                        if (ExternalLaunchParser.isSameOrigin(origin, req.url().toString()) &&
-                            ExternalLaunchParser.isHeaderAllowedForTarget(h.getKey(), true, origin, req.url().toString()))
-                            next.header(h.getKey(), h.getValue());
-                    }
-                    return chain.proceed(next.build());
-                }).build();
-                OkHttpDataSource.Factory http = new OkHttpDataSource.Factory(client);
+                playbackHttp = new LoungeHttp(HTTP, url, headers, biliUrls, rangeCompat);
                 DefaultMediaSourceFactory sources = new DefaultMediaSourceFactory(
-                    origin.isEmpty() ? new DefaultDataSource.Factory(context) : http);
+                    origin.isEmpty() ? new DefaultDataSource.Factory(context) : new OkHttpDataSource.Factory(playbackHttp.client));
                 Uri mediaUri = origin.isEmpty()
                     ? (url != null && (url.startsWith("content://") || url.startsWith("file://"))
                         ? Uri.parse(url)
@@ -210,7 +203,11 @@ public final class LoungeMedia {
     // [0..3] little-endian width, [4..7] little-endian height, [8..] width*height*4 RGBA bytes.
     // Eliminates synchronous main-thread Texture2D.LoadImage + CPU mipmap stalls in VR.
     public static byte[] decodeRgba(byte[] src, int maxEdge) {
-        if (src == null || src.length == 0 || maxEdge <= 0) return null;
+        return decodeRgba(src, maxEdge, maxEdge);
+    }
+
+    public static byte[] decodeRgba(byte[] src, int maxEdge, int maxHeight) {
+        if (src == null || src.length == 0 || maxEdge <= 0 || maxHeight < maxEdge) return null;
         BitmapFactory.Options opts = new BitmapFactory.Options();
         opts.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(src, 0, src.length, opts);
@@ -219,8 +216,18 @@ public final class LoungeMedia {
         opts.inJustDecodeBounds = false;
         opts.inScaled = false;
         opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        // Match LoungeRules.Webtoon. Ordinary pages and covers keep their square bounds.
+        if (opts.outHeight < 2.2f * opts.outWidth) maxHeight = maxEdge;
+        long pixels = (long)maxEdge * maxEdge;
         opts.inSampleSize = 1;
         while ((long) side >= (long) maxEdge * opts.inSampleSize * 2L) {
+            // Take a finer decode only when the sampled bitmap itself fits the page budget.
+            if (maxHeight > maxEdge) {
+                long s = opts.inSampleSize;
+                long h = (opts.outHeight + s - 1) / s;
+                long w = (opts.outWidth + s - 1) / s;
+                if (h < 2L * maxHeight && w * h <= pixels) break;
+            }
             opts.inSampleSize *= 2;
         }
         // Bitmap.createScaledBitmap draws through Canvas, which requires premultiplied alpha.
@@ -231,10 +238,12 @@ public final class LoungeMedia {
             int w = work.getWidth();
             int h = work.getHeight();
             if (w <= 0 || h <= 0) return null;
-            if (w > maxEdge || h > maxEdge) {
-                float scale = Math.min((float) maxEdge / w, (float) maxEdge / h);
+            if (w > maxEdge || h > maxHeight || (long)w * h > pixels) {
+                float scale = Math.min((float) maxEdge / w, (float) maxHeight / h);
+                if (maxHeight > maxEdge) scale = Math.min(scale, (float)Math.sqrt((double)pixels / ((long)w * h)));
                 int nw = Math.max(1, Math.round(w * scale));
                 int nh = Math.max(1, Math.round(h * scale));
+                nw = (int)Math.min(nw, pixels / nh);
                 Bitmap scaled = Bitmap.createScaledBitmap(work, nw, nh, true);
                 if (scaled != work) {
                     work.recycle();
@@ -250,7 +259,8 @@ public final class LoungeMedia {
                 work = converted;
             }
             long byteCount = (long) w * (long) h * 4L;
-            if (byteCount <= 0L || byteCount > 64L * 1024L * 1024L) return null;
+            if (w > maxEdge || h > maxHeight || byteCount <= 0L || byteCount > pixels * 4L ||
+                byteCount > 64L * 1024L * 1024L) return null;
             int pixelBytes = (int) byteCount;
             byte[] out = new byte[8 + pixelBytes];
             out[0] = (byte) (w & 0xFF);

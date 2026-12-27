@@ -770,8 +770,9 @@ Licensed under the Apache License, Version 2.0 (full license text reproduced abo
 
 ---
 
-Depth Anything V2 (teacher architecture for distilled monocular relative depth estimation)
+Depth Anything V2 (teacher architecture and static on-device depth estimation model)
 Source: https://github.com/DepthAnything/Depth-Anything-V2
+Bundled static image depth model: dav2_s_392x392_wi8.tflite (Depth Anything V2 Small WI8, native NHWC 392x392).
 Copyright 2024 Lihe Yang, Bingyi Kang, Zilong Huang, Zhen Zhao, Xiaogang Xu, Jiashi Feng, Hengshuang Zhao (Depth Anything V2 Authors).
 Licensed under the Apache License, Version 2.0 (full license text reproduced above).
 

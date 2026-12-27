@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -146,6 +147,8 @@ type App struct {
 
 	// Live Sync / Bilibili QR / Pairing state
 	lanAddrs          []config.LANAddress
+	wifiSerial        string
+	wifiPrefix        netip.Prefix
 	biliSession       syncpush.BiliSession
 	qrModalOpen       bool
 	qrLoading         bool
@@ -205,6 +208,10 @@ type App struct {
 // NewApp initializes the clean desktop controller with zero hardcoded secrets.
 func NewApp() *App {
 	cfg, _ := config.LoadDesktop(embedded.HasServices())
+	return NewAppWithSettings(cfg)
+}
+
+func NewAppWithSettings(cfg config.Settings) *App {
 	a := &App{
 		settings:        cfg,
 		avmAgeConfirmed: cfg.AvmEnabled,
@@ -560,7 +567,11 @@ func (a *App) activeLANIPLocked() string {
 	if a.settings.Staging() {
 		return a.settings.BindHost()
 	}
-	return config.BestLANIPFrom(a.lanAddrs, a.settings.PreferredLAN)
+	var wifi netip.Prefix
+	if d := a.primaryDeviceLocked(); d != nil && d.Serial == a.wifiSerial {
+		wifi = a.wifiPrefix
+	}
+	return a.settings.SyncLANIP(a.lanAddrs, wifi)
 }
 
 func (a *App) resolvedAvmOriginLocked() string {
@@ -810,6 +821,8 @@ func (a *App) pollHardwareOnceLocked() {
 
 	a.mu.Lock()
 	adbCli := a.adbClient
+	target := a.settings.TargetDeviceSerial
+	staging := a.settings.Staging()
 	abDir := a.settings.ABPlayerDir
 	lastAPK := a.settings.LastLocalAPK
 	checkDisk := a.tab == TabCache && !a.background
@@ -835,6 +848,12 @@ func (a *App) pollHardwareOnceLocked() {
 		branch = a.avmManager.GitBranch(ctx)
 	}
 	lans := config.DetectLANAddresses()
+	var wifi netip.Prefix
+	var wifiSerial string
+	if d := adb.SelectHeadset(devs, target); d != nil && !staging && len(lans) > 1 {
+		wifiSerial = d.Serial
+		wifi = adbCli.WiFiPrefix(ctx, *d)
+	}
 	// Publish the device and both platform candidates together, before the
 	// guide can proceed. Reading arbitrary APK manifests stays off the UI thread.
 	packages := a.apkScanner.Discover(abDir, lastAPK)
@@ -907,6 +926,15 @@ func (a *App) pollHardwareOnceLocked() {
 		a.avmBranch = branch
 	}
 	a.lanAddrs = lans
+	if pinned := a.settings.PinnedLAN(lans); pinned.IP != "" &&
+		(pinned.IP != a.settings.PreferredLAN || pinned.AdapterID != a.settings.PreferredAdapter) {
+		a.settings.PreferredLAN, a.settings.PreferredAdapter = pinned.IP, pinned.AdapterID
+		a.saveAsyncLocked()
+	}
+	if !a.pushBusy && enumerated && (wifiSerial != a.wifiSerial || wifi != a.wifiPrefix) {
+		a.wifiSerial, a.wifiPrefix = wifiSerial, wifi
+		changed = true
+	}
 	if a.avmInfoOrigin != "" && a.avmInfoOrigin != a.localAvmOriginLocked() {
 		a.clearAvmInfoLocked()
 		changed = true
@@ -1862,6 +1890,7 @@ func (a *App) buildPushPayloadForSelectionLocked(pushAvm, pushSpatial, pushBili,
 	}
 	if !a.settings.Staging() && pushBili && a.biliSession.LoggedIn {
 		p.BilibiliCookie = a.biliSession.CookieHeader
+		p.BilibiliAccessKey = a.biliSession.AccessKey
 	}
 	if !a.settings.Staging() && pushExt {
 		if origin, ok := syncpush.ValidateExternalOrigin(a.settings.ExternalSource.Origin); ok {
@@ -1887,7 +1916,7 @@ func (a *App) buildPushPayloadForSelectionLocked(pushAvm, pushSpatial, pushBili,
 
 func (a *App) PickDirectory(title string, apply func(string)) {
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		paths, err := a.openDialog(mygo.OpenDialogOptions{
 			Parent:    a.win,
 			Title:     title,
 			Directory: true,

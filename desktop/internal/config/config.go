@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -124,6 +126,7 @@ type Settings struct {
 	SpatialDir         string `json:"spatial_dir,omitempty"`
 	SpatialModelsDir   string `json:"spatial_models_dir,omitempty"`
 	SpatialCacheDir    string `json:"spatial_cache_dir,omitempty"`
+	RuntimeHome        string `json:"runtime_home,omitempty"`
 	StorageConfirmed   bool   `json:"storage_confirmed,omitempty"`
 	SpatialPort        int    `json:"spatial_port,omitempty"`
 	AvmDir             string `json:"avm_dir,omitempty"`
@@ -142,6 +145,7 @@ type Settings struct {
 	GpuProfile         string `json:"gpu_profile,omitempty"` // auto | ultra | balanced | lite
 	PhotoModel         string `json:"photo_model,omitempty"`
 	PreferredLAN       string `json:"preferred_lan,omitempty"`
+	PreferredAdapter   string `json:"preferred_lan_adapter,omitempty"`
 	PushBilibili       bool   `json:"push_bilibili"`
 	PushAvm            bool                 `json:"push_avm"`
 	PushSpatial        bool                 `json:"push_spatial"`
@@ -248,7 +252,8 @@ func ConfigDir() string          { return filepath.Join(AppDataDir(), "config") 
 func AvmDir() string             { return filepath.Join(AppDataDir(), "avm") }
 func AvmDB() string              { return filepath.Join(AvmDir(), "library.db") }
 func SpatialDir() string         { return filepath.Join(AppDataDir(), "spatial") }
-func VenvDir(name string) string { return filepath.Join(AppDataDir(), "venvs", name) }
+func RuntimeDir() string         { return filepath.Join(RuntimeHome(), "runtime") }
+func VenvDir(name string) string { return filepath.Join(RuntimeHome(), "venvs", name) }
 
 // SettingsPath returns the full path of the non-sensitive JSON settings file.
 func SettingsPath() string {
@@ -341,6 +346,7 @@ func LoadDesktop(bundled bool) (Settings, error) {
 		if filepath.IsAbs(disk.SpatialCacheDir) {
 			s.SpatialCacheDir = filepath.Clean(disk.SpatialCacheDir)
 		}
+		s.RuntimeHome = disk.RuntimeHome
 		s.StorageConfirmed = disk.StorageConfirmed
 		// The old guide wrote Videos even when the user never chose a folder.
 		if filepath.IsAbs(disk.LibraryFolder) && !strings.EqualFold(filepath.Clean(disk.LibraryFolder), DefaultLibraryFolder()) {
@@ -408,6 +414,7 @@ func LoadDesktop(bundled bool) (Settings, error) {
 	s.GpuProfile = NormalizeGpuProfile(disk.GpuProfile)
 	s.PhotoModel = NormalizePhotoModel(disk.PhotoModel)
 	s.PreferredLAN = strings.TrimSpace(disk.PreferredLAN)
+	s.PreferredAdapter = strings.TrimSpace(disk.PreferredAdapter)
 	s.PushBilibili = disk.PushBilibili
 	s.PushAvm = disk.PushAvm
 	s.PushSpatial = disk.PushSpatial
@@ -556,8 +563,15 @@ func dirExists(p string) bool {
 type LANAddress struct {
 	IP        string
 	Interface string
+	AdapterID string
+	Prefix    netip.Prefix
 	Virtual   bool
 	Priority  int
+}
+
+type lanAdapter struct {
+	id, description string
+	gateway         bool
 }
 
 // DetectLANAddresses discovers local IPv4 addresses, ranking real Ethernet/Wi-Fi LAN adapters
@@ -567,10 +581,15 @@ func DetectLANAddresses() []LANAddress {
 	if err != nil {
 		return nil
 	}
+	adapters := lanAdapters()
 	var out []LANAddress
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
+		}
+		adapter := adapters[iface.Index]
+		if adapter.id == "" {
+			adapter.id = iface.Name
 		}
 		addrs, err := iface.Addrs()
 		if err != nil {
@@ -582,14 +601,20 @@ func DetectLANAddresses() []LANAddress {
 				continue
 			}
 			ip4 := ipNet.IP.To4()
-			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+			if ip4 == nil || !ip4.IsGlobalUnicast() {
 				continue
 			}
-			virt := isVirtualInterface(iface.Name, ip4)
+			virt := isVirtualInterface(iface.Name+" "+adapter.description, ip4)
 			prio := scoreLANIP(ip4, iface.Name, virt)
+			if adapter.gateway && !virt {
+				prio += 60
+			}
+			bits, _ := ipNet.Mask.Size()
 			out = append(out, LANAddress{
 				IP:        ip4.String(),
 				Interface: iface.Name,
+				AdapterID: adapter.id,
+				Prefix:    netip.PrefixFrom(netip.AddrFrom4([4]byte(ip4)), bits),
 				Virtual:   virt,
 				Priority:  prio,
 			})
@@ -599,30 +624,62 @@ func DetectLANAddresses() []LANAddress {
 		if out[i].Priority != out[j].Priority {
 			return out[i].Priority > out[j].Priority
 		}
-		return out[i].IP < out[j].IP
+		return out[i].Prefix.Addr().Less(out[j].Prefix.Addr())
 	})
 	return out
 }
 
-// BestLANIP returns the preferred or highest-priority physical LAN IPv4 address.
-func BestLANIP(preferred string) string {
-	return BestLANIPFrom(DetectLANAddresses(), preferred)
+// A saved IP alone is a legacy preference. Once bound, follow the adapter across DHCP changes.
+func (s Settings) PinnedLAN(addrs []LANAddress) LANAddress {
+	var pinned LANAddress
+	for _, a := range addrs {
+		if s.PreferredAdapter != "" && a.AdapterID != s.PreferredAdapter {
+			continue
+		}
+		if a.IP == s.PreferredLAN {
+			return a
+		}
+		if s.PreferredAdapter != "" && pinned.IP == "" {
+			pinned = a
+		}
+	}
+	return pinned
 }
 
-// BestLANIPFrom selects the best LAN IPv4 from a pre-fetched slice with zero syscalls.
-func BestLANIPFrom(addrs []LANAddress, preferred string) string {
-	preferred = strings.TrimSpace(preferred)
-	if preferred != "" {
-		for _, a := range addrs {
-			if a.IP == preferred {
-				return preferred
+func (s Settings) SyncLANIP(addrs []LANAddress, wifi netip.Prefix) string {
+	if pinned := s.PinnedLAN(addrs); pinned.IP != "" {
+		return pinned.IP
+	}
+	// Keep the verified endpoint when USB disappears, only while it is still local.
+	var verified string
+	if lp := s.LastPairing; lp != nil && (s.TargetDeviceSerial == "" || lp.Serial == s.TargetDeviceSerial) {
+		origin := lp.AvmOrigin
+		if !lp.PushAvm {
+			origin = lp.SpatialOrigin
+		}
+		if u, err := url.Parse(origin); err == nil {
+			verified = u.Hostname()
+		}
+	}
+	var sameNetwork, previous string
+	for _, a := range addrs {
+		if a.IP == verified {
+			previous = a.IP
+		}
+		if wifi.Contains(a.Prefix.Addr()) && a.Prefix.Contains(wifi.Addr()) && a.Prefix.Addr() != wifi.Addr() {
+			if a.IP == verified {
+				return a.IP
+			}
+			if sameNetwork == "" {
+				sameNetwork = a.IP
 			}
 		}
 	}
-	for _, a := range addrs {
-		if !a.Virtual {
-			return a.IP
-		}
+	if sameNetwork != "" {
+		return sameNetwork
+	}
+	if previous != "" {
+		return previous
 	}
 	if len(addrs) > 0 {
 		return addrs[0].IP

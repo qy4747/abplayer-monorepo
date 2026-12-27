@@ -237,6 +237,9 @@ func spatialEnv(paths storagePaths, extra ...string) []string {
 		"TORCH_HOME=" + filepath.Join(paths.models, "torch"),
 		"HF_HOME=" + filepath.Join(paths.models, "huggingface"),
 	}
+	if !paths.staging {
+		base = append(base, "ABPLAYER_RUNTIME_HOME="+config.RuntimeHome())
+	}
 	if vendor := bootstrap.SpatialVendorDir(); fileExists(filepath.Join(vendor, ".abp_bundle_stamp")) {
 		base = append(base, "ABPLAYER_VENDOR_DIR="+vendor)
 	}

@@ -3,6 +3,7 @@ package adb
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,6 +80,11 @@ func TestMain(m *testing.M) {
 		if mode == "failed-brand" {
 			os.Exit(1)
 		}
+	case "-s q shell ip -4 addr show dev wlan0":
+		if mode == "no-wifi" {
+			os.Exit(1)
+		}
+		fmt.Println("7: wlan0: <UP> mtu 1500\n    inet 192.168.5.42/23 brd 192.168.5.255 scope global wlan0")
 	case "-s p shell dumpsys package 'com.abplayer.vr'", "-s q shell dumpsys package 'com.abplayer.vr'":
 		code := os.Getenv("ABPLAYER_TEST_ADB_CODE")
 		if mode == "downgrade" {
@@ -118,6 +124,24 @@ func adbTrace(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return string(trace)
+}
+
+func TestWiFiPrefixUsesOnlyAuthorizedUSBHeadset(t *testing.T) {
+	client := fakeADB(t, "normal", packageVersion{})
+	for _, d := range ParseDevices("q offline model:Quest_3\np unauthorized model:Quest_3\n192.0.2.3:5555 device model:Quest_3\nphone device model:Phone") {
+		if client.WiFiPrefix(t.Context(), d).IsValid() {
+			t.Fatal("unexpected network for", d.Serial)
+		}
+	}
+	d := Device{Serial: "q", Model: "Quest 3", State: "device"}
+	if got := client.WiFiPrefix(t.Context(), d); got != netip.MustParsePrefix("192.168.5.42/23") ||
+		adbTrace(t) != "-s q shell ip -4 addr show dev wlan0\n" {
+		t.Fatal(got, adbTrace(t))
+	}
+	t.Setenv("ABPLAYER_TEST_ADB_MODE", "no-wifi")
+	if client.WiFiPrefix(t.Context(), d).IsValid() {
+		t.Fatal("failed Wi-Fi query returned a network")
+	}
 }
 
 func TestSwanRequiresBrand(t *testing.T) {

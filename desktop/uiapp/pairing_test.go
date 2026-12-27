@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -167,6 +168,23 @@ func TestStaleSessionAndLegacyNeverTurnGreen(t *testing.T) {
 	a.biliSession = syncpush.BiliSession{LoggedIn: true, CookieHeader: "synthetic"}
 	if p, err := a.checkedPayloadLocked("bilibili"); err != nil || p.AvmOrigin != "" || p.AvmToken != "" || p.SpatialOrigin != "" || p.BilibiliCookie == "" {
 		t.Fatal("retry not isolated")
+	}
+}
+
+func TestLANFailureDistinguishesVerificationFromSave(t *testing.T) {
+	a := newPairingTestApp(t)
+	ack := syncpush.AckResult{SessionID: "lan", ProtocolVersion: 2, Status: "partial"}
+	ack.Results.Avm.Requested = true
+	a.activeSessionID = ack.SessionID
+	a.finishPairing(a.activePairingGen, ack, nil)
+	if !strings.Contains(a.pushStatus, "10.0.0.15") || !strings.Contains(a.pushStatus, "同步网卡") {
+		t.Fatal(a.pushStatus)
+	}
+	ack.Results.Avm.Verified = true
+	a.activeSessionID = ack.SessionID
+	a.finishPairing(a.activePairingGen, ack, nil)
+	if !strings.Contains(a.pushStatus, "保存失败") || strings.Contains(a.pushStatus, "网卡") {
+		t.Fatal(a.pushStatus)
 	}
 }
 
@@ -363,6 +381,74 @@ func TestPersistedPairingRestoresWirelessStateAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestMultiLANPairingSurvivesUnplugAndRestart(t *testing.T) {
+	a := newPairingTestApp(t)
+	a.lanAddrs = []config.LANAddress{
+		{IP: "192.168.200.1", Prefix: netip.MustParsePrefix("192.168.200.1/24")},
+		{IP: "192.168.5.36", Prefix: netip.MustParsePrefix("192.168.5.36/24")},
+		{IP: "192.168.221.1", Prefix: netip.MustParsePrefix("192.168.221.1/24"), Virtual: true},
+	}
+	a.devices = []adb.Device{{Model: "Quest 3", Serial: "q", State: "device"}, {Model: "Quest 3", Serial: "other", State: "device"}}
+	a.wifiSerial, a.wifiPrefix = "q", netip.MustParsePrefix("192.168.5.82/24")
+	a.settings.TargetDeviceSerial = "other"
+	if got := a.activeLANIPLocked(); got != "192.168.200.1" {
+		t.Fatal("used another headset's Wi-Fi:", got)
+	}
+	a.settings.TargetDeviceSerial = "q"
+	a.settings.PushSpatial = true
+	a.settings.PushBilibili = false
+	if a.resolvedAvmTokenLocked() != "" {
+		t.Fatal("reused token before the new origin was refreshed")
+	}
+	a.avmInfoOrigin = a.localAvmOriginLocked()
+	p, err := a.checkedPayloadLocked("")
+	if err != nil || p.AvmOrigin != "http://192.168.5.36:18770" || p.SpatialOrigin != "http://192.168.5.36:18790" || p.AvmToken == "" {
+		t.Fatal("wrong connection sent", p.AvmOrigin, p.SpatialOrigin, err)
+	}
+	sel := a.pairSelectionLocked()
+	a.pairSelection, a.pushBusy, a.activeSessionID = &sel, true, "multi"
+	a.finishPairing(a.activePairingGen, syncpush.AckResult{SessionID: "multi", ProtocolVersion: config.ProtocolVersion, OK: true, Status: "applied"}, nil)
+	a.saves.Wait()
+	a.devices = nil
+	a.invalidateChangedPairingLocked()
+	if !a.pushDone || !a.wirelessReadyLocked() || a.localAvmOriginLocked() != p.AvmOrigin {
+		t.Fatal("unplug changed the verified LAN")
+	}
+	a.settings, err = config.Load()
+	a.pairSelection, a.pushDone, a.lastAck = nil, false, syncpush.AckResult{}
+	if err != nil || a.persistedPairingValidLocked() == nil || a.localAvmOriginLocked() != p.AvmOrigin {
+		t.Fatal("restart changed the verified LAN", err)
+	}
+}
+
+func TestLANPickerIncludesAllAdaptersAndAutomaticMode(t *testing.T) {
+	a := newPairingTestApp(t)
+	a.settingsOpen = true
+	a.lanAddrs = []config.LANAddress{
+		{IP: "192.168.200.1", AdapterID: "other", Interface: "LAN"},
+		{IP: "192.168.5.36", AdapterID: "wired", Interface: "以太网", Prefix: netip.MustParsePrefix("192.168.5.36/24")},
+		{IP: "192.168.221.1", Virtual: true},
+		{IP: "10.0.0.20", AdapterID: "fourth", Interface: "Wi-Fi"},
+	}
+	a.devices = []adb.Device{{Model: "Quest 3", Serial: "q", State: "device"}}
+	a.wifiSerial, a.wifiPrefix = "q", netip.MustParsePrefix("192.168.5.42/24")
+	screen := ui.NewTester(a.View(), 960, 650)
+	click(t, screen, "自动选择 · 192.168.5.36")
+	click(t, screen, "10.0.0.20 · Wi-Fi")
+	a.saves.Wait()
+	saved, err := config.Load()
+	if err != nil || saved.PreferredAdapter != "fourth" || saved.PreferredLAN != "10.0.0.20" || a.activeLANIPLocked() != saved.PreferredLAN {
+		t.Fatal("manual selection was not retained", err)
+	}
+	click(t, screen, "10.0.0.20 · Wi-Fi")
+	click(t, screen, "自动选择")
+	a.saves.Wait()
+	saved, err = config.Load()
+	if err != nil || saved.PreferredAdapter != "" || saved.PreferredLAN != "" || a.activeLANIPLocked() != "192.168.5.36" {
+		t.Fatal("automatic selection was not restored", err)
+	}
+}
+
 func TestLiveLANPeerTriggersWirelessStateWithoutResync(t *testing.T) {
 	a := newPairingTestApp(t)
 	a.settings.OnboardingDone = true
@@ -494,5 +580,61 @@ func TestSyncPickerIncrementalOverwriteSkipsOfflineSpatialAndMergesReceipt(t *te
 	a.saves.Wait()
 	if a.settings.LastPairing == nil || !a.settings.LastPairing.PushAvm || a.settings.LastPairing.AvmOrigin == "" || !a.settings.LastPairing.PushBilibili {
 		t.Fatalf("incremental Bilibili push must merge into existing LastPairing: %+v", a.settings.LastPairing)
+	}
+}
+
+func TestBilibiliAccessKeyForwardedStrippedAndInvalidatesDigest(t *testing.T) {
+	a := newPairingTestApp(t)
+	a.devices = []adb.Device{{Model: "Meta Quest 3", Serial: "usb-bili-ak", State: "device", Installed: true}}
+	a.settings.PushAvm = true
+	a.settings.PushSpatial = false
+	a.settings.PushBilibili = true
+	a.biliSession = syncpush.BiliSession{
+		LoggedIn:     true,
+		Mid:          9527001,
+		Username:     "tester",
+		CookieHeader: "SESSDATA=web_tok; DedeUserID=9527001",
+		AccessKey:    "",
+	}
+	webSel := a.pairSelectionLocked()
+
+	a.biliSession.AccessKey = "app_access_key_v1"
+	appSel := a.pairSelectionLocked()
+	if webSel.cookie == appSel.cookie {
+		t.Fatalf("adding AccessKey must change Bilibili pairing digest so desktop prompts re-sync")
+	}
+
+	biliPayload, err := a.checkedPayloadWithSelectionLocked("bilibili", nil)
+	if err != nil {
+		t.Fatalf("bilibili payload failed: %v", err)
+	}
+	if biliPayload.BilibiliCookie != a.biliSession.CookieHeader || biliPayload.BilibiliAccessKey != "app_access_key_v1" {
+		t.Fatalf("expected BilibiliAccessKey forwarded on bilibili push, got %+v", biliPayload)
+	}
+
+	avmPayload, err := a.checkedPayloadWithSelectionLocked("avm", nil)
+	if err != nil {
+		t.Fatalf("avm payload failed: %v", err)
+	}
+	if avmPayload.BilibiliCookie != "" || avmPayload.BilibiliAccessKey != "" {
+		t.Fatalf("avm-only payload must strip both cookie and access_key, got %+v", avmPayload)
+	}
+
+	customNoBili := syncSelection{avm: true, bilibili: false}
+	customPayload, err := a.checkedPayloadWithSelectionLocked("", &customNoBili)
+	if err != nil {
+		t.Fatalf("custom non-bilibili payload failed: %v", err)
+	}
+	if customPayload.BilibiliCookie != "" || customPayload.BilibiliAccessKey != "" {
+		t.Fatalf("custom non-bilibili payload must omit cookie and access_key, got %+v", customPayload)
+	}
+
+	a.settings.PushSpatial = true
+	spatialPayload, err := a.checkedPayloadWithSelectionLocked("spatial", nil)
+	if err != nil {
+		t.Fatalf("spatial payload failed: %v", err)
+	}
+	if spatialPayload.BilibiliCookie != "" || spatialPayload.BilibiliAccessKey != "" {
+		t.Fatalf("spatial-only payload must strip both cookie and access_key, got %+v", spatialPayload)
 	}
 }

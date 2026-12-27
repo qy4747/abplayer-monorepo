@@ -39,10 +39,13 @@ namespace ABPlayer
     {
         public const string LandscapeModelFile = "zipdepth_192x320_wi8.tflite";
         public const string PortraitModelFile = "zipdepth_320x192_wi8.tflite";
+        public const string StaticPhotoModelFile = "dav2_s_392x392_wi8.tflite";
         public const int LandscapeWidth = 320;
         public const int LandscapeHeight = 192;
         public const int PortraitWidth = 192;
         public const int PortraitHeight = 320;
+        public const int StaticPhotoWidth = 392;
+        public const int StaticPhotoHeight = 392;
         public const int MaxRingRgbWidth = 1280;
         public const int MaxRingRgbHeight = 720;
 
@@ -79,6 +82,8 @@ namespace ABPlayer
         const float LandscapeSigmaY = 4.5f;
         const float PortraitSigmaX = 2.2f;
         const float PortraitSigmaY = 6.5f;
+        const float StaticSquareSigmaX = 3.5f;
+        const float StaticSquareSigmaY = 4.5f;
         const int PostPassDilate = 0;
         const int PostPassBlurX = 1;
         const int PostPassBlurYAndTaper = 2;
@@ -283,9 +288,13 @@ namespace ABPlayer
         IntPtr engineHandle = IntPtr.Zero;
         int engineState = Native.StateShutdown;
         bool activeIsPortrait;
+        bool activeUsesStaticModel;
+        bool requestedStaticModel;
         bool photoInput;
         int modelWidth = LandscapeWidth;
         int modelHeight = LandscapeHeight;
+        static int staticPhotoModelAvailableCache = -1;
+        internal bool IsUsingStaticPhotoModel => activeUsesStaticModel;
 
         readonly FrameSlot[] slots = new FrameSlot[RingSlotCount];
         int displayedSlot = -1;
@@ -339,36 +348,145 @@ namespace ABPlayer
 
         void LoadSavedSettings()
         {
+            ReadPersistedSettings(out float strength, out float convergence, out float contrast,
+                out float adaptive, out bool filter, out bool smoothing, out bool edgeBlend);
+            StereoStrength = strength;
+            Convergence = convergence;
+            DepthContrast = contrast;
+            AdaptiveContrast = adaptive;
+            DepthFilterEnabled = filter;
+            SmoothingEnabled = smoothing;
+            EdgeBlendEnabled = edgeBlend;
+        }
+
+        internal static void ReadPersistedSettings(
+            out float strength,
+            out float convergence,
+            out float contrast,
+            out float adaptive,
+            out bool filter,
+            out bool smoothing,
+            out bool edgeBlend)
+        {
+            strength = DefaultStereoStrength;
+            convergence = DefaultConvergence;
+            contrast = DefaultDepthContrast;
+            adaptive = DefaultAdaptiveContrast;
+            filter = DefaultDepthFilterEnabled;
+            smoothing = DefaultSmoothingEnabled;
+            edgeBlend = DefaultEdgeBlendEnabled;
+
             if (PlayerPrefs.HasKey(StrengthPrefsKey))
             {
                 float saved = PlayerPrefs.GetFloat(StrengthPrefsKey, DefaultStereoStrength);
                 if (float.IsFinite(saved))
-                    StereoStrength = Mathf.Clamp(saved, MinStereoStrength, MaxStereoStrength);
+                    strength = Mathf.Clamp(saved, MinStereoStrength, MaxStereoStrength);
             }
             if (PlayerPrefs.HasKey(ConvergencePrefsKey))
             {
                 float saved = PlayerPrefs.GetFloat(ConvergencePrefsKey, DefaultConvergence);
                 if (float.IsFinite(saved))
-                    Convergence = Mathf.Clamp(saved, MinConvergence, MaxConvergence);
+                    convergence = Mathf.Clamp(saved, MinConvergence, MaxConvergence);
             }
             if (PlayerPrefs.HasKey(DepthContrastPrefsKey))
             {
                 float saved = PlayerPrefs.GetFloat(DepthContrastPrefsKey, DefaultDepthContrast);
                 if (float.IsFinite(saved))
-                    DepthContrast = Mathf.Clamp(saved, MinDepthContrast, MaxDepthContrast);
+                    contrast = Mathf.Clamp(saved, MinDepthContrast, MaxDepthContrast);
             }
             if (PlayerPrefs.HasKey(AdaptiveContrastPrefsKey))
             {
                 float saved = PlayerPrefs.GetFloat(AdaptiveContrastPrefsKey, DefaultAdaptiveContrast);
                 if (float.IsFinite(saved))
-                    AdaptiveContrast = Mathf.Clamp(saved, MinAdaptiveContrast, MaxAdaptiveContrast);
+                    adaptive = Mathf.Clamp(saved, MinAdaptiveContrast, MaxAdaptiveContrast);
             }
             if (PlayerPrefs.HasKey(DepthFilterPrefsKey))
-                DepthFilterEnabled = PlayerPrefs.GetInt(DepthFilterPrefsKey, DefaultDepthFilterEnabled ? 1 : 0) != 0;
+                filter = PlayerPrefs.GetInt(DepthFilterPrefsKey, DefaultDepthFilterEnabled ? 1 : 0) != 0;
             if (PlayerPrefs.HasKey(SmoothingPrefsKey))
-                SmoothingEnabled = PlayerPrefs.GetInt(SmoothingPrefsKey, DefaultSmoothingEnabled ? 1 : 0) != 0;
+                smoothing = PlayerPrefs.GetInt(SmoothingPrefsKey, DefaultSmoothingEnabled ? 1 : 0) != 0;
             if (PlayerPrefs.HasKey(EdgeBlendPrefsKey))
-                EdgeBlendEnabled = PlayerPrefs.GetInt(EdgeBlendPrefsKey, DefaultEdgeBlendEnabled ? 1 : 0) != 0;
+                edgeBlend = PlayerPrefs.GetInt(EdgeBlendPrefsKey, DefaultEdgeBlendEnabled ? 1 : 0) != 0;
+        }
+
+        /// <summary>
+        /// Reads the user's live OnDevice3D calibration settings (preferring the active player
+        /// controller when present so unsaved live adjustments take effect immediately, otherwise
+        /// falling back to persisted PlayerPrefs).
+        /// </summary>
+        internal static void ReadEffectiveSettings(
+            out float strength,
+            out float convergence,
+            out float contrast,
+            out float adaptive,
+            out bool smoothing,
+            out bool edgeBlend)
+        {
+            var live = MyVulkanSurfacePlugin.Instance ? MyVulkanSurfacePlugin.Instance.OnDeviceDepth : null;
+            if (live != null)
+            {
+                strength = Mathf.Clamp(live.StereoStrength, MinStereoStrength, MaxStereoStrength);
+                convergence = Mathf.Clamp(live.Convergence, MinConvergence, MaxConvergence);
+                contrast = Mathf.Clamp(live.DepthContrast, MinDepthContrast, MaxDepthContrast);
+                adaptive = Mathf.Clamp(live.AdaptiveContrast, MinAdaptiveContrast, MaxAdaptiveContrast);
+                smoothing = live.SmoothingEnabled;
+                edgeBlend = live.EdgeBlendEnabled;
+                return;
+            }
+            ReadPersistedSettings(out strength, out convergence, out contrast, out adaptive, out _, out smoothing, out edgeBlend);
+        }
+
+        internal bool SyncFromEffectiveSettings(bool reconditionIfChanged = false)
+        {
+            var live = MyVulkanSurfacePlugin.Instance ? MyVulkanSurfacePlugin.Instance.OnDeviceDepth : null;
+            if (ReferenceEquals(live, this)) return false;
+            ReadEffectiveSettings(out float strength, out float convergence, out float contrast,
+                out float adaptive, out bool smoothing, out bool edgeBlend);
+
+            bool warpChanged = Mathf.Abs(StereoStrength - strength) >= 0.0001f ||
+                               Mathf.Abs(Convergence - convergence) >= 0.0005f ||
+                               Mathf.Abs(DepthContrast - contrast) >= 0.002f;
+            bool condChanged = Mathf.Abs(Convergence - convergence) >= 0.0005f ||
+                               SmoothingEnabled != smoothing ||
+                               EdgeBlendEnabled != edgeBlend;
+            bool adaptiveChanged = Mathf.Abs(AdaptiveContrast - adaptive) >= 0.002f;
+
+            StereoStrength = strength;
+            Convergence = convergence;
+            DepthContrast = contrast;
+            AdaptiveContrast = adaptive;
+            SmoothingEnabled = smoothing;
+            EdgeBlendEnabled = edgeBlend;
+
+            if (adaptiveChanged && engineHandle != IntPtr.Zero)
+            {
+                try { Native.abp_depth_set_adaptive_contrast(engineHandle, AdaptiveContrast); }
+                catch (EntryPointNotFoundException) { }
+            }
+            if (reconditionIfChanged && condChanged && HasValidDepth)
+                PushLiveParams(reconditionDepth: true, reInferPaused: false);
+
+            return warpChanged || condChanged;
+        }
+
+        internal static bool IsStaticPhotoModelAvailable()
+        {
+            if (staticPhotoModelAvailableCache >= 0) return staticPhotoModelAvailableCache == 1;
+            bool ok = false;
+            if (Application.platform == RuntimePlatform.Android)
+            {
+                if (TryOpenAndroidAssetFd("Depth/" + StaticPhotoModelFile, out AndroidJavaObject afd, out _, out _, out _))
+                {
+                    CloseAndroidAfd(afd);
+                    ok = true;
+                }
+            }
+            else
+            {
+                string p = Path.Combine(Application.streamingAssetsPath, "Depth", StaticPhotoModelFile);
+                ok = File.Exists(p);
+            }
+            staticPhotoModelAvailableCache = ok ? 1 : 0;
+            return ok;
         }
 
         bool IsMeshActive => MyVulkanSurfacePlugin.Instance != null && MyVulkanSurfacePlugin.Instance.OnDevice3DMeshActive;
@@ -631,9 +749,11 @@ namespace ABPlayer
             displayedSlot = -1;
         }
 
-        internal bool SubmitPhoto(Texture image)
+        internal bool SubmitPhoto(Texture image, bool highQualityStatic = false)
         {
             photoInput = true;
+            SyncFromEffectiveSettings();
+            requestedStaticModel = highQualityStatic && IsStaticPhotoModelAvailable();
             if (!Activate("photo", image.height > image.width, out _)) return false;
             enabled = true;
             CaptureFrameToRing(image, ++currentFrameSeq, 0, currentGeneration, currentSessionId, 0,
@@ -641,8 +761,11 @@ namespace ABPlayer
             return true;
         }
 
-        public bool Activate(string sessionId, out string error) =>
-            Activate(sessionId, DetectInitialPortrait(), out error);
+        public bool Activate(string sessionId, out string error)
+        {
+            requestedStaticModel = false;
+            return Activate(sessionId, DetectInitialPortrait(), out error);
+        }
 
         bool Activate(string sessionId, bool wantPortrait, out string error)
         {
@@ -651,7 +774,9 @@ namespace ABPlayer
 
             if (IsActive && engineHandle != IntPtr.Zero)
             {
-                if (wantPortrait != activeIsPortrait)
+                bool needRecreate = requestedStaticModel != activeUsesStaticModel ||
+                    (!requestedStaticModel && wantPortrait != activeIsPortrait);
+                if (needRecreate)
                 {
                     if (!RecreateEngineForOrientation(wantPortrait, out error))
                     {
@@ -659,6 +784,10 @@ namespace ABPlayer
                         Deactivate();
                         return false;
                     }
+                }
+                else
+                {
+                    activeIsPortrait = wantPortrait;
                 }
                 if (!string.Equals(currentSessionId, sessionId ?? "", StringComparison.Ordinal))
                 {
@@ -1170,8 +1299,17 @@ namespace ABPlayer
             var prevActive = RenderTexture.active;
             try
             {
-                float sigmaX = isPortrait ? PortraitSigmaX : LandscapeSigmaX;
-                float sigmaY = isPortrait ? PortraitSigmaY : LandscapeSigmaY;
+                float sigmaX, sigmaY;
+                if (outputRt && outputRt.width == StaticPhotoWidth && outputRt.height == StaticPhotoHeight)
+                {
+                    sigmaX = StaticSquareSigmaX;
+                    sigmaY = StaticSquareSigmaY;
+                }
+                else
+                {
+                    sigmaX = isPortrait ? PortraitSigmaX : LandscapeSigmaX;
+                    sigmaY = isPortrait ? PortraitSigmaY : LandscapeSigmaY;
+                }
                 postMaterial.SetFloat(PropFgDilation, edgeBlendEnabled ? DefaultFgDilation : 0f);
                 Graphics.Blit(sourceDepth, dilatedRt, postMaterial, PostPassDilate);
                 postMaterial.SetFloat(PropSmoothEnabled, smoothingEnabled ? 1f : 0f);
@@ -1368,11 +1506,25 @@ namespace ABPlayer
         {
             error = "";
             activeIsPortrait = portrait;
-            modelWidth = portrait ? PortraitWidth : LandscapeWidth;
-            modelHeight = portrait ? PortraitHeight : LandscapeHeight;
-            string modelFile = portrait ? PortraitModelFile : LandscapeModelFile;
-            string cacheKey = portrait ? "zipdepth_320x192_wi8_v2" : "zipdepth_192x320_wi8_v2";
-            ActiveModelProfile = portrait ? $"Portrait {PortraitWidth}x{PortraitHeight}" : $"Landscape {LandscapeWidth}x{LandscapeHeight}";
+            activeUsesStaticModel = requestedStaticModel;
+            string modelFile;
+            string cacheKey;
+            if (activeUsesStaticModel)
+            {
+                modelWidth = StaticPhotoWidth;
+                modelHeight = StaticPhotoHeight;
+                modelFile = StaticPhotoModelFile;
+                cacheKey = "dav2_s_392x392_wi8_v1";
+                ActiveModelProfile = $"Static DA-V2 {StaticPhotoWidth}x{StaticPhotoHeight}";
+            }
+            else
+            {
+                modelWidth = portrait ? PortraitWidth : LandscapeWidth;
+                modelHeight = portrait ? PortraitHeight : LandscapeHeight;
+                modelFile = portrait ? PortraitModelFile : LandscapeModelFile;
+                cacheKey = portrait ? "zipdepth_320x192_wi8_v2" : "zipdepth_192x320_wi8_v2";
+                ActiveModelProfile = portrait ? $"Portrait {PortraitWidth}x{PortraitHeight}" : $"Landscape {LandscapeWidth}x{LandscapeHeight}";
+            }
 
             string cacheDir = EnsureCacheDir();
             if (Application.platform == RuntimePlatform.Android)

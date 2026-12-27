@@ -26,7 +26,7 @@ NOTICE_TERMS = ("Twemoji", "Twitter, Inc.", "jdecked/twemoji", "CC BY 4.0",
                 "ISC License", "Lucide Icons and Contributors", "Permission to use, copy, modify, and/or distribute",
                 "LiteRT", "Depth Anything V2", "ZipDepth", "MIT License", "Apache License")
 DEPTH_LIBS = ("libLiteRt.so", "libLiteRtClGlAccelerator.so", "libabplayer_depth.so")
-DEPTH_MODELS = ("zipdepth_192x320_wi8.tflite", "zipdepth_320x192_wi8.tflite")
+DEPTH_MODELS = ("zipdepth_192x320_wi8.tflite", "zipdepth_320x192_wi8.tflite", "dav2_s_392x392_wi8.tflite")
 DEPTH_CALIBRATION_DEMO = "depth_calibration_demo.mp4"
 DEPTH_ENGINE_EXPORTS = {
     "abp_depth_create_async",
@@ -51,7 +51,7 @@ DEPTH_ENGINE_EXPORTS = {
 }
 JNI = "Java_com_abplayer_xr_PlayerAPI_SendHardwareBufferToNative"
 CORE = {"PlayerAPI", "VideoOutput", "HardwareFrames", "NativeDepthPipeline", "AbPlayerActivity", "ExternalLaunchParser", "ExternalProviderBridge", "BiliAccountBridge",
-        "BiliWebLoginBridge", "SpatialAudio", "SpatialAudioProcessor", "SpatialDsp"}
+        "BiliWebLoginBridge", "HardwareSurfaceWebView", "WebBrowserBridge", "SpatialAudio", "SpatialAudioProcessor", "SpatialDsp"}
 MEDIA3 = {"androidx.media3.exoplayer.ExoPlayer", "androidx.media3.exoplayer.hls.HlsMediaSource",
           "androidx.media3.exoplayer.dash.DashMediaSource",
           "androidx.media3.exoplayer.source.MergingMediaSource",
@@ -665,7 +665,10 @@ def audit(path, debug, expected_code=None, expected_name=None):
         expected.update("assets/Depth/" + m for m in DEPTH_MODELS)
         expected.add("assets/Depth/" + DEPTH_CALIBRATION_DEMO)
         require(not expected - names, "missing APK members: " + str(sorted(expected - names)))
-        leaked = [n for n in names if n.lower().endswith(".dll") or "x86_64" in n.lower() or "midas_v21_small_256" in n.lower() or "dav2_s_" in n.lower()]
+        leaked = [n for n in names if n.lower().endswith(".dll") or "x86_64" in n.lower()
+                  or "midas_v21_small_256" in n.lower()
+                  or "dav2_s_196x336" in n.lower()
+                  or "dav2_s_336x196" in n.lower()]
         require(not leaked, "unexpected Windows DLL, x86_64 plugin, or retired depth asset in APK: " + str(sorted(leaked)))
         depth_exports = elf_exports(apk.read(ABI + "libabplayer_depth.so"))
         require(DEPTH_ENGINE_EXPORTS <= depth_exports,

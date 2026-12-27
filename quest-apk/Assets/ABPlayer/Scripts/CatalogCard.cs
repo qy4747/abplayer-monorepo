@@ -65,6 +65,11 @@ namespace ABPlayer
         float fadeStart;
         int lastDurationSeconds = int.MinValue;
         bool lastDurationLive;
+        RectTransform statsBadgeRect;
+        TMP_Text statsLabel;
+        string lastStatsText = "";
+        bool lastStatsVisible;
+        float lastStatsMaxWidth = -1f;
         TextOverflowModes cachedTitleOverflow;
         GameObject durParentObj, titleParentObj, authorParentObj;
         public static CatalogCard Create(Transform parent,CatalogHomeView owner)
@@ -113,7 +118,8 @@ namespace ABPlayer
                 defaultCoverRadius=defaultCoverMaterial.GetFloat("_Radius");
             defaultCropper=cover.GetComponent<AutoRawImageCropper>();
 
-            title.richText=author.richText=false;
+            ConfigureLabel(title);
+            ConfigureLabel(author);
             titleFace = title.font;
             authorFace = author.font;
             cachedTitleOverflow=SafeEllipsis(title.font);
@@ -124,6 +130,36 @@ namespace ABPlayer
             authorParentObj=author ? author.transform.parent.gameObject : null;
             title.fontSize=style.titleSize; author.fontSize=duration.fontSize=style.smallSize;
             defaultAvatar=avatar.texture as Texture2D;
+            if (cover)
+            {
+                statsBadgeRect = Rect(cover.transform, "StatsBadge");
+                statsBadgeRect.anchorMin = statsBadgeRect.anchorMax = new Vector2(0f, 0f);
+                statsBadgeRect.pivot = new Vector2(0f, 0.5f);
+                statsBadgeRect.anchoredPosition = new Vector2(15f, 33.75f);
+                statsBadgeRect.sizeDelta = new Vector2(0f, 30f);
+                var durBgImage = durParentObj ? durParentObj.GetComponent<Image>() : null;
+                if (durBgImage)
+                {
+                    var statsBg = statsBadgeRect.gameObject.AddComponent<Image>();
+                    statsBg.sprite = durBgImage.sprite;
+                    statsBg.type = durBgImage.type;
+                    statsBg.pixelsPerUnitMultiplier = durBgImage.pixelsPerUnitMultiplier;
+                    statsBg.color = durBgImage.color;
+                    statsBg.raycastTarget = false;
+                }
+                else
+                {
+                    RoundedSurface(statsBadgeRect, new Color(0f, 0f, 0f, 0.62f), 8f, false);
+                }
+                statsLabel = Text(statsBadgeRect, "StatsText", "", Mathf.Max(14f, style.smallSize - 1f), Color.white, false);
+                ConfigureLabel(statsLabel);
+                statsLabel.alignment = TextAlignmentOptions.MidlineLeft;
+                statsLabel.overflowMode = SafeEllipsis(statsLabel.font);
+                Stretch(statsLabel.rectTransform);
+                statsLabel.rectTransform.offsetMin = new Vector2(8f, 0f);
+                statsLabel.rectTransform.offsetMax = new Vector2(-8f, 0f);
+                statsBadgeRect.gameObject.SetActive(false);
+            }
             foreach(var graphic in GetComponentsInChildren<Graphic>(true))
                 if(graphic!=shortPress.targetGraphic) graphic.raycastTarget=false;
             defaultAuthorColor = author.color;
@@ -163,6 +199,7 @@ namespace ABPlayer
         {
             if(Mathf.Approximately(w,layoutW) && Mathf.Approximately(h,layoutH) && customAspect==layoutCustom && hideEmptyAvatar==layoutHideAvatar && showVrIcon==layoutShowVr) return;
             layoutW=w; layoutH=h; layoutCustom=customAspect; layoutHideAvatar=hideEmptyAvatar; layoutShowVr=showVrIcon;
+            lastStatsMaxWidth = -1f;
             titleMarquee?.ResetImmediate();
             var root=(RectTransform)transform;
             root.sizeDelta=new Vector2(w,h+style.captionHeight);
@@ -248,6 +285,28 @@ namespace ABPlayer
             float pad=home.FramePadding;
             Box((RectTransform)rim.transform,-pad,-pad,w+2*pad,h+2*pad);
         }
+        internal static void ConfigureLabel(TMP_Text label)
+        {
+            label.richText = false;
+            label.OnPreRenderText += SyncFallbackClipping;
+        }
+
+        // TMP creates fallback meshes after mask evaluation and only copies cull when the parent changes state.
+        static void SyncFallbackClipping(TMP_TextInfo info)
+        {
+            if (info.materialCount < 2) return;
+            var label = info.textComponent;
+            var parent = label.canvasRenderer;
+            for (int i = 0; i < label.transform.childCount; ++i)
+            {
+                if (!label.transform.GetChild(i).TryGetComponent<TMP_SubMeshUI>(out var sub) || !sub.maskable) continue;
+                var child = sub.canvasRenderer;
+                if (parent.hasRectClipping && !child.hasRectClipping)
+                    MaskUtilities.GetRectMaskForClippable(sub)?.PerformClipping();
+                if (child.cull != parent.cull) child.cull = parent.cull;
+            }
+        }
+
         public void Bind(CatalogMedia value, float? coverHeight = null)
         {
             bool same=media!=null && media.Key==value.Key;
@@ -291,9 +350,35 @@ namespace ABPlayer
             }
             bool showDur = live || seconds>0;
             if (durParentObj && durParentObj.activeSelf != showDur) durParentObj.SetActive(showDur);
+            string statsText = !group && string.Equals(media.Source, "bilibili", StringComparison.OrdinalIgnoreCase)
+                ? BilibiliStatsRules.FormatCardOverlay(media.BilibiliStats)
+                : "";
+            bool showStats = statsBadgeRect && statsText.Length > 0;
+            if (statsBadgeRect)
+            {
+                if (showStats != lastStatsVisible)
+                {
+                    lastStatsVisible = showStats;
+                    statsBadgeRect.gameObject.SetActive(showStats);
+                }
+                if (showStats)
+                {
+                    float rightReserve = showDur ? ((live || seconds >= 3600) ? 134f : 118f) : 30f;
+                    float maxW = Mathf.Max(80f, (layoutW > 0f ? layoutW : home.ActiveCellWidth) - rightReserve);
+                    bool textChanged = !string.Equals(statsText, lastStatsText, StringComparison.Ordinal);
+                    if (textChanged || !Mathf.Approximately(maxW, lastStatsMaxWidth))
+                    {
+                        lastStatsText = statsText;
+                        lastStatsMaxWidth = maxW;
+                        if (textChanged) statsLabel.text = statsText;
+                        float prefW = statsLabel.GetPreferredValues(statsText).x;
+                        statsBadgeRect.sizeDelta = new Vector2(Mathf.Min(Mathf.Ceil(prefW) + 16f, maxW), 30f);
+                    }
+                }
+            }
             if(highlightBackdrop)
             {
-                bool showHbd = !group && (seconds>0 || !custom);
+                bool showHbd = !group && (seconds>0 || showStats || !custom);
                 if (highlightBackdrop.activeSelf != showHbd) highlightBackdrop.SetActive(showHbd);
             }
             if (cover.gameObject.activeSelf != !group) cover.gameObject.SetActive(!group);

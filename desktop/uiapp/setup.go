@@ -2,9 +2,11 @@ package uiapp
 
 import (
 	"path/filepath"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 
+	"ab-player-desktop/internal/config"
 	"ab-player-desktop/internal/spatial"
 )
 
@@ -33,7 +35,7 @@ func (a *App) renderStorage(c *ui.Context, pal Palette, onboard bool) {
 	a.mu.Unlock()
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 		ui.Text(c, "存储位置").FontSize(12.5).FontWeight(600).TextColor(pal.TextPrimary)
-		hint := "可选其他磁盘，将在所选文件夹下创建 ABPlayer 子目录，旧文件保留在原处"
+		hint := "模型和 3D 缓存写入所选位置下的 ABPlayer 子目录，旧文件保留在原处"
 		if starting || modelsLocked || cacheLocked {
 			hint = "运行、下载期间或由环境变量指定的位置已锁定"
 		}
@@ -62,6 +64,42 @@ func (a *App) renderStorage(c *ui.Context, pal Palette, onboard bool) {
 			}
 		})
 	}
+}
+
+func (a *App) renderRuntimeStorage(c *ui.Context, pal Palette, cfg config.Settings) {
+	current, next := config.RuntimeHome(), cfg.RuntimeHome
+	if next == "" {
+		next = config.AppDataDir()
+	}
+	ui.Column(c).FillWidth().Gap(5).Children(func() {
+		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "运行环境").Width(82).FontSize(12).TextColor(pal.TextMuted)
+			ui.Text(c, current).Grow(1).FontSize(11.5).TextColor(pal.TextSecondary).SingleLine().Tooltip(current)
+			if pillButton(c, "storage-runtime", pal, iconFolder, "选择位置", false, false) {
+				a.PickDirectory("选择本机个人文件夹，将在其中创建 ABPlayer-Environment", func(parent string) {
+					home, err := cfg.PrepareRuntimeHome(parent)
+					if err != nil {
+						a.setNotice("err", "运行环境位置未更改："+err.Error())
+						return
+					}
+					a.mu.Lock()
+					a.settings.RuntimeHome = home
+					a.mu.Unlock()
+				})
+			}
+			if cfg.RuntimeHome != "" && pillButton(c, "storage-runtime-reset", pal, nil, "恢复默认", false, false) {
+				a.mu.Lock()
+				a.settings.RuntimeHome = ""
+				a.saveAsyncLocked()
+				a.mu.Unlock()
+				a.invalidate()
+			}
+		})
+		if !strings.EqualFold(current, next) {
+			ui.Text(c, "下次启动使用 "+next).FillWidth().FontSize(11.5).TextColor(pal.StatusWarn).SingleLine().Tooltip(next)
+		}
+		ui.Text(c, "换盘后请完全退出再打开。依赖可能重新下载，旧的 runtime 和 venvs 需验证后自行清理。").FontSize(11).TextColor(pal.TextMuted)
+	})
 }
 
 func (a *App) setStorage(kind, parent string, onboard bool) {

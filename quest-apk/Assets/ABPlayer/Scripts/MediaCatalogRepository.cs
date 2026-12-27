@@ -25,6 +25,8 @@ namespace ABPlayer
         [JsonIgnore] public bool IsDesktopLocalFile => Source == "local" && MovieId <= 0;
         [JsonIgnore] public bool IsPcLocalSource => IsPcFile || IsDesktopLocalFile;
         [JsonIgnore] public long FileBytes;
+        [JsonIgnore] internal string CloudPoster, CloudVideoUrl;
+        [JsonIgnore] internal int CloudAuthVersion;
         internal int PhotoId;
         internal bool FolderOffline;
         [JsonIgnore] internal DeviceMediaKind DeviceKind;
@@ -37,8 +39,22 @@ namespace ABPlayer
         [JsonIgnore] public bool? LibraryFavorite;
         [JsonIgnore] public double ResumeSeconds;
         [JsonIgnore] public long BilibiliCid;
+        [JsonIgnore] internal int BilibiliPartCount;
         [JsonIgnore] internal string BilibiliDescription;
+        [JsonIgnore] internal BilibiliMediaStats BilibiliStats;
         public long AuthorMid;
+
+        internal bool MergeBilibiliStats(BilibiliMediaStats incoming)
+        {
+            if (incoming == null || !incoming.HasAny) return false;
+            if (BilibiliStats == null)
+            {
+                BilibiliStats = incoming.Clone();
+                BilibiliStats.Revision = Math.Max(1, BilibiliStats.Revision);
+                return true;
+            }
+            return BilibiliStats.MergeFrom(incoming);
+        }
         // Only used while sampling the short-video feed. Never part of a cache key or service request.
         internal int ShortTag;
         internal long ShortUploader;
@@ -354,6 +370,8 @@ namespace ABPlayer
         bool bilingualTranslate;
         string translatorReason = "";
         string conversionError = "";
+        bool spatialHealthKnown;
+        bool photoUploadRenderSupported;
         PcEnhanceCapabilities pcEnhance = PcEnhanceCapabilities.Unavailable();
         float nextHealthAt;
         ServiceCapabilitySnapshot capabilities;
@@ -523,6 +541,8 @@ namespace ABPlayer
             IsSpatialConfigured = !string.IsNullOrWhiteSpace(network.spatialOrigin),
             BilingualTranslate = bilingualTranslate,
             TranslatorReason = translatorReason,
+            SpatialHealthKnown = spatialHealthKnown,
+            PhotoUploadRenderSupported = photoUploadRenderSupported,
             Enhance = pcEnhance ?? PcEnhanceCapabilities.Unavailable(),
             ConversionError = conversionError,
             BilibiliLoggedIn = Bilibili.LoggedIn,
@@ -535,7 +555,7 @@ namespace ABPlayer
             var snap = BuildCapabilitySnapshot();
             string enhSig = pcEnhance == null ? "0"
                 : $"{pcEnhance.Available}:{pcEnhance.GpuTier}:{pcEnhance.MaxTargetHeight}:{pcEnhance.MaxTargetFps:0.#}:{pcEnhance.SupportsSr}:{pcEnhance.SupportsVfi}";
-            string sig = $"{(int)snap.AvmStatus}|{(int)snap.SpatialStatus}|{snap.IsAvmConfigured}|{snap.AvmEnabled}|{snap.CloudDriveEnabled}|{snap.EmbyEnabled}|{snap.IsSpatialConfigured}|{snap.BilibiliLoggedIn}|{snap.BilibiliMid}|{snap.BilibiliUserName}|{bilingualTranslate}|{translatorReason}|{conversionError}|{enhSig}";
+            string sig = $"{(int)snap.AvmStatus}|{(int)snap.SpatialStatus}|{snap.IsAvmConfigured}|{snap.AvmEnabled}|{snap.CloudDriveEnabled}|{snap.EmbyEnabled}|{snap.IsSpatialConfigured}|{snap.BilibiliLoggedIn}|{snap.BilibiliMid}|{snap.BilibiliUserName}|{bilingualTranslate}|{translatorReason}|{conversionError}|{spatialHealthKnown}|{photoUploadRenderSupported}|{enhSig}";
             if (sig == lastCapabilitySig) return;
             lastCapabilitySig = sig;
             capabilities = snap;
@@ -703,6 +723,8 @@ namespace ABPlayer
             bilingualTranslate = false;
             translatorReason = "";
             conversionError = "";
+            spatialHealthKnown = false;
+            photoUploadRenderSupported = false;
             nextHealthAt = 0;
             spatialStatus = string.IsNullOrWhiteSpace(network.spatialOrigin)
                 ? ServiceAvailability.Unconfigured
@@ -920,9 +942,11 @@ namespace ABPlayer
         {
             if (string.IsNullOrWhiteSpace(network.spatialOrigin))
             {
-                if (spatialStatus != ServiceAvailability.Unconfigured)
+                if (spatialStatus != ServiceAvailability.Unconfigured || spatialHealthKnown)
                 {
                     spatialStatus = ServiceAvailability.Unconfigured;
+                    spatialHealthKnown = false;
+                    photoUploadRenderSupported = false;
                     PublishCapabilitiesIfChanged();
                 }
                 yield break;
@@ -947,6 +971,8 @@ namespace ABPlayer
                 spatialStatus = ServiceAvailability.Offline;
                 bilingualTranslate = false;
                 translatorReason = "";
+                spatialHealthKnown = false;
+                photoUploadRenderSupported = false;
                 string err = CatalogTransport.Error(code);
                 bool msgChanged = ConnectionMessage != err;
                 ConnectionMessage = err;
@@ -967,8 +993,12 @@ namespace ABPlayer
                 if (!Current()) return;
                 var caps = health?["capabilities"] as JObject;
                 if (health != null)
+                {
+                    spatialHealthKnown = true;
+                    photoUploadRenderSupported = health["photo_upload_render"]?.Value<bool>() == true;
                     conversionError = health["conversion_available"]?.Value<bool>() == false
                         ? "需要 NVIDIA 显卡" : "";
+                }
                 var translation = caps?["bilingual_translate"];
                 bilingualTranslate = translation?.Type == JTokenType.Boolean && (bool)translation;
                 translatorReason = caps?["translator_reason"]?.ToString() ?? "";

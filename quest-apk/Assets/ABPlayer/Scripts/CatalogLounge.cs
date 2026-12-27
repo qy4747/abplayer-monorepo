@@ -32,6 +32,7 @@ namespace ABPlayer
 
         bool loungeMusicMode;
         bool loungeLocalMode;
+        bool loungeBiliMode;
         bool loungeModesLoaded;
         bool loungeChannelsLoaded;
         bool loungeForceMetadataRefresh;
@@ -149,6 +150,12 @@ namespace ABPlayer
 
         public void OpenLoungeComic()
         {
+            if (loungeBiliMode && states.TryGetValue(LoungeSourceId + "/" + LoungeSourceId, out var music))
+            {
+                music.Search = "";
+                music.Invalidate();
+            }
+            loungeBiliMode = false;
             loungeMusicMode = false;
             loungeLocalMode = false;
             ResetLoungeChannelsAndFilters();
@@ -196,7 +203,7 @@ namespace ABPlayer
         }
 
         string CurrentLoungePluginId() =>
-            !loungeLocalMode && loungeMusicMode && LoungeRules.TryExtractIdjPluginId(loungeChannelId, out var pid)
+            !loungeLocalMode && !loungeBiliMode && loungeMusicMode && LoungeRules.TryExtractIdjPluginId(loungeChannelId, out var pid)
                 ? pid
                 : "";
 
@@ -329,7 +336,7 @@ namespace ABPlayer
                 return;
             }
             ClearLoungePlaylistDrill(restoreParent: false);
-            if (forceMetadata)
+            if (forceMetadata && !loungeBiliMode)
             {
                 ClearLoungePluginAuthCache();
                 loungeModesLoaded = false;
@@ -348,6 +355,7 @@ namespace ABPlayer
             ClearLoungePlaylistDrill(restoreParent: false);
             loungeMusicMode = musicMode;
             loungeLocalMode = false;
+            loungeBiliMode = false;
             ResetLoungeChannelsAndFilters();
             State.Search = "";
             State.Invalidate();
@@ -355,11 +363,12 @@ namespace ABPlayer
             Show();
         }
 
-        void ToggleLoungeLocalMode(bool enableLocal)
+        void SelectLoungeSource(bool local, bool bili)
         {
-            if (loungeLocalMode == enableLocal && !loungePlaylistActive) return;
+            if (loungeLocalMode == local && loungeBiliMode == bili && !loungePlaylistActive) return;
             ClearLoungePlaylistDrill(restoreParent: false);
-            loungeLocalMode = enableLocal;
+            loungeLocalMode = local;
+            loungeBiliMode = bili;
             loungeLocalStack.Clear();
             loungeLocalFolder = "";
             loungeLocalName = "";
@@ -372,10 +381,10 @@ namespace ABPlayer
         void SelectLoungeChannel(string channelId)
         {
             if (string.IsNullOrEmpty(channelId)) return;
-            bool leavingLocal = loungeLocalMode;
-            if (!leavingLocal && !loungePlaylistActive && channelId == loungeChannelId) return;
+            if (!loungeLocalMode && !loungeBiliMode && !loungePlaylistActive && channelId == loungeChannelId) return;
             ClearLoungePlaylistDrill(restoreParent: false);
             loungeLocalMode = false;
+            loungeBiliMode = false;
             loungeChannelId = channelId;
             loungeFilters.Clear();
             loungeSelections.Clear();
@@ -438,6 +447,16 @@ namespace ABPlayer
             At(header, Mathf.RoundToInt(comicReader.ReaderScale * 100f) + "%", () => comicReader.SetScale(1f), r - 82f, y, 82f, height); r -= 82f + 8f;
             At(header, "−", () => comicReader.Zoom(-0.12f), r - 52f, y, 52f, height); r -= 52f + gap;
             At(header, comicReader.CurrentModeText(), () => comicReader.CycleReadingMode(), r - 128f, y, 128f, height, true); r -= 128f + gap;
+            if (!comicReader.WebtoonMode)
+            {
+                if (comicReader.StereoEnabled)
+                {
+                    At(header, comicReader.StereoSourceLabel, comicReader.ToggleStereoSource, r - 118f, y, 118f, height);
+                    r -= 118f + gap;
+                }
+                At(header, comicReader.StereoLabel, comicReader.ToggleStereo, r - 132f, y, 132f, height, comicReader.StereoEnabled);
+                r -= 132f + gap;
+            }
             At(header, "下章", () => comicReader.AdjacentChapter(1), r - 82f, y, 82f, height); r -= 82f + gap;
             At(header, "下一页", () => comicReader.TurnPage(1), r - 96f, y, 96f, height); r -= 96f + gap;
 
@@ -453,6 +472,7 @@ namespace ABPlayer
         void OpenLoungeSourcePicker()
         {
             var opts = new List<(string id, string label)>();
+            if (loungeMusicMode) opts.Add(("__bili__", "B站收藏夹"));
             if (loungeChannels.Count > 0)
             {
                 for (int i = 0; i < loungeChannels.Count; i++)
@@ -468,12 +488,11 @@ namespace ABPlayer
             if (store.Endpoints.Count > 1)
                 opts.Add(("__endpoint__", "切换插件端点…"));
 
-            string currentId = loungeLocalMode ? "__local__" : (loungeChannels.Count > 0 ? loungeChannelId : "__online__");
+            string currentId = loungeBiliMode ? "__bili__" : loungeLocalMode ? "__local__" : (loungeChannels.Count > 0 ? loungeChannelId : "__online__");
             Choose(loungeMusicMode ? "选择音乐源" : "选择漫画源", opts.ToArray(), currentId, id =>
             {
                 ClosePopup();
-                if (id == "__local__") ToggleLoungeLocalMode(true);
-                else if (id == "__online__") ToggleLoungeLocalMode(false);
+                if (id is "__local__" or "__online__" or "__bili__") SelectLoungeSource(id == "__local__", id == "__bili__");
                 else if (id == "__endpoint__") OpenExternalEndpointMenu();
                 else SelectLoungeChannel(id);
             });
@@ -497,7 +516,7 @@ namespace ABPlayer
             At(header, "音乐", () => SelectLoungeCategory(true), left, y, 96f, height, loungeMusicMode);
             left += 96f + gap;
 
-            string srcLabel = loungeLocalMode
+            string srcLabel = loungeBiliMode ? "B站收藏夹" : loungeLocalMode
                 ? "本机目录"
                 : (CurrentLoungeChannel()?.DisplayName ?? (ep != null ? ep.Name : "本机目录"));
             float srcW = Mathf.Clamp(srcLabel.Length * Style.labelSize * 0.95f + 56f, 134f, 238f);
@@ -528,7 +547,7 @@ namespace ABPlayer
             float searchW = Mathf.Min(420f, Mathf.Max(230f, right - left - 8f));
             float searchX = right - searchW;
             search = Input(header, State.Search,
-                loungeMusicMode ? "搜索音乐、歌手或歌单" : "搜索漫画关键词", Style, OnSearchSubmitted);
+                loungeBiliMode ? "搜索已选收藏夹中的视频" : loungeMusicMode ? "搜索音乐、歌手或歌单" : "搜索漫画关键词", Style, OnSearchSubmitted);
             Box((RectTransform)search.transform, searchX, Style.toolbarCenterY - Style.searchSize.y * 0.5f, searchW, Style.searchSize.y);
             if (search.targetGraphic) search.targetGraphic.raycastPadding = new Vector4(0f, -6f, 0f, -6f);
             if (!string.IsNullOrEmpty(State.Search))
@@ -548,7 +567,17 @@ namespace ABPlayer
             At(header, "刷新", () => RefreshLounge(forceMetadata: !loungePlaylistActive), r2Right - 88f, row2Y, 88f, height);
             r2Right -= 100f;
 
-            if (!loungePlaylistActive && !loungeLocalMode && ep != null && ep.HasAuthUi)
+            if (loungeBiliMode && !loungePlaylistActive)
+            {
+                bool login = Repository.Bilibili.LoggedIn;
+                At(header, login ? "管理收藏夹" : "去设置登录", () =>
+                {
+                    if (login) OpenBiliMusicFolders();
+                    else Navigate("settings");
+                }, r2Right - 152f, row2Y, 152f, height, true);
+                r2Right -= 164f;
+            }
+            else if (!loungeBiliMode && !loungePlaylistActive && !loungeLocalMode && ep != null && ep.HasAuthUi)
             {
                 var activeMode = CurrentLoungeMode();
                 At(header, "插件", () =>
@@ -648,6 +677,12 @@ namespace ABPlayer
                 return;
             }
 
+            if (loungeBiliMode)
+            {
+                var caption = PanelText(header, "BiliMusicFolders", "我的歌单  ·  仅显示已选的 B站收藏夹", Style.labelSize, Style.muted);
+                Box(caption.rectTransform, r2Left, row2Y, r2Right - r2Left, height);
+                return;
+            }
             if (loungeFilters.Count > 0)
             {
                 BuildLoungeFilters(row2Y, height, r2Right);
@@ -711,6 +746,9 @@ namespace ABPlayer
 
         string LoungeEmptyMessage()
         {
+            if (loungeBiliMode)
+                return !Repository.Bilibili.LoggedIn ? "请先在设置里登录 B站" :
+                    string.IsNullOrEmpty(State.Search) ? "点「管理收藏夹」，选择要当作歌单的 B站收藏夹" : "已选收藏夹里没有匹配的视频";
             if (loungeLocalMode) return LoungeFiles.LocalGuideText;
             if (!Network.ExternalSources.HasAnyEndpoint) return "尚未安装外部插件（可点上方「本机目录」或前往「网盘」浏览本地漫画/音乐）";
             return loungeMusicMode
@@ -724,8 +762,15 @@ namespace ABPlayer
             bool appending = !string.IsNullOrEmpty(cursor);
             if (!appending)
             {
+                loungeDetailVersion++;
                 ClearLoungePlaylistDrill(restoreParent: false);
                 loungeItemMap.Clear();
+            }
+
+            if (loungeBiliMode)
+            {
+                yield return BrowseBiliMusic(state, version, done);
+                yield break;
             }
 
             // Local device storage mode (Quest/Download/ABPlayer/Lounge).
@@ -1467,7 +1512,6 @@ namespace ABPlayer
                     if (s != null && s.Group != RemoteMediaRules.CloudDriveFolderGroup && LoungeRules.IsArchive(s.Title))
                         archives.Add(s);
             if (!archives.Contains(clicked)) archives.Add(clicked);
-            archives.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
 
             var chapters = new List<LoungeItem>(archives.Count);
             LoungeItem target = null;
@@ -1494,14 +1538,11 @@ namespace ABPlayer
         internal void OpenCloudDriveComicImages(CloudDriveEntry drive, IReadOnlyList<CatalogMedia> images, CatalogMedia clicked = null)
         {
             if (drive == null || images == null || images.Count == 0) return;
-            var sorted = new List<CatalogMedia>(images);
-            sorted.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
-
-            var pageFiles = new List<LoungeFile>(sorted.Count);
+            var pageFiles = new List<LoungeFile>(images.Count);
             int startPage = -1;
-            for (int i = 0; i < sorted.Count; i++)
+            for (int i = 0; i < images.Count; i++)
             {
-                var m = sorted[i];
+                var m = images[i];
                 pageFiles.Add(new LoungeFile { Name = m.Title, Id = m.Value, Size = m.FileBytes, Cloud = m, Client = Network.CloudClient });
                 if (clicked != null && (ReferenceEquals(m, clicked) || m.Value == clicked.Value))
                     startPage = i;
@@ -1531,7 +1572,6 @@ namespace ABPlayer
                     if (s != null && s.Group != RemoteMediaRules.CloudDriveFolderGroup && LoungeRules.IsMusic(s.Title))
                         audios.Add(s);
             if (!audios.Contains(clicked)) audios.Add(clicked);
-            audios.Sort((a, b) => LoungeRules.Natural(a.Title ?? "", b.Title ?? ""));
 
             string folderKey = cloudBrowser.CurrentId ?? "";
             var folderCoverMedia = Network.CloudClient.TryGetFolderCoverMedia(drive.Id, folderKey);

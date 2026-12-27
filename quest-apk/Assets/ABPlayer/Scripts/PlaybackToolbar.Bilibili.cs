@@ -1,5 +1,8 @@
+using System;
+using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
+using static ABPlayer.CatalogWidgets;
 
 namespace ABPlayer
 {
@@ -7,11 +10,34 @@ namespace ABPlayer
     {
         BilibiliHeartPress heartPress;
         readonly Button commentsButton;
+        readonly TMP_Text commentsLabel;
+        float commentsButtonWidth = 64f;
+        string lastCommentsLabel = "评论";
+        int observedStatsRevision = -1;
         void SetCommentsVisible(bool visible)
         {
             if (!commentsButton || commentsButton.gameObject.activeSelf == visible) return;
             commentsButton.gameObject.SetActive(visible);
             ApplyTitleAndTooltipLayout(lastTipVisible, lastTipText, true);
+        }
+
+        void RefreshCommentsButtonLabel()
+        {
+            if (!commentsButton || !commentsLabel) return;
+            string nextLabel = BilibiliStatsRules.FormatCommentsButtonLabel(feed?.catalogMedia?.BilibiliStats);
+            if (string.Equals(nextLabel, lastCommentsLabel, StringComparison.Ordinal)) return;
+            lastCommentsLabel = nextLabel;
+            commentsLabel.text = nextLabel;
+            float nextWidth = string.Equals(nextLabel, "评论", StringComparison.Ordinal)
+                ? 64f
+                : Mathf.Clamp(Mathf.Ceil(commentsLabel.GetPreferredValues(nextLabel).x) + 26f, 64f, 136f);
+            if (!Mathf.Approximately(nextWidth, commentsButtonWidth))
+            {
+                commentsButtonWidth = nextWidth;
+                Box((RectTransform)commentsButton.transform, titleStart, 9f, commentsButtonWidth, 40f);
+                if (commentsButton.gameObject.activeSelf)
+                    ApplyTitleAndTooltipLayout(lastTipVisible, lastTipText, true);
+            }
         }
 
         void OpenComments()
@@ -46,6 +72,8 @@ namespace ABPlayer
             boundAid = -1;
             authVersion = -1;
             socialAid = 0;
+            observedStatsRevision = -1;
+            RefreshCommentsButtonLabel();
             checkAt = Time.unscaledTime + .2f;
         }
 
@@ -62,7 +90,14 @@ namespace ABPlayer
                 socialAid = boundAid = feed.bilibiliAid;
                 resolvedHeart = socialAid > 0 || feed.sourceDescriptor?.IsBilibiliLive == true ||
                     BilibiliClient.LiveRoomId(feed.catalogMedia.Uri) > 0;
+                observedStatsRevision = feed?.catalogMedia?.BilibiliStats?.Revision ?? -1;
                 RefreshBiliHeart();
+            }
+            int currentStatsRevision = feed?.catalogMedia?.BilibiliStats?.Revision ?? -1;
+            if (currentStatsRevision != observedStatsRevision)
+            {
+                observedStatsRevision = currentStatsRevision;
+                RefreshCommentsButtonLabel();
             }
             if (!player.HasFrame || !view.topbarCanvasGroup || view.topbarCanvasGroup.alpha < .1f ||
                 Time.unscaledTime < checkAt || readingHeart || writingHeart) return;
@@ -100,6 +135,7 @@ namespace ABPlayer
 
         void RefreshBiliHeart()
         {
+            RefreshCommentsButtonLabel();
             SetCommentsVisible(home && socialAid > 0 && player && !player.IsPanoMode.Value);
             bool ready = home && socialAid > 0 && !writingHeart && !readingHeart;
             favorite.interactable = ready;

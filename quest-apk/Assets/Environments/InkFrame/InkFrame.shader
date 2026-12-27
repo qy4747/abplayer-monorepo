@@ -7,6 +7,7 @@ Shader "ABPlayer/InkFrame"
         _InkDonAdjust ("Don offset & scale",Vector) = (0,0,0,1)
         _InkGoAdjust ("Go symmetric offset & scale",Vector) = (0,0,0,1)
         _Effects ("Letterpress layer", Float) = 0
+        _HideScreenHousing ("Hide fixed screen housing", Float) = 0
         _Src ("Source", Float) = 1
         _Dst ("Destination", Float) = 0
     }
@@ -31,7 +32,7 @@ Shader "ABPlayer/InkFrame"
             float4 _InkDonAdjust;
             float4 _InkGoAdjust;
             half4 _VenueLighting;
-            half _Effects;
+            half _Effects, _HideScreenHousing;
             struct Vertex
             {
                 float4 pos : POSITION;
@@ -370,8 +371,18 @@ Shader "ABPlayer/InkFrame"
                 {
                     // The main panel: one heavy frame, then a black mat to the film.
                     half frameLine = rule(d,.034,.012,aa);
-                    grey = .0004+frameLine*.40;
-                    relight = spill * ((.012h + .012h * _ABPFilmImmersion) * (.08h + 1.6h * frameLine));
+                    if (_HideScreenHousing > .5h)
+                    {
+                        half paper = smoothstep(.040, .040 + 1.5 * aa, d);
+                        float tone = Tone(page, .024, .18, px);
+                        grey = .0006 + paper * (.0045 + tone * .09) + frameLine * .38;
+                        relight = spill * ((.009h + .008h * _ABPFilmImmersion) * (paper * (.22h + .50h * tone) + 1.8h * frameLine));
+                    }
+                    else
+                    {
+                        grey = .0004+frameLine*.40;
+                        relight = spill * ((.012h + .012h * _ABPFilmImmersion) * (.08h + 1.6h * frameLine));
+                    }
                 }
                 grey *= level * ABPHouseLight(.14h);
                 half3 col = grey.xxx + relight;

@@ -119,6 +119,49 @@ namespace ABPlayer.Editor
             Debug.Log("[Scene Kit] Legacy import, migration, metadata refresh and damaged header checks passed");
         }
 
+        // Ten simulated minutes in a room that is neither at the origin nor facing forward.
+        static void Rehearse(AssetBundle bundle)
+        {
+            var tuning=bundle.LoadAsset<TextAsset>(SceneManifest.TuningAsset);
+            if (!tuning || tuning.text.IndexOf("\"director\"",StringComparison.Ordinal)<0) return;
+            var root=Object.Instantiate(bundle.LoadAsset<GameObject>(SceneManifest.Address),
+                new Vector3(1.5f,-.2f,2),Quaternion.Euler(0,40,0));
+            try
+            {
+                var director=SceneDirector.Attach(root,tuning.text,1);
+                if (!director) throw new InvalidDataException("Director rejected");
+                var area=JsonUtility.FromJson<DirectorFile>(tuning.text).director.area;
+                var animators=root.GetComponentsInChildren<Animator>();
+                var last=new string[director.Stage.Actors.Length];
+                const float step=1/30f;
+                int acts=0;
+                for (int i=0;i<18000;i++)
+                {
+                    director.Sense(root.transform.TransformPoint(0,1.25f,0),root.transform.up,null,null,false);
+                    director.Step(step);
+                    foreach (var a in animators) a.Update(step*a.speed);
+                    director.Finish(step);
+                    foreach (var a in director.Stage.Actors)
+                    {
+                        if (!(a.X>=area.minX-.3f && a.X<=area.maxX+.3f && a.Z>=area.minZ-.3f && a.Z<=area.maxZ+.3f))
+                            throw new InvalidDataException(a.Data.id+" left the stage");
+                        if (a.Act!=null && a.Act!=last[a.Index]) acts++;
+                        last[a.Index]=a.Act;
+                    }
+                    foreach (var p in director.Stage.Props)
+                    {
+                        var at=root.transform.InverseTransformPoint(root.transform.Find(p.Data.path).position);
+                        if (!(at.y>=area.y-.05f && at.y<=area.y+1 && at.x>=area.minX-.5f && at.x<=area.maxX+.5f &&
+                              at.z>=area.minZ-.5f && at.z<=area.maxZ+.5f))
+                            throw new InvalidDataException(p.Data.id+" left the stage");
+                    }
+                }
+                if (acts==0) throw new InvalidDataException("Director never started an act");
+                Debug.Log("[Scene Kit] Rehearsed ten minutes, "+acts+" parts played");
+            }
+            finally { Object.DestroyImmediate(root); }
+        }
+
         // Batch entry for checking externally produced/migrated exports with the real Unity loader.
         public static void VerifyPackages()
         {
@@ -135,6 +178,7 @@ namespace ABPlayer.Editor
                     spec.CheckPrefab(bundle.LoadAsset<GameObject>(SceneManifest.Address));
                     if (spec.ambience && !bundle.LoadAsset<AudioClip>("ambience"))
                         throw new InvalidDataException("Missing ambience in "+file);
+                    Rehearse(bundle);
                     Debug.Log("[Scene Kit] Loaded "+file+" offset="+spec.bundleOffset);
                     checkedFiles++;
                 }
@@ -237,19 +281,21 @@ namespace ABPlayer.Editor
                         CommentPlacement.Standard=>"标准影厅", CommentPlacement.ProjectedWings=>"双翼影厅",
                         CommentPlacement.Comic=>"漫画影厅", _=>"观众影厅" };
                     var spec=new SceneManifest {id=id,title=title,comments=placement,filmLink=true,
-                        mirror=placement==CommentPlacement.Standard,accent=Color.cyan};
+                        mirror=placement==CommentPlacement.Standard,accent=Color.cyan,
+                        foveation=placement==CommentPlacement.Comic ? SceneFoveation.Off : SceneFoveation.Default};
                     TextAsset sampleTuning = null;
                     if (placement == CommentPlacement.Comic)
                     {
                         string tPath = assetFolder + "/comic-tuning.json";
-                        File.WriteAllText(tPath, "{\"roomOffset\":{\"z\":1.1},\"screenCurveRadius\":12.5,\"freeScreenMaxDistance\":2.8,\"comic\":{\"cantDeg\":22}}");
+                        File.WriteAllText(tPath, "{\"roomOffset\":{\"z\":1.1},\"screenCurveRadius\":12.5,\"freeScreenMaxDistance\":2.8,\"foveation\":\"low-dynamic\",\"comic\":{\"cantDeg\":22}}");
                         AssetDatabase.ImportAsset(tPath, ImportAssetOptions.ForceSynchronousImport);
                         sampleTuning = AssetDatabase.LoadAssetAtPath<TextAsset>(tPath);
                     }
                     QuestSceneExporter.Export(output,AssetDatabase.LoadAssetAtPath<GameObject>(path),spec,null,sampleTuning);
                     string file=Path.Combine(output,title+".abscene");
                     var exported=ReadPackage(file);
-                    if (exported.id!=id || exported.title!=title || exported.sha256!=spec.sha256 || File.Exists(Path.ChangeExtension(file,".json")))
+                    if (exported.id!=id || exported.title!=title || exported.sha256!=spec.sha256 ||
+                        exported.foveation!=spec.foveation || File.Exists(Path.ChangeExtension(file,".json")))
                         throw new InvalidDataException("Expected one standalone file");
                     var bundle=AssetBundle.LoadFromFile(file,0,(ulong)exported.bundleOffset);
                     if (!bundle) throw new InvalidDataException("Cannot open "+file);
@@ -265,8 +311,15 @@ namespace ABPlayer.Editor
                             if (Mathf.Abs(resolved.roomOffset.z - 1.1f) > .001f ||
                                 !resolved.screenCurveRadius.HasValue || Mathf.Abs(resolved.screenCurveRadius.Value - 12.5f) > .001f ||
                                 !resolved.freeScreenMaxDistance.HasValue || Mathf.Abs(resolved.freeScreenMaxDistance.Value - 2.8f) > .001f ||
+                                resolved.FoveationOverride != SceneFoveation.LowDynamic ||
                                 Mathf.Abs(resolved.comic.cantDeg - 22f) > .001f)
                                 throw new InvalidDataException("Packed tuning parse mismatch in " + id);
+                            var badFov = new SceneManifest { schema=SceneManifest.Version, platform="quest-android", unity=Application.unityVersion,
+                                id=id, title=title, sha256=new string('0',64), bytes=1, fixedScreen=true, comments=placement,
+                                filmLink=true, accent=Color.cyan, foveation=(SceneFoveation)99 };
+                            bool rejectedFov = false;
+                            try { badFov.Validate(id); } catch (InvalidDataException) { rejectedFov = true; }
+                            if (!rejectedFov) throw new InvalidDataException("Expected invalid foveation rejection in " + id);
                             var curvedSpec = new SceneManifest { id=id, title=title, fixedScreen=true, comments=placement,
                                 filmLink=true, accent=Color.cyan, screenCurveRadius=12.5f, freeScreenMaxDistance=2.8f };
                             curvedSpec.CheckPrefab(p);
@@ -301,6 +354,7 @@ namespace ABPlayer.Editor
                     if (!d || !scene.creator || packages.Status(scene.id)!=SceneAvailability.Ready ||
                         VirtualEnvironmentManager.IsFixedVenueDescriptor(d)!=(scene.id!="user-standard") ||
                         d.requiresFilmMirrorTexture!=(scene.id=="user-standard") ||
+                        d.EffectiveFoveation!=(scene.id=="user-comic" ? SceneFoveation.Off : SceneFoveation.Default) ||
                         "user-"+d.Comments.ToString().ToLowerInvariant()!=d.id)
                         throw new InvalidDataException("Discovery "+scene.id);
                 }
@@ -329,9 +383,16 @@ namespace ABPlayer.Editor
                     Mathf.Abs(merged.audience.bottomY-.46f)>.001f || Mathf.Abs(merged.audience.faceViewer-.78f)>.001f ||
                     Mathf.Abs(merged.audience.tiltDeg-9f)>.001f)
                     throw new InvalidDataException("VenueTuning layered merge failed");
-                var clamped = VenueTuning.Resolve("{\"roomOffset\":{\"z\":999},\"comic\":{\"cantDeg\":500},\"audience\":{\"faceViewer\":9}}", "{broken");
-                if (clamped.roomOffset.z>20.01f || clamped.comic.cantDeg>55.01f || clamped.audience.faceViewer>1.001f)
+                var clamped = VenueTuning.Resolve("{\"roomOffset\":{\"z\":999},\"foveation\":\"off\",\"comic\":{\"cantDeg\":500},\"audience\":{\"faceViewer\":9}}", "{\"foveation\":\"bogus\"");
+                if (clamped.roomOffset.z>20.01f || clamped.comic.cantDeg>55.01f || clamped.audience.faceViewer>1.001f ||
+                    clamped.FoveationOverride!=SceneFoveation.Off)
                     throw new InvalidDataException("VenueTuning clamp or malformed fallback failed");
+                var invalidSidecarFov = VenueTuning.Resolve("{\"foveation\":\"off\"}", "{\"foveation\":\"bogus\"}");
+                if (invalidSidecarFov.FoveationOverride != SceneFoveation.Off)
+                    throw new InvalidDataException("VenueTuning invalid sidecar foveation clobbered embedded value");
+                var resetFov = VenueTuning.Resolve("{\"foveation\":\"off\"}", "{\"foveation\":\"default\"}");
+                if (resetFov.FoveationOverride != SceneFoveation.Default)
+                    throw new InvalidDataException("VenueTuning explicit default foveation override failed");
                 string tuningFile = VenueTuning.SidecarPath(testRoot, "user-comic", creator: true);
                 var changedIds = new System.Collections.Generic.HashSet<string>();
                 File.WriteAllText(tuningFile, "{\"roomOffset\":{\"z\":1.2}}");

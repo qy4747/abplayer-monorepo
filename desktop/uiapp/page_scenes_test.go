@@ -65,6 +65,13 @@ func TestScenePanelGridHidesMissingExternalAndFoldsHiddenBuiltins(t *testing.T) 
 	if a.scenes.confirm != "" || a.scenes.busy {
 		t.Fatal("cancel triggered write")
 	}
+	if err := screen.Click("隐藏"); err != nil {
+		t.Fatal(err)
+	}
+	screen.Frame()
+	if !screen.HasText("确认隐藏") || screen.HasText("确认删除") || a.scenes.confirm != "cloud-sea" || a.scenes.busy {
+		t.Fatalf("a built-in can only be hidden: %v", screen.Texts())
+	}
 
 	// Switching to PICO collapses Quest's stale panel, enables PICO scene management, and guards stale operations.
 	a.settings.TargetDeviceSerial = "swan"

@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -212,6 +213,7 @@ func TestBundledStagingKeepsSeparateIdentityAndStorage(t *testing.T) {
 		t.Fatal("bundled executable inherited a source checkout", err)
 	}
 	id, desktopID := NewUUID(), cfg.DesktopID
+	cfg.RuntimeHome = t.TempDir()
 	cfg.AvmDir, cfg.SpatialDir, cfg.AvmDbPath, cfg.SpatialModelsDir = t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "other.db"), t.TempDir()
 	if err := Save(cfg); err != nil {
 		t.Fatal(err)
@@ -227,7 +229,7 @@ func TestBundledStagingKeepsSeparateIdentityAndStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	stage, err := LoadDesktop(true)
-	if err != nil || stage.StagingID != id || stage.DesktopID != desktopID ||
+	if err != nil || stage.StagingID != id || stage.DesktopID != desktopID || stage.RuntimeHome != "" ||
 		stage.AvmPort != 28770 || stage.SpatialPort != 28790 || stage.BindHost() != "127.0.0.1" ||
 		stage.AvmDir != filepath.Join(root, "services", "avm") || stage.SpatialDir != filepath.Join(root, "services", "spatial") ||
 		stage.AvmDbPath != AvmDB() || stage.SpatialModelsDir != filepath.Join(SpatialDir(), "models") ||
@@ -383,6 +385,46 @@ func TestVirtualInterfaceFiltering(t *testing.T) {
 	virtScore := scoreLANIP(net.ParseIP("198.18.0.1").To4(), "Clash", true)
 	if physScore <= virtScore {
 		t.Fatalf("expected physical score (%d) > virtual score (%d)", physScore, virtScore)
+	}
+}
+
+func TestSyncLANUsesActualPrefixesAndOnlyLocalAddresses(t *testing.T) {
+	lans := []LANAddress{
+		{IP: "192.168.200.1", Prefix: netip.MustParsePrefix("192.168.200.1/24")},
+		{IP: "192.168.5.36", Prefix: netip.MustParsePrefix("192.168.5.36/23")},
+		{IP: "192.168.221.1", Prefix: netip.MustParsePrefix("192.168.221.1/24"), Virtual: true},
+	}
+	cfg := Settings{TargetDeviceSerial: "q", LastPairing: &PairedReceipt{
+		Serial: "q", PushAvm: true, AvmOrigin: "http://192.168.200.1:18770",
+	}}
+	if got := cfg.SyncLANIP(lans, netip.MustParsePrefix("192.168.4.22/23")); got != "192.168.5.36" {
+		t.Fatal("headset moved to a new /23 network:", got)
+	}
+	if got := cfg.SyncLANIP(lans, netip.MustParsePrefix("192.168.4.22/24")); got != "192.168.200.1" {
+		t.Fatal("ignored the headset's narrower mask:", got)
+	}
+	if got := cfg.SyncLANIP(lans[1:], netip.Prefix{}); got != "192.168.5.36" {
+		t.Fatal("reused a nonlocal receipt host:", got)
+	}
+	if got := cfg.SyncLANIP(nil, netip.Prefix{}); got != "127.0.0.1" {
+		t.Fatal("expected offline fallback:", got)
+	}
+}
+
+func TestPinnedLANFollowsAdapterAcrossDHCP(t *testing.T) {
+	lans := []LANAddress{{IP: "192.168.200.1", AdapterID: "other"}, {IP: "192.168.5.36", AdapterID: "wired"}}
+	cfg := Settings{PreferredLAN: "192.168.5.36"}
+	pin := cfg.PinnedLAN(lans)
+	if pin.AdapterID != "wired" {
+		t.Fatal("lost legacy IP preference")
+	}
+	cfg.PreferredAdapter = pin.AdapterID
+	lans[0].IP, lans[1].IP = pin.IP, "192.168.5.50"
+	if got := cfg.SyncLANIP(lans, netip.Prefix{}); got != "192.168.5.50" {
+		t.Fatal("another adapter acquired the old address:", got)
+	}
+	if cfg.PinnedLAN(lans[:1]).IP != "" {
+		t.Fatal("adopted another adapter on disconnect")
 	}
 }
 

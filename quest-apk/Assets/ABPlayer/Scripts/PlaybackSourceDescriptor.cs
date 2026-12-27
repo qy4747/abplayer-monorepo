@@ -31,6 +31,8 @@ namespace ABPlayer
 
         public bool BilingualTranslate;
         public string TranslatorReason = "";
+        public bool SpatialHealthKnown;
+        public bool PhotoUploadRenderSupported;
         public PcEnhanceCapabilities Enhance = PcEnhanceCapabilities.Unavailable();
         // Navigation describes configured pages. Network actions additionally require availability.
         public bool CanBrowseAvm => IsAvmConfigured;
@@ -42,6 +44,8 @@ namespace ABPlayer
         public string ConversionError = "";
         public bool IsSpatialOnline => IsSpatialConfigured && SpatialStatus == ServiceAvailability.Online;
         public bool CanUseRtx3D => IsSpatialOnline && string.IsNullOrEmpty(ConversionError);
+        public bool IsLegacyDesktopForComicUpload =>
+            ComicStereoRules.IsLegacyDesktopForComicUpload(CanUseRtx3D, SpatialHealthKnown, PhotoUploadRenderSupported);
         public bool CanUsePcEnhance => IsSpatialOnline && Enhance != null && Enhance.Available;
         public bool CanShowTasks => IsSpatialConfigured;
         public bool CanTranslate => IsSpatialOnline && BilingualTranslate;
@@ -55,6 +59,7 @@ namespace ABPlayer
         public long EpisodeId;
         // Null for non-PGC sources, empty for the main run, named for extras.
         public string PgcSection;
+        public long PgcPublishTime;
         public int AvmFileId;
         public string Label = "";
         public double DurationSeconds;
@@ -472,6 +477,7 @@ namespace ABPlayer
     [Serializable]
     public sealed class ExternalLaunchRequest
     {
+        internal bool FromBrowser;
         public int DeliveryId;
         public string Action = "";
         public string VideoUrl = "";
@@ -548,7 +554,7 @@ namespace ABPlayer
             var desc = new PlaybackSourceDescriptor
             {
                 ContentKey = "ext:" + PlaybackSourceDescriptor.ComputeShortHash(VideoUrl + "|" + AudioUrl),
-                Source = "external",
+                Source = FromBrowser ? "web" : "external",
                 Title = string.IsNullOrWhiteSpace(Title) ? "外部视频" : Title,
                 MimeType = MimeType ?? "",
                 Seekable = Seekable,
@@ -615,7 +621,7 @@ namespace ABPlayer
             }
 
             bool hasAuth = videoHasAuth || audioHasAuth;
-            desc.AllowPcRtx3D = !isContentOrFile && !hasDual && !hasAuth;
+            desc.AllowPcRtx3D = !FromBrowser && !isContentOrFile && !hasDual && !hasAuth;
 
             if (Subtitles != null)
             {

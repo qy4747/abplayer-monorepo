@@ -32,6 +32,8 @@ namespace ABPlayer.SceneKit
         public float screenCurveRadius;
         // Optional max distance (metres) when user unlocks free screen inside this venue (0 = host default 3.0m).
         public float freeScreenMaxDistance;
+        // Optional per-scene Fixed Foveated Rendering (FFR) preference (Default = host default).
+        public SceneFoveation foveation;
         // Derived from the file, never from user-supplied JSON.
         [NonSerialized] public long bundleOffset;
         [NonSerialized] public string bundleFile;
@@ -55,6 +57,7 @@ namespace ABPlayer.SceneKit
                 !float.IsFinite(reverbSeconds) || reverbSeconds<0 || reverbSeconds>3 ||
                 !float.IsFinite(screenCurveRadius) || (screenCurveRadius!=0 && (!fixedScreen || screenCurveRadius<.8f || screenCurveRadius>200f)) ||
                 !float.IsFinite(freeScreenMaxDistance) || freeScreenMaxDistance<0 || freeScreenMaxDistance>5f ||
+                !Enum.IsDefined(typeof(SceneFoveation), foveation) ||
                 !Valid(accent.r) || !Valid(accent.g) || !Valid(accent.b))
                 throw new InvalidDataException("Incompatible scene manifest " + fileId);
         }

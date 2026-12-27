@@ -7,6 +7,9 @@ Shader "ABPlayer/Lecture"
         _SunDepth ("Baked daylight", 2D) = "white" {}
         _Window ("Window projection", Vector) = (.32,.38,5.25,12)
         _VenueLighting ("Film tint and exposure", Vector) = (0,0,0,1)
+        _HideScreenHousing ("Hide fixed screen housing", Float) = 0
+        _ScreenHousingMin ("Screen housing min", Vector) = (0,0,0,0)
+        _ScreenHousingMax ("Screen housing max", Vector) = (0,0,0,0)
     }
     SubShader
     {
@@ -21,8 +24,9 @@ Shader "ABPlayer/Lecture"
             #include "UnityCG.cginc"
             #include "../EnvironmentFilmLight.cginc"
             sampler2D _MainTex, _Boards, _SunDepth;
-            float4 _SunDepth_TexelSize, _Window;
+            float4 _SunDepth_TexelSize, _Window, _ScreenHousingMin, _ScreenHousingMax;
             half4 _VenueLighting;
+            half _HideScreenHousing;
             struct Input
             {
                 float4 p:POSITION;
@@ -47,7 +51,16 @@ Shader "ABPlayer/Lecture"
             {
                 Output o;
                 UNITY_SETUP_INSTANCE_ID(v);
+                UNITY_INITIALIZE_OUTPUT(Output,o);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+                if (_HideScreenHousing > 0.5h &&
+                    v.p.x >= _ScreenHousingMin.x && v.p.x <= _ScreenHousingMax.x &&
+                    v.p.y >= _ScreenHousingMin.y && v.p.y <= _ScreenHousingMax.y &&
+                    v.p.z >= _ScreenHousingMin.z && v.p.z <= _ScreenHousingMax.z)
+                {
+                    o.pos = float4(0,0,-2,1);
+                    return o;
+                }
                 o.pos=UnityObjectToClipPos(v.p);
                 o.uv=v.uv.xyz;
                 o.base=half4(v.color.rgb*v.color.rgb*4,v.color.a);

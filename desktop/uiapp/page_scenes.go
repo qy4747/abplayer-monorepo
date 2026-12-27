@@ -92,7 +92,6 @@ func (a *App) updateScenes(target adb.Device, change adb.SceneChange) {
 		return
 	}
 	client := a.adbClient
-	prevItems := append([]adb.Scene(nil), a.scenes.items...)
 	message := "正在读取头显场景…"
 	if change.Action == adb.ImportScene {
 		if len(change.Files) > 1 {
@@ -179,7 +178,7 @@ func (a *App) updateScenes(target adb.Device, change adb.SceneChange) {
 				progMu.Lock()
 				imp, rep := append([]string(nil), importedNames...), append([]string(nil), replacedNames...)
 				progMu.Unlock()
-				a.scenes.status = formatImportResult(change, imp, rep, prevItems, items)
+				a.scenes.status = formatImportResult(change, imp, rep)
 				if len(skipped) > 0 {
 					a.scenes.status += "，已跳过内置场景「" + strings.Join(skipped, "」、「") + "」"
 				}
@@ -189,7 +188,7 @@ func (a *App) updateScenes(target adb.Device, change adb.SceneChange) {
 				if change.Expected.External {
 					a.scenes.status = "已删除「" + change.Expected.Title + "」"
 				} else {
-					a.scenes.status = "已隐藏「" + change.Expected.Title + "」"
+					a.scenes.status = "已隐藏「" + change.Expected.Title + "」，删除 0 字节的 .hidden 标记会恢复显示"
 				}
 			}
 		}
@@ -198,7 +197,7 @@ func (a *App) updateScenes(target adb.Device, change adb.SceneChange) {
 	}()
 }
 
-func formatImportResult(change adb.SceneChange, imported, replaced []string, before, after []adb.Scene) string {
+func formatImportResult(change adb.SceneChange, imported, replaced []string) string {
 	var msg string
 	switch {
 	case len(imported) == 1 && len(replaced) == 0:
@@ -219,17 +218,6 @@ func formatImportResult(change adb.SceneChange, imported, replaced []string, bef
 		msg = verb + "「" + change.Expected.Title + "」"
 	default:
 		msg = "场景包导入完成"
-	}
-	prevCreators := map[string]string{}
-	for _, s := range before {
-		if s.Creator {
-			prevCreators[s.ID] = s.SHA256
-		}
-	}
-	for _, s := range after {
-		if s.Creator && s.Installed && prevCreators[s.ID] != s.SHA256 {
-			return msg + "（已热加载到头显场景列表）"
-		}
 	}
 	return msg
 }
@@ -422,6 +410,10 @@ func (a *App) renderSceneTile(c *ui.Context, pal Palette, state scenePanel, item
 		metaColor = pal.Accent
 	}
 
+	action, icon, tint := "隐藏", iconMin, pal.TextSecondary
+	if item.External {
+		action, icon, tint = "删除", iconTrash, pal.StatusErr
+	}
 	confirm := state.confirm == item.ID
 	toggleConfirm := func(id string) {
 		a.mu.Lock()
@@ -433,7 +425,7 @@ func (a *App) renderSceneTile(c *ui.Context, pal Palette, state scenePanel, item
 	ui.Column(c).Grow(1).Radius(10).Padding(10, 12).Gap(6).Background(bg).Border(1, border).Children(func() {
 		if confirm {
 			ui.Text(c, item.Title).FontSize(13).FontWeight(600).TextColor(pal.TextPrimary).SingleLine().Tooltip(item.Title)
-			warn := "隐藏卡片，可随时恢复"
+			warn := "仅隐藏内置场景，可随时恢复"
 			if item.External {
 				warn = "删除头显包并释放空间"
 			}
@@ -442,7 +434,7 @@ func (a *App) renderSceneTile(c *ui.Context, pal Palette, state scenePanel, item
 				if sizedPillButton(c, "cancel", pal, nil, "取消", false, blocked, 26, 10, 11.5) {
 					toggleConfirm("")
 				}
-				if sizedPillButton(c, "confirm", pal, iconTrash, "确认删除", true, blocked, 26, 10, 11.5) {
+				if sizedPillButton(c, "confirm", pal, icon, "确认"+action, true, blocked, 26, 10, 11.5) {
 					a.updateScenes(state.target, adb.SceneChange{Action: adb.RemoveScene, Expected: item})
 				}
 			})
@@ -450,7 +442,7 @@ func (a *App) renderSceneTile(c *ui.Context, pal Palette, state scenePanel, item
 		}
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 			ui.Text(c, item.Title).Grow(1).FontSize(13).FontWeight(600).TextColor(pal.TextPrimary).SingleLine().Tooltip(item.Title)
-			if iconGhostButton(c, "remove", pal, iconTrash, "删除", pal.StatusErr, false) && !blocked {
+			if iconGhostButton(c, "remove", pal, icon, action, tint, false) && !blocked {
 				toggleConfirm(item.ID)
 			}
 		})

@@ -118,7 +118,50 @@ namespace ABPlayer
         public bool HasLiveCameraFeed => valid;
         public bool IsSamplingPanoBackground => valid && sourceMode == SourcePano;
         internal bool highContrastBacking;
+        bool hasCustomBackdrop;
+        Vector4 customFillColor, customFallbackColor;
         public bool IsSamplingEnvironmentBackground => valid && sourceMode == SourceEnvironment;
+
+        internal void SetBackdropColors(Vector4 fillColor, Vector4 fallbackColor)
+        {
+            if (hasCustomBackdrop && customFillColor == fillColor && customFallbackColor == fallbackColor) return;
+            hasCustomBackdrop = true;
+            customFillColor = fillColor;
+            customFallbackColor = fallbackColor;
+            ApplyBackdropColors();
+        }
+
+        internal void ClearBackdropColors()
+        {
+            if (!hasCustomBackdrop) return;
+            hasCustomBackdrop = false;
+            ApplyBackdropColors();
+        }
+
+        void ApplyBackdropColors()
+        {
+            if (!glass) return;
+            if (hasCustomBackdrop)
+            {
+                glass.SetVector("_FillColor", customFillColor);
+                glass.SetVector("_FallbackColor", customFallbackColor);
+            }
+            else if (highContrastBacking)
+            {
+                // Limit the live image's contribution even on snow / white frames.
+                // Values are linear, local to this panel and applied before the edge fade.
+                glass.SetVector("_FillColor", new Vector4(.010f, .015f, .026f, .92f));
+                glass.SetVector("_FallbackColor", new Vector4(.016f, .022f, .036f, .96f));
+            }
+            else if (frostedMaterialTemplate)
+            {
+                if (frostedMaterialTemplate.HasProperty("_FillColor"))
+                    glass.SetColor("_FillColor", frostedMaterialTemplate.GetColor("_FillColor"));
+                if (frostedMaterialTemplate.HasProperty("_FallbackColor"))
+                    glass.SetColor("_FallbackColor", frostedMaterialTemplate.GetColor("_FallbackColor"));
+            }
+            if (background) background.SetMaterialDirty();
+        }
 
         internal static event System.Action HeadMotionStopped;
 
@@ -364,14 +407,8 @@ namespace ABPlayer
             {
                 glass = new Material(frostedMaterialTemplate) { hideFlags = HideFlags.DontSave };
                 glass.SetFloat("_HasWindowHistory", 0);
-                if (highContrastBacking)
-                {
-                    // Limit the live image's contribution even on snow / white frames.
-                    // Values are linear, local to this panel and applied before the edge fade.
-                    glass.SetVector("_FillColor", new Vector4(.010f, .015f, .026f, .92f));
-                    glass.SetVector("_FallbackColor", new Vector4(.016f, .022f, .036f, .96f));
-                }
             }
+            ApplyBackdropColors();
             background.enabled = originalEnabled;
             background.material = glass;
             background.color = originalColor;

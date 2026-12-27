@@ -266,7 +266,7 @@ namespace ABPlayer.Editor
                 "pelagic-mr",
                 "exhibit-07",
                 "table-08",
-                "on-air",
+                "ktv",
                 "rain-crossing",
                 LastBell.Id,
                 InkFrame.Id,
@@ -284,6 +284,10 @@ namespace ABPlayer.Editor
                 if (envCatalog.FindById(reqId) == null)
                     throw new Exception($"VirtualEnvironmentCatalog is missing required environment '{reqId}'");
             }
+            var ktv = envCatalog.FindById("ktv");
+            if (envCatalog.FindById("on-air") || ktv.IsExternal || ktv.sortOrder != 80 ||
+                envCatalog.environments.Count(d => d && d.sortOrder == 80) != 1)
+                throw new Exception("KTV must occupy the former ON AIR slot by itself");
             ScenePackBuilder.Validate(envCatalog);
             if (!envCatalog.FindById("rain-crossing").IsExternal)
                 throw new InvalidDataException("Rain Crossing must ship as an external package");
@@ -435,7 +439,20 @@ namespace ABPlayer.Editor
                         !materials.Any(m => m.GetFloat("_Style")==4 && m.GetFloat("_Write")==0))
                         throw new Exception("Invalid Starsea batches, light masks or seating maps");
                 }
-                if (envDesc.id is "on-air" or "rain-crossing" or "lecture-301")
+                if (envDesc == ktv)
+                {
+                    var seat = envPrefab.GetComponent<FixedVenueAdapter>();
+                    if (!seat || !seat.room || !seat.panel || seat.panel.enabled ||
+                        !ktv.supportsFilmLink || !ktv.requiresFilmMirrorTexture || !ktv.usesAmbientFilmTint ||
+                        seat.panel.transform.localPosition != FixedVenueAdapter.ScreenCenterFor(ktv.id) ||
+                        seat.panel.transform.localScale != new Vector3(3.2f,1.8f,1) ||
+                        envPrefab.GetComponentsInChildren<MeshRenderer>().Where(r => r != seat.panel).Any(r =>
+                            !r.GetComponent<MeshFilter>()?.sharedMesh || !r.sharedMaterial ||
+                            r.sharedMaterial.shader.name != "Canton/Salon" || !r.sharedMaterial.GetTexture("_Room") ||
+                            !r.sharedMaterial.GetTexture("_Light")))
+                        throw new Exception("Invalid KTV screen, room lighting or reflections");
+                }
+                if (envDesc.id is "rain-crossing" or "lecture-301")
                 {
                     var venue = envPrefab.GetComponent<FixedVenueAdapter>();
                     if (!venue || !venue.room || !venue.panel || venue.room.sharedMaterials.Length != 1)
@@ -845,7 +862,7 @@ namespace ABPlayer.Editor
                 if (depthSo == null || !Hash(depthSo).SequenceEqual(FileHash(depthSoName)))
                     throw new InvalidDataException("APK missing or stale ARM64 LiteRT depth library: " + depthSoName);
             }
-            foreach (string modelFile in new[] { OnDeviceDepthController.LandscapeModelFile, OnDeviceDepthController.PortraitModelFile })
+            foreach (string modelFile in new[] { OnDeviceDepthController.LandscapeModelFile, OnDeviceDepthController.PortraitModelFile, OnDeviceDepthController.StaticPhotoModelFile })
             {
                 var modelEntry = apk.GetEntry("assets/Depth/" + modelFile);
                 string modelSource = Path.Combine(Application.streamingAssetsPath, "Depth", modelFile);
@@ -875,7 +892,7 @@ namespace ABPlayer.Editor
                 "Lcom/abplayer/xr/LoungeMedia;", "Lcom/abplayer/xr/DeviceMediaBridge;",
                 "Lcom/abplayer/xr/HardwareFrames;", "Lcom/abplayer/xr/NativeDepthPipeline;",
                 "Lcom/abplayer/xr/AbPlayerActivity;", "Lcom/abplayer/xr/ExternalLaunchParser;", "Lcom/abplayer/xr/BiliAccountBridge;",
-                "Lcom/abplayer/xr/BiliWebLoginBridge;",
+                "Lcom/abplayer/xr/BiliWebLoginBridge;", "Lcom/abplayer/xr/HardwareSurfaceWebView;", "Lcom/abplayer/xr/WebBrowserBridge;",
                 "Lcom/abplayer/xr/SpatialAudio;", "Lcom/abplayer/xr/SpatialAudioProcessor;",
                 "Lcom/abplayer/xr/SpatialDsp;",
                 "Landroidx/media3/exoplayer/ExoPlayer;", "Landroidx/media3/exoplayer/hls/HlsMediaSource;",

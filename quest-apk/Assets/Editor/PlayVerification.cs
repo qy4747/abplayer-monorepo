@@ -227,7 +227,12 @@ namespace ABPlayer.Editor
             Require(parsedTrue != null && Equals(avmEnabledField.GetValue(parsedTrue), true), "avm_enabled=true failed to parse");
             foreach (var bad in new[] { @",""avm_enabled"":""false""", @",""avm_enabled"":0", @",""avm_enabled"":null" })
                 Require(parseMethod.Invoke(null, new object[] { Packet(bad) }) == null, "Non-boolean avm_enabled must be rejected: " + bad);
-            checks["optionalOrigins"] = new { passed = true, combinations = 4, clearedAfterReopen = true, avmEnabledContract = true };
+            var biliAccessField = pairingType.GetField("biliAccessKey", instance);
+            var parsedBiliApp = parseMethod.Invoke(null, new object[] { Packet(@",""bilibili_cookie"":""SESSDATA=ok"",""bilibili_access_key"":""tok_app_1""") });
+            Require(parsedBiliApp != null && Equals(biliAccessField.GetValue(parsedBiliApp), "tok_app_1"), "bilibili_access_key paired with cookie failed to parse");
+            Require(parseMethod.Invoke(null, new object[] { Packet(@",""bilibili_access_key"":""orphan_tok""") }) == null, "Orphan bilibili_access_key without bilibili_cookie must be rejected");
+            Require(parseMethod.Invoke(null, new object[] { Packet(@",""bilibili_cookie"":""SESSDATA=ok"",""bilibili_access_key"":123") }) == null, "Non-string bilibili_access_key must be rejected");
+            checks["optionalOrigins"] = new { passed = true, combinations = 4, clearedAfterReopen = true, avmEnabledContract = true, biliAccessKeyContract = true };
         }
 
         static IEnumerator CheckDesktopPairing(NetworkManager network)

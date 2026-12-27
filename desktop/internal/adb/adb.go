@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,7 +43,7 @@ type Client struct {
 var bundleFolder = embedded.ADBFolder()
 
 func bundledDir() string {
-	return filepath.Join(config.AppDataDir(), "runtime", bundleFolder)
+	return filepath.Join(config.RuntimeDir(), bundleFolder)
 }
 
 func InstallBundled() error {
@@ -182,6 +183,27 @@ func (c *Client) Devices(ctx context.Context, packageID string) ([]Device, error
 		}
 	}
 	return devices, nil
+}
+
+// WiFiPrefix is a hint for choosing the PC address. A sleeping headset may have no Wi-Fi.
+func (c *Client) WiFiPrefix(ctx context.Context, d Device) netip.Prefix {
+	if !d.OnlineHeadset() {
+		return netip.Prefix{}
+	}
+	out, err := c.run(ctx, 2*time.Second, c.targetArgs(d.Serial, "shell", "ip", "-4", "addr", "show", "dev", "wlan0")...)
+	if err != nil {
+		return netip.Prefix{}
+	}
+	for line := range strings.Lines(out) {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "inet" {
+			p, err := netip.ParsePrefix(fields[1])
+			if err == nil && p.Addr().Is4() && p.Addr().IsGlobalUnicast() && p.Bits() > 0 && p.Bits() < 32 {
+				return p
+			}
+		}
+	}
+	return netip.Prefix{}
 }
 
 // ParseDevices parses `adb devices -l` stdout into Device structs.

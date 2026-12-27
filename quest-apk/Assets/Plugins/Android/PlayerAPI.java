@@ -1031,7 +1031,10 @@ public final class PlayerAPI implements VideoOutput.Events {
 
         Call.Factory taggedFactory = request ->
             trackClient.newCall(request.newBuilder().tag(Slot.class, s).build());
-        DefaultDataSource.Factory upstream = new DefaultDataSource.Factory(context, new OkHttpDataSource.Factory(taggedFactory));
+        OkHttpDataSource.Factory http = new OkHttpDataSource.Factory(taggedFactory);
+        // Web manifests may reference arbitrary child URIs. Keep local files, assets and content providers out.
+        if ("web".equals(d.source)) return http;
+        DefaultDataSource.Factory upstream = new DefaultDataSource.Factory(context, http);
 
         HttpUrl parsed = activeUrl == null ? null : HttpUrl.parse(activeUrl);
         if (bypassCache || parsed == null || isLoopbackHost(parsed)) {

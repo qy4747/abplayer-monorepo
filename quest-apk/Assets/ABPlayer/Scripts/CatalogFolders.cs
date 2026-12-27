@@ -784,10 +784,11 @@ namespace ABPlayer
                 else if (home.InCloudDrive)
                     coverUrl = item.Cover ?? "";
 
-                if (!string.IsNullOrEmpty(coverUrl))
+                bool cloudVideo = home.InCloudDrive && item.CloudAuthVersion > 0;
+                if (!string.IsNullOrEmpty(coverUrl) || cloudVideo)
                 {
                     tile.Cover.gameObject.SetActive(true);
-                    home.Network.Covers.Bind(tile.Cover, coverUrl, TransparentPlaceholder);
+                    home.Network.Covers.Bind(tile.Cover, coverUrl, TransparentPlaceholder, cloudVideo ? item : null);
                 }
                 else
                 {

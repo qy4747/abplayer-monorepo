@@ -105,6 +105,7 @@ class HealthResponse(BaseModel):
     avm_library_match: bool
     capabilities: SpatialCapabilities
     enhance: EnhanceCapabilitiesInfo | None = None
+    photo_upload_render: bool = True
     lan_peer_ip: str = ""
     lan_peer_active: bool = False
     lan_peer_seen: bool = False

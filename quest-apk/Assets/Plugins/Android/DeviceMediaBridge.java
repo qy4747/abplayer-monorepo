@@ -63,6 +63,53 @@ public final class DeviceMediaBridge {
 
     private DeviceMediaBridge() {}
 
+    // The grid schedules one decoder at a time. Cancellation must not wait behind readAt().
+    private static volatile CloudVideoRange remote;
+    private static volatile int canceledRemoteId;
+
+    public static void cancelRemoteThumbnail(int id) {
+        canceledRemoteId = id;
+        CloudVideoRange current = remote;
+        if (current != null && current.id == id) current.cancel();
+    }
+
+    // Empty packet means the server ignored Range. Null means only this file failed.
+    public static byte[] decodeRemoteThumbnailRgba(int id, String url, String authorization, int edge) {
+        if (Build.VERSION.SDK_INT < 27 || edge <= 0 || edge > 512 || canceledRemoteId == id) return null;
+        final CloudVideoRange source = new CloudVideoRange(id, url, authorization);
+        remote = source;
+        MediaMetadataRetriever retriever = null;
+        Bitmap frame = null;
+        try {
+            if (canceledRemoteId == id) return null;
+            source.size(); // Validate a real partial response before opening a codec.
+            retriever = new MediaMetadataRetriever();
+            retriever.setDataSource(new android.media.MediaDataSource() {
+                @Override public long getSize() throws java.io.IOException { return source.size(); }
+                @Override public int readAt(long pos, byte[] data, int offset, int n) throws java.io.IOException {
+                    return source.readAt(pos, data, offset, n);
+                }
+                @Override public void close() { source.cancel(); }
+            });
+            byte[] art = retriever.getEmbeddedPicture();
+            if (art != null && art.length > 0 && !source.canceled) {
+                byte[] packet = LoungeMedia.decodeRgba(art, edge);
+                if (packet != null) return packet;
+            }
+            if (!source.canceled)
+                frame = retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, edge, edge);
+            if (frame != null && !source.canceled) return bitmapToUnityRgba(frame, edge);
+        } catch (Exception | OutOfMemoryError ignored) {
+            // Unsupported containers and clips with metadata beyond the budget retain the placeholder.
+        } finally {
+            remote = null;
+            source.cancel();
+            if (frame != null) frame.recycle();
+            if (retriever != null) try { retriever.release(); } catch (Exception ignored) {}
+        }
+        return source.ignoredRange ? new byte[0] : null;
+    }
+
     private static Context appContext() {
         Activity act = UnityPlayer.currentActivity;
         return act != null ? act.getApplicationContext() : null;

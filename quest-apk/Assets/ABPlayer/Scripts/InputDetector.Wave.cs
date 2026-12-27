@@ -67,6 +67,15 @@ namespace ABPlayer.Interaction
             if (!DetectBackWave(common, legacyAllowed || globalAllowed, OVRManager.hasInputFocus, Time.unscaledTime,
                     !legacyAllowed && globalAllowed ? .40f : .25f))
                 return;
+            var room = VirtualEnvironmentManager.Instance;
+            if (!legacyAllowed && vm?.SettingsOverlayOpen.Value != true && room && !room.IsHiddenForPano &&
+                !room.IsTransitioning && room.ActiveEnvironmentInstance &&
+                room.ActiveEnvironmentInstance.TryGetComponent<SceneKit.SceneDirector>(out var director) &&
+                director.isActiveAndEnabled && director.WatchingSeat)
+            {
+                director.Beckon();
+                return;
+            }
             if (legacyAllowed) HandleBackPress(vm, isFeed);
             else TryHandleBackPress(vm, isFeed, alwaysNotifyEvent: false);
         }

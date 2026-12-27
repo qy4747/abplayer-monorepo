@@ -66,7 +66,8 @@ def avm_db_path() -> Path:
 
 def subtitle_python() -> Path:
     relative = "Scripts/python.exe" if os.name == "nt" else "bin/python"
-    return _env_path("SPATIAL_SUBTITLE_PYTHON", data_root() / "venvs" / "subtitles" / relative)
+    home = _env_path("ABPLAYER_RUNTIME_HOME", data_root())
+    return _env_path("SPATIAL_SUBTITLE_PYTHON", home / "venvs" / "subtitles" / relative)
 
 
 def _env_int(key: str) -> int | None:

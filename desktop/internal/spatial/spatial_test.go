@@ -21,6 +21,7 @@ import (
 func TestStagingIgnoresWorkstationPaths(t *testing.T) {
 	root, other := t.TempDir(), t.TempDir()
 	t.Setenv("ABPLAYER_DATA_DIR", root)
+	t.Setenv("ABPLAYER_RUNTIME_HOME", other)
 	for _, key := range []string{"AVM_DB_PATH", "SPATIAL_SUBTITLE_MODEL", "SPATIAL_NUNIF_DIR", "SPATIAL_CACHE_DIR", "SPATIAL_MODELS_DIR", "SPATIAL_AVM_DB", "NUNIF_HOME", "HF_HOME", "TORCH_HOME"} {
 		t.Setenv(key, other)
 	}
@@ -69,6 +70,16 @@ func TestIsolatedStorage(t *testing.T) {
 
 func TestManagedPathsFollowConfiguredRoot(t *testing.T) {
 	t.Setenv("ABPLAYER_DATA_DIR", t.TempDir())
+	settings := config.DefaultSettings()
+	home, err := settings.PrepareRuntimeHome(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.RuntimeHome = home
+	if err := config.ActivateRuntime(settings); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = config.ActivateRuntime(config.Settings{}) })
 	t.Setenv("SPATIAL_CACHE_DIR", "")
 	t.Setenv("SPATIAL_MODELS_DIR", "")
 	t.Setenv("SPATIAL_NUNIF_DIR", "")
@@ -96,7 +107,8 @@ func TestManagedPathsFollowConfiguredRoot(t *testing.T) {
 			env[key] = value
 		}
 		want := map[string]string{
-			"ABPLAYER_DATA_DIR": cfg.DataRoot, "SPATIAL_DATA_DIR": data,
+			"ABPLAYER_RUNTIME_HOME": home,
+			"ABPLAYER_DATA_DIR":     cfg.DataRoot, "SPATIAL_DATA_DIR": data,
 			"SPATIAL_CACHE_DIR": cache, "SPATIAL_MODELS_DIR": models,
 			"SPATIAL_NUNIF_DIR": filepath.Join(data, "vendor", "nunif"), "NUNIF_HOME": models,
 			"TORCH_HOME": filepath.Join(models, "torch"), "HF_HOME": filepath.Join(models, "huggingface"),

@@ -9,10 +9,45 @@ import (
 
 	"ab-player-desktop/internal/adb"
 	"ab-player-desktop/internal/bootstrap"
+	"ab-player-desktop/internal/config"
 	"ab-player-desktop/internal/embedded"
 	"ab-player-desktop/internal/sysproxy"
 	"ab-player-desktop/uiapp"
 )
+
+// mygo dialogs require a running event loop, including startup recovery.
+func prepareRuntime(cfg *config.Settings, ask func(mygo.MessageOptions) (mygo.MessageResult, error)) bool {
+	for {
+		err := config.ActivateRuntime(*cfg)
+		if err == nil {
+			err = bootstrap.InstallMediaTools()
+		}
+		if err == nil {
+			break
+		}
+		if cfg.RuntimeHome == "" {
+			mygo.Dialog.Error("FFmpeg 解压失败", err.Error())
+			return false
+		}
+		result, dialogErr := ask(mygo.MessageOptions{
+			Type: mygo.MessageWarning, Title: "运行环境不可用", Message: cfg.RuntimeHome,
+			Detail:  err.Error() + "\n可退出并检查磁盘。恢复默认会在 " + config.AppDataDir() + " 准备依赖，原文件保留。",
+			Buttons: []string{"退出", "恢复默认并启动"}, DefaultButton: 0, CancelButton: 0,
+		})
+		if dialogErr != nil || result.Button != 1 {
+			return false
+		}
+		cfg.RuntimeHome = ""
+		if err := config.Save(*cfg); err != nil {
+			mygo.Dialog.Error("恢复默认位置失败", err.Error())
+			return false
+		}
+	}
+	if err := adb.InstallBundled(); err != nil {
+		mygo.Dialog.Error("随包 ADB 解压失败", "可在进入后点击「修复并检测 ADB」重新释放，或检查安全软件拦截：\n"+err.Error())
+	}
+	return true
+}
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--verify-bundle" {
@@ -25,22 +60,27 @@ func main() {
 		}
 		return
 	}
-	if err := sysproxy.Apply(); err != nil {
-		mygo.Dialog.Error("系统代理初始化失败", err.Error())
-		return
-	}
-	if err := bootstrap.InstallMediaTools(); err != nil {
-		mygo.Dialog.Error("FFmpeg 解压失败", err.Error())
-		return
-	}
-	if err := adb.InstallBundled(); err != nil {
-		mygo.Dialog.Error("随包 ADB 解压失败", "可在进入后点击「修复并检测 ADB」重新释放，或检查安全软件拦截：\n"+err.Error())
-	}
-	app := uiapp.NewApp()
-	if !app.IsStaging() && !mygo.App.RequestSingleInstanceLock() {
+	proxyErr := sysproxy.Apply()
+	cfg, loadErr := config.LoadDesktop(embedded.HasServices())
+	if !cfg.Staging() && !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
 	mygo.App.WhenReady(func() {
+		if proxyErr != nil {
+			mygo.Dialog.Error("系统代理初始化失败", proxyErr.Error())
+			mygo.App.Quit()
+			return
+		}
+		if loadErr != nil {
+			mygo.Dialog.Error("无法读取桌面设置", loadErr.Error())
+			mygo.App.Quit()
+			return
+		}
+		if !prepareRuntime(&cfg, mygo.Dialog.Message) {
+			mygo.App.Quit()
+			return
+		}
+		app := uiapp.NewAppWithSettings(cfg)
 		mygo.Theme.SetSource(mygo.ThemeLight)
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:             "ABPlayer Desktop",
@@ -176,6 +216,7 @@ func main() {
 		})
 	})
 	if err := mygo.App.Run(); err != nil {
-		mygo.Dialog.Error("ABPlayer Desktop 启动失败", err.Error())
+		fmt.Fprintln(os.Stderr, "ABPlayer Desktop 启动失败", err)
+		os.Exit(1)
 	}
 }

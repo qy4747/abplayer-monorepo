@@ -100,6 +100,7 @@ namespace ABPlayer.Editor
                 d.usesAmbientFilmTint = true;
                 d.supportsFilmLink = true;
                 d.requiresFilmMirrorTexture = false;
+                d.foveation = SceneKit.SceneFoveation.Off;
                 EditorUtility.SetDirty(d);
                 Debug.Log($"[InkFrame] {mesh.vertexCount} vertices, {mesh.subMeshCount} batches");
                 var folder = Environment.GetEnvironmentVariable("ABPLAYER_VERIFY_SCRATCH");

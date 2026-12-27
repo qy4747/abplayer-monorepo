@@ -21,6 +21,8 @@
 -keep class com.abplayer.xr.ExternalProviderBridge { public *; }
 -keep class com.abplayer.xr.BiliAccountBridge { public *; }
 -keep class com.abplayer.xr.BiliWebLoginBridge { public *; }
+-keep class com.abplayer.xr.WebBrowserBridge { public *; }
+-keep,allowoptimization class com.abplayer.xr.HardwareSurfaceWebView
 -keep class com.abplayer.xr.BiliWebLoginBridge$* { public *; }
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;

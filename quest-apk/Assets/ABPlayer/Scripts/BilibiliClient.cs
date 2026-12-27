@@ -47,6 +47,7 @@ namespace ABPlayer
     {
         public long Id;
         public string Title = "";
+        public string Cover = "";
         public int MediaCount;
     }
 
@@ -75,6 +76,7 @@ namespace ABPlayer
             "Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 
         const string DefaultApiOrigin = "https://api.bilibili.com";
+        const string DefaultAppOrigin = "https://app.bilibili.com";
         const string DefaultSuggestOrigin = "https://s.search.bilibili.com";
         const string DefaultPassportOrigin = "https://passport.bilibili.com";
         const string DefaultReferer = "https://www.bilibili.com/";
@@ -131,8 +133,19 @@ namespace ABPlayer
         readonly Dictionary<string, (float fetchedAt, JObject data)> dashCache = new(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<int, (float fetchedAt, List<JObject> rows)> regionRankCache = new();
         readonly Dictionary<string, (float fetchedAt, List<string> items)> suggestCache = new(StringComparer.OrdinalIgnoreCase);
+        readonly List<long> recommendRecentAids = new();
+        readonly string appSessionId = Guid.NewGuid().ToString("N").Substring(0, 8);
+        string fallbackAppBuvid = "";
         int recommendFreshIdx;
         int regionFeedDisplayId;
+        float appRecommendPausedUntil = -99999f;
+        int appRecommendConsecutiveFailures;
+
+        void ResetAppRecommendBackoff()
+        {
+            appRecommendPausedUntil = -99999f;
+            appRecommendConsecutiveFailures = 0;
+        }
 
         public void ClearRegionRankCache() => regionRankCache.Clear();
 
@@ -179,6 +192,7 @@ namespace ABPlayer
         }
 
         public bool LoggedIn { get; private set; }
+        public bool HasAppAccessKey => LoggedIn && !string.IsNullOrEmpty(GetAppAccessKey());
         public bool IsVip { get; private set; }
         public long Mid { get; private set; }
         public string UserName { get; private set; } = "";
@@ -225,6 +239,7 @@ namespace ABPlayer
             public string AvatarUrl = "";
             public double DurationSeconds;
             public string Description = "";
+            public BilibiliMediaStats Stats;
             public readonly List<PlaybackPartInfo> Parts = new();
             public readonly Dictionary<long, (long aid, string bvid)> EpisodeMeta = new();
         }
@@ -261,6 +276,7 @@ namespace ABPlayer
 
         bool IsPreviewMode => !string.IsNullOrEmpty(ResolvePreviewOrigin());
         string ApiOrigin => IsPreviewMode ? ResolvePreviewOrigin() : DefaultApiOrigin;
+        string AppOrigin => IsPreviewMode ? ResolvePreviewOrigin() : DefaultAppOrigin;
         string SuggestOrigin => IsPreviewMode ? ResolvePreviewOrigin() : DefaultSuggestOrigin;
         string PassportOrigin => IsPreviewMode ? ResolvePreviewOrigin() : DefaultPassportOrigin;
 
@@ -467,6 +483,8 @@ namespace ABPlayer
                     });
                 }
                 bool hasAuth = HasAuthCookie(cookies);
+                if (!hasAuth)
+                    cookies.RemoveAll(c => c != null && BilibiliAppFeedRules.IsInternalTokenCookie(c.name, c.domain));
                 if (hasAuth)
                     UnityWebRequest.ClearCookieCache();
                 Debug.Log($"[BiliAuth] load_jar entries={cookies.Count} hasAuth={hasAuth} expiredSkipped={expiredSkipped}");
@@ -682,6 +700,36 @@ namespace ABPlayer
         static bool HasAuthCookie(List<BilibiliCookieEntry> jar) =>
             !string.IsNullOrEmpty(GetCookieValue(jar, "SESSDATA"));
 
+        string GetAppAccessKey() => GetCookieValue(cookies, BilibiliAppFeedRules.InternalAccessKeyName);
+
+        static void UpsertInternalToken(List<BilibiliCookieEntry> jar, string name, string value, long expiresAtEpochSec)
+        {
+            if (jar == null || string.IsNullOrWhiteSpace(name)) return;
+            string trimmed = (value ?? "").Trim();
+            UpsertCookie(jar, new BilibiliCookieEntry
+            {
+                name = name,
+                value = trimmed,
+                domain = BilibiliAppFeedRules.InternalTokenDomain,
+                path = "/",
+                secure = true,
+                expiresAtEpochSec = expiresAtEpochSec
+            });
+        }
+
+        string ResolveAppBuvid()
+        {
+            string b3 = GetCookieValue(cookies, "buvid3");
+            if (!string.IsNullOrWhiteSpace(b3))
+                return BilibiliAppFeedRules.GenerateAppBuvid(b3);
+            if (string.IsNullOrEmpty(fallbackAppBuvid))
+                fallbackAppBuvid = BilibiliAppFeedRules.GenerateAppBuvid(Guid.NewGuid().ToString("N"));
+            return fallbackAppBuvid;
+        }
+
+        static string GenerateAppTraceId() =>
+            BilibiliAppFeedRules.GenerateTraceId(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), Guid.NewGuid().ToString("N"));
+
         static string GetCookieValue(List<BilibiliCookieEntry> jar, string name)
         {
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -828,6 +876,7 @@ namespace ABPlayer
             {
                 var c = jar[i];
                 if (c == null || string.IsNullOrWhiteSpace(c.name) || string.IsNullOrEmpty(c.value)) continue;
+                if (BilibiliAppFeedRules.IsInternalTokenCookie(c.name, c.domain)) continue;
                 if (c.secure && !isHttps && !previewHost) continue;
                 string dom = (c.domain ?? ".bilibili.com").TrimStart('.').ToLowerInvariant();
                 bool domainMatch = previewHost || host == dom || host.EndsWith("." + dom, StringComparison.Ordinal);
@@ -849,6 +898,18 @@ namespace ABPlayer
             Uri.TryCreate(url, UriKind.Absolute, out var uri) ? (uri.AbsolutePath ?? "/") : "/unknown";
 
 #if UNITY_ANDROID && !UNITY_EDITOR
+        static string SerializeExtraHeadersJson(Dictionary<string, string> extraHeaders)
+        {
+            if (extraHeaders == null || extraHeaders.Count == 0) return "";
+            var obj = new JObject();
+            foreach (var kv in extraHeaders)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrEmpty(kv.Value)) continue;
+                obj[kv.Key.Trim()] = kv.Value;
+            }
+            return obj.Count > 0 ? obj.ToString(Formatting.None) : "";
+        }
+
         IEnumerator RunAndroidBridgeHttpRequest(
             string method,
             string url,
@@ -859,24 +920,41 @@ namespace ABPlayer
             int timeoutSec,
             bool trackInteractiveAuth,
             Action<JObject> done,
-            string refererOverride = null)
+            string refererOverride = null,
+            string userAgentOverride = null,
+            Dictionary<string, string> extraHeaders = null)
         {
             long reqId = 0;
             int timeoutMs = Math.Max(2000, Math.Min(30000, timeoutSec * 1000));
-            string effectiveReferer = !string.IsNullOrEmpty(refererOverride) ? refererOverride : DefaultReferer;
+            string effectiveReferer = refererOverride != null ? refererOverride : DefaultReferer;
+            string effectiveUserAgent = !string.IsNullOrEmpty(userAgentOverride) ? userAgentOverride : DefaultUserAgent;
+            string extraHeadersJson = SerializeExtraHeadersJson(extraHeaders);
             try
             {
-                reqId = BridgeClass.CallStatic<long>(
-                    "startHttpRequest",
-                    method ?? "GET",
-                    url ?? "",
-                    cookieHeader ?? "",
-                    DefaultUserAgent,
-                    effectiveReferer,
-                    origin ?? "",
-                    formBody ?? "",
-                    binaryResponse,
-                    timeoutMs);
+                reqId = string.IsNullOrEmpty(extraHeadersJson)
+                    ? BridgeClass.CallStatic<long>(
+                        "startHttpRequest",
+                        method ?? "GET",
+                        url ?? "",
+                        cookieHeader ?? "",
+                        effectiveUserAgent,
+                        effectiveReferer,
+                        origin ?? "",
+                        formBody ?? "",
+                        binaryResponse,
+                        timeoutMs)
+                    : BridgeClass.CallStatic<long>(
+                        "startHttpRequestWithHeaders",
+                        method ?? "GET",
+                        url ?? "",
+                        cookieHeader ?? "",
+                        effectiveUserAgent,
+                        effectiveReferer,
+                        origin ?? "",
+                        formBody ?? "",
+                        binaryResponse,
+                        timeoutMs,
+                        extraHeadersJson);
             }
             catch (Exception ex)
             {
@@ -932,6 +1010,35 @@ namespace ABPlayer
         }
 #endif
 
+#if !UNITY_ANDROID || UNITY_EDITOR
+        static bool IsRestrictedExtraHeader(string key) =>
+            key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Referer", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Origin", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Connection", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Upgrade", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("Expect", StringComparison.OrdinalIgnoreCase);
+
+        static void ApplyExtraHeaders(UnityWebRequest req, Dictionary<string, string> extraHeaders)
+        {
+            if (req == null || extraHeaders == null) return;
+            foreach (var kv in extraHeaders)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrEmpty(kv.Value)) continue;
+                string k = kv.Key.Trim();
+                if (IsRestrictedExtraHeader(k)) continue;
+                try { req.SetRequestHeader(k, kv.Value); } catch { }
+            }
+        }
+#endif
+
         IEnumerator SendJsonGet(
             string url,
             Action<JObject, long, List<string>, string> done,
@@ -939,7 +1046,10 @@ namespace ABPlayer
             bool captureSetCookies = false,
             int timeoutSec = 10,
             bool trackAsInteractiveAuth = false,
-            string refererOverride = null)
+            string refererOverride = null,
+            string userAgentOverride = null,
+            Dictionary<string, string> extraHeaders = null,
+            bool sendCookies = true)
         {
             if (!IsAllowedApiUrl(url))
             {
@@ -948,7 +1058,9 @@ namespace ABPlayer
             }
 
             var activeJar = cookieJarOverride ?? cookies;
-            string cookieHeader = BuildCookieHeaderForUrl(url, activeJar);
+            string cookieHeader = sendCookies ? BuildCookieHeaderForUrl(url, activeJar) : "";
+            string effectiveReferer = refererOverride != null ? refererOverride : DefaultReferer;
+            string effectiveUserAgent = !string.IsNullOrEmpty(userAgentOverride) ? userAgentOverride : DefaultUserAgent;
 #if ABPLAYER_FIELD_DEBUG
             long startedTs = System.Diagnostics.Stopwatch.GetTimestamp();
             string safeRoute = SafeRouteForDebug(url);
@@ -960,7 +1072,7 @@ namespace ABPlayer
             JObject wrapper = null;
             yield return RunAndroidBridgeHttpRequest(
                 "GET", url, cookieHeader, "", "", binaryResponse: false, timeoutSec, trackAsInteractiveAuth, w => wrapper = w,
-                refererOverride: refererOverride);
+                refererOverride: effectiveReferer, userAgentOverride: effectiveUserAgent, extraHeaders: extraHeaders);
 
             long statusCode = (long?)wrapper?["statusCode"] ?? 0;
             bool wrapperOk = (bool?)wrapper?["ok"] == true;
@@ -993,10 +1105,12 @@ namespace ABPlayer
             using var req = UnityWebRequest.Get(url);
             req.timeout = timeoutSec;
             req.redirectLimit = 0;
-            req.SetRequestHeader("User-Agent", DefaultUserAgent);
-            req.SetRequestHeader("Referer", !string.IsNullOrEmpty(refererOverride) ? refererOverride : DefaultReferer);
+            req.SetRequestHeader("User-Agent", effectiveUserAgent);
+            if (!string.IsNullOrEmpty(effectiveReferer))
+                req.SetRequestHeader("Referer", effectiveReferer);
             if (!string.IsNullOrEmpty(cookieHeader))
                 req.SetRequestHeader("Cookie", cookieHeader);
+            ApplyExtraHeaders(req, extraHeaders);
 
             yield return req.SendWebRequest();
 
@@ -1098,12 +1212,6 @@ namespace ABPlayer
             Action<JObject, long, string> done,
             int timeoutSec = 8)
         {
-            if (!IsAllowedApiUrl(url))
-            {
-                done?.Invoke(null, 0, "B站接口地址不符合安全策略");
-                yield break;
-            }
-
             var sb = new StringBuilder();
             if (formFields != null)
             {
@@ -1118,8 +1226,37 @@ namespace ABPlayer
                     sb.Append(BilibiliWbiSigner.FormUrlEncode(kv.Value ?? ""));
                 }
             }
-            string formText = sb.ToString();
-            string cookieHeader = BuildCookieHeaderForUrl(url, cookies);
+            yield return SendRawFormPost(
+                url,
+                sb.ToString(),
+                (j, c, _, e) => done?.Invoke(j, c, e),
+                timeoutSec: timeoutSec);
+        }
+
+        IEnumerator SendRawFormPost(
+            string url,
+            string formText,
+            Action<JObject, long, List<string>, string> done,
+            int timeoutSec = 8,
+            bool sendCookies = true,
+            bool sendOrigin = true,
+            bool captureSetCookies = false,
+            bool trackAsInteractiveAuth = false,
+            string refererOverride = null,
+            string userAgentOverride = null,
+            Dictionary<string, string> extraHeaders = null)
+        {
+            if (!IsAllowedApiUrl(url))
+            {
+                done?.Invoke(null, 0, null, "B站接口地址不符合安全策略");
+                yield break;
+            }
+
+            string payload = formText ?? "";
+            string cookieHeader = sendCookies ? BuildCookieHeaderForUrl(url, cookies) : "";
+            string effectiveReferer = refererOverride != null ? refererOverride : DefaultReferer;
+            string effectiveOrigin = sendOrigin ? DefaultOriginHeader : "";
+            string effectiveUserAgent = !string.IsNullOrEmpty(userAgentOverride) ? userAgentOverride : DefaultUserAgent;
 #if ABPLAYER_FIELD_DEBUG
             long startedTs = System.Diagnostics.Stopwatch.GetTimestamp();
             string safeRoute = SafeRouteForDebug(url);
@@ -1128,11 +1265,22 @@ namespace ABPlayer
 #if UNITY_ANDROID && !UNITY_EDITOR
             JObject wrapper = null;
             yield return RunAndroidBridgeHttpRequest(
-                "POST", url, cookieHeader, DefaultOriginHeader, formText, binaryResponse: false, timeoutSec, trackInteractiveAuth: false, w => wrapper = w);
+                "POST", url, cookieHeader, effectiveOrigin, payload, binaryResponse: false, timeoutSec,
+                trackInteractiveAuth: trackAsInteractiveAuth, w => wrapper = w,
+                refererOverride: effectiveReferer, userAgentOverride: effectiveUserAgent, extraHeaders: extraHeaders);
 
             long code = (long?)wrapper?["statusCode"] ?? 0;
             bool wrapperOk = (bool?)wrapper?["ok"] == true;
             string raw = (string)wrapper?["body"] ?? "";
+            var setCookieList = new List<string>();
+            if (captureSetCookies && wrapper?["setCookies"] is JArray scArr)
+            {
+                foreach (var t in scArr)
+                {
+                    string s = (string)t;
+                    if (!string.IsNullOrEmpty(s)) setCookieList.Add(s);
+                }
+            }
             JObject json = null;
             if (wrapperOk && code >= 200 && code < 300 && !string.IsNullOrWhiteSpace(raw))
             {
@@ -1145,10 +1293,10 @@ namespace ABPlayer
             long ms = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - startedTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
             FieldDebug.FieldDebugRecorder.RecordHttp("bilibili", "POST", safeRoute, code, ms, ok, errMsg);
 #endif
-            done?.Invoke(ok ? json : null, code, errMsg);
+            done?.Invoke(ok ? json : null, code, setCookieList, errMsg);
             yield break;
 #else
-            byte[] bodyBytes = Encoding.UTF8.GetBytes(formText);
+            byte[] bodyBytes = Encoding.UTF8.GetBytes(payload);
             using var req = new UnityWebRequest(url, UnityWebRequest.kHttpVerbPOST)
             {
                 uploadHandler = new UploadHandlerRaw(bodyBytes),
@@ -1157,11 +1305,14 @@ namespace ABPlayer
                 redirectLimit = 0
             };
             req.SetRequestHeader("Content-Type", "application/x-www-form-urlencoded");
-            req.SetRequestHeader("User-Agent", DefaultUserAgent);
-            req.SetRequestHeader("Referer", DefaultReferer);
-            req.SetRequestHeader("Origin", DefaultOriginHeader);
+            req.SetRequestHeader("User-Agent", effectiveUserAgent);
+            if (!string.IsNullOrEmpty(effectiveReferer))
+                req.SetRequestHeader("Referer", effectiveReferer);
+            if (!string.IsNullOrEmpty(effectiveOrigin))
+                req.SetRequestHeader("Origin", effectiveOrigin);
             if (!string.IsNullOrEmpty(cookieHeader))
                 req.SetRequestHeader("Cookie", cookieHeader);
+            ApplyExtraHeaders(req, extraHeaders);
 
             yield return req.SendWebRequest();
 
@@ -1173,13 +1324,20 @@ namespace ABPlayer
                 try { json = JObject.Parse(raw); }
                 catch (JsonException) { }
             }
+            List<string> parsedSetCookies = null;
+            if (captureSetCookies)
+            {
+                string scRaw = req.GetResponseHeader("Set-Cookie");
+                if (!string.IsNullOrEmpty(scRaw))
+                    parsedSetCookies = SplitCombinedSetCookieHeader(scRaw);
+            }
             bool ok = req.result == UnityWebRequest.Result.Success && code >= 200 && code < 300;
             string errMsg = ok ? "" : (req.error ?? "request_failed");
 #if ABPLAYER_FIELD_DEBUG
             long ms = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - startedTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
             FieldDebug.FieldDebugRecorder.RecordHttp("bilibili", "POST", safeRoute, code, ms, ok, errMsg);
 #endif
-            done?.Invoke(ok ? json : null, code, errMsg);
+            done?.Invoke(ok ? json : null, code, parsedSetCookies, errMsg);
 #endif
         }
 
@@ -1434,7 +1592,11 @@ namespace ABPlayer
                 if (!string.Equals(existingUid, verifiedMidStr, StringComparison.Ordinal))
                 {
                     if (!string.IsNullOrEmpty(existingUid))
-                        cookies.RemoveAll(c => c != null && string.Equals(c.name, "DedeUserID__ckMd5", StringComparison.OrdinalIgnoreCase));
+                    {
+                        cookies.RemoveAll(c => c != null &&
+                            (string.Equals(c.name, "DedeUserID__ckMd5", StringComparison.OrdinalIgnoreCase) ||
+                             BilibiliAppFeedRules.IsInternalTokenCookie(c.name, c.domain)));
+                    }
                     UpsertCookie(cookies, new BilibiliCookieEntry
                     {
                         name = "DedeUserID",
@@ -1454,8 +1616,10 @@ namespace ABPlayer
                 viewCache.Clear();
                 dashCache.Clear();
                 regionRankCache.Clear();
+                recommendRecentAids.Clear();
                 recommendFreshIdx = 0;
                 regionFeedDisplayId = 0;
+                ResetAppRecommendBackoff();
             }
             IsVip = vip;
             SessionVerified = true;
@@ -1838,12 +2002,63 @@ namespace ABPlayer
             string uri = TryReadString(row["uri"]).Trim();
             if (string.IsNullOrEmpty(uri) || !uri.StartsWith("http", StringComparison.OrdinalIgnoreCase))
                 uri = "https://www.bilibili.com/video/" + bvid;
-            return BuildCatalogMedia(bvid, uri, title, author, cover, avatar, dur, desc, authorMid);
+            var stats = ParseArchiveStats(row["stat"] as JObject, row);
+            return BuildCatalogMedia(bvid, uri, title, author, cover, avatar, dur, desc, authorMid, stats);
+        }
+
+        static long ReadStatCount(JToken token)
+        {
+            if (token == null || token.Type == JTokenType.Null || token.Type == JTokenType.Undefined) return -1L;
+            if (token.Type == JTokenType.Integer)
+            {
+                long v = token.Value<long>();
+                return v >= 0L ? v : -1L;
+            }
+            if (token.Type == JTokenType.Float)
+            {
+                double d = token.Value<double>();
+                return d >= 0d && !double.IsNaN(d) && !double.IsInfinity(d) ? (long)d : -1L;
+            }
+            return BilibiliStatsRules.TryParseCount(token.ToString(), out long parsed) ? parsed : -1L;
+        }
+
+        static BilibiliMediaStats ParseArchiveStats(JObject stat, JObject row = null)
+        {
+            long views = ReadStatCount(stat?["view"]);
+            if (views < 0 && row != null) views = ReadStatCount(row["play"]);
+            long danmaku = ReadStatCount(stat?["danmaku"]);
+            if (danmaku < 0 && row != null) danmaku = ReadStatCount(row["video_review"]);
+            long replies = ReadStatCount(stat?["reply"]);
+            long likes = ReadStatCount(stat?["like"]);
+            long coins = ReadStatCount(stat?["coin"]);
+            if (coins < 0 && row != null) coins = ReadStatCount(row["coins"]);
+            long favorites = ReadStatCount(stat?["favorite"]);
+            long shares = ReadStatCount(stat?["share"]);
+            long pubdate = 0L;
+            if (row != null)
+            {
+                if (!TryReadLong(row["pubdate"], out pubdate) || pubdate <= 0L)
+                    TryReadLong(row["ctime"], out pubdate);
+                if (pubdate < 0L) pubdate = 0L;
+            }
+            var result = new BilibiliMediaStats
+            {
+                Views = views,
+                Danmaku = danmaku,
+                Replies = replies,
+                Likes = likes,
+                Coins = coins,
+                Favorites = favorites,
+                Shares = shares,
+                PubDateUtc = pubdate
+            };
+            return result.HasAny ? result : null;
         }
 
         static CatalogMedia BuildCatalogMedia(
             string idFallback, string uri, string title, string author,
-            string coverUrl, string avatarUrl, double durationSec, string description, long authorMid = 0L)
+            string coverUrl, string avatarUrl, double durationSec, string description, long authorMid = 0L,
+            BilibiliMediaStats stats = null)
         {
             string cleanTitle = string.IsNullOrWhiteSpace(title) ? idFallback : title.Trim();
             bool isNative3D = DetectNative3D(cleanTitle, description, out string stereoMode);
@@ -1854,6 +2069,7 @@ namespace ABPlayer
                 Uri = uri,
                 Title = cleanTitle,
                 BilibiliDescription = description,
+                BilibiliStats = stats != null && stats.HasAny ? stats : null,
                 Author = string.IsNullOrWhiteSpace(author) ? "B站UP主" : author.Trim(),
                 AuthorMid = authorMid > 0 ? authorMid : 0L,
                 Cover = NormalizeImageUrl(coverUrl),

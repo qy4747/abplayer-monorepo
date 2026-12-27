@@ -132,12 +132,16 @@ namespace ABPlayer
             (videoProgressController.hoveringOnVideoProgressSlider || videoProgressController.isDraggingSlider);
         bool PhotoFeedbackBusy => CatalogHomeView.Instance?.IsPhotoFeedbackPeeking == true;
         bool PlaybackFeedbackBusy => toolbar != null && toolbar.IsFeedbackPeeking;
+        bool TopBarInteractive => topbarCanvasGroup && topbarCanvasGroup.interactable;
         void RefreshHover()
         {
             if (!isActiveAndEnabled) return;
             if (pendingHide != null) StopCoroutine(pendingHide);
             pendingHide = null;
-            if (barHovered || titleHovered || SliderBusy || PhotoFeedbackBusy || PlaybackFeedbackBusy || (toolbar != null && toolbar.IsPopupHoveredOrOpen))
+            // Never auto-reveal a hidden topbar just from glancing/hovering over the upper screen;
+            // only keep an already-visible or feedback/popup-driven bar open while hovered.
+            bool keepVisible = SliderBusy || PhotoFeedbackBusy || PlaybackFeedbackBusy || (toolbar != null && toolbar.IsPopupHoveredOrOpen);
+            if (keepVisible || (TopBarInteractive && (barHovered || titleHovered)))
                 PlayerApp.GetUIController()?.PeekTopbar(true);
             else pendingHide = StartCoroutine(HideAfterLeave());
         }
@@ -145,7 +149,9 @@ namespace ABPlayer
         {
             yield return new WaitForSecondsRealtime(.1f);
             pendingHide = null;
-            if (!barHovered && !titleHovered && !SliderBusy && !PhotoFeedbackBusy && !PlaybackFeedbackBusy && !(toolbar != null && toolbar.IsPopupHoveredOrOpen))
+            if (!SliderBusy && !PhotoFeedbackBusy && !PlaybackFeedbackBusy &&
+                !(toolbar != null && toolbar.IsPopupHoveredOrOpen) &&
+                !(TopBarInteractive && (barHovered || titleHovered)))
                 PlayerApp.GetUIController()?.PeekTopbar(false);
         }
 

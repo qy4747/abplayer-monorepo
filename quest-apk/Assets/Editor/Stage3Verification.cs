@@ -449,6 +449,70 @@ namespace ABPlayer.Editor
             checks["panoDismiss"] = true;
         }
 
+        static IEnumerator CheckCommentDrawer(CatalogHomeView home)
+        {
+            Require(new Uri(home.Repository.Bilibili.ResolveApiOrigin()).IsLoopback, "comments fixture requires loopback");
+            var drawer = home.Drawer;
+            typeof(CatalogDetailDrawer).GetMethod("OpenComments", BindingFlags.Instance | BindingFlags.NonPublic)
+                .Invoke(drawer, new object[] { new CatalogMedia { Source = "bilibili", Title = "测试稿件" }, 123L });
+            var panel = drawer.Front;
+            var box = panel.parent.GetComponentInChildren<BoxCollider>();
+            yield return Until("comment list", () => Named(panel, "1 条回复"));
+            Require(!Named(panel, "发送评论") && panel.rect.width < home.Style.drawerSize.x &&
+                Mathf.Approximately(box.size.x, panel.rect.width * .001f), "comment drawer did not collapse with its collider");
+            var right = panel.position;
+            float scale = panel.parent.localScale.x;
+            const BindingFlags nonPub = BindingFlags.Instance | BindingFlags.NonPublic;
+            Require(panel.GetComponentsInChildren<MonoBehaviour>(true).Count(c => c && c.GetType().Name == "CommentDragHandle") >= 2
+                && Named(panel, "评论位置") == null,
+                "comment drawer did not replace dock toggle with free drag handles");
+            var beginDrag = typeof(CatalogDetailDrawer).GetMethod("BeginCommentDrag", nonPub);
+            var updateDrag = typeof(CatalogDetailDrawer).GetMethod("UpdateCommentDrag", nonPub);
+            var isDraggingProp = typeof(CatalogDetailDrawer).GetProperty("IsCommentDragging", nonPub);
+            var cancelGrab = typeof(ABPlayer.Interaction.CommonData).GetMethod("CancelPanelInteraction", BindingFlags.Static | BindingFlags.NonPublic);
+            var probe = new GameObject("CommentDragProbe");
+            try
+            {
+                probe.transform.SetPositionAndRotation(Vector3.zero, Quaternion.identity);
+                Require((bool)beginDrag.Invoke(drawer, new object[] { probe.transform }) && ABPlayer.Interaction.CommonData.IsPanelGrabActive,
+                    "comment drag did not claim panel grab");
+                for (int step = 0; step < 5; step++)
+                {
+                    probe.transform.position += -panel.right * 0.04f + Vector3.up * 0.015f;
+                    updateDrag.Invoke(drawer, null);
+                    yield return null;
+                }
+                cancelGrab.Invoke(null, null);
+                Require(!ABPlayer.Interaction.CommonData.IsPanelGrabActive && !(bool)isDraggingProp.GetValue(drawer),
+                    "panel grab cancellation did not release comment drag");
+            }
+            finally { UnityEngine.Object.Destroy(probe); }
+            var draggedPos = panel.position;
+            Require(Vector3.Dot(right - draggedPos, panel.right) > 0.03f, "comment free drag did not move the panel");
+            Click(Named(panel, "评论大小"));
+            Require(panel.parent.localScale.x > scale && Vector3.Distance(panel.position, draggedPos) < 0.005f,
+                "resizing comments lost the dragged position");
+            Click(Named(panel, "评论复位"));
+            Require(Vector3.Distance(panel.position, right) < 0.01f && Mathf.Approximately(panel.parent.localScale.x, scale),
+                "reset did not restore default comment dock pose and scale");
+            Click(Named(panel, "1 条回复"));
+            yield return Until("comment thread", () => Named(panel, "Reply 81102"));
+            Click(Named(panel, "Reply 81102"));
+            var draft = panel.GetComponentInChildren<TMP_InputField>();
+            draft.text = "回复 + 1";
+            Click(Named(panel, "简介"));
+            Require(!draft.gameObject.activeInHierarchy && drawer.DismissStep() && Named(panel, "Reply 81102"),
+                "leaving the editor lost the thread");
+            Click(Named(panel, "写评论"));
+            Require(draft.text == "回复 + 1" && Named(panel, "取消回复"), "draft or reply recipient lost on tab switch");
+            Click(Named(panel, "发送评论"));
+            yield return Until("loopback accepted the intended reply target", () =>
+                draft.text == "" && BarLabel(panel, "Comment result").text.StartsWith("已发送"));
+            Click(Named(panel, "关闭"));
+            Require(panel.sizeDelta == home.Style.drawerSize && panel.parent.localScale == Vector3.one &&
+                Mathf.Approximately(box.size.x, panel.rect.width * .001f), "comment layout leaked into library details");
+        }
+
         static Button Named(Transform root, string name) =>
             root.GetComponentsInChildren<Button>(false).FirstOrDefault(b => b.name == name);
 
@@ -756,7 +820,7 @@ namespace ABPlayer.Editor
                     PlaybackSourceDescriptor source = null;
                     home.Network.StartCoroutine(bili.ResolveOnlineSource(items[0], 0, "auto", d => source = d));
                     yield return Until("season card to first episode", () => source != null);
-                    Require(source.IsPgc && source.HasVideo && source.BilibiliEpisodeId == 78001 && source.Parts.Count == 4 &&
+                    Require(source.IsPgc && source.HasVideo && source.BilibiliEpisodeId == 78001 && source.Parts.Count == 10 &&
                         source.Parts[1].EpisodeId == 78002 && source.Parts[1].PgcSection == "" &&
                         source.Parts[2].EpisodeId == 78012 && source.Parts[2].Label.Contains("预告") &&
                         source.Parts[2].PgcSection == "预告" && source.Parts[3].EpisodeId == 78099,
@@ -957,9 +1021,66 @@ namespace ABPlayer.Editor
             checks["bilibiliEndModes"] = true;
         }
 
+        static void CheckExternalSourceOrder()
+        {
+            var prefs = new Dictionary<string, string>();
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            ExternalSourceStore Discover(params string[] ids)
+            {
+                var store = (ExternalSourceStore)Activator.CreateInstance(typeof(ExternalSourceStore),
+                    flags, null, new object[] { prefs }, null);
+                var local = (List<ExternalSourceEndpoint>)typeof(ExternalSourceStore)
+                    .GetField("localEndpoints", flags).GetValue(store);
+                foreach (var id in ids)
+                    local.Add(new ExternalSourceEndpoint { Id = id, Kind = ExternalEndpointKind.LocalBoundService });
+                typeof(ExternalSourceStore).GetMethod("RebuildEndpointList", flags).Invoke(store, new object[] { false });
+                return store;
+            }
+            var first = Discover("a", "b", "c");
+            first.SelectEndpoint("b");
+            var active = first.ActiveEndpoint;
+            int version = first.StateVersion;
+            first.MoveEndpoint("a", 1);
+            first.MoveEndpoint("c", -1);
+            Require(first.ActiveEndpoint == active && first.StateVersion == version, "sorting restarted the active plugin");
+            var restored = Discover("a", "c", "b", "d");
+            Require(restored.ActiveEndpoint.Id == "b" &&
+                restored.Endpoints.Select(ep => ep.Id).SequenceEqual(new[] { "b", "c", "a", "d" }),
+                "plugin discovery lost the selected source or saved order");
+            var fallback = Discover("a", "c");
+            Require(fallback.ActiveEndpoint.Id == "c", "removed plugin did not fall back to first available source");
+            fallback.SelectEndpoint("c");
+            Require(Discover("a", "b", "c").ActiveEndpoint.Id == "c", "explicitly selected fallback was not saved");
+
+            // Level-2 sub-source (extModes) order and active mode persistence per endpoint.
+            var modesA = new[] { "douyin", "iyingshi", "iduanju" };
+            var modesB = new[] { "m1", "m2" };
+            first.SetSavedMode("a", "iyingshi");
+            first.SetSavedMode("b", "m2");
+            var step1 = first.MoveModeId("a", modesA, "iduanju", 0);
+            var step2 = first.MoveModeId("a", step1, "douyin", 2);
+            Require(step2.SequenceEqual(new[] { "iduanju", "iyingshi", "douyin" }),
+                "in-memory sub-source reorder produced wrong sequence");
+            var reopened = Discover("a", "b", "c");
+            var reloadedA = reopened.OrderModeIds("a", new[] { "douyin", "iyingshi", "iduanju", "extra" });
+            var reloadedB = reopened.OrderModeIds("b", modesB);
+            Require(reloadedA.SequenceEqual(new[] { "iduanju", "iyingshi", "douyin", "extra" }),
+                "saved sub-source order was not restored across restarts");
+            Require(reloadedB.SequenceEqual(new[] { "m1", "m2" }),
+                "sub-source order leaked between endpoints");
+            Require(reopened.GetSavedMode("a") == "iyingshi" && reopened.GetSavedMode("b") == "m2",
+                "saved active sub-source per endpoint was lost");
+            var prunedA = reopened.OrderModeIds("a", new[] { "douyin", "iduanju" });
+            Require(ExternalSourceRules.ResolveActiveModeId(prunedA, "", reopened.GetSavedMode("a")) == "iduanju",
+                "removed active sub-source did not fall back to first ordered sub-source");
+            reopened.ClearModeOrder("a");
+            Require(!reopened.HasSavedModeOrder("a"), "clearing sub-source order did not reset saved state");
+        }
+
         static IEnumerator CheckExternalPaging(CatalogHomeView home, VideoPlayerManager manager,
             MyVulkanSurfacePlugin player, Func<IEnumerator> closed)
         {
+            CheckExternalSourceOrder();
             var store = home.Network.ExternalSources;
             string origin = home.Network.spatialOrigin;
             Require(ExternalSourceRules.IsLoopbackOrigin(origin) && !store.HasAnyEndpoint &&
@@ -1031,11 +1152,24 @@ namespace ABPlayer.Editor
             var scroll = popup.Front.GetComponentInChildren<ScrollRect>();
             var rows = scroll.content.GetComponentsInChildren<Button>(true);
             var second = Named(popup.Front, "PartRow_2");
-            Require(second && Named(popup.Front, "PartRow_1").GetComponent<ButtonHoverColorEffect>().isSelected,
+            Require(second && !Named(popup.Front, "选集排序") && Named(popup.Front, "PartRow_1").GetComponent<ButtonHoverColorEffect>().isSelected,
                 "long series did not open at the first episode");
+            var sticks = Find<ABPlayer.Interaction.InputDetector>();
+            var volume = player.PlaybackVolume;
+            sticks.SampleThumbsticks(Vector2.down * .2f, Vector2.zero, true);
+            float fine = scroll.content.anchoredPosition.y;
+            sticks.SampleThumbsticks(Vector2.down, Vector2.zero, true);
+            Require(fine > 0 && scroll.content.anchoredPosition.y > fine, "left stick did not scroll the picker continuously");
+            sticks.SampleThumbsticks(Vector2.zero, Vector2.up, true);
+            sticks.SampleThumbsticks(Vector2.zero, Vector2.up, true);
+            Require(scroll.content.anchoredPosition.y == 0 && !Named(popup.Front, "选集分类_正片"),
+                "right stick did not return to the top or PGC tabs leaked into an external series");
             timer.Restart();
             Click(second);
             double selectMs = timer.Elapsed.TotalMilliseconds;
+            sticks.SampleThumbsticks(Vector2.zero, Vector2.down, true);
+            sticks.SampleThumbsticks(Vector2.zero, Vector2.zero, true);
+            Require(player.PlaybackVolume == volume, "picker stick input leaked into volume control");
             Debug.Log($"[EpisodePicker] episodes={seriesLength} rows={rows.Length} openMs={openMs:F2} selectMs={selectMs:F2}");
             Require(!popup.IsOpen && rows.Length <= 12, "episode picker built off-screen rows: " + rows.Length);
             yield return Until("direct series episode 2", () => Playing(1) && Episode(1, seriesLength), 24);
@@ -1665,6 +1799,14 @@ namespace ABPlayer.Editor
             }
             if(suite=="appearance") yield break;
             checks["catalogStartup"]=new { columns=3, count=home.State.Items.Count, coldSessions=sessions.Count };
+            home.Navigate("browser");
+            Require(home.BrowserOpen && Named(home.MainRoot, "打开") && Named(home.MainRoot, "后退") &&
+                Named(home.MainRoot, "常用书签") && Named(home.MainRoot, "Bookmark_B站") &&
+                Named(home.MainRoot, "Bookmark_YouTube") && Named(home.MainRoot, "BrowserBookmarkToggle") &&
+                home.MainRoot.GetComponentsInChildren<TMP_InputField>().Any(f => f.name == "BrowserAddress"),
+                "browser navigation or bookmark controls missing");
+            home.ClosePopup();
+            Require(!home.BrowserOpen && !Named(home.MainRoot, "后退"), "browser stayed open after closing");
             void Back() { vm.NavigateBack(); }
             IEnumerator Closed()
             {
@@ -3612,7 +3754,27 @@ namespace ABPlayer.Editor
                 Require(manager.GetPartSummary(1, out string mainTitle, out _) && mainTitle.StartsWith("第2集") &&
                     manager.GetPartSummary(2, out string trailerTitle, out _) && trailerTitle.Contains("预告"),
                     "PGC picker must distinguish episode 2 from its trailer");
-                Click(Named(top.PartsPopup.Front, "PartRow_2"));
+                var picker = top.PartsPopup.Front;
+                float RowY(int n) => ((RectTransform)Named(picker, "PartRow_" + n).transform).anchoredPosition.y;
+                Require(RowY(1) > RowY(2) && RowY(2) > RowY(5) && !Named(picker, "PartRow_3") &&
+                    !Named(picker, "PartRow_4") && !Named(picker, "PartRow_6") &&
+                    BarLabel(Named(picker, "PartRow_5").transform, "Title").text.StartsWith("最新预告"),
+                    "main tab must show only full episodes and the most recently published trailer");
+                Click(Named(picker, "选集分类_预告"));
+                Require(RowY(5) > RowY(3) && RowY(3) > RowY(6) && !Named(picker, "PartRow_1"),
+                    "inline and section trailers did not share one chronological tab");
+                Click(Named(picker, "选集分类_▶"));
+                Click(Named(picker, "选集分类_修仙之旅"));
+                Require(Named(picker, "PartRow_10") && !Named(picker, "PartRow_5"), "last section unreachable");
+                Click(Named(picker, "选集分类_◀"));
+                Click(Named(picker, "选集分类_特别篇"));
+                Require(Named(picker, "PartRow_4") && !Named(picker, "PartRow_2"), "specials mixed with main run");
+                Click(Named(picker, "选集分类_正片"));
+                Click(Named(picker, "选集排序"));
+                Require(RowY(5) > RowY(2) && RowY(2) > RowY(1) && !Named(picker, "PartRow_4") &&
+                    Named(picker, "PartRow_1").GetComponent<ButtonHoverColorEffect>().isSelected &&
+                    manager.CurrentPartPage == 1 && manager.PartCount == 10, "PGC section switch or reversal changed playback");
+                Click(Named(picker, "PartRow_2"));
                 yield return Until("PGC button to episode 2, not its trailer", () =>
                     !top.PartsPopup.IsOpen && manager.CurrentPartPage == 2 && manager.CurrentPartCid == 6000002 &&
                     manager.ActiveSourceDescriptor?.BilibiliEpisodeId == 78002 && player.HasFrame && !player.resumeTransitionActive, 24);
@@ -3852,6 +4014,7 @@ namespace ABPlayer.Editor
                 yield return Until("signed-in live following", () => liveFollow != null, 12);
                 Require(liveFollow.Items.Count == 1 && liveFollow.Items[0].Uri == "https://live.bilibili.com/8866",
                     "live following lost the session or included an offline room");
+                yield return CheckCommentDrawer(home);
                 // Verify VIP 4K supplement fetch (valid 12-char BV, omits try_look when logged in, supplements missing qn=120 SDR 4K -> 120-sup.mp4)
                 PlaybackSourceDescriptor vip4kDesc = null;
                 net.StartCoroutine(repo.Bilibili.ResolveOnlineSource(
@@ -3902,6 +4065,7 @@ namespace ABPlayer.Editor
                 Require(favPage != null && string.IsNullOrEmpty(favPage.Message) &&
                     repo.Bilibili.FavoriteFolders.Count >= 2 && favPage.Items.Count >= 1,
                     $"Bilibili account favorites failed: msg={favPage?.Message}, folders={repo.Bilibili.FavoriteFolders.Count}, items={favPage?.Items.Count}");
+                yield return LoungeVerification.VerifyBiliMusic(repo.Bilibili);
 
                 // Verify VerifyPersistedSession never wipes cookies on risk-control (-352/412), captive-portal JSON
                 // (missing or non-int code), or a transient -101 that recovers on confirmation (even back-to-back without
@@ -4108,8 +4272,99 @@ namespace ABPlayer.Editor
                     !home.InUploaderSpace && home.State.Tab == "recommend" && home.State.Loaded, 10);
                 yield return Closed();
 
+                // Verify TV/HD QR login -> mobile App recommendation feed (/x/v2/feed/index) -> Web V8 fallback with last_showlist
+                bool appRcmdModeDirty = false;
+                try
+                {
+                    BilibiliQrStartResult tvStart = null;
+                    net.StartCoroutine(repo.Bilibili.StartQrLogin(r => tvStart = r));
+                    yield return Until("TV QR StartQrLogin", () => tvStart != null, 10);
+                    Require(tvStart.Ok && tvStart.QrCodeKey == "tv:fixture_tv_ac" && !string.IsNullOrEmpty(tvStart.Url),
+                        $"TV QR StartQrLogin failed: ok={tvStart?.Ok} key={tvStart?.QrCodeKey} err={tvStart?.Error}");
+
+                    BilibiliQrPollResult tvWait = null, tvScan = null, tvDone = null;
+                    net.StartCoroutine(repo.Bilibili.PollQrLogin(tvStart.QrCodeKey, r => tvWait = r));
+                    yield return Until("TV QR poll waiting", () => tvWait != null, 10);
+                    Require(tvWait.Status == "waiting", $"TV QR poll #1 expected waiting, got {tvWait?.Status}");
+
+                    net.StartCoroutine(repo.Bilibili.PollQrLogin(tvStart.QrCodeKey, r => tvScan = r));
+                    yield return Until("TV QR poll scanned", () => tvScan != null, 10);
+                    Require(tvScan.Status == "scanned", $"TV QR poll #2 expected scanned, got {tvScan?.Status}");
+
+                    net.StartCoroutine(repo.Bilibili.PollQrLogin(tvStart.QrCodeKey, r => tvDone = r));
+                    yield return Until("TV QR poll confirmed", () => tvDone != null, 10);
+                    Require(tvDone.Status == "confirmed" && tvDone.LoggedIn && repo.Bilibili.LoggedIn && repo.Bilibili.HasAppAccessKey,
+                        $"TV QR confirm failed: status={tvDone?.Status} loggedIn={repo.Bilibili.LoggedIn} hasAppKey={repo.Bilibili.HasAppAccessKey}");
+
+                    var biliStatsField = typeof(CatalogMedia).GetField("BilibiliStats", BindingFlags.Instance | BindingFlags.NonPublic);
+                    CatalogPage appPage1 = null;
+                    net.StartCoroutine(repo.Bilibili.Browse(new CatalogBrowseState { Tab = "recommend" }, "", p => appPage1 = p));
+                    yield return Until("App recommend page 1", () => appPage1 != null, 10);
+                    var appStats1 = appPage1?.Items.Count > 0 ? biliStatsField?.GetValue(appPage1.Items[0]) as BilibiliMediaStats : null;
+                    Require(string.IsNullOrEmpty(appPage1.Message) && appPage1.Items.Count == 1 && appPage1.Next == "2" &&
+                        appPage1.Items[0].Uri == "https://www.bilibili.com/video/BV1U5USzdE7T" &&
+                        appPage1.Items[0].Author == "App推荐UP" && appPage1.Items[0].AuthorMid == 778899 &&
+                        Mathf.Abs(appPage1.Items[0].Duration - 135f) < 0.5f &&
+                        appStats1 != null &&
+                        appStats1.ViewsText == "37.1万" &&
+                        appStats1.Danmaku == 470,
+                        $"App recommend page 1 mismatch: count={appPage1?.Items.Count} msg={appPage1?.Message} uri={appPage1?.Items.FirstOrDefault()?.Uri}");
+
+                    CatalogPage appPage2 = null;
+                    net.StartCoroutine(repo.Bilibili.Browse(new CatalogBrowseState { Tab = "recommend" }, appPage1.Next, p => appPage2 = p));
+                    yield return Until("App recommend page 2", () => appPage2 != null, 10);
+                    var appStats2 = appPage2?.Items.Count > 0 ? biliStatsField?.GetValue(appPage2.Items[0]) as BilibiliMediaStats : null;
+                    Require(string.IsNullOrEmpty(appPage2.Message) && appPage2.Items.Count == 1 && appPage2.Next == "3" &&
+                        appPage2.Items[0].Uri == "https://www.bilibili.com/video/BV17x411w7KC" &&
+                        appStats2 != null &&
+                        appStats2.Views == 8500 &&
+                        appStats2.Danmaku < 0,
+                        $"App recommend page 2 mismatch: count={appPage2?.Items.Count} uri={appPage2?.Items.FirstOrDefault()?.Uri}");
+
+                    string appOrigin = repo.Bilibili.ResolveApiOrigin();
+                    appRcmdModeDirty = true;
+                    using (var hc = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(2) })
+                    {
+                        var resp = hc.GetAsync(appOrigin + "/__verification/bili_app_rcmd_mode?mode=fail").GetAwaiter().GetResult();
+                        Require(resp.IsSuccessStatusCode, "failed to toggle bili_app_rcmd_mode=fail");
+                    }
+                    CatalogPage webFallbackPage = null;
+                    net.StartCoroutine(repo.Bilibili.Browse(new CatalogBrowseState { Tab = "recommend" }, "", p => webFallbackPage = p));
+                    yield return Until("App recommend fallback to Web V8", () => webFallbackPage != null, 10);
+                    Require(string.IsNullOrEmpty(webFallbackPage.Message) && webFallbackPage.Items.Count > 0,
+                        $"App->Web V8 fallback failed: count={webFallbackPage?.Items.Count} msg={webFallbackPage?.Message}");
+
+                    // Verify Desktop sync overload sets HasAppAccessKey, and subsequent Web-only login clears it cleanly.
+                    BilibiliQrPollResult syncAppRes = null;
+                    net.StartCoroutine(repo.Bilibili.CompleteCookieHeaderLogin(
+                        "SESSDATA=fixture_web_sess,1790000000,abcd*11; bili_jct=fixture_csrf; DedeUserID=9527001",
+                        "fixture_app_access_key",
+                        r => syncAppRes = r));
+                    yield return Until("CompleteCookieHeaderLogin with accessKey", () => syncAppRes != null, 10);
+                    Require(syncAppRes.LoggedIn && repo.Bilibili.HasAppAccessKey, "CompleteCookieHeaderLogin with accessKey must enable HasAppAccessKey");
+
+                    BilibiliQrPollResult webOnlyRes = null;
+                    net.StartCoroutine(repo.Bilibili.CompleteCookieHeaderLogin(
+                        "SESSDATA=fixture_web_sess,1790000000,abcd*11; bili_jct=fixture_csrf; DedeUserID=9527001",
+                        r => webOnlyRes = r));
+                    yield return Until("CompleteCookieHeaderLogin web-only clears accessKey", () => webOnlyRes != null, 10);
+                    Require(webOnlyRes.LoggedIn && !repo.Bilibili.HasAppAccessKey, "Web-only login must clear prior HasAppAccessKey");
+                }
+                finally
+                {
+                    if (appRcmdModeDirty)
+                    {
+                        try
+                        {
+                            using var hc = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+                            hc.GetAsync(repo.Bilibili.ResolveApiOrigin() + "/__verification/bili_app_rcmd_mode?mode=normal").GetAwaiter().GetResult();
+                        }
+                        catch { }
+                    }
+                }
+
                 repo.Bilibili.Logout();
-                Require(!repo.Bilibili.LoggedIn && !repo.Bilibili.IsVip && repo.Bilibili.Mid == 0 && repo.Bilibili.LastPersistClearSucceeded && !repo.Bilibili.HasPendingPersistedClear, "Bilibili Logout after web login check failed");
+                Require(!repo.Bilibili.LoggedIn && !repo.Bilibili.HasAppAccessKey && !repo.Bilibili.IsVip && repo.Bilibili.Mid == 0 && repo.Bilibili.LastPersistClearSucceeded && !repo.Bilibili.HasPendingPersistedClear, "Bilibili Logout after web login check failed");
                 CatalogPage guest412Page = null;
                 net.StartCoroutine(repo.Bilibili.Browse(new CatalogBrowseState { Tab = "uploader", UploaderMid = 99999 }, "", p => guest412Page = p));
                 yield return Until("guest uploader HTTP 412 prompt", () => guest412Page != null, 12);
@@ -4900,7 +5155,7 @@ namespace ABPlayer.Editor
             bool outward = Relighted.GetOutwardFeatherMode();
             var depthTest = Relighted.GetSpaitalVideoMaterial().GetFloat("_ScreenZTest");
             float aspect = player.AspectRatio.Value;
-            string[] ids = { "exhibit-07", "table-08", "on-air", "rain-crossing", "starsea", "emberlake", "skyline", LastBell.Id, InkFrame.Id, AudienceHall.Id, ScreeningRoom.Id, "lecture-301" };
+            string[] ids = { "exhibit-07", "table-08", "ktv", "rain-crossing", "starsea", "emberlake", "skyline", LastBell.Id, InkFrame.Id, AudienceHall.Id, ScreeningRoom.Id, "lecture-301" };
             float MaterialAlpha() => Relighted.GetSpaitalVideoMaterial().GetFloat("_ResolutionPaywallAlpha");
             bool Restored() => !VirtualEnvironmentManager.ScreenHiddenForTransition && MaterialAlpha() > .001f &&
                 Mathf.Abs(MaterialAlpha() - Relighted.GetCurrentFlatVideoVisualAlpha()) < .001f;
@@ -4925,13 +5180,14 @@ namespace ABPlayer.Editor
                         "Campfire lost its short outdoor reflections");
                 var room = FixedVenueAdapter.Current;
                 var screen = Relighted.GetScreenTransform();
-                float sceneScale = id=="starsea" ? 5f : id=="rain-crossing" ? 2.65f :
+                float sceneScale = id=="ktv" ? 3.2f/FixedVenueAdapter.Width : id=="starsea" ? 5f : id=="rain-crossing" ? 2.65f :
                     id==AudienceHall.Id ? 2.5f :
                     id=="emberlake" ? 1.5f : id is "skyline" or LastBell.Id or InkFrame.Id ? 1.25f : id==ScreeningRoom.Id ? .76f : 1f;
                 if (previousSeat is Pose pose)
                     Require(Vector3.Distance(room.SeatPosition, pose.position) < .001f &&
                         Quaternion.Angle(room.transform.rotation, pose.rotation) < .05f, "Venue switch moved recentered viewer");
                 var expected = id == "starsea" ? new Vector3(0,7.125f,18.8f) :
+                    id == "ktv" ? new Vector3(0,1.53f,3f) :
                     id == LastBell.Id ? new Vector3(0,1.9f,4.05f) :
                     id == InkFrame.Id ? new Vector3(0,1.78f,4.05f) :
                     id == AudienceHall.Id ? new Vector3(0,3.6f,10) :
@@ -4958,7 +5214,7 @@ namespace ABPlayer.Editor
                 var props = new MaterialPropertyBlock();
                 room.panel.GetPropertyBlock(props);
                 Require(props.GetFloat("_FixedVenue") == 1 && Relighted.ComputeCurrentOutwardPadNorm() == 0 &&
-                    mgr.ScreenHoleOutwardPadNorm == 0 && !mgr.ActiveDescriptor.requiresFilmMirrorTexture, "Fixed edge policy");
+                    mgr.ScreenHoleOutwardPadNorm == 0 && mgr.ActiveDescriptor.requiresFilmMirrorTexture == (id == "ktv"), "Fixed edge policy");
                 Require(FixedVenueAdapter.IsInkSeat == (id==InkFrame.Id), "Comic presentation leaked across seat changes");
                 Require((FixedVenueAdapter.Audience!=null) == (id==AudienceHall.Id), "Audience leaked across seat changes");
                 Require(room.panel.sharedMaterial.GetFloat("_ScreenZTest")==8f, "Chair can obscure screen edge");
@@ -4995,7 +5251,7 @@ namespace ABPlayer.Editor
                     Require(clock.x >= 0 && Math.Abs(clock.x*3600 + clock.y*60 + clock.z - left) <= 1 &&
                         mgr.ActiveAmbience && mgr.ActiveAmbience.name == "LastBell", "Rooftop media clock or ambience missing");
                 }
-                if (id is "on-air" or "starsea" or "emberlake" or "skyline" or LastBell.Id or InkFrame.Id or AudienceHall.Id or ScreeningRoom.Id or "lecture-301")
+                if (id is "ktv" or "starsea" or "emberlake" or "skyline" or LastBell.Id or InkFrame.Id or AudienceHall.Id or ScreeningRoom.Id or "lecture-301")
                 {
                     ui.ExitImmersiveUIMode();
                     yield return Until("Seat chrome visible",()=>ui.ChromeAlpha>.99f,2);
@@ -5003,20 +5259,18 @@ namespace ABPlayer.Editor
                     CheckControlMask(transport,dock.transform,room);
                     checks["venueUiMask"]=true;
                 }
-                if (id == "on-air")
+                if (id == "ktv")
                 {
-                    bool Live()
-                    {
-                        room.room.GetPropertyBlock(props);
-                        return props.GetFloat("_BroadcastLive") > .5f;
-                    }
+                    bool Reflecting(bool playing) => Shader.GetGlobalVector("_ABPSceneMedia").x > .5f &&
+                        Shader.GetGlobalVector("_ABPSceneMirrorInfo").w > .5f &&
+                        (Shader.GetGlobalVector("_ABPScenePlayback").x > .5f) == playing;
                     var play = Named(transport,"播放");
-                    yield return Until("Broadcast tally on", () => player.IsPlaying.Value && Live(), 5);
+                    yield return Until("KTV reflects playback", () => player.IsPlaying.Value && Reflecting(true), 5);
                     Click(play);
-                    yield return Until("Broadcast tally off on pause", () => !player.IsPlaying.Value && !Live(), 5);
+                    yield return Until("KTV keeps the paused frame", () => !player.IsPlaying.Value && Reflecting(false), 5);
                     Click(play);
-                    yield return Until("Broadcast tally resumes", () => player.IsPlaying.Value && Live(), 5);
-                    checks["broadcastTally"] = true;
+                    yield return Until("KTV reflection resumes", () => player.IsPlaying.Value && Reflecting(true), 5);
+                    checks["ktvReflection"] = true;
                 }
                 var brightFixed = Find<BrightnessController>();
                 bool link3DFixed = Relighted.GetFeatherLink3D();
@@ -5057,9 +5311,30 @@ namespace ABPlayer.Editor
             // Verify fixed-screen header actions while seated in lecture-301.
             if (!dock.IsPopupOpen) dock.OnDotClicked();
             yield return Until("Seated picker opened in lecture-301", () => dock.IsPopupOpen, 4);
+            var walkVenue = FixedVenueAdapter.Current;
+            var walkOrigin = walkVenue.transform.position;
+            var walkSeat = walkVenue.SeatPosition;
+            var walkUi = dock.Popup.Front.position;
+            Named(dock.Popup.Front, "EnvRoam").onClick.Invoke();
+            Require(walkVenue.transform.position == walkOrigin, "Opening roam moved the viewer");
+            Named(dock.Popup.Front, "EnvStep1").onClick.Invoke();
+            Named(dock.Popup.Front, "EnvStep3").onClick.Invoke();
+            for (int step = 0; step < 5; ++step) Named(dock.Popup.Front, "EnvStep4").onClick.Invoke();
+            Require(Vector3.Distance(walkVenue.transform.position, walkOrigin +
+                walkVenue.transform.rotation * new Vector3(-.2f, -.6f, .2f)) < .001f &&
+                Vector3.Distance(walkSeat, walkVenue.SeatPosition) < .001f &&
+                Vector3.Distance(walkUi, dock.Popup.Front.position) < .001f, "Roam displaced controls or exceeded step limits");
+            Named(dock.Popup.Front, "EnvStep6").onClick.Invoke();
+            Named(dock.Popup.Front, "EnvStep7").onClick.Invoke();
+            Require(Vector3.Distance(walkOrigin, walkVenue.transform.position) < .001f &&
+                Named(dock.Popup.Front, "EnvRoam").gameObject.activeSelf, "Roam reset or exit failed");
             var seatFreeBtn = Named(dock.Popup.Front, "EnvReturnFreeScreenButton");
             var seatPtBtn = Named(dock.Popup.Front, "EnvQuickPassthroughButton");
             var seatRecenterBtn = Named(dock.Popup.Front, "EnvRecenterButton");
+            StarryLakeChecks.CheckVisibility();
+            Require(!dock.Popup.Front.GetComponentsInChildren<Button>(true)
+                .Single(b => b.name == "EnvLakeFireworks").gameObject.activeSelf,
+                "Starry Lake fireworks leaked into a classroom");
             Require(seatFreeBtn != null && seatFreeBtn.interactable &&
                 seatFreeBtn.GetComponentInChildren<TMP_Text>()?.text == "返回自由屏幕",
                 "Missing or inactive 返回自由屏幕 button in fixed venue picker");
@@ -5381,12 +5656,44 @@ namespace ABPlayer.Editor
             yield return null;
         }
 
+        static IEnumerator CheckDirectSceneCopies(VirtualEnvironmentCatalog original)
+        {
+            string root = System.IO.Path.Combine(StaticVerifierAndApkBuilder.VerificationDir, "direct-" + Guid.NewGuid().ToString("N"));
+            string PathFor(string name) => System.IO.Path.Combine(root, name);
+            System.IO.Directory.CreateDirectory(root);
+            var index = new ScenePackCatalog { scenes = new[]
+            {
+                new ScenePackCatalog.Scene { id = "official", title = "放映厅", external = true }
+            }};
+            var spec = new SceneKit.SceneManifest { schema = 1, platform = "android-xr", unity = Application.unityVersion,
+                id = "user-direct", title = "夜间长廊" };
+            System.IO.File.WriteAllBytes(PathFor("放映厅.abscene"), System.Text.Encoding.ASCII.GetBytes("UnityFS\0test"));
+            System.IO.File.WriteAllBytes(PathFor("official.abscene"), Array.Empty<byte>());
+            System.IO.File.WriteAllBytes(PathFor("空文件.abscene"), Array.Empty<byte>());
+            SceneKit.ScenePackage.Write(PathFor("夜间长廊.abscene"), PathFor("放映厅.abscene"), spec);
+            var catalog = CreatorScenes.Discover(root, original, index);
+            var packages = new EnvironmentPackages(root, index);
+            packages.Apply(packages.Scan());
+            Require(catalog != original && index.scenes.Length == 2 && packages.Status("official") == SceneAvailability.Ready &&
+                packages.Status(spec.id) == SceneAvailability.Ready && catalog.FindById(spec.id).Creator.bundleFile == "夜间长廊.abscene",
+                "Direct Chinese scene copies missing or empty package accepted");
+            System.IO.Directory.CreateDirectory(PathFor("Creators"));
+            System.IO.File.Move(PathFor("夜间长廊.abscene"), PathFor("Creators/夜间长廊.abscene"));
+            yield return Until("Relocated creator pack detected", () => packages.Tick(Time.realtimeSinceStartup, true, ref catalog) &&
+                catalog.FindById(spec.id)?.Creator?.bundleFile == System.IO.Path.Combine("Creators", "夜间长廊.abscene") &&
+                packages.Status(spec.id) == SceneAvailability.Ready, 4);
+            UnityEngine.Object.Destroy(catalog.FindById(spec.id));
+            UnityEngine.Object.Destroy(catalog);
+            checks["directSceneCopies"] = true;
+        }
+
         static IEnumerator CheckWave4VirtualEnvironments(CatalogHomeView home, MyVulkanSurfacePlugin player, TopBarPanelView top)
         {
             var mgr = VirtualEnvironmentManager.Instance;
             var dock = EnvironmentDockButton.Instance;
             Require(mgr != null && mgr.Entries != null && mgr.Entries.Count >= 11,
                 $"VirtualEnvironmentManager expected >= 11 catalog entries, got {(mgr?.Entries?.Count ?? 0)}");
+            yield return CheckDirectSceneCopies(mgr.Catalog);
             Require(dock != null && dock.Popup != null && dock.HitCollider != null,
                 "Wave 4 EnvironmentDockButton or popup missing");
             Require(dock.LabelText != null && dock.LabelText.text == "环境" &&

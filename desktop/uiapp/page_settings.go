@@ -3,6 +3,7 @@ package uiapp
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -102,7 +103,7 @@ func (a *App) renderSettingsOverlay(c *ui.Context, pal Palette) {
 	cfg := a.settings
 	lans := a.lanAddrs
 	advanced := a.settingsAdvanced
-	activeIP := config.BestLANIPFrom(lans, cfg.PreferredLAN)
+	activeIP := a.activeLANIPLocked()
 	canQuit := a.quitHandler != nil && !cfg.Staging()
 	a.mu.Unlock()
 
@@ -145,6 +146,7 @@ func (a *App) renderSettingsOverlay(c *ui.Context, pal Palette) {
 						ui.Text(c, "隔离验收使用独立服务目录和端口，连接设置已锁定").FontSize(12).TextColor(pal.TextMuted)
 						return
 					}
+					a.renderRuntimeStorage(c, pal, cfg)
 					a.renderMirrorSettings(c, pal, cfg)
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 						ui.Text(c, "更新仓库").Width(82).FontSize(12).TextColor(pal.TextMuted)
@@ -153,21 +155,38 @@ func (a *App) renderSettingsOverlay(c *ui.Context, pal Palette) {
 
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 						ui.Text(c, "同步网卡").Width(82).FontSize(12).TextColor(pal.TextMuted)
-						for i, la := range lans {
-							if i >= 3 {
-								break
-							}
-							sel := la.IP == activeIP
-							lbl := la.IP
+						choices := []string{"自动选择"}
+						pinned := cfg.PinnedLAN(lans)
+						selected := choices[0]
+						for _, la := range lans {
+							lbl := la.IP + " · " + la.Interface
 							if la.Virtual {
 								lbl += " (虚拟)"
 							}
-							if pillButton(c, fmt.Sprintf("lan-%d", i), pal, nil, lbl, sel, false) {
-								a.mu.Lock()
-								a.settings.PreferredLAN = la.IP
-								a.mu.Unlock()
-								a.saveSettings()
+							choices = append(choices, lbl)
+							if la == pinned {
+								selected = lbl
 							}
+						}
+						if pinned.IP == "" {
+							if activeIP == "127.0.0.1" {
+								selected = "等待局域网连接"
+							} else if cfg.PreferredLAN != "" {
+								selected = "指定网卡离线，暂用 " + activeIP
+							} else {
+								choices[0] += " · " + activeIP
+								selected = choices[0]
+							}
+						}
+						if ui.Select(c.Key("sync-lan"), &selected, choices).Grow(1).Changed() {
+							var pick config.LANAddress
+							if i := slices.Index(choices, selected); i > 0 {
+								pick = lans[i-1]
+							}
+							a.mu.Lock()
+							a.settings.PreferredLAN, a.settings.PreferredAdapter = pick.IP, pick.AdapterID
+							a.mu.Unlock()
+							a.saveSettings()
 						}
 					})
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {

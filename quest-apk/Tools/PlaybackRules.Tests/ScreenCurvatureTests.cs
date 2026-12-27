@@ -232,5 +232,72 @@ namespace PlaybackRules.Tests
             float freeY = ScreenCurvatureRules.ResolveBelowScreenSubtitleY(freeH, freeHalf, true, -0.327f, -0.369f);
             Assert.True(freeY + freeHalf < -0.369f, $"Free-screen subtitle must clear below drag bar, got y={freeY}");
         }
+
+        [Fact]
+        public void FreeScreenUnlockHidesScreenBackingAndRetractsCampAndConcertScreens()
+        {
+            Assert.False(ScreenCurvatureRules.ShouldHideVenueScreenBacking(freeScreenUnlocked: false, paused: false));
+            Assert.True(ScreenCurvatureRules.ShouldHideVenueScreenBacking(freeScreenUnlocked: true, paused: false));
+            Assert.False(ScreenCurvatureRules.ShouldHideVenueScreenBacking(freeScreenUnlocked: true, paused: true));
+
+            // Emberlake (camp): screen lowered only when seated, retracted when unlocked to free screen.
+            Assert.True(ScreenCurvatureRules.ResolveVenueBroadcastLive(
+                isStudio: false, isCamp: true, isConcert: false, isAudience: false,
+                seated: true, venueActive: true, hasMedia: true, isVideoPlaying: true, hasPhoto: false));
+            Assert.False(ScreenCurvatureRules.ResolveVenueBroadcastLive(
+                isStudio: false, isCamp: true, isConcert: false, isAudience: false,
+                seated: false, venueActive: true, hasMedia: true, isVideoPlaying: true, hasPhoto: false));
+
+            // Starsea (concert): hides idle stage art only when seated with media; restores idle art when unlocked.
+            Assert.True(ScreenCurvatureRules.ResolveVenueBroadcastLive(
+                isStudio: false, isCamp: false, isConcert: true, isAudience: false,
+                seated: true, venueActive: true, hasMedia: true, isVideoPlaying: true, hasPhoto: false));
+            Assert.False(ScreenCurvatureRules.ResolveVenueBroadcastLive(
+                isStudio: false, isCamp: false, isConcert: true, isAudience: false,
+                seated: false, venueActive: true, hasMedia: true, isVideoPlaying: true, hasPhoto: false));
+
+            // On-Air (studio): tally/meters remain live while actively watching even in unlocked free screen.
+            Assert.True(ScreenCurvatureRules.ResolveVenueBroadcastLive(
+                isStudio: true, isCamp: false, isConcert: false, isAudience: false,
+                seated: false, venueActive: true, hasMedia: true, isVideoPlaying: true, hasPhoto: false));
+            Assert.False(ScreenCurvatureRules.ResolveVenueBroadcastLive(
+                isStudio: true, isCamp: false, isConcert: false, isAudience: false,
+                seated: true, venueActive: true, hasMedia: true, isVideoPlaying: false, hasPhoto: false));
+        }
+
+        [Fact]
+        public void CollapsibleScreenHousingBoundsCoverHousingWithoutClippingAdjacentWalls()
+        {
+            // Lecture-301: covers screen housing (z in [4.534, 4.661]) and bottom LED box (y=0.8495..0.8805),
+            // while staying strictly in front of the slatted maple wall (front face z=4.662).
+            Assert.True(ScreenCurvatureRules.TryGetCollapsibleScreenHousingBounds(
+                "lecture-301", out float lx0, out float ly0, out float lz0, out float lx1, out float ly1, out float lz1));
+            Assert.True(lx0 <= -2.2365f && lx1 >= 2.2365f);
+            Assert.True(ly0 <= 0.8495f && ly1 >= 3.4615f);
+            Assert.True(lz0 <= 4.534f && lz1 >= 4.661f && lz1 < 4.662f);
+
+            // On-air / Exhibit / Table: covers ScreenHousing (z in [4.024, 4.151]) and stays clear of side monitors (|x|>=2.28) and wall (z>=4.51).
+            foreach (string id in new[] { "exhibit-07", "table-08", "on-air" })
+            {
+                Assert.True(ScreenCurvatureRules.TryGetCollapsibleScreenHousingBounds(
+                    id, out float x0, out float y0, out float z0, out float x1, out float y1, out float z1));
+                Assert.True(x0 <= -2.2365f && x1 >= 2.2365f && x1 < 2.27f);
+                Assert.True(y0 <= 0.5185f && y1 >= 3.1015f && y1 < 3.14f);
+                Assert.True(z0 <= 4.024f && z1 >= 4.151f && z1 < 4.50f);
+            }
+
+            // Rain-crossing: scaled 2.65x around eye height (z in [10.664, 11.000]), strictly clear of far facades (z>=11.21).
+            Assert.True(ScreenCurvatureRules.TryGetCollapsibleScreenHousingBounds(
+                "rain-crossing", out float rx0, out float ry0, out float rz0, out float rx1, out float ry1, out float rz1));
+            Assert.True(rx0 <= -5.927f && rx1 >= 5.927f);
+            Assert.True(ry0 <= -0.688f && ry1 >= 6.156f);
+            Assert.True(rz0 <= 10.664f && rz1 >= 11.000f && rz1 < 11.10f);
+
+            // Venues without a collapsible ScreenHousing return false.
+            Assert.False(ScreenCurvatureRules.TryGetCollapsibleScreenHousingBounds(
+                "screening-room", out _, out _, out _, out _, out _, out _));
+            Assert.False(ScreenCurvatureRules.TryGetCollapsibleScreenHousingBounds(
+                "skyline", out _, out _, out _, out _, out _, out _));
+        }
     }
 }

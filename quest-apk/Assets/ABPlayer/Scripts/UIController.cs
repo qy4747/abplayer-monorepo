@@ -36,6 +36,7 @@ namespace ABPlayer
         Vector3 swipeStartWorldHand;
         Vector3 swipePlaneOrigin, swipePlaneRight, swipePlaneUp, swipePlaneNormal;
         Vector2 swipePlaneScale = Vector2.one;
+        float swipePlaneHitDistance;
         int screenSwipePreviewDir, screenSwipePreloadDir;
         bool hasRestScreenPose, swipeTiltActive;
         Vector3 restScreenLocalPos;
@@ -51,8 +52,8 @@ namespace ABPlayer
         const float ScreenSwipeVertLocalThreshold = 0.125f;
         const float ScreenSwipeHandThreshold = 0.10f;
         const float ScreenSwipePreloadRatio = 0.35f;
+        const float ScreenRayMaxDistance = 60f;
         TopBarPanelView topBar;
-        RayInteractable topbarHoverSurface;
         readonly Tween topbarFade = new();
         readonly System.Collections.Generic.Dictionary<CanvasGroup, Tween> handleFades = new();
         public bool ChromeVisible { get; private set; } = true;
@@ -75,7 +76,6 @@ namespace ABPlayer
             topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
             if (!myVulkanSurfacePlugin) myVulkanSurfacePlugin = FindFirstObjectByType<MyVulkanSurfacePlugin>(FindObjectsInactive.Include);
             chrome = new[] { LeftTabPanelTransform, SizeControllerTransform, LeftSizeControllerTransform, TopbarTransform, PositionControllerTransform };
-            topbarHoverSurface = TopbarTransform ? TopbarTransform.GetComponent<RayInteractable>() : null;
             standard = new Vector3[chrome.Length];
             standardRot = new Quaternion[chrome.Length];
             groups = new CanvasGroup[chrome.Length];
@@ -446,7 +446,7 @@ namespace ABPlayer
                 Vector3 rd = invRot * dir;
                 if (ScreenCurvatureRules.TryIntersectRayCylinderScreen(
                     ro.x, ro.y, ro.z, rd.x, rd.y, rd.z,
-                    w, h, radius, 0.05f, 25f, requireBounds: false,
+                    w, h, radius, 0.05f, ScreenRayMaxDistance, requireBounds: false,
                     out float nx, out float ny, out _))
                 {
                     localXY = new Vector2(nx, ny);
@@ -458,7 +458,7 @@ namespace ABPlayer
             float denom = Vector3.Dot(dir, normal);
             if (Mathf.Abs(denom) < 1e-4f) return false;
             float t = Vector3.Dot(screen.position - ray.origin, normal) / denom;
-            if (t <= 0.05f || t > 25f) return false;
+            if (t <= 0.05f || t > ScreenRayMaxDistance) return false;
             Vector3 local = screen.InverseTransformPoint(ray.origin + dir * t);
             localXY = new Vector2(local.x, local.y);
             return true;
@@ -658,9 +658,13 @@ namespace ABPlayer
             ApplyTiltPose();
         }
 
-        bool TryProjectRayOnLockedSwipePlane(Ray ray, out Vector2 normLocalXY)
+        bool TryProjectRayOnLockedSwipePlane(Ray ray, out Vector2 normLocalXY) =>
+            TryProjectRayOnLockedSwipePlane(ray, out normLocalXY, out _);
+
+        bool TryProjectRayOnLockedSwipePlane(Ray ray, out Vector2 normLocalXY, out float hitDistance)
         {
             normLocalXY = Vector2.zero;
+            hitDistance = 0f;
             Vector3 dir = ray.direction;
             if (dir.sqrMagnitude < 1e-6f) return false;
             if (swipeCylinderRadius > 0f)
@@ -675,10 +679,11 @@ namespace ABPlayer
                 if (ScreenCurvatureRules.TryIntersectRayCylinderScreen(
                     roX, roY, roZ, rdX, rdY, rdZ,
                     Mathf.Max(0.2f, swipePlaneScale.x), Mathf.Max(0.2f, swipePlaneScale.y),
-                    swipeCylinderRadius, 0.05f, 25f, requireBounds: false,
-                    out float nx, out float ny, out _))
+                    swipeCylinderRadius, 0.05f, ScreenRayMaxDistance, requireBounds: false,
+                    out float nx, out float ny, out float cylHitT))
                 {
                     normLocalXY = new Vector2(nx, ny);
+                    hitDistance = cylHitT;
                     return true;
                 }
                 return false;
@@ -686,11 +691,12 @@ namespace ABPlayer
             float denom = Vector3.Dot(dir, swipePlaneNormal);
             if (Mathf.Abs(denom) < 1e-4f) return false;
             float t = Vector3.Dot(swipePlaneOrigin - ray.origin, swipePlaneNormal) / denom;
-            if (t <= 0.05f || t > 25f) return false;
+            if (t <= 0.05f || t > ScreenRayMaxDistance) return false;
             Vector3 offset = (ray.origin + dir * t) - swipePlaneOrigin;
             normLocalXY = new Vector2(
                 Vector3.Dot(offset, swipePlaneRight) / Mathf.Max(0.2f, swipePlaneScale.x),
                 Vector3.Dot(offset, swipePlaneUp) / Mathf.Max(0.2f, swipePlaneScale.y));
+            hitDistance = t;
             return true;
         }
 
@@ -700,6 +706,7 @@ namespace ABPlayer
             screenSwipeHasStartLocal = false;
             swipeHasStartWorldHand = false;
             swipeWasArmed = false;
+            swipePlaneHitDistance = 0f;
             screenSwipePreviewDir = 0;
             screenSwipePreloadDir = 0;
             screenSwipeHandDelta = Vector2.zero;
@@ -748,9 +755,11 @@ namespace ABPlayer
             }
 
             screenSwipeTracking = true;
-            if (activeRay && activeRay.isActiveAndEnabled && TryProjectRayOnLockedSwipePlane(activeRay.Ray, out Vector2 startLocal))
+            swipePlaneHitDistance = activeRay ? Vector3.Distance(activeRay.Ray.origin, swipePlaneOrigin) : 0f;
+            if (activeRay && activeRay.isActiveAndEnabled && TryProjectRayOnLockedSwipePlane(activeRay.Ray, out Vector2 startLocal, out float startHitDistance))
             {
                 screenSwipeStartLocal = startLocal;
+                swipePlaneHitDistance = startHitDistance;
                 screenSwipeHasStartLocal = true;
             }
         }
@@ -786,10 +795,15 @@ namespace ABPlayer
                 hasScreenDelta = true;
             }
 
+            PhotoViewerRules.ComputeEffectiveSwipeLocalThresholds(
+                ScreenSwipeLocalThreshold, ScreenSwipeVertLocalThreshold,
+                swipePlaneScale.x, swipePlaneScale.y, swipePlaneHitDistance,
+                out float effLocalX, out float effLocalY);
+
             float handNormX = handPlaneDelta.x / ScreenSwipeHandThreshold;
             float handNormY = handPlaneDelta.y / ScreenSwipeHandThreshold;
-            float scrNormX = hasScreenDelta ? screenDelta.x / ScreenSwipeLocalThreshold : 0f;
-            float scrNormY = hasScreenDelta ? screenDelta.y / ScreenSwipeVertLocalThreshold : 0f;
+            float scrNormX = hasScreenDelta ? screenDelta.x / effLocalX : 0f;
+            float scrNormY = hasScreenDelta ? screenDelta.y / effLocalY : 0f;
 
             float nx = hasScreenDelta && Mathf.Abs(scrNormX) >= Mathf.Abs(handNormX) ? scrNormX : handNormX;
             float ny = hasScreenDelta && Mathf.Abs(scrNormY) >= Mathf.Abs(handNormY) ? scrNormY : handNormY;
@@ -1050,7 +1064,7 @@ namespace ABPlayer
             if (!show) topBar?.videoProgressController?.CancelSliderInteraction();
             var bar = groups[3];
             bar.blocksRaycasts = bar.interactable = show;
-            foreach (var ray in surfaces[3]) ray.enabled = show || (!swipeHidden && ray == topbarHoverSurface);
+            foreach (var ray in surfaces[3]) ray.enabled = show;
             float start = bar.alpha;
             topbarFade.Play(this, .15f, t => bar.alpha = Mathf.Lerp(start, show ? 1f : 0f, t));
         }
@@ -1086,8 +1100,7 @@ namespace ABPlayer
                 bool handle = handleFades.ContainsKey(groups[i]);
                 if (handle) FadeHandle(groups[i], itemVisible || (positionController && positionController.IsHoveredHandle(groups[i])), duration);
                 foreach (var ray in surfaces[i])
-                    ray.enabled = !settingsOverlay && !hideLeftRail && !hideComicTopBar && (itemVisible || (handle && ray.transform == chrome[i]) ||
-                        (InMediaView && isImmersiveUIMode && !swipeHidden && ray == topbarHoverSurface));
+                    ray.enabled = !settingsOverlay && !hideLeftRail && !hideComicTopBar && (itemVisible || (handle && ray.transform == chrome[i]));
             }
             float from = ChromeAlpha;
             float target = visible ? 1f : 0f;

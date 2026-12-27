@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using ABPlayer.SceneKit;
 using UnityEngine;
 using UnityEngine.XR;
 
@@ -31,12 +32,15 @@ namespace ABPlayer
         private OVRManager.FoveatedRenderingLevel priorFoveation;
         private bool priorDynamicFoveation;
         private bool hasPriorFoveation;
+        private FoveationConfig? lastAppliedFoveation;
+        private string lastFoveationSceneId;
         private bool started;
 
         private void OnEnable()
         {
             Instance = this;
             VirtualEnvironmentManager.EnvironmentChanged += OnEnvironmentChanged;
+            VirtualEnvironmentManager.TuningChanged += ApplyFoveation;
             FixedVenueAdapter.SeatChanged += ApplyResolution;
             OVRManager.VrFocusAcquired += ScheduleDisplayTiming;
             OVRManager.HMDMounted += ScheduleDisplayTiming;
@@ -48,7 +52,10 @@ namespace ABPlayer
         private void OnDisable()
         {
             VirtualEnvironmentManager.EnvironmentChanged -= OnEnvironmentChanged;
+            VirtualEnvironmentManager.TuningChanged -= ApplyFoveation;
             FixedVenueAdapter.SeatChanged -= ApplyResolution;
+            lastAppliedFoveation = null;
+            lastFoveationSceneId = null;
             _viewSub?.Dispose();
             _viewSub = null;
             if (eye && playbackNearClip > 0f) eye.nearClipPlane = playbackNearClip;
@@ -132,9 +139,9 @@ namespace ABPlayer
 
         private void OnEnvironmentChanged(VirtualEnvironmentDescriptor _) => ApplyFoveation();
 
-        // Keep Medium dynamic FFR on stereo eye buffers during 3D virtual environments (video screen & UI
-        // live on independent OVROverlay compositor quads unaffected by FFR), and Low dynamic FFR during
-        // passthrough video playback.
+        // Apply per-scene FFR (descriptor/manifest -> tuning.json override -> host default).
+        // Strictly honors any explicit scene choice (e.g. Off for high-frequency line-art venues)
+        // while keeping static Medium as the default for existing 3D virtual environments.
         private void ApplyFoveation()
         {
             if (Application.platform != RuntimePlatform.Android || OVRManager.display == null || !isActiveAndEnabled) return;
@@ -145,27 +152,37 @@ namespace ABPlayer
                 hasPriorFoveation = true;
             }
             var envMgr = VirtualEnvironmentManager.Instance;
-            bool envActiveOrEntering = VirtualEnvironmentManager.IsVirtualEnvironmentSelected ||
-                (envMgr && envMgr.TargetDescriptor && !envMgr.TargetDescriptor.isPassthrough);
-            // Keep Medium static FFR on stereo eye buffers during 3D virtual environments (video screen & UI
-            // live on independent OVROverlay compositor quads unaffected by FFR). Dynamic FFR drops to 0D
-            // between bursts and leaves zero headroom for single-frame UI redraws or 4K 3D GL preemptions.
+            var active = envMgr ? envMgr.ActiveDescriptor : null;
+            var target = envMgr && envMgr.TargetDescriptor ? envMgr.TargetDescriptor : active;
+            VirtualEnvironmentDescriptor envDesc = target && !target.isPassthrough
+                ? target
+                : (active && !active.isPassthrough ? active : null);
+            bool envActiveOrEntering = envDesc != null;
+            SceneFoveation sceneFov = SceneFoveation.Default;
             if (envActiveOrEntering)
             {
-                OVRManager.foveatedRenderingLevel = OVRManager.FoveatedRenderingLevel.Medium;
-                OVRManager.useDynamicFoveatedRendering = false;
+                var tuning = envDesc == active ? envMgr.ActiveTuning : null;
+                sceneFov = SceneFoveationRules.ResolveEffective(envDesc.EffectiveFoveation, tuning?.FoveationOverride);
             }
-            else if (!panelMode)
+            var resolved = SceneFoveationRules.Resolve(envActiveOrEntering, panelMode, sceneFov);
+            OVRManager.foveatedRenderingLevel = ToOvrFoveationLevel(resolved.Level);
+            OVRManager.useDynamicFoveatedRendering = resolved.Dynamic;
+            string sceneId = envDesc ? envDesc.id : VirtualEnvironmentDescriptor.PassthroughId;
+            if (!lastAppliedFoveation.HasValue || lastAppliedFoveation.Value != resolved || lastFoveationSceneId != sceneId)
             {
-                OVRManager.foveatedRenderingLevel = OVRManager.FoveatedRenderingLevel.Low;
-                OVRManager.useDynamicFoveatedRendering = true;
-            }
-            else
-            {
-                OVRManager.foveatedRenderingLevel = OVRManager.FoveatedRenderingLevel.Off;
-                OVRManager.useDynamicFoveatedRendering = false;
+                lastAppliedFoveation = resolved;
+                lastFoveationSceneId = sceneId;
+                Debug.Log($"[ABPlayerDisplay] Foveation -> {resolved} (scene={sceneId}, declared={sceneFov})");
             }
         }
+
+        private static OVRManager.FoveatedRenderingLevel ToOvrFoveationLevel(FoveationTier tier) => tier switch
+        {
+            FoveationTier.Low => OVRManager.FoveatedRenderingLevel.Low,
+            FoveationTier.Medium => OVRManager.FoveatedRenderingLevel.Medium,
+            FoveationTier.High => OVRManager.FoveatedRenderingLevel.High,
+            _ => OVRManager.FoveatedRenderingLevel.Off,
+        };
 
         public void ApplyGraphicsSettings(float eyeTextureScale)
         {

@@ -47,7 +47,7 @@ import org.json.JSONObject;
  *
  * Security invariants:
  * - Zero plaintext cookies written to disk or SharedPreferences.
- * - Never logs qrcode_key, SESSDATA, bili_jct, DedeUserID, Cookie, or Authorization.
+ * - Never logs qrcode_key, auth_code, access_key, access_token, refresh_token, SESSDATA, bili_jct, DedeUserID, Cookie, or Authorization.
  * - Enforces HTTPS for real *.bilibili.com hosts.
  */
 public final class BiliAccountBridge {
@@ -352,6 +352,25 @@ public final class BiliAccountBridge {
             String formBody,
             boolean binaryResponse,
             int timeoutMs) {
+        return startHttpRequestWithHeaders(
+                method, urlStr, cookieHeader, userAgent, referer, origin, formBody, binaryResponse, timeoutMs, "");
+    }
+
+    /**
+     * Extended non-blocking HTTP(S) request accepting optional extra headers serialized as a flat JSON object.
+     * Restricted security headers (Cookie, Host, Content-Length, Content-Type) in extraHeadersJson are ignored.
+     */
+    public static long startHttpRequestWithHeaders(
+            String method,
+            String urlStr,
+            String cookieHeader,
+            String userAgent,
+            String referer,
+            String origin,
+            String formBody,
+            boolean binaryResponse,
+            int timeoutMs,
+            String extraHeadersJson) {
         pruneExpiredRequests();
         final long reqId = NEXT_REQ_ID.getAndIncrement();
         final RequestState state = new RequestState(System.currentTimeMillis());
@@ -363,7 +382,7 @@ public final class BiliAccountBridge {
                     return;
                 }
                 String resultJson = executeHttpRequest(
-                        state, method, urlStr, cookieHeader, userAgent, referer, origin, formBody, binaryResponse, timeoutMs);
+                        state, method, urlStr, cookieHeader, userAgent, referer, origin, formBody, binaryResponse, timeoutMs, extraHeadersJson);
                 synchronized (state) {
                     if (state.cancelled.get()) {
                         REQUESTS.remove(reqId, state);
@@ -445,7 +464,8 @@ public final class BiliAccountBridge {
             String origin,
             String formBody,
             boolean binaryResponse,
-            int timeoutMs) {
+            int timeoutMs,
+            String extraHeadersJson) {
         JSONObject out = new JSONObject();
         HttpURLConnection conn = null;
         try {
@@ -501,6 +521,7 @@ public final class BiliAccountBridge {
             if (cookieHeader != null && !cookieHeader.isEmpty() && isAllowedCookieHost(urlStr)) {
                 conn.setRequestProperty("Cookie", cookieHeader);
             }
+            applyExtraHeaders(conn, extraHeadersJson);
             if ("POST".equals(method)) {
                 if (state.cancelled.get()) {
                     return "{\"ok\":false,\"statusCode\":0,\"error\":\"cancelled\",\"body\":\"\",\"setCookies\":[]}";
@@ -586,6 +607,70 @@ public final class BiliAccountBridge {
                 } catch (Exception ignored) { }
             }
         }
+    }
+
+    private static void applyExtraHeaders(HttpURLConnection conn, String extraHeadersJson) {
+        if (conn == null || extraHeadersJson == null || extraHeadersJson.isEmpty()) {
+            return;
+        }
+        JSONObject obj;
+        try {
+            obj = new JSONObject(extraHeadersJson);
+        } catch (Exception ignored) {
+            return;
+        }
+        java.util.Iterator<String> keys = obj.keys();
+        while (keys.hasNext()) {
+            String rawKey = keys.next();
+            if (rawKey == null || obj.isNull(rawKey)) continue;
+            String key = rawKey.trim();
+            if (!isValidHeaderName(key) || isRestrictedExtraHeader(key)) continue;
+            Object rawVal = obj.opt(rawKey);
+            if (!(rawVal instanceof String)) continue;
+            String val = (String) rawVal;
+            if (val.isEmpty() || hasControlChars(val)) continue;
+            try {
+                conn.setRequestProperty(key, val);
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private static boolean isRestrictedExtraHeader(String key) {
+        return key.equalsIgnoreCase("Cookie")
+                || key.equalsIgnoreCase("Host")
+                || key.equalsIgnoreCase("Content-Length")
+                || key.equalsIgnoreCase("Content-Type")
+                || key.equalsIgnoreCase("Transfer-Encoding")
+                || key.equalsIgnoreCase("Authorization")
+                || key.equalsIgnoreCase("Proxy-Authorization")
+                || key.equalsIgnoreCase("User-Agent")
+                || key.equalsIgnoreCase("Referer")
+                || key.equalsIgnoreCase("Origin")
+                || key.equalsIgnoreCase("Connection")
+                || key.equalsIgnoreCase("Upgrade")
+                || key.equalsIgnoreCase("Expect");
+    }
+
+    private static boolean isValidHeaderName(String name) {
+        if (name == null || name.isEmpty() || name.length() > 128) return false;
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-' || c == '_' || c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    private static boolean hasControlChars(String s) {
+        if (s == null) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if ((c < 0x20 && c != '\t') || c == 0x7F) return true;
+        }
+        return false;
     }
 
     private static boolean isAllowedEndpointUrl(String urlStr) {

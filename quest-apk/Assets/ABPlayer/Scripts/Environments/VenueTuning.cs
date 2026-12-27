@@ -224,9 +224,13 @@ namespace ABPlayer
         public float? screenScale; // null => derive from prefab FixedScreen.localScale.x / Width
         public float? screenCurveRadius; // null => use scene default (0 = flat, >0 = concave radius in metres)
         public float? freeScreenMaxDistance; // null => use scene/host default (3.0m) when unlocking free screen
+        public string foveation; // null => inherit descriptor/manifest; "off"/"low"/"medium"/"high"/"lowDynamic"/"mediumDynamic"/"highDynamic"/"default"
         public ComicTuning comic = new();
         public AudienceTuning audience = new();
         public WingTuning wing = new();
+
+        public SceneFoveation? FoveationOverride =>
+            SceneFoveationRules.TryParse(foveation, out var parsed) ? parsed : (SceneFoveation?)null;
 
         static readonly JsonSerializerSettings PopulateSettings = new()
         {
@@ -239,9 +243,24 @@ namespace ABPlayer
         {
             var result = new VenueTuning();
             ApplyJson(result, embeddedJson, "embedded");
+            SanitizeFoveation(result, null, "embedded");
+            string embeddedFoveation = result.foveation;
             ApplyJson(result, sidecarJson, "sidecar");
+            SanitizeFoveation(result, embeddedFoveation, "sidecar");
             result.SanitizeAndClamp();
             return result;
+        }
+
+        static void SanitizeFoveation(VenueTuning target, string fallback, string source)
+        {
+            if (target.foveation == null) return;
+            if (SceneFoveationRules.TryParse(target.foveation, out var parsed))
+            {
+                target.foveation = SceneFoveationRules.FormatCanonical(parsed);
+                return;
+            }
+            Debug.LogWarning($"[VenueTuning] Ignored invalid {source} foveation value '{target.foveation}'");
+            target.foveation = fallback;
         }
 
         public static string SidecarPath(string packagesRoot, VirtualEnvironmentDescriptor descriptor)
@@ -365,6 +384,12 @@ namespace ABPlayer
                 freeScreenMaxDistance = float.IsFinite(d) && d > 0f
                     ? Mathf.Clamp(d, ScreenCurvatureRules.MinVenueFreeScreenMaxDistance, ScreenCurvatureRules.MaxVenueFreeScreenMaxDistance)
                     : (float?)null;
+            }
+            if (foveation != null)
+            {
+                foveation = SceneFoveationRules.TryParse(foveation, out var parsedFov)
+                    ? SceneFoveationRules.FormatCanonical(parsedFov)
+                    : null;
             }
             comic ??= new ComicTuning();
             comic.SanitizeAndClamp();

@@ -473,26 +473,29 @@ namespace ABPlayer
             float modeRight = searchX - gap;
             if (extModes.Count > 0)
             {
-                float moreReserve = 108f + gap;
+                float actionReserve = extModes.Count > 1 ? 108f + gap : 0f;
                 int shown = 0;
                 for (int i = 0; i < extModes.Count; i++)
                 {
                     var m = extModes[i];
                     string lbl = m.DisplayName;
                     float w = Mathf.Clamp(lbl.Length * Style.labelSize + 30f, 82f, 168f);
-                    bool needMore = i < extModes.Count - 1 && left + w + moreReserve > modeRight;
-                    if (needMore || left + w > modeRight) break;
+                    if (left + w + actionReserve > modeRight) break;
                     string captured = m.Id;
                     At(header, lbl, () => SelectExternalMode(captured), left, y, w, height, captured == extModeId);
                     left += w + gap;
                     shown++;
                 }
-                if (shown < extModes.Count)
+                if (extModes.Count > 1)
                 {
-                    var opts = extModes.Select(m => (m.Id, m.DisplayName)).ToArray();
-                    bool selectedHidden = extModes.FindIndex(m => m.Id == extModeId) >= shown;
-                    string moreLbl = selectedHidden ? (CurrentExternalMode()?.DisplayName ?? "更多") : "更多";
-                    At(header, moreLbl, () => Choose("选择来源模式", opts, extModeId, id => { ClosePopup(); SelectExternalMode(id); }), left, y, 108f, height, selectedHidden);
+                    bool overflow = shown < extModes.Count;
+                    bool selectedHidden = overflow && extModes.FindIndex(m => m.Id == extModeId) >= shown;
+                    string actionLbl = overflow
+                        ? (selectedHidden ? (CurrentExternalMode()?.DisplayName ?? "更多") : "更多")
+                        : "排序";
+                    float actionW = overflow ? 108f : 86f;
+                    var modeBtn = At(header, actionLbl, () => OpenExternalModeMenu(), left, y, actionW, height, selectedHidden);
+                    modeBtn.name = overflow ? "更多来源模式" : "排序子源";
                 }
             }
             else if (State.Loading)
@@ -623,7 +626,11 @@ namespace ABPlayer
 
         void SelectExternalMode(string modeId)
         {
-            if (string.IsNullOrEmpty(modeId) || modeId == extModeId) return;
+            if (string.IsNullOrEmpty(modeId)) return;
+            string epId = Network.ExternalSources.ActiveEndpoint?.Id ?? "";
+            if (!string.IsNullOrEmpty(epId))
+                Network.ExternalSources.SetSavedMode(epId, modeId);
+            if (modeId == extModeId) return;
             ResetExternalFilters();
             extModeId = modeId;
             extChannelId = "";
@@ -674,6 +681,11 @@ namespace ABPlayer
 
             float y = 78f;
             var active = store.ActiveEndpoint;
+            void Move(string id, int step)
+            {
+                store.MoveEndpoint(id, step);
+                OpenExternalEndpointMenu();
+            }
             for (int i = 0; i < eps.Count; i++)
             {
                 var ep = eps[i];
@@ -686,9 +698,11 @@ namespace ABPlayer
                 {
                     ClosePopup();
                     store.SelectEndpoint(capturedId);
-                }, 24f, y, panelW - 48f, 52f, isCur);
+                }, 24f, y, panelW - (eps.Count > 1 ? 264f : 48f), 52f, isCur);
                 var lbl = btn.GetComponentInChildren<TMP_Text>(true);
                 if (lbl) lbl.alignment = TextAlignmentOptions.MidlineLeft;
+                if (i > 0) At(panel, "上移", () => Move(capturedId, -1), panelW - 228f, y, 96f, 52f);
+                if (i + 1 < eps.Count) At(panel, "下移", () => Move(capturedId, 1), panelW - 120f, y, 96f, 52f);
                 y += 64f;
             }
 
@@ -712,6 +726,109 @@ namespace ABPlayer
                     });
                 }, 250f, footY, 176f, 48f);
             }
+
+            if (extModes.Count > 1)
+            {
+                float modeBtnX = store.HasRemoteEndpoint ? 442f : 250f;
+                At(panel, "排序当前子源", () => OpenExternalModeMenu(), modeBtnX, footY, 176f, 48f);
+            }
+        }
+
+        void OpenExternalModeMenu(float scrollY = 0f)
+        {
+            if (extModes.Count == 0) return;
+            var store = Network.ExternalSources;
+            string epId = store.ActiveEndpoint?.Id ?? "";
+            bool hasCustomOrder = !string.IsNullOrEmpty(epId) && store.HasSavedModeOrder(epId);
+            float panelW = Style.panel.x - 2f * Style.inset;
+            const float rowPitch = 62f;
+            float contentH = Mathf.Max(1, extModes.Count) * rowPitch;
+            float footH = hasCustomOrder ? 74f : 20f;
+            float maxH = Mathf.Max(260f, Style.panel.y - 36f);
+            float h = Mathf.Min(maxH, 92f + contentH + footH);
+            float vpH = Mathf.Max(rowPitch, h - 84f - footH);
+
+            var panel = Popup("选择与排序子源", h);
+            var title = PanelText(panel, "Title", "选择来源模式（支持本地置顶、上移、下移并记住上次选择）", Style.labelSize, Style.ink);
+            Box(title.rectTransform, 24f, 14f, panelW - 180f, 48f);
+
+            var vp = Rect(panel, "ModeListViewport");
+            Box(vp, 24f, 76f, panelW - 48f, vpH);
+            Surface(vp, Color.clear, true);
+            vp.gameObject.AddComponent<RectMask2D>().softness = new Vector2Int(0, 8);
+            var scroll = vp.gameObject.AddComponent<ScrollRect>();
+            scroll.horizontal = false;
+            scroll.viewport = vp;
+            scroll.movementType = ScrollRect.MovementType.Clamped;
+            scroll.scrollSensitivity = 36f;
+
+            var content = Rect(vp, "ModeListContent");
+            content.anchorMin = new Vector2(0f, 1f);
+            content.anchorMax = content.pivot = new Vector2(1f, 1f);
+            content.sizeDelta = new Vector2(0f, contentH);
+            scroll.content = content;
+
+            float rowW = panelW - 48f;
+            bool multi = extModes.Count > 1;
+            float labelW = multi ? Mathf.Max(220f, rowW - 316f) : rowW;
+
+            void Move(string modeId, int targetIndex)
+            {
+                if (string.IsNullOrEmpty(epId)) return;
+                float currentScroll = scroll && scroll.content ? scroll.content.anchoredPosition.y : 0f;
+                if (!store.MoveMode(epId, extModes, modeId, targetIndex)) return;
+                if (visible && InExternalSource && header)
+                {
+                    Clear(header);
+                    BuildToolbar();
+                }
+                OpenExternalModeMenu(currentScroll);
+            }
+
+            for (int i = 0; i < extModes.Count; i++)
+            {
+                var m = extModes[i];
+                bool isCur = m.Id == extModeId;
+                float y = i * rowPitch;
+                string capturedId = m.Id;
+                int capturedIdx = i;
+                var btn = At(content, m.DisplayName, () =>
+                {
+                    ClosePopup();
+                    SelectExternalMode(capturedId);
+                }, 0f, y, labelW, 52f, isCur);
+                var lbl = btn.GetComponentInChildren<TMP_Text>(true);
+                if (lbl) lbl.alignment = TextAlignmentOptions.MidlineLeft;
+                if (multi)
+                {
+                    if (i > 0)
+                    {
+                        var topBtn = At(content, "置顶", () => Move(capturedId, 0), rowW - 304f, y, 92f, 52f);
+                        topBtn.name = "置顶_" + capturedId;
+                        var upBtn = At(content, "上移", () => Move(capturedId, capturedIdx - 1), rowW - 200f, y, 92f, 52f);
+                        upBtn.name = "上移_" + capturedId;
+                    }
+                    if (i + 1 < extModes.Count)
+                    {
+                        var downBtn = At(content, "下移", () => Move(capturedId, capturedIdx + 1), rowW - 96f, y, 92f, 52f);
+                        downBtn.name = "下移_" + capturedId;
+                    }
+                }
+            }
+
+            float maxScroll = Mathf.Max(0f, contentH - vpH);
+            content.anchoredPosition = new Vector2(0f, Mathf.Clamp(scrollY, 0f, maxScroll));
+
+            if (hasCustomOrder)
+            {
+                At(panel, "恢复默认顺序", () =>
+                {
+                    store.ClearModeOrder(epId);
+                    ClosePopup();
+                    RefreshExternal(forceMetadata: true);
+                    Feedback("已恢复该插件默认子源顺序");
+                }, 24f, h - 62f, 196f, 48f);
+            }
         }
 
         IEnumerator BrowseExternal(CatalogBrowseState state, string cursor, Action<CatalogPage> done)
@@ -734,14 +851,25 @@ namespace ABPlayer
                 }
                 extModes.Clear();
                 if (modes != null) extModes.AddRange(modes);
+                string epId = Network.ExternalSources.ActiveEndpoint?.Id ?? "";
+                Network.ExternalSources.ApplyModeOrder(epId, extModes);
                 extModesLoaded = true;
                 if (extModes.Count == 0)
                 {
                     done?.Invoke(new CatalogPage { Message = "该外部源未返回可用的视频模式" });
                     yield break;
                 }
-                if (string.IsNullOrEmpty(extModeId) || !extModes.Any(m => m.Id == extModeId))
-                    extModeId = extModes[0].Id;
+                string resolvedMode = ExternalSourceRules.ResolveActiveModeId(
+                    extModes.Select(m => m.Id).ToList(),
+                    extModeId,
+                    Network.ExternalSources.GetSavedMode(epId));
+                if (resolvedMode != extModeId)
+                {
+                    extModeId = resolvedMode;
+                    extChannelId = "";
+                    extChannels.Clear();
+                    extChannelsLoaded = false;
+                }
                 needToolbarRebuild = true;
             }
 

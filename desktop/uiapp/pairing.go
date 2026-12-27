@@ -144,7 +144,11 @@ func (a *App) pairSelectionForSelectionLocked(pushAvm, pushSpatial, pushBili, pu
 	}
 	if pushBili && a.biliSession.LoggedIn {
 		s.account = a.biliSession.Mid
-		s.cookie = sha256.Sum256([]byte(a.biliSession.CookieHeader))
+		if a.biliSession.AccessKey != "" {
+			s.cookie = sha256.Sum256([]byte(a.biliSession.CookieHeader + "\x00" + a.biliSession.AccessKey))
+		} else {
+			s.cookie = sha256.Sum256([]byte(a.biliSession.CookieHeader))
+		}
 	}
 	if pushExternal {
 		if origin, ok := syncpush.ValidateExternalOrigin(a.settings.ExternalSource.Origin); ok {
@@ -545,6 +549,7 @@ func (a *App) checkedPayloadWithSelectionLocked(item string, customSel *syncSele
 	case "avm", "avm-sync":
 		p.SpatialOrigin = ""
 		p.BilibiliCookie = ""
+		p.BilibiliAccessKey = ""
 		p.ExtSourceOrigin, p.ExtSourceName, p.ExtSourceDial, p.ExtSourceAuth, p.ExtSourceSecret = "", "", "", "", ""
 		p.CloudDrives, p.CloudDriveEnabled, p.EmbyServers, p.EmbyEnabled = nil, nil, nil, nil
 	case "spatial":
@@ -552,6 +557,7 @@ func (a *App) checkedPayloadWithSelectionLocked(item string, customSel *syncSele
 		p.AvmToken = ""
 		p.AvmEnabled = nil
 		p.BilibiliCookie = ""
+		p.BilibiliAccessKey = ""
 		p.ExtSourceOrigin, p.ExtSourceName, p.ExtSourceDial, p.ExtSourceAuth, p.ExtSourceSecret = "", "", "", "", ""
 		p.CloudDrives, p.CloudDriveEnabled, p.EmbyServers, p.EmbyEnabled = nil, nil, nil, nil
 	case "bilibili":
@@ -571,6 +577,7 @@ func (a *App) checkedPayloadWithSelectionLocked(item string, customSel *syncSele
 		// A new headset or LAN scan cannot be assumed to have received the
 		// shared AVM token. Send both endpoints, never the user's cookies.
 		p.BilibiliCookie = ""
+		p.BilibiliAccessKey = ""
 		p.ExtSourceOrigin, p.ExtSourceName, p.ExtSourceDial, p.ExtSourceAuth, p.ExtSourceSecret = "", "", "", "", ""
 		p.CloudDrives, p.CloudDriveEnabled, p.EmbyServers, p.EmbyEnabled = nil, nil, nil, nil
 		if !a.settings.SpatialSyncPending || !a.sameLibraryLocked() || p.AvmOrigin != a.localAvmOriginLocked() ||
@@ -715,11 +722,26 @@ func (a *App) beginPairingCore(item string, customSel *syncSelection) {
 	a.pushStatus = "正在核对连接设置…"
 	a.lastPairSerial = serial
 	client := a.adbClient
+	target := *d
+	checkWiFi := !a.settings.Staging() && len(a.lanAddrs) > 1 && a.settings.PinnedLAN(a.lanAddrs).IP == ""
 	a.mu.Unlock()
 	a.invalidate()
 
 	go func() {
 		defer cancel()
+		// The user may have switched USB targets or Wi-Fi since the last hardware poll.
+		if checkWiFi {
+			wifi := client.WiFiPrefix(ctx, target)
+			a.mu.Lock()
+			if gen != a.activePairingGen {
+				a.mu.Unlock()
+				return
+			}
+			if wifi.IsValid() {
+				a.wifiSerial, a.wifiPrefix = serial, wifi
+			}
+			a.mu.Unlock()
+		}
 		a.refreshBindings(ctx, true)
 		saveErr := a.persistSettings()
 		a.mu.Lock()
@@ -891,6 +913,13 @@ func (a *App) finishPairing(gen uint64, ack syncpush.AckResult, err error) {
 			failed = append(failed, "Emby")
 		}
 		kind, msg = "warn", "部分失败（partial）· "+strings.Join(failed, "、")+"未保存或未通过验证"
+		if len(failed) == 1 && ack.Results.Avm.Failed() {
+			if ack.Results.Avm.Verified {
+				msg = "电脑连接验证通过，但头显保存失败"
+			} else if !a.settings.Staging() && a.resolvedAvmOriginLocked() == a.localAvmOriginLocked() {
+				msg = "电脑连接验证失败（" + a.activeLANIPLocked() + "），请核对「设置 → 同步网卡」"
+			}
+		}
 		if strings.Contains(ack.Message, "升级") ||
 			(ack.Results.CloudDrive != nil && strings.Contains(ack.Results.CloudDrive.Message, "升级")) ||
 			(ack.Results.Emby != nil && strings.Contains(ack.Results.Emby.Message, "升级")) {

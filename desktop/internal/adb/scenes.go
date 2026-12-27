@@ -41,10 +41,12 @@ type Scene struct {
 	Damaged   bool   `json:"-"`
 	// Only direct copies on the headset may retain a localized filename.
 	deviceFile string
+	rootCopy   bool
 }
 
 type sceneCatalog struct {
 	CreatorPackageVersion int     `json:"creator_package_version,omitempty"`
+	RootScenePackages     bool    `json:"root_scene_packages,omitempty"`
 	Protocol              int     `json:"protocol_version"`
 	Version               int     `json:"scene_protocol_version"`
 	Package               string  `json:"android_package"`
@@ -240,7 +242,17 @@ func (st sceneStore) listFull() (sceneCatalog, []Scene, error) {
 	var script strings.Builder
 	for _, s := range scenes {
 		if s.External {
-			fmt.Fprintf(&script, "if [ -f %[1]s.abscene ]; then h=$(head -c 8 %[1]s.abscene | sha256sum) && sum=$(sha256sum %[1]s.abscene) && sz=$(wc -c < %[1]s.abscene) && printf 'bundle %%s %%s %%s\\n' \"${h%%%% *}\" \"${sum%%%% *}\" \"$sz\" || exit 1; elif [ -f %[1]s.part ]; then echo partial; else echo missing; fi\n", s.ID)
+			const probe = "[ -f %[1]s ]; then h=$(head -c 8 %[1]s | sha256sum) && sum=$(sha256sum %[1]s) && sz=$(wc -c < %[1]s) && printf '%[2]s %%s %%s %%s\\n' \"${h%%%% *}\" \"${sum%%%% *}\" \"$sz\" || exit 1; "
+			canonical := s.shellPath()
+			script.WriteString("if ")
+			if index.RootScenePackages && localizedSceneFile(s.Title+".abscene") {
+				s.deviceFile = s.Title + ".abscene"
+				fmt.Fprintf(&script, "[ ! -s %s ] && ", canonical)
+				fmt.Fprintf(&script, probe, s.shellPath(), "localized")
+				script.WriteString("elif ")
+			}
+			fmt.Fprintf(&script, probe, canonical, "bundle")
+			fmt.Fprintf(&script, "elif [ -f %s.part ]; then echo partial; else echo missing; fi\n", s.ID)
 		} else {
 			fmt.Fprintf(&script, "if [ -f %s.hidden ]; then echo hidden; else echo builtin; fi\n", s.ID)
 		}
@@ -264,7 +276,13 @@ func (st sceneStore) listFull() (sceneCatalog, []Scene, error) {
 		case s.External && len(fields) == 1 && fields[0] == "missing":
 		case s.External && len(fields) == 1 && fields[0] == "partial":
 			s.Damaged = true
-		case s.External && len(fields) == 4 && fields[0] == "bundle" && sceneDigest.MatchString(fields[1]) && sceneDigest.MatchString(fields[2]):
+		case s.External && len(fields) == 4 && (fields[0] == "bundle" || fields[0] == "localized") && sceneDigest.MatchString(fields[1]) && sceneDigest.MatchString(fields[2]):
+			if fields[0] == "localized" {
+				if !index.RootScenePackages || !localizedSceneFile(s.Title+".abscene") {
+					return sceneCatalog{}, nil, errors.New("无法识别头显场景文件名")
+				}
+				s.deviceFile = s.Title + ".abscene"
+			}
 			size, convErr := strconv.ParseInt(fields[3], 10, 64)
 			if convErr != nil || size < 0 {
 				return sceneCatalog{}, nil, errors.New("无法识别头显场景状态")
@@ -277,7 +295,7 @@ func (st sceneStore) listFull() (sceneCatalog, []Scene, error) {
 			return sceneCatalog{}, nil, errors.New("无法识别头显场景状态")
 		}
 	}
-	creators, err := st.listCreators(index.Unity, seenIDs)
+	creators, err := st.listCreators(index, seenIDs)
 	if err != nil {
 		return sceneCatalog{}, nil, err
 	}
@@ -285,16 +303,25 @@ func (st sceneStore) listFull() (sceneCatalog, []Scene, error) {
 	return index, scenes, nil
 }
 
-var listCreatorsScript = fmt.Sprintf(`if [ -d Creators ]; then
-for f in Creators/*.abscene; do
+func listCreatorsScript(includeRoot bool) string {
+	globs := "Creators/*.abscene"
+	if includeRoot {
+		globs += " ./*.abscene"
+	}
+	return fmt.Sprintf(`for f in %s; do
   [ -f "$f" ] || continue
-  b=${f#Creators/}; id=${b%%.abscene}
+  b=${f##*/}; id=${b%%.abscene}
+  kind=creator
+  case "$f" in ./*)
+    case "$id" in *[!a-z0-9-]*) kind=root;; *) continue;; esac
+  ;; esac
   h=$(head -c 8 "$f" | sha256sum) && sz=$(wc -c < "$f") || exit 1
   if [ "${h%%%% *}" = "%x" ]; then
     case "$id" in *[!a-z0-9-]*) id="@$(printf '%%s' "$b" | base64 | tr -d '\r\n')";; esac
     header=$(head -c %d "$f" | base64 | tr -d '\r\n')
-    printf 'creator %%s packed %%s %%s\n' "$id" "$sz" "$header"
+    printf '%%s %%s packed %%s %%s\n' "$kind" "$id" "$sz" "$header"
   else
+    [ "$kind" = creator ] || continue
     case "$id" in ''|*[!a-z0-9-]*) continue;; esac
     sum=$(sha256sum "$f") || exit 1
     printf 'creator %%s %%s %%s %%s\n' "$id" "${h%%%% *}" "${sum%%%% *}" "$sz"
@@ -305,11 +332,11 @@ for f in Creators/*.json; do
   b=${f#Creators/}; id=${b%%.json}
   case "$id" in ''|*[!a-z0-9-]*) continue;; esac
   [ -f "Creators/$id.abscene" ] || printf 'creator %%s missing\n' "$id"
-done
-fi`, sha256.Sum256([]byte(creatorMagic)), maxCreatorProbe)
+done`, globs, sha256.Sum256([]byte(creatorMagic)), maxCreatorProbe)
+}
 
-func (st sceneStore) listCreators(unityVersion string, officialIDs map[string]bool) ([]Scene, error) {
-	out, err := st.shell(listCreatorsScript)
+func (st sceneStore) listCreators(index sceneCatalog, officialIDs map[string]bool) ([]Scene, error) {
+	out, err := st.shell(listCreatorsScript(index.RootScenePackages))
 	if err != nil {
 		return nil, err
 	}
@@ -318,42 +345,62 @@ func (st sceneStore) listCreators(unityVersion string, officialIDs map[string]bo
 		return nil, nil
 	}
 	var result []Scene
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	for _, rawLine := range strings.Split(trimmed, "\n") {
 		if len(result) >= maxCreatorScenes {
 			break
 		}
 		fields := strings.Fields(rawLine)
-		if len(fields) < 3 || fields[0] != "creator" {
+		if len(fields) < 3 {
+			continue
+		}
+		rootCopy := fields[0] == "root" && index.RootScenePackages
+		if !rootCopy && fields[0] != "creator" {
 			continue
 		}
 		id := fields[1]
 		if len(fields) == 5 && fields[2] == "packed" && strings.HasPrefix(id, "@") {
 			file := decodeSceneFilename(id[1:])
+			if rootCopy {
+				for _, s := range index.Scenes {
+					if s.External && file == s.Title+".abscene" {
+						file = ""
+						break
+					}
+				}
+			}
 			if file == "" {
 				continue
 			}
-			item := st.packedStatus(Scene{deviceFile: file, External: true, Creator: true}, fields[3], fields[4], unityVersion)
-			if item.ID != "" && !seen[item.ID] && !officialIDs[item.ID] {
-				seen[item.ID] = true
-				result = append(result, item)
+			item := st.packedStatus(Scene{deviceFile: file, rootCopy: rootCopy, External: true, Creator: true}, fields[3], fields[4], index.Unity)
+			if item.ID == "" || officialIDs[item.ID] {
+				continue
 			}
+			if i, duplicate := seen[item.ID]; duplicate {
+				// An empty placeholder has no manifest to claim the ID on the headset.
+				if item.Installed && result[i].Damaged && result[i].Bytes == 0 {
+					result[i] = item
+				}
+				continue
+			}
+			seen[item.ID] = len(result)
+			result = append(result, item)
 			continue
 		}
-		if !isValidDynamicSceneID(id) || officialIDs[id] || seen[id] {
+		if _, duplicate := seen[id]; rootCopy || !isValidDynamicSceneID(id) || officialIDs[id] || duplicate {
 			continue
 		}
-		seen[id] = true
+		seen[id] = len(result)
 		item := Scene{ID: id, Title: id, External: true, Creator: true}
 		if len(fields) == 5 && fields[2] == "packed" {
-			result = append(result, st.packedStatus(item, fields[3], fields[4], unityVersion))
+			result = append(result, st.packedStatus(item, fields[3], fields[4], index.Unity))
 			continue
 		}
 		manifestRaw, mErr := st.shell("head -c 8193 " + creatorFolder + "/" + id + ".json")
 		var spec creatorManifest
 		var specOK bool
 		if mErr == nil {
-			if parsed, pErr := parseCreatorManifest([]byte(manifestRaw), id, unityVersion); pErr == nil {
+			if parsed, pErr := parseCreatorManifest([]byte(manifestRaw), id, index.Unity); pErr == nil {
 				spec = parsed
 				specOK = true
 				item.Title = spec.Title
@@ -471,8 +518,12 @@ type importPlanItem struct {
 
 func planAutoImports(index sceneCatalog, current []Scene, files []string, onSkipBuiltin func(string)) ([]importPlanItem, error) {
 	byID := make(map[string]Scene, len(current))
+	creatorCount := 0
 	for _, s := range current {
 		byID[s.ID] = s
+		if s.Creator {
+			creatorCount++
+		}
 	}
 	localHints := map[string]localCatalogHint{}
 	seenFiles := map[string]bool{}
@@ -570,7 +621,14 @@ func planAutoImports(index sceneCatalog, current []Scene, files []string, onSkip
 		}
 
 		if item.target.Creator {
-			item.target.deviceFile = byID[item.target.ID].deviceFile
+			prev, exists := byID[item.target.ID]
+			item.target.deviceFile, item.target.rootCopy = prev.deviceFile, prev.rootCopy
+			if !exists {
+				creatorCount++
+				if creatorCount > maxCreatorScenes {
+					return nil, fmt.Errorf("头显最多支持 %d 个创作者场景，请减少本次选择或先移出不用的场景", maxCreatorScenes)
+				}
+			}
 		}
 		if seenTargets[item.target.ID] {
 			return nil, fmt.Errorf("本次选择了多个指向「%s」的场景包，请去重后再导入", item.target.Title)
@@ -597,7 +655,7 @@ func (st sceneStore) installOfficial(s Scene, absolute, digest string) error {
 	part := s.ID + ".part"
 	err := st.push(absolute, part)
 	if err == nil {
-		_, err = st.shell("sum=$(sha256sum " + part + ") && [ \"${sum%% *}\" = " + digest + " ] && touch " + part + " && mv -f " + part + " " + s.ID + ".abscene")
+		_, err = st.shell("sum=$(sha256sum " + part + ") && [ \"${sum%% *}\" = " + digest + " ] && touch " + part + " && mv -f " + part + " " + s.shellPath())
 	}
 	if err != nil {
 		_, _ = st.shell("rm -f " + part)
@@ -632,7 +690,7 @@ func (st sceneStore) installCreator(item importPlanItem) error {
 		_, err = st.shell("mv -f " + bundlePart + " " + bundleFinal + " && mv -f " + manifestPart + " " + manifestFinal)
 	}
 	if err == nil && item.target.deviceFile != "" {
-		_, err = st.shell("rm -f " + item.target.creatorShellPath())
+		_, err = st.shell("rm -f " + item.target.shellPath())
 	}
 	if err != nil {
 		_, _ = st.shell("rm -f " + bundlePart + " " + manifestPart)
@@ -719,10 +777,12 @@ func (st sceneStore) manage(change SceneChange) ([]Scene, error) {
 		switch {
 		case change.Action == ImportScene && s.External && !s.Creator:
 			installedDigest, err = st.install(s, change.File)
+		case change.Action == RemoveScene && s.deviceFile != "":
+			_, err = st.shell("rm -f " + s.shellPath())
 		case change.Action == RemoveScene && s.Creator:
-			_, err = st.shell("rm -f " + creatorFolder + "/" + s.ID + ".json " + s.creatorShellPath() + " " + creatorFolder + "/" + s.ID + ".part " + creatorFolder + "/" + s.ID + ".json.part")
+			_, err = st.shell("rm -f " + creatorFolder + "/" + s.ID + ".json " + s.shellPath() + " " + creatorFolder + "/" + s.ID + ".part " + creatorFolder + "/" + s.ID + ".json.part")
 		case change.Action == RemoveScene && s.External && (s.Installed || s.Damaged):
-			_, err = st.shell("rm -f " + s.ID + ".abscene " + s.ID + ".part")
+			_, err = st.shell("rm -f " + s.shellPath() + " " + s.ID + ".part")
 		case change.Action == RemoveScene && !s.External && s.Installed:
 			_, err = st.shell("touch " + s.ID + ".hidden")
 		case change.Action == RestoreScene && !s.External && !s.Installed:
@@ -741,13 +801,21 @@ func (st sceneStore) manage(change SceneChange) ([]Scene, error) {
 		if err != nil {
 			return nil, fmt.Errorf("无法确认结果，请刷新（%w）", err)
 		}
-		if change.Action == RemoveScene && s.Creator {
+		if change.Action == RemoveScene && s.External {
 			for _, item := range updated {
-				if item.ID == s.ID {
+				if item.ID != s.ID {
+					continue
+				}
+				if (item.Installed || item.Damaged) && item.shellPath() != s.shellPath() {
+					return updated, fmt.Errorf("「%s」还有同一 ID 的其他文件，请核对后再操作", s.Title)
+				}
+				if s.Creator {
 					return nil, errors.New("头显场景状态未按预期更新，请刷新")
 				}
 			}
-			return updated, nil
+			if s.Creator {
+				return updated, nil
+			}
 		}
 		for _, item := range updated {
 			if item.ID != s.ID || item.Damaged || item.Installed != (change.Action != RemoveScene) {

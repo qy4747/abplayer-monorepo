@@ -81,12 +81,35 @@ namespace ABPlayer
                 (TryReadLiveInt(row["live_status"], out long liveStatus) && liveStatus != 1)) return null;
             string author = LiveText(row, "uname", "username");
             string title = LiveText(row, "title", "room_title");
+            BilibiliMediaStats liveStats = null;
+            if (row["watched_show"] is JObject watched && (!TryReadBool(watched["switch"], out bool showWatched) || showWatched))
+            {
+                string small = TryReadString(watched["text_small"]).Trim();
+                long num = LiveNumber(watched["num"]);
+                if (num > 0 || (small.Length > 0 && small != "0" && small != "--"))
+                {
+                    liveStats = new BilibiliMediaStats
+                    {
+                        IsLive = true,
+                        IsLiveWatched = true,
+                        Views = num > 0 ? num : -1L,
+                        ViewsText = small
+                    };
+                }
+            }
+            if (liveStats == null)
+            {
+                long online = LiveNumber(row["online"]);
+                if (online > 0)
+                    liveStats = new BilibiliMediaStats { IsLive = true, IsLiveWatched = false, Views = online };
+            }
             return new CatalogMedia
             {
                 Source = "bilibili", Uri = LiveSite + id, Title = title.Length > 0 ? title : $"直播间 {id}",
                 Author = author.Length > 0 ? author : $"直播间 {id}",
                 AuthorMid = LiveNumber(row["uid"] ?? row["mid"]), Avatar = NormalizeImageUrl(LiveText(row, "face")),
                 Cover = NormalizeImageUrl(LiveText(row, "cover", "user_cover", "system_cover", "cover_from_user", "room_cover", "keyframe")),
+                BilibiliStats = liveStats,
                 Layout = "mono", Projection = "flat"
             };
         }

@@ -397,6 +397,73 @@ namespace ABPlayer
             return Math.Max(belowBarY, minAllowedY);
         }
 
+        /// <summary>
+        /// Returns whether a fixed venue should hide its built-in screen backing / housing
+        /// when the user unlocks the floating free screen.
+        /// </summary>
+        public static bool ShouldHideVenueScreenBacking(bool freeScreenUnlocked, bool paused) =>
+            freeScreenUnlocked && !paused;
+
+        /// <summary>
+        /// Resolves _BroadcastLive for venues whose shader uses it to lower a projection screen (camp),
+        /// black out an idle stage plate (concert), or toggle live studio tally/meters (studio).
+        /// Retracts camp/concert screen mattes when the user unlocks the free screen.
+        /// </summary>
+        public static bool ResolveVenueBroadcastLive(
+            bool isStudio,
+            bool isCamp,
+            bool isConcert,
+            bool isAudience,
+            bool seated,
+            bool venueActive,
+            bool hasMedia,
+            bool isVideoPlaying,
+            bool hasPhoto)
+        {
+            if (isStudio)
+                return venueActive && ((hasMedia && isVideoPlaying) || hasPhoto);
+            if (isCamp)
+                return seated;
+            if (isConcert)
+                return seated && hasMedia;
+            if (isAudience)
+                return venueActive && hasMedia;
+            return false;
+        }
+
+        /// <summary>
+        /// Object-space AABB enclosing the baked ScreenHousing geometry (black aperture, box and frame)
+        /// for built-in fixed venues that have complete background wall/street geometry behind it.
+        /// </summary>
+        public static bool TryGetCollapsibleScreenHousingBounds(
+            string venueId,
+            out float minX, out float minY, out float minZ,
+            out float maxX, out float maxY, out float maxZ)
+        {
+            switch (venueId)
+            {
+                case "exhibit-07":
+                case "table-08":
+                case "on-air":
+                    minX = -2.240f; minY = 0.515f; minZ = 4.020f;
+                    maxX = 2.240f; maxY = 3.105f; maxZ = 4.155f;
+                    return true;
+                case "rain-crossing":
+                    minX = -5.935f; minY = -0.695f; minZ = 10.660f;
+                    maxX = 5.935f; maxY = 6.165f; maxZ = 11.005f;
+                    return true;
+                case "lecture-301":
+                    // Includes the attached bottom status-LED box (y=[0.8495,0.8805]) while staying
+                    // strictly in front of the slatted maple wall (front face z=4.662).
+                    minX = -2.240f; minY = 0.848f; minZ = 4.530f;
+                    maxX = 2.240f; maxY = 3.465f; maxZ = 4.6615f;
+                    return true;
+                default:
+                    minX = minY = minZ = maxX = maxY = maxZ = 0f;
+                    return false;
+            }
+        }
+
         static float Clamp(float v, float min, float max) => v < min ? min : (v > max ? max : v);
     }
 }

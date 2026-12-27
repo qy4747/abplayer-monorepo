@@ -148,7 +148,7 @@ namespace ABPlayer
                 page.Items.Add(BuildCatalogMedia(
                     targetEp > 0 ? "ep" + targetEp : "ss" + info.SeasonId,
                     pgcUri, info.Title, info.Author,
-                    info.CoverUrl, info.AvatarUrl, info.DurationSeconds, info.Description));
+                    info.CoverUrl, info.AvatarUrl, info.DurationSeconds, info.Description, 0L, info.Stats?.Clone()));
                 page.Next = "";
                 yield break;
             }
@@ -158,7 +158,7 @@ namespace ABPlayer
             string canonical = $"https://www.bilibili.com/video/{info.Bvid}" + (pNum > 1 ? $"?p={pNum}" : "");
             page.Items.Add(BuildCatalogMedia(
                 info.Bvid, canonical, info.Title, info.Author,
-                info.CoverUrl, info.AvatarUrl, info.DurationSeconds, info.Description, info.AuthorMid));
+                info.CoverUrl, info.AvatarUrl, info.DurationSeconds, info.Description, info.AuthorMid, info.Stats?.Clone()));
             page.Next = "";
         }
 
@@ -215,8 +215,19 @@ namespace ABPlayer
                 string status = TryReadString(row["index_show"]);
                 if (badge.Length > 0) label += " · " + badge;
                 if (status.Length > 0) label += " · " + status;
+                string orderText = TryReadString(row["order"]).Trim();
+                string scoreText = TryReadString(row["score"]).Trim();
+                if (scoreText.Length == 0 && row["media_score"] is JObject mediaScore)
+                    scoreText = TryReadString(mediaScore["score"]).Trim();
+                var pgcStats = new BilibiliMediaStats
+                {
+                    IsPgc = true,
+                    ViewsText = orderText,
+                    ScoreText = scoreText
+                };
                 page.Items.Add(BuildCatalogMedia(key, "https://www.bilibili.com/bangumi/play/" + key,
-                    StripHtmlTags(TryReadString(row["title"])), label, TryReadString(row["cover"]), "", 0, ""));
+                    StripHtmlTags(TryReadString(row["title"])), label, TryReadString(row["cover"]), "", 0, "", 0L,
+                    pgcStats.HasAny ? pgcStats : null));
             }
         }
 
@@ -307,8 +318,21 @@ namespace ABPlayer
                     string cover = NormalizeImageUrl((string)row["pic"]);
                     string avatar = NormalizeImageUrl((string)row["upic"] ?? (string)row["pic"]);
                     string desc = (string)row["description"] ?? "";
+                    long searchPub = TryReadLong(row["pubdate"], out long parsedSearchPub) && parsedSearchPub > 0L ? parsedSearchPub : 0L;
+                    long searchDm = ReadStatCount(row["danmaku"]);
+                    if (searchDm < 0) searchDm = ReadStatCount(row["video_review"]);
+                    var searchStats = new BilibiliMediaStats
+                    {
+                        Views = ReadStatCount(row["play"]),
+                        Danmaku = searchDm,
+                        Replies = ReadStatCount(row["review"]),
+                        Likes = ReadStatCount(row["like"]),
+                        Favorites = ReadStatCount(row["favorites"]),
+                        PubDateUtc = searchPub
+                    };
                     page.Items.Add(BuildCatalogMedia(
-                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, desc, authorMid));
+                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, desc, authorMid,
+                        searchStats.HasAny ? searchStats : null));
                 }
             }
             int numPages = (int?)data?["numPages"] ?? 0;
@@ -320,36 +344,190 @@ namespace ABPlayer
 
         IEnumerator BrowseRecommend(int pageNum, CatalogPage page)
         {
-            int freshIdx = ++recommendFreshIdx;
-            string freshIdxStr = freshIdx.ToString(CultureInfo.InvariantCulture);
-            var qParams = new Dictionary<string, string>
+            int authSnap = AuthVersion;
+            if (LoggedIn && HasAppAccessKey && Time.unscaledTime >= appRecommendPausedUntil)
             {
-                ["fresh_type"] = "3",
-                ["version"] = "1",
-                ["ps"] = "16",
-                ["fresh_idx"] = freshIdxStr,
-                ["fresh_idx_1h"] = freshIdxStr
+                yield return BrowseRecommendApp(pageNum, page, authSnap);
+                if (AuthVersion != authSnap) yield break;
+                if (page.Items.Count > 0)
+                {
+                    page.Next = (pageNum + 1).ToString(CultureInfo.InvariantCulture);
+                    yield break;
+                }
+                page.Message = "";
+            }
+            yield return BrowseRecommendWeb(pageNum, page, authSnap);
+        }
+
+        IEnumerator BrowseRecommendApp(int pageNum, CatalogPage page, int authSnap)
+        {
+            string accessKey = GetAppAccessKey();
+            if (string.IsNullOrEmpty(accessKey)) yield break;
+
+            var qParams = BilibiliAppFeedRules.BuildAppRecommendParams(pageNum, accessKey);
+            string signedQuery = BilibiliAppFeedRules.SignAppParams(
+                qParams,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                out _);
+            string url = $"{AppOrigin}/x/v2/feed/index?{signedQuery}";
+            var headers = BilibiliAppFeedRules.BuildAppRecommendHeaders(
+                ResolveAppBuvid(),
+                Mid,
+                appSessionId,
+                GenerateAppTraceId());
+
+            JObject json = null;
+            long httpCode = 0;
+            yield return SendJsonGet(
+                url,
+                (j, c, _, __) => { json = j; httpCode = c; },
+                timeoutSec: 10,
+                refererOverride: "",
+                userAgentOverride: BilibiliAppFeedRules.AppUserAgent,
+                extraHeaders: headers,
+                sendCookies: false);
+
+            if (AuthVersion != authSnap) yield break;
+
+            int apiCode = TryReadInt(json?["code"], out int parsedCode) ? parsedCode : -1;
+            var itemsArr = apiCode == 0 ? (json?["data"] as JObject)?["items"] as JArray : null;
+            if (itemsArr != null)
+            {
+                var recentAids = new List<long>(itemsArr.Count);
+                foreach (var row in itemsArr.OfType<JObject>())
+                {
+                    var media = ParseAppRecommendMedia(row, out long aid);
+                    if (media == null) continue;
+                    page.Items.Add(media);
+                    if (aid > 0L) recentAids.Add(aid);
+                }
+                if (recentAids.Count > 0)
+                    BilibiliAppFeedRules.AppendRecentAids(recommendRecentAids, recentAids);
+            }
+
+            if (page.Items.Count > 0)
+            {
+                appRecommendConsecutiveFailures = 0;
+                yield break;
+            }
+
+            appRecommendConsecutiveFailures++;
+            float pauseSec = BilibiliAppFeedRules.ComputeAppFeedBackoffSeconds(httpCode, apiCode, appRecommendConsecutiveFailures);
+            if (pauseSec > 0f)
+                appRecommendPausedUntil = Time.unscaledTime + pauseSec;
+            Debug.LogWarning($"[BiliFeed] app_rcmd_fallback http={httpCode} code={apiCode} pauseSec={pauseSec:F0}");
+        }
+
+        CatalogMedia ParseAppRecommendMedia(JObject row, out long aid)
+        {
+            aid = 0L;
+            if (row == null) return null;
+            string cardGoto = TryReadString(row["card_goto"]).Trim();
+            string gotoKind = TryReadString(row["goto"]).Trim();
+            bool hasAdInfo = row["ad_info"] != null && row["ad_info"].Type != JTokenType.Null;
+            var canPlayTok = row["can_play"];
+            int canPlay = canPlayTok == null || canPlayTok.Type == JTokenType.Null
+                ? 1
+                : (TryReadInt(canPlayTok, out int parsedCanPlay) ? parsedCanPlay : 0);
+            if (!BilibiliAppFeedRules.ShouldKeepAppRecommendCard(cardGoto, gotoKind, hasAdInfo, canPlay))
+                return null;
+
+            var playerArgs = row["player_args"] as JObject;
+            var args = row["args"] as JObject;
+            if (!TryReadLong(playerArgs?["aid"], out aid) || aid <= 0L)
+            {
+                if (!TryReadLong(args?["aid"], out aid) || aid <= 0L)
+                {
+                    string paramStr = row["param"]?.ToString()?.Trim() ?? "";
+                    if (!long.TryParse(paramStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out aid) || aid <= 0L)
+                        aid = 0L;
+                }
+            }
+
+            string bvid = TryReadString(row["bvid"]).Trim();
+            if (string.IsNullOrEmpty(bvid) && aid > 0L)
+                bvid = BilibiliAppFeedRules.AvToBvid(aid);
+            if (string.IsNullOrEmpty(bvid)) return null;
+
+            string title = StripHtmlTags(TryReadString(row["title"], bvid));
+            var descButton = row["desc_button"] as JObject;
+            string rawAuthor = TryReadString(args?["up_name"]).Trim();
+            if (string.IsNullOrEmpty(rawAuthor))
+                rawAuthor = TryReadString(descButton?["text"]).Trim();
+            string author = string.IsNullOrEmpty(rawAuthor) ? "B站UP主" : rawAuthor;
+
+            long authorMid = TryReadLong(args?["up_id"], out long parsedMid) && parsedMid > 0L ? parsedMid : 0L;
+            if (authorMid <= 0L)
+                BilibiliAppFeedRules.TryExtractSpaceMid(TryReadString(descButton?["uri"]), out authorMid);
+
+            string cover = NormalizeImageUrl(TryReadString(row["cover"]));
+            var avatarObj = row["avatar"] as JObject;
+            string avatar = NormalizeImageUrl(TryReadString(avatarObj?["cover"]));
+            if (string.IsNullOrEmpty(avatar)) avatar = cover;
+
+            double dur = ParseDuration(playerArgs?["duration"]);
+            if (dur <= 0d) dur = ParseDuration(row["cover_right_text"]);
+            string desc = TryReadString(row["desc"]).Trim();
+
+            int icon1 = TryReadInt(row["cover_left_icon_1"], out int parsedIcon1) ? parsedIcon1 : 0;
+            int icon2 = TryReadInt(row["cover_left_icon_2"], out int parsedIcon2) ? parsedIcon2 : 0;
+            var metrics = BilibiliAppFeedRules.ParseAppCardMetrics(
+                TryReadString(row["cover_left_text_1"]), icon1, TryReadString(row["cover_left_1_content_description"]),
+                TryReadString(row["cover_left_text_2"]), icon2, TryReadString(row["cover_left_2_content_description"]));
+            var stats = new BilibiliMediaStats
+            {
+                Views = metrics.Views,
+                ViewsText = metrics.ViewsText,
+                Danmaku = metrics.Danmaku,
+                DanmakuText = metrics.DanmakuText
             };
+
+            return BuildCatalogMedia(
+                bvid,
+                "https://www.bilibili.com/video/" + bvid,
+                title,
+                author,
+                cover,
+                avatar,
+                dur,
+                desc,
+                authorMid,
+                stats.HasAny ? stats : null);
+        }
+
+        IEnumerator BrowseRecommendWeb(int pageNum, CatalogPage page, int authSnap)
+        {
+            int freshIdx = ++recommendFreshIdx;
+            var qParams = BilibiliAppFeedRules.BuildWebRecommendParams(pageNum, freshIdx, recommendRecentAids);
             JObject json = null;
             long httpCode = 0;
             yield return GetWbiJson("/x/web-interface/wbi/index/top/feed/rcmd", "/x/web-interface/index/top/rcmd", qParams,
                 (j, c) => { json = j; httpCode = c; });
 
+            if (AuthVersion != authSnap) yield break;
+
             var itemsArr = (json?["data"] as JObject)?["item"] as JArray;
             if (itemsArr != null)
             {
+                var recentAids = new List<long>(itemsArr.Count);
                 foreach (var row in itemsArr.OfType<JObject>())
                 {
                     string gotoKind = TryReadString(row["goto"], "av").Trim();
                     if (gotoKind.Length > 0 && gotoKind != "av") continue;
                     var media = ParseArchiveMedia(row);
-                    if (media != null) page.Items.Add(media);
+                    if (media == null) continue;
+                    page.Items.Add(media);
+                    if ((TryReadLong(row["id"], out long aid) || TryReadLong(row["aid"], out aid)) && aid > 0L)
+                        recentAids.Add(aid);
                 }
+                if (recentAids.Count > 0)
+                    BilibiliAppFeedRules.AppendRecentAids(recommendRecentAids, recentAids);
             }
 
             if (page.Items.Count == 0)
             {
-                yield return BrowsePopular(pageNum, page);
+                if (!LoggedIn)
+                    yield return BrowsePopular(pageNum, page);
                 if (page.Items.Count == 0 && string.IsNullOrEmpty(page.Message))
                     page.Message = FormatNetworkError(httpCode, "无法获取 B站推荐，点此重试");
                 yield break;
@@ -600,8 +778,25 @@ namespace ABPlayer
                     string title = StripHtmlTags((string)archive["title"] ?? bvid);
                     double dur = ParseDuration(archive["duration_text"]);
                     string desc = (string)archive["desc"] ?? "";
+                    var archiveStat = archive["stat"] as JObject;
+                    var moduleStat = modules?["module_stat"] as JObject;
+                    string dynPlayText = TryReadString(archiveStat?["play"]).Trim();
+                    string dynDmText = TryReadString(archiveStat?["danmaku"]).Trim();
+                    long dynPub = TryReadLong(authorMod?["pub_ts"], out long parsedDynPub) && parsedDynPub > 0L ? parsedDynPub : 0L;
+                    var dynStats = new BilibiliMediaStats
+                    {
+                        Views = ReadStatCount(archiveStat?["play"]),
+                        Danmaku = ReadStatCount(archiveStat?["danmaku"]),
+                        ViewsText = dynPlayText,
+                        DanmakuText = dynDmText,
+                        Replies = ReadStatCount((moduleStat?["comment"] as JObject)?["count"]),
+                        Likes = ReadStatCount((moduleStat?["like"] as JObject)?["count"]),
+                        Shares = ReadStatCount((moduleStat?["forward"] as JObject)?["count"]),
+                        PubDateUtc = dynPub
+                    };
                     page.Items.Add(BuildCatalogMedia(
-                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, desc, authorMid));
+                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, desc, authorMid,
+                        dynStats.HasAny ? dynStats : null));
                 }
             }
 
@@ -781,7 +976,8 @@ namespace ABPlayer
                         author = string.IsNullOrEmpty(author) ? FormatProgressHint(progress) : $"{author} · {FormatProgressHint(progress)}";
                     string uri = "https://www.bilibili.com/video/" + bvid + (watchPage > 1 ? "?p=" + watchPage : "");
                     string desc = (string)row["desc"] ?? "";
-                    var item = BuildCatalogMedia(bvid, uri, title, author, cover, avatar, dur, desc, authorMid);
+                    var watchStats = ParseArchiveStats(row["stat"] as JObject, row);
+                    var item = BuildCatalogMedia(bvid, uri, title, author, cover, avatar, dur, desc, authorMid, watchStats);
                     if (watchCid > 0) item.BilibiliCid = watchCid;
                     if (progress > 0 && (dur <= 0 || progress < dur - 2))
                         item.ResumeSeconds = progress;
@@ -792,7 +988,7 @@ namespace ABPlayer
             page.Next = "";
         }
 
-        public IEnumerator EnsureFavoriteFolders(Action<bool> done = null)
+        public IEnumerator EnsureFavoriteFolders(Action<bool> done = null, bool refresh = false)
         {
             if (!LoggedIn)
             {
@@ -847,7 +1043,7 @@ namespace ABPlayer
                 done?.Invoke(false);
                 yield break;
             }
-            if (favFoldersLoaded && favFoldersAuthVersion == authSnap && favoriteFolders.Count > 0)
+            if (!refresh && favFoldersLoaded && favFoldersAuthVersion == authSnap && favoriteFolders.Count > 0)
             {
                 done?.Invoke(true);
                 yield break;
@@ -902,6 +1098,7 @@ namespace ABPlayer
                     {
                         Id = id,
                         Title = ((string)row["title"] ?? "默认收藏夹").Trim(),
+                        Cover = NormalizeImageUrl((string)row["cover"]),
                         MediaCount = (int?)row["media_count"] ?? 0
                     });
                     addedThisPage++;
@@ -976,6 +1173,7 @@ namespace ABPlayer
                         {
                             Id = id,
                             Title = ((string)row["title"] ?? "默认收藏夹").Trim(),
+                            Cover = NormalizeImageUrl((string)row["cover"]),
                             MediaCount = (int?)row["media_count"] ?? 0
                         });
                     }
@@ -1004,7 +1202,7 @@ namespace ABPlayer
             done?.Invoke(false);
         }
 
-        IEnumerator BrowseAccountFavorites(string favFolderId, int pageNum, CatalogPage page, string keyword = "")
+        IEnumerator BrowseAccountFavorites(string favFolderId, int pageNum, CatalogPage page, string keyword = "", bool exactFolder = false)
         {
             if (!LoggedIn)
             {
@@ -1040,6 +1238,11 @@ namespace ABPlayer
                 favoriteFolders.Any(f => f.Id == requestedId))
             {
                 mediaId = requestedId;
+            }
+            else if (exactFolder)
+            {
+                page.Message = "收藏夹已变更，请返回刷新";
+                yield break;
             }
             else
             {
@@ -1094,8 +1297,24 @@ namespace ABPlayer
                     string avatar = NormalizeImageUrl((string)upper?["face"] ?? (string)row["cover"]);
                     double dur = ParseDuration(row["duration"]);
                     string intro = (string)row["intro"] ?? "";
-                    page.Items.Add(BuildCatalogMedia(
-                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, intro, authorMid));
+                    var cnt = row["cnt_info"] as JObject;
+                    long favReply = ReadStatCount(cnt?["reply"]);
+                    long favPub = TryReadLong(row["pubtime"], out long parsedFavPub) && parsedFavPub > 0L ? parsedFavPub : 0L;
+                    var favStats = new BilibiliMediaStats
+                    {
+                        Views = ReadStatCount(cnt?["play"]),
+                        Danmaku = ReadStatCount(cnt?["danmaku"]),
+                        // fav/resource/list often returns 0 for reply even on active videos; only trust positive values.
+                        Replies = favReply > 0L ? favReply : -1L,
+                        Likes = ReadStatCount(cnt?["thumb_up"]),
+                        Favorites = ReadStatCount(cnt?["collect"]),
+                        PubDateUtc = favPub
+                    };
+                    var favorite = BuildCatalogMedia(
+                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, intro, authorMid,
+                        favStats.HasAny ? favStats : null);
+                    favorite.BilibiliPartCount = TryReadInt(row["page"], out int parts) ? parts : 0;
+                    page.Items.Add(favorite);
                 }
             }
 
@@ -1249,10 +1468,18 @@ namespace ABPlayer
                     string cover = NormalizeImageUrl(TryReadString(row["pic"]));
                     double dur = ParseDuration(row["length"]);
                     string desc = TryReadString(row["description"]);
+                    long upCreated = TryReadLong(row["created"], out long parsedCreated) && parsedCreated > 0L ? parsedCreated : 0L;
+                    var upStats = new BilibiliMediaStats
+                    {
+                        Views = ReadStatCount(row["play"]),
+                        Danmaku = ReadStatCount(row["video_review"]),
+                        Replies = ReadStatCount(row["comment"]),
+                        PubDateUtc = upCreated
+                    };
                     page.Items.Add(BuildCatalogMedia(
                         bvid, "https://www.bilibili.com/video/" + bvid, title, author,
                         cover, !string.IsNullOrEmpty(fallbackAvatar) ? fallbackAvatar : cover,
-                        dur, desc, rowMid));
+                        dur, desc, rowMid, upStats.HasAny ? upStats : null));
                 }
             }
 

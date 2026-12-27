@@ -235,6 +235,7 @@ namespace ABPlayer
                 case "mist-meadow-wheat": return 4;
                 case "mist-meadow": return 5;
                 case "exhibit-07": return 6;
+                case "ktv":
                 case "table-08": return 7;
                 case "on-air": return 8;
                 case "rain-crossing": return 9;

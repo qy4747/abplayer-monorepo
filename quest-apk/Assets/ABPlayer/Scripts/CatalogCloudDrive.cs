@@ -11,6 +11,9 @@ namespace ABPlayer
     public sealed partial class CatalogHomeView
     {
         readonly CloudDriveBrowser cloudBrowser = new();
+        IReadOnlyList<CatalogMedia> cloudDirectory;
+        IReadOnlyList<CatalogMedia> CloudSiblings => !cloudShowRecent && State?.Loaded == true && cloudDirectory != null
+            ? cloudDirectory : State?.Items;
         bool cloudShowRecent;
         Coroutine cloudQrCoroutine;
         Texture2D cloudQrTexture;
@@ -25,6 +28,7 @@ namespace ABPlayer
 
         void OnCloudDrivesChanged()
         {
+            cloudDirectory = null;
             if (!ready) return;
             var key = RemoteMediaRules.CloudDriveSourceId + "/" + RemoteMediaRules.CloudDriveSourceId;
             if (states.TryGetValue(key, out var st)) st.Invalidate();
@@ -90,12 +94,7 @@ namespace ABPlayer
             {
                 At(header, "刷新", () => { if (!State.Loading) { Network.CloudClient.ClearTransientCaches(); Reload(); } }, right - 92, y, 92, height);
                 right -= 104;
-                var folderImages = new List<CatalogMedia>();
-                if (State?.Items != null)
-                    for (int i = 0; i < State.Items.Count; i++)
-                        if (State.Items[i] != null && State.Items[i].Group != RemoteMediaRules.CloudDriveFolderGroup &&
-                            LoungeRules.IsPicture(State.Items[i].Title))
-                            folderImages.Add(State.Items[i]);
+                var folderImages = CloudImages();
                 if (folderImages.Count > 0)
                 {
                     string readLbl = $"漫画阅读({folderImages.Count}页)";
@@ -124,18 +123,28 @@ namespace ABPlayer
             }
 
             float x = Style.gridInset + Style.cellInset, w = Style.panel.x - x * 2;
+            bool canSort = !cloudShowRecent && active != null;
+            bool webDav = active?.Kind == RemoteMediaRules.KindWebDav;
+            if (canSort)
+            {
+                var sort = At(header, CloudSortLabel(cloudBrowser.Sort), () => OpenCloudSort(webDav),
+                    x + w - 850, 102, 200, height);
+                if (Style.dropdownChevron) AddDropdownChevron(sort, 200f);
+            }
             string summary = cloudShowRecent
                 ? $"共 {State.Items.Count} 条（仅记录头显本地播放的网盘视频）"
                 : State.Loaded
-                    ? $"共 {cloudBrowser.Total} 项{(cloudBrowser.Truncated ? "（已截断至上限）" : "")}    ·    只读浏览"
+                    ? cloudBrowser.Truncated
+                        ? $"仅排序已读取的 {cloudBrowser.Total} 项 · 目录未读全" + (webDav ? "" : "，可切换服务分页")
+                        : $"共 {cloudBrowser.Total} 项    ·    只读浏览"
                     : "只读浏览";
             if (CloudDriveGridMode)
             {
-                CloudColumn("Name", summary, 0, w - 220);
+                CloudColumn("Name", summary, 0, w - (canSort ? 870 : 220));
             }
             else
             {
-                CloudColumn("Name", "名称    ·    " + summary, 100, w - 760);
+                CloudColumn("Name", "名称    ·    " + summary, 100, w - (canSort ? 970 : 760));
                 CloudColumn("Type", "类型", w - 620, 168);
                 CloudColumn("Size", "大小", w - 420, 186);
             }
@@ -145,8 +154,42 @@ namespace ABPlayer
             void CloudColumn(string id, string text, float pos, float cw)
             {
                 var label = PanelText(header, "CloudCol_" + id, text, Style.labelSize, Style.muted);
+                label.textWrappingMode = TextWrappingModes.NoWrap;
+                label.overflowMode = SafeEllipsis(label.font);
                 Box(label.rectTransform, x + pos, 102, cw, height);
             }
+        }
+
+        static string CloudSortLabel(CloudSort sort) => sort switch
+        {
+            CloudSort.NameDescending => "名称降序",
+            CloudSort.Newest => "修改新到旧",
+            CloudSort.Oldest => "修改旧到新",
+            CloudSort.Provider => "服务分页",
+            _ => "名称升序"
+        };
+
+        void OpenCloudSort(bool webDav)
+        {
+            var options = new List<(string id, string label)>();
+            foreach (CloudSort mode in Enum.GetValues(typeof(CloudSort)))
+                if (!webDav || mode != CloudSort.Provider) options.Add((mode.ToString(), CloudSortLabel(mode)));
+            Choose("网盘排序 · 缺少修改时间排最后", options.ToArray(), cloudBrowser.Sort.ToString(), id =>
+            {
+                ClosePopup();
+                if (Enum.TryParse(id, out CloudSort mode) && cloudBrowser.ChangeSort(mode)) Reload();
+            });
+        }
+
+        List<CatalogMedia> CloudImages()
+        {
+            var images = new List<CatalogMedia>();
+            var siblings = CloudSiblings;
+            if (siblings != null)
+                foreach (var item in siblings)
+                    if (item != null && item.Group != RemoteMediaRules.CloudDriveFolderGroup && LoungeRules.IsPicture(item.Title))
+                        images.Add(item);
+            return images;
         }
 
         string CloudDriveEmptyMessage()
@@ -161,6 +204,7 @@ namespace ABPlayer
         IEnumerator BrowseCloudDrive(CatalogBrowseState state, string cursor, Action<CatalogPage> done)
         {
             var store = Network.CloudDrives;
+            cloudDirectory = null;
             if (cloudShowRecent)
             {
                 var rp = new CatalogPage();
@@ -190,15 +234,19 @@ namespace ABPlayer
                 done?.Invoke(new CatalogPage());
                 yield break;
             }
-            cloudBrowser.EnsureDrive(active);
+            cloudBrowser.EnsureDrive(active.Id, active.Name, active.Kind == RemoteMediaRules.Kind115Open ? "0" : active.RootPath);
+            int version = state.Version;
             CloudBrowseResult res = null;
-            yield return Network.CloudClient.Browse(active, cloudBrowser.CurrentId, cloudBrowser.PageNumber, false, r => res = r);
+            yield return Network.CloudClient.Browse(active, cloudBrowser.CurrentId, cloudBrowser.PageNumber, false, r => res = r,
+                cloudBrowser.Sort, () => state.Version != version);
+            if (state.Version != version) yield break;
             if (res == null || !string.IsNullOrEmpty(res.Error))
             {
                 done?.Invoke(new CatalogPage { Message = res?.Error ?? "加载网盘目录失败" });
                 yield break;
             }
-            cloudBrowser.ApplyPageMeta(res.Total, res.PageSize, res.HasNext, res.Truncated);
+            cloudDirectory = res.Directory;
+            cloudBrowser.ApplyPageMeta(res.Page, res.Total, res.PageSize, res.HasNext, res.Truncated);
             var page = new CatalogPage();
             page.Items.AddRange(res.Items);
             done?.Invoke(page);
@@ -216,39 +264,35 @@ namespace ABPlayer
                 return;
             }
             var activeDrive = Network.CloudDrives.ActiveDrive;
+            var siblings = CloudSiblings;
             if (activeDrive != null && !cloudShowRecent)
             {
                 if (LoungeRules.IsArchive(media.Title))
                 {
-                    OpenCloudDriveComicArchive(activeDrive, media, State?.Items);
+                    OpenCloudDriveComicArchive(activeDrive, media, siblings);
                     return;
                 }
                 if (LoungeRules.IsPicture(media.Title))
                 {
-                    var imgs = new List<CatalogMedia>();
-                    if (State?.Items != null)
-                        for (int i = 0; i < State.Items.Count; i++)
-                            if (State.Items[i] != null && State.Items[i].Group != RemoteMediaRules.CloudDriveFolderGroup &&
-                                LoungeRules.IsPicture(State.Items[i].Title))
-                                imgs.Add(State.Items[i]);
+                    var imgs = CloudImages();
                     if (imgs.Count == 0) imgs.Add(media);
                     OpenCloudDriveComicImages(activeDrive, imgs, media);
                     return;
                 }
                 if (LoungeRules.IsMusic(media.Title))
                 {
-                    PlayCloudDriveAudio(activeDrive, media, State?.Items);
+                    PlayCloudDriveAudio(activeDrive, media, siblings);
                     return;
                 }
             }
             if (RemoteMediaRules.TryParseCloudItemUri(media.Uri, out string driveId, out string itemId))
                 Network.CloudDrives.RecordRecent(driveId, itemId, media.Title, media.FileBytes);
             var playable = new List<CatalogMedia>();
-            if (State?.Items != null)
+            if (siblings != null)
             {
-                for (int i = 0; i < State.Items.Count; i++)
+                for (int i = 0; i < siblings.Count; i++)
                 {
-                    var item = State.Items[i];
+                    var item = siblings[i];
                     if (item != null && item.Group != RemoteMediaRules.CloudDriveFolderGroup &&
                         RemoteMediaRules.IsVideoFilename(item.Title))
                         playable.Add(item);

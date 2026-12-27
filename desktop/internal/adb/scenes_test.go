@@ -94,7 +94,7 @@ func TestSceneStoreUSBChanges(t *testing.T) {
 			switch {
 			case script == "head -c 65537 catalog.json":
 				return string(data), nil
-			case script == listCreatorsScript:
+			case script == listCreatorsScript(false):
 				return "", nil
 			case strings.HasPrefix(script, "if [ -f cloud-sea.hidden"):
 				if !strings.Contains(script, "sha256sum rain-crossing.abscene") || !strings.Contains(script, "head -c 8 rain-crossing.abscene") {
@@ -279,7 +279,7 @@ func TestSceneStoreAutoBatchAndCreatorImport(t *testing.T) {
 				return string(catData), nil
 			case strings.HasPrefix(script, "if [ -f cloud-sea.hidden"):
 				return strings.Join([]string{officialStatus["cloud-sea"], officialStatus["rain-crossing"], officialStatus["ink-frame"]}, "\n") + "\n", nil
-			case script == listCreatorsScript:
+			case script == listCreatorsScript(false):
 				var lines []string
 				for id := range creatorJSONs {
 					if status, ok := creatorBundles[id]; ok {

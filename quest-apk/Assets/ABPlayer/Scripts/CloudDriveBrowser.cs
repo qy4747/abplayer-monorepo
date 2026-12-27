@@ -14,6 +14,7 @@ namespace ABPlayer
             public string Id = "/";
             public string Name = "";
             public int Page = 1;
+            public CloudSort Sort;
             public float Scroll;
         }
 
@@ -24,6 +25,7 @@ namespace ABPlayer
         public string DriveName { get; private set; } = "";
         public string CurrentId => here.Id;
         public int PageNumber => here.Page;
+        public CloudSort Sort => here.Sort;
         public int Total { get; private set; }
         public int PageSize { get; private set; } = 100;
         public bool HasNext { get; private set; }
@@ -48,15 +50,20 @@ namespace ABPlayer
             Truncated = false;
         }
 
-        public bool EnsureDrive(CloudDriveEntry drive)
+        public void EnsureDrive(string id, string name, string rootId)
         {
-            if (drive == null) return false;
-            if (string.Equals(DriveId, drive.Id, StringComparison.Ordinal))
-            {
-                DriveName = drive.Name;
-                return false;
-            }
-            Reset(drive.Id, drive.Name, drive.Kind == RemoteMediaRules.Kind115Open ? "0" : drive.RootPath);
+            if (string.Equals(DriveId, id, StringComparison.Ordinal)) DriveName = name;
+            else Reset(id, name, rootId);
+        }
+
+        public bool ChangeSort(CloudSort sort)
+        {
+            if (here.Sort == sort) return false;
+            here.Sort = sort;
+            here.Page = 1;
+            here.Scroll = 0f;
+            HasNext = false;
+            Truncated = false;
             return true;
         }
 
@@ -65,7 +72,7 @@ namespace ABPlayer
             if (string.IsNullOrEmpty(folderId)) return;
             here.Scroll = scroll;
             parents.Push(here);
-            here = new Location { Id = folderId, Name = folderName ?? folderId, Page = 1 };
+            here = new Location { Id = folderId, Name = folderName ?? folderId, Sort = here.Sort };
             Total = 0;
             HasNext = false;
             Truncated = false;
@@ -85,8 +92,9 @@ namespace ABPlayer
             return false;
         }
 
-        public void ApplyPageMeta(int total, int pageSize, bool hasNext, bool truncated)
+        public void ApplyPageMeta(int page, int total, int pageSize, bool hasNext, bool truncated)
         {
+            here.Page = Math.Max(1, page);
             Total = Math.Max(0, total);
             PageSize = Math.Max(1, pageSize);
             HasNext = hasNext;

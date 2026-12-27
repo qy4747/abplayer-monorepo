@@ -17,6 +17,24 @@ namespace ABPlayer
         HardExhaustRegion = 3
     }
 
+    public enum ManagedKeyboardStatus
+    {
+        Visible = 0,
+        Done = 1,
+        Canceled = 2,
+        LostFocus = 3
+    }
+
+    public enum ManagedKeyboardTickAction
+    {
+        KeepOpen = 0,
+        NudgeIme = 1,
+        RetryReopen = 2,
+        CommitAndClose = 3,
+        CancelAndClose = 4,
+        FinishWithoutSubmit = 5
+    }
+
     public readonly struct CatalogAppendResolution
     {
         public readonly string NextCursor;
@@ -39,6 +57,10 @@ namespace ABPlayer
     {
         public const int MaxSkippedEmptyPages = 2;
         public const float EmptyPageRetryCooldownSeconds = 2.5f;
+        public const float KeyboardStartupGraceSeconds = 0.60f;
+        public const float KeyboardImeNudgeDelaySeconds = 0.25f;
+        public const float KeyboardColdRetryDelaySeconds = 0.55f;
+        public const int KeyboardMaxAutoRetries = 1;
 
         /// <summary>
         /// Decides how an appended page updates the browse cursor without prematurely wiping pagination
@@ -141,7 +163,85 @@ namespace ABPlayer
             return model.IndexOf("quest", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    model.IndexOf("oculus", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    model.IndexOf("meta", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   model.IndexOf("panther", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   model.IndexOf("eureka", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   model.IndexOf("hollywood", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   model.IndexOf("seacliff", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    model.IndexOf("pico", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Pure state transition rules for an explicitly managed Android/XR TouchScreenKeyboard session.
+        /// Protects against TMP_InputField's zero-grace immediate deactivation when Horizon OS or a cold
+        /// IME takes extra frames to open, nudges Android's InputMethodManager once when the dialog never
+        /// raises the overlay, and performs at most one clean reopen retry.
+        /// </summary>
+        public static ManagedKeyboardTickAction EvaluateManagedKeyboardTick(
+            float elapsedSeconds,
+            ManagedKeyboardStatus status,
+            bool keyboardActive,
+            bool globalVisible,
+            bool sawOverlayVisible,
+            bool sawFocusLoss,
+            bool sawFocusReturn,
+            bool textChanged,
+            bool imeNudged,
+            int retryCount,
+            float startupGraceSeconds = KeyboardStartupGraceSeconds,
+            float imeNudgeDelaySeconds = KeyboardImeNudgeDelaySeconds,
+            float coldRetryDelaySeconds = KeyboardColdRetryDelaySeconds,
+            int maxAutoRetries = KeyboardMaxAutoRetries)
+        {
+            if (status == ManagedKeyboardStatus.Done)
+                return ManagedKeyboardTickAction.CommitAndClose;
+
+            bool overlayConfirmed = sawOverlayVisible || globalVisible || sawFocusLoss || textChanged;
+
+            if (!overlayConfirmed)
+            {
+                if (status == ManagedKeyboardStatus.Visible && keyboardActive)
+                {
+                    if (!imeNudged && elapsedSeconds >= imeNudgeDelaySeconds)
+                        return ManagedKeyboardTickAction.NudgeIme;
+                    if (elapsedSeconds >= coldRetryDelaySeconds && retryCount < maxAutoRetries)
+                        return ManagedKeyboardTickAction.RetryReopen;
+                    return ManagedKeyboardTickAction.KeepOpen;
+                }
+
+                // Startup reported Canceled/LostFocus/inactive before the overlay ever appeared.
+                if (elapsedSeconds < startupGraceSeconds)
+                {
+                    if (elapsedSeconds >= imeNudgeDelaySeconds && retryCount < maxAutoRetries)
+                        return ManagedKeyboardTickAction.RetryReopen;
+                    return ManagedKeyboardTickAction.KeepOpen;
+                }
+
+                if (retryCount < maxAutoRetries)
+                    return ManagedKeyboardTickAction.RetryReopen;
+
+                return status == ManagedKeyboardStatus.Canceled
+                    ? ManagedKeyboardTickAction.CancelAndClose
+                    : ManagedKeyboardTickAction.FinishWithoutSubmit;
+            }
+
+            if (status == ManagedKeyboardStatus.Canceled)
+                return ManagedKeyboardTickAction.CancelAndClose;
+
+            if (status == ManagedKeyboardStatus.LostFocus)
+            {
+                if (!sawFocusReturn && elapsedSeconds < startupGraceSeconds && !globalVisible)
+                    return ManagedKeyboardTickAction.KeepOpen;
+                return ManagedKeyboardTickAction.FinishWithoutSubmit;
+            }
+
+            if (!keyboardActive && !globalVisible)
+            {
+                if (!sawFocusReturn && elapsedSeconds < startupGraceSeconds)
+                    return ManagedKeyboardTickAction.KeepOpen;
+                return ManagedKeyboardTickAction.FinishWithoutSubmit;
+            }
+
+            return ManagedKeyboardTickAction.KeepOpen;
         }
 
         /// <summary>

@@ -19,6 +19,9 @@ namespace ABPlayer
         CatalogAppearance Style => home.Style;
         Canvas main;
         Transform drawerRoot;
+        BoxCollider drawerCollider;
+        RayInteractable drawerRay;
+        PassthroughFrostedPanel drawerGlass;
         RectTransform front, shade, sheet, similarList, lightbox;
         Button persistentClose, retryConnection;
         CanvasGroup frontAlpha;
@@ -86,18 +89,15 @@ namespace ABPlayer
             colliderGo.layer = 0;
             colliderGo.transform.SetParent(drawerRoot, false);
             colliderGo.transform.localScale = Vector3.one;
-            var box = colliderGo.AddComponent<BoxCollider>();
-            box.size = new Vector3(Style.drawerSize.x * .001f, Style.drawerSize.y * .001f, .00001f);
-            box.center = Vector3.zero;
+            drawerCollider = colliderGo.AddComponent<BoxCollider>();
             var colliderSurface = colliderGo.AddComponent<ColliderSurface>();
-            colliderSurface.InjectAllColliderSurface(box);
+            colliderSurface.InjectAllColliderSurface(drawerCollider);
             var selectPlane = colliderGo.AddComponent<PlaneSurface>();
             selectPlane.Facing = PlaneSurface.NormalFacing.Backward;
             selectPlane.DoubleSided = true;
 
             front = Rect(drawerRoot, "Local details");
             front.gameObject.layer = 0;
-            front.sizeDelta = Style.drawerSize;
             front.localScale = Vector3.one * .001f;
             front.localPosition = Vector3.zero;
             front.localRotation = Quaternion.identity;
@@ -112,10 +112,10 @@ namespace ABPlayer
 
             var pointable = rootGo.AddComponent<PointableCanvas>();
             pointable.InjectAllPointableCanvas(fc);
-            var ray = rootGo.AddComponent<RayInteractable>();
-            ray.InjectAllRayInteractable(colliderSurface);
-            ray.InjectOptionalSelectSurface(selectPlane);
-            ray.InjectOptionalPointableElement(pointable);
+            drawerRay = rootGo.AddComponent<RayInteractable>();
+            drawerRay.InjectAllRayInteractable(colliderSurface);
+            drawerRay.InjectOptionalSelectSurface(selectPlane);
+            drawerRay.InjectOptionalPointableElement(pointable);
 
             // Use Underlay depth -5 (between UIParent at -2 and CursorUnderlayRenderer at -10)
             // and isolated captureLayer 9 so the controller ray & cursor render cleanly ON TOP of the popup
@@ -127,7 +127,6 @@ namespace ABPlayer
             overlay.renderInterval = 1;
             overlay.layer = 5;
             overlay.captureLayerOverride = OverlayCaptureLayers.DetailDrawer;
-            overlay.SetFixedTextureBounds(Style.drawerSize);
             overlay.SetComposition(OVROverlay.OverlayType.Underlay, -5);
 
             var original = uiParent.Find("SharedBackgroundPanel").GetComponent<PassthroughFrostedPanel>();
@@ -135,22 +134,40 @@ namespace ABPlayer
             var face = Rect(front, "Panel background");
             Stretch(face);
             Surface(face, baseImage.color, true, Style.panelSprite);
-            var glass = front.gameObject.AddComponent<PassthroughFrostedPanel>();
-            glass.frostedMaterialTemplate = original.frostedMaterialTemplate;
-            glass.gaussianBlurMaterialTemplate = original.gaussianBlurMaterialTemplate;
-            glass.windowHistoryMaterialTemplate = original.windowHistoryMaterialTemplate;
-            glass.gaussianBlurSigmaPixels = original.gaussianBlurSigmaPixels;
+            drawerGlass = front.gameObject.AddComponent<PassthroughFrostedPanel>();
+            drawerGlass.frostedMaterialTemplate = original.frostedMaterialTemplate;
+            drawerGlass.gaussianBlurMaterialTemplate = original.gaussianBlurMaterialTemplate;
+            drawerGlass.windowHistoryMaterialTemplate = original.windowHistoryMaterialTemplate;
+            drawerGlass.gaussianBlurSigmaPixels = original.gaussianBlurSigmaPixels;
 
             sheet = Rect(front, "Details body");
             Stretch(sheet);
 
             persistentClose = PillButton(front, "× 关闭", Close, Style, false, false, 18f);
             persistentClose.name = "关闭";
-            Box((RectTransform)persistentClose.transform, Style.drawerSize.x - 28f - 104f, 22f, 104f, 46f);
+            SetDrawerSize(Style.drawerSize);
             retryConnection = PillButton(front,"AVM 片匣已离线 · 重试", home.RetryOfflineService, Style, true, false, 18f);
             retryConnection.name = "Retry drawer connection";
             Box((RectTransform)retryConnection.transform, Style.drawerSize.x * .5f - 160f, Style.drawerSize.y - 68f, 320f, 46f);
             retryConnection.gameObject.SetActive(false);
+        }
+
+        void Update()
+        {
+            UpdateCommentDrag();
+        }
+
+        void OnDisable()
+        {
+            StopCommentDrag();
+        }
+
+        void SetDrawerSize(Vector2 size)
+        {
+            front.sizeDelta = size;
+            drawerCollider.size = new Vector3(size.x * .001f, size.y * .001f, .00001f);
+            front.GetComponent<PlayerOverlayCanvas>().SetFixedTextureBounds(size);
+            Box((RectTransform)persistentClose.transform, size.x - 132f, 22f, 104f, 46f);
         }
 
         internal void UpdateServiceHint(ServiceCapabilitySnapshot caps)
@@ -184,7 +201,7 @@ namespace ABPlayer
         void PresentDrawer()
         {
             bool wasActive = drawerRoot.gameObject.activeSelf;
-            shade.gameObject.SetActive(true);
+            shade.gameObject.SetActive(!CommentsOpen);
             shade.SetAsLastSibling();
             home.BlockGrid(true);
             drawerRoot.position = main.transform.position - main.transform.forward * Style.drawerDepthMetres;

@@ -179,6 +179,23 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
         expected = hashlib.md5((encoded + wbi_mixin_key).encode("utf-8")).hexdigest()
         return w_rid == expected
 
+    def verify_app_signature(raw_query):
+        params = {}
+        got_sign = ""
+        for part in raw_query.split("&"):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            if k == "sign":
+                got_sign = v
+            else:
+                params[unquote(k)] = unquote(v)
+        if not got_sign or params.get("appkey") != "dfca71928277209b" or "ts" not in params:
+            return False
+        encoded = urlencode(sorted(params.items()), encoding="utf-8", quote_via=quote)
+        expected = hashlib.md5((encoded + "b5475a8825547a4fc26c7d518eaaa02e").encode("utf-8")).hexdigest()
+        return got_sign == expected
+
     def pb_varint(val):
         val = int(val)
         if val < 0:
@@ -237,7 +254,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
         return f"https://fixture.invalid/{source}/{name}"
 
     bili_nav_lock = threading.Lock()
-    bili_nav_state = {"mode": "normal", "once_unauth": False, "toview_mode": "normal", "race_step": 0}
+    bili_nav_state = {"mode": "normal", "once_unauth": False, "toview_mode": "normal", "race_step": 0, "app_rcmd_mode": "normal", "tv_poll_step": 0}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -328,8 +345,47 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                                           resumePositionSec=28 if index == 1 else 0))
                 return self.json(dict(streamUrl="/media/a.mp4?clip=" + clip, streamType="mp4", durationSec=28))
             if self.path.startswith("/x/"):
-                if len(self.headers.get_all("Cookie") or []) > 1:
+                cookie_hdrs = self.headers.get_all("Cookie") or []
+                if len(cookie_hdrs) > 1:
                     counts["bili_dup_cookie"] += 1
+                if any("__abp_" in h for h in cookie_hdrs):
+                    counts["bili_token_cookie_leak"] += 1
+            if self.path == "/x/passport-tv-login/qrcode/auth_code":
+                raw_form = body.decode("utf-8", errors="ignore")
+                form = parse_qs(raw_form)
+                if not verify_app_signature(raw_form) or form.get("mobi_app") != ["android_hd"]:
+                    return self.send_error(403, "Invalid TV QR auth_code signature")
+                with bili_nav_lock:
+                    bili_nav_state["tv_poll_step"] = 0
+                counts["bili_tv_qr"] += 1
+                return self.json({"code": 0, "data": {
+                    "url": "https://passport.bilibili.com/x/passport-tv-login/h5/qrcode/auth?auth_code=fixture_tv_ac",
+                    "auth_code": "fixture_tv_ac",
+                }})
+            if self.path == "/x/passport-tv-login/qrcode/poll":
+                raw_form = body.decode("utf-8", errors="ignore")
+                form = parse_qs(raw_form)
+                if not verify_app_signature(raw_form) or form.get("auth_code") != ["fixture_tv_ac"]:
+                    return self.send_error(403, "Invalid TV QR poll signature")
+                with bili_nav_lock:
+                    bili_nav_state["tv_poll_step"] += 1
+                    step = bili_nav_state["tv_poll_step"]
+                if step == 1:
+                    return self.json({"code": 86039, "message": "二维码尚未确认"})
+                if step == 2:
+                    return self.json({"code": 86090, "message": "已扫码"})
+                return self.json({"code": 0, "data": {
+                    "access_token": "fixture_app_access_key",
+                    "refresh_token": "fixture_app_refresh",
+                    "expires_in": 15552000,
+                    "cookie_info": {
+                        "cookies": [
+                            {"name": "SESSDATA", "value": "fixture_web_sess,1790000000,abcd*11", "expires": 1999999999, "secure": 1},
+                            {"name": "bili_jct", "value": "fixture_csrf", "expires": 1999999999, "secure": 1},
+                            {"name": "DedeUserID", "value": "9527001", "expires": 1999999999, "secure": 1},
+                        ],
+                    },
+                }})
             if self.path == "/ack":
                 code = self.headers.get("X-Pair-Token", "")
                 if role != "spatial" or not code.startswith("w1-") or code in pairing_receipts:
@@ -547,8 +603,11 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
         def do_GET(self):
             parsed = urlparse(self.path)
             if parsed.path.startswith("/x/"):
-                if len(self.headers.get_all("Cookie") or []) > 1:
+                cookie_hdrs = self.headers.get_all("Cookie") or []
+                if len(cookie_hdrs) > 1:
                     counts["bili_dup_cookie"] += 1
+                if any("__abp_" in h for h in cookie_hdrs):
+                    counts["bili_token_cookie_leak"] += 1
             if role in (None, "avm"):
                 if perf and counts["spatialOffline"]:
                     counts["outage"] += 1
@@ -795,6 +854,11 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 with bili_nav_lock:
                     bili_nav_state["toview_mode"] = mode
                 return self.json({"ok": True, "mode": mode})
+            if parsed.path == "/__verification/bili_app_rcmd_mode":
+                mode = (query.get("mode", ["normal"])[0] or "normal").strip()
+                with bili_nav_lock:
+                    bili_nav_state["app_rcmd_mode"] = mode
+                return self.json({"ok": True, "mode": mode})
             if parsed.path == "/__verification/bili_counts":
                 with bili_nav_lock:
                     return self.json({
@@ -922,10 +986,94 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                         "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
                     },
                 }})
+            if parsed.path == "/x/v2/feed/index":
+                if not verify_app_signature(parsed.query) or query.get("access_key") != ["fixture_app_access_key"]:
+                    return self.send_error(403, "Invalid App feed signature or access_key")
+                if self.headers.get("Cookie"):
+                    return self.send_error(400, "App feed must not send Web Cookie header")
+                if not (self.headers.get("buvid", "").startswith("XY") and self.headers.get("app-key") == "android_hd" and self.headers.get("x-bili-mid") == "9527001"):
+                    return self.send_error(400, "Missing App feed headers")
+                with bili_nav_lock:
+                    app_mode = bili_nav_state["app_rcmd_mode"]
+                if app_mode == "fail":
+                    return self.json({"code": -101, "message": "token invalid"})
+                origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                idx_val = query.get("idx", ["0"])[0]
+                pull_val = query.get("pull", [""])[0]
+                counts["bili_app_rcmd"] += 1
+                if idx_val == "0" and pull_val == "true":
+                    counts["bili_app_rcmd_p1"] += 1
+                    items = [
+                        {
+                            "card_type": "small_cover_v2",
+                            "card_goto": "av",
+                            "goto": "av",
+                            "can_play": 1,
+                            "param": "117834004828502",
+                            "title": "手机App推荐校准视频1",
+                            "cover": origin + "/media/a.jpg",
+                            "cover_left_text_1": "37.1万",
+                            "cover_left_icon_1": 1,
+                            "cover_left_1_content_description": "37.1万观看",
+                            "cover_left_text_2": "470",
+                            "cover_left_icon_2": 3,
+                            "cover_left_2_content_description": "470弹幕",
+                            "cover_right_text": "2:15",
+                            "args": {"up_id": 778899, "up_name": "App推荐UP", "aid": 117834004828502},
+                            "player_args": {"aid": 117834004828502, "cid": 44693523305, "duration": 135},
+                        },
+                        {
+                            "card_type": "cm_v2",
+                            "card_goto": "ad_av",
+                            "goto": "av",
+                            "can_play": 1,
+                            "ad_info": {"creative_id": 999},
+                            "param": "999999",
+                            "title": "应被过滤的推广广告",
+                            "cover": origin + "/media/a.jpg",
+                        },
+                        {
+                            "card_type": "small_cover_v2",
+                            "card_goto": "av",
+                            "goto": "av",
+                            "can_play": 0,
+                            "param": "888888",
+                            "title": "不可播放视频应被过滤",
+                            "cover": origin + "/media/a.jpg",
+                        },
+                    ]
+                elif idx_val == "1" and pull_val == "false":
+                    counts["bili_app_rcmd_p2"] += 1
+                    items = [
+                        {
+                            "card_type": "small_cover_v2",
+                            "card_goto": "av",
+                            "goto": "av",
+                            "can_play": 1,
+                            "param": "170001",
+                            "title": "手机App推荐第二页",
+                            "cover": origin + "/media/a.jpg",
+                            "cover_left_text_1": "8500",
+                            "cover_left_icon_1": 1,
+                            "cover_left_text_2": "999",
+                            "cover_left_icon_2": 4,
+                            "cover_right_text": "1:00",
+                            "args": {"up_id": 123456, "up_name": "App推荐UP2", "aid": 170001},
+                            "player_args": {"aid": 170001, "cid": 10001, "duration": 60},
+                        },
+                    ]
+                else:
+                    return self.send_error(400, f"Unexpected App feed pagination idx={idx_val} pull={pull_val}")
+                return self.json({"code": 0, "data": {"items": items}})
             if parsed.path in ("/x/web-interface/wbi/index/top/feed/rcmd", "/x/web-interface/index/top/rcmd"):
                 if parsed.path.startswith("/x/web-interface/wbi/"):
                     if not verify_wbi_signature(parsed.query):
                         return self.send_error(403, "Invalid WBI signature")
+                    if (query.get("feed_version") != ["V8"] or query.get("homepage_ver") != ["1"] or
+                            query.get("fresh_type") != ["4"] or query.get("web_location") != ["1430650"]):
+                        return self.send_error(400, "Missing Web V8 recommend parameters")
+                    if query.get("last_showlist", [""])[0].startswith("av_"):
+                        counts["bili_rcmd_web_v8_showlist"] += 1
                     counts["bili_wbi_signed"] += 1
                 counts["bili_rcmd"] += 1
                 return self.json({"code": 0, "data": {"item": bili_archive_rows()}})
@@ -1191,7 +1339,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     "episodes": [
                         {"id": 78001, "aid": 5000001, "cid": 6000001, "bvid": "BV1pgc000001", "title": "1", "long_title": "第一话 启程", "duration": 28000, "cover": origin + "/media/a.jpg"},
                         {"id": 78012, "aid": 5000012, "cid": 6000012, "title": "2", "long_title": "第二话 空间",
-                         "section_type": 1, "badge": "预告", "show_title": "第2集预告", "duration": 31000},
+                         "section_type": 1, "badge": "预告", "show_title": "第2集预告", "pub_time": 200, "duration": 31000},
                         {"id": 78002, "aid": 5000002, "cid": 6000002, "bvid": "BV1pgc000002", "title": "2", "long_title": "第二话 空间", "duration": 28000, "cover": origin + "/media/a.jpg"},
                     ],
                     "section": [
@@ -1201,7 +1349,13 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                             "episodes": [
                                 {"id": 78099, "aid": 5000099, "cid": 6000099, "bvid": "BV1pgc000099", "title": "OVA", "long_title": "星海重逢", "duration": 28000, "cover": origin + "/media/a.jpg"},
                             ],
-                        }
+                        },
+                        {"title": "预告", "type": 1, "episodes": [
+                            {"id": 78010, "cid": 6000010, "title": "第3集预告", "pub_time": 300},
+                            {"id": 78011, "cid": 6000011, "title": "第1集预告", "pub_time": 100},
+                        ]},
+                        *[{"title": name, "episodes": [{"id": 78100 + i, "cid": 6000100 + i, "title": "片段"}]}
+                          for i, name in enumerate(("特别花絮", "虚天战纪", "2020版", "修仙之旅"))],
                     ],
                 }})
             if parsed.path == "/ogv/player/playview":
@@ -1363,9 +1517,13 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     return self.send_error(400, "Missing PiliPlus fav resource params")
                 counts["bili_fav_resources"] += 1
                 origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                if query.get("media_id") == ["952700102"] and query.get("pn") == ["1"]:
+                    return self.json({"code": 0, "data": {"has_more": True, "medias": [
+                        {"attr": 9, "title": "失效视频", "bvid": "BV1gone00001"}]}})
                 return self.json({"code": 0, "data": {
                     "has_more": False,
                     "medias": [{
+                        "page": 2,
                         "bvid": "BV1p1a1n0001",
                         "title": "收藏校准视频",
                         "cover": origin + "/media/a.jpg",
@@ -1752,18 +1910,19 @@ def main():
             return 1
         if args.suite == "lounge":
             return 0 if result["passed"] and all(counts[k] for k in
-                ("loungeTrack", "loungeAlbum", "loungeImages", "loungeProgress")) else 1
+                ("loungeTrack", "loungeAlbum", "loungeImages", "loungeProgress",
+                 "bili_fav_list", "bili_fav_resources", "bili_playurl", "bili_subtitle_json")) else 1
         if args.suite == "appearance":
             return 0 if result["passed"] else 1
         ok = counts["avmTickets"] >= 4 and counts["avmStateMismatch"] == 0 and counts["playlistFinished"] == 1 and all(counts[k] for k in
              ("spatialCatalogs", "avmCatalogs", ".m3u8", ".ts", "signedMp4", "watchSnapshots", "openEventRequests", "newEventSegments",
               "pcFolderPages", "pcFolderTickets", "pcFolderState", "pcFolderPreview", "photoThumb", "photoMono", "photoStereo",
               "switchOpenManifest", "switchFullManifest", "switchLaterSegment", "switchRangeSeek",
-              "bili_spi", "bili_nav", "bili_rcmd", "bili_wbi_signed", "bili_view", "bili_playurl", "bili_stream", "rtxQualityPreset",
+              "bili_spi", "bili_nav", "bili_rcmd", "bili_wbi_signed", "bili_tv_qr", "bili_app_rcmd", "bili_app_rcmd_p1", "bili_app_rcmd_p2", "bili_rcmd_web_v8_showlist", "bili_view", "bili_playurl", "bili_stream", "rtxQualityPreset",
               "bili_player_v2", "bili_subtitle_json", "bili_dm_seg", "bili_pgc_season", "bili_pgc_playurl",
               "bili_ogv_playview", "bili_pgc_v2_playurl", "bili_pgc_v2_ep78099_ok", "bili_playurl_vip_initial", "bili_playurl_supplement", "bili_playurl_vip_seq_ok", "bili_fav_list", "bili_fav_resources",
               "bili_uploader_card", "bili_uploader_arc", "bili_uploader_order_pubdate", "bili_uploader_order_click", "bili_uploader_order_stow",
-              "partition", "rotationClean")) and counts["queuePosts"] == 1 and counts["lock"] == counts["unlock"] == 0 and counts["bili_playurl_try_look_violation"] == 0 and counts["bili_dup_cookie"] == 0 and counts["bili_fav_list"] >= 2
+              "partition", "rotationClean")) and counts["queuePosts"] == 1 and counts["lock"] == counts["unlock"] == 0 and counts["bili_playurl_try_look_violation"] == 0 and counts["bili_dup_cookie"] == 0 and counts["bili_token_cookie_leak"] == 0 and counts["bili_fav_list"] >= 2
         ok = ok and not counts["separateMetrics"] and not counts["extraFocus"] and not counts["pcFolderLeak"] and counts["realtimeFocus"] == 2
         ok = ok and counts["photoStereo"] - counts["photoStereoBusy"] == 2 and counts["photoStereoBusy"] == 31
         result["loopbackRequests"] = dict(counts)

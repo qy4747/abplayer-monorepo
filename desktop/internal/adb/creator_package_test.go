@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -74,6 +75,17 @@ func TestSingleFilePlanning(t *testing.T) {
 	}
 	if _, err = planAutoImports(idx, idx.Scenes, []string{path, second}, nil); err == nil {
 		t.Fatal("accepted duplicate target")
+	}
+	full := append([]Scene(nil), idx.Scenes...)
+	for i := 0; i < maxCreatorScenes; i++ {
+		full = append(full, Scene{ID: fmt.Sprintf("gallery-%d", i), Creator: true, Installed: true})
+	}
+	if _, err := planAutoImports(idx, full, []string{path}, nil); err == nil {
+		t.Fatal("exceeded creator capacity")
+	}
+	full[len(full)-1].ID = "gallery"
+	if _, err := planAutoImports(idx, full, []string{path}, nil); err != nil {
+		t.Fatal("replacing at capacity", err)
 	}
 }
 
@@ -183,6 +195,79 @@ func TestSingleFileTransfer(t *testing.T) {
 	if err != nil || len(removed) != 3 {
 		t.Fatal(removed, err)
 	}
+
+	// A new headset can also use a raw official venue and a packed creator
+	// beside catalog.json. Updating either must not leave a duplicate behind.
+	packed[len(packed)-1] ^= 1
+	rootCreator := filepath.Join(dir, filepath.Base(named))
+	rootOfficial := filepath.Join(dir, "漫画格世界.abscene")
+	officialUpdate := filepath.Join(filepath.Dir(file), "ink-frame.abscene")
+	for path, data := range map[string][]byte{
+		rootCreator: packed, rootOfficial: body, officialUpdate: []byte("UnityFS\x00updated"),
+	} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if old, err := store.list(); err != nil || len(old) != 3 || old[2].Installed {
+		t.Fatal("reported root copies to a legacy headset", old, err)
+	}
+	idx.RootScenePackages = true
+	cat, _ := json.Marshal(idx)
+	if err := os.WriteFile(filepath.Join(dir, "catalog.json"), cat, 0600); err != nil {
+		t.Fatal(err)
+	}
+	direct, err = store.manage(SceneChange{Action: ImportScene, Files: []string{file, officialUpdate}})
+	if err != nil || len(direct) != 4 || !direct[2].Installed || direct[2].deviceFile != filepath.Base(rootOfficial) ||
+		!direct[3].Installed || !direct[3].rootCopy || direct[3].deviceFile != filepath.Base(rootCreator) {
+		t.Fatal("root copy not updated in place", direct, err)
+	}
+	for _, duplicate := range []string{base + ".abscene", filepath.Join(dir, "ink-frame.abscene")} {
+		if _, err := os.Stat(duplicate); !os.IsNotExist(err) {
+			t.Fatal("duplicate", duplicate, err)
+		}
+	}
+	for _, scene := range direct[2:] {
+		if _, err := store.manage(SceneChange{Action: RemoveScene, Expected: scene}); err != nil {
+			t.Fatal("remove direct copy", err)
+		}
+	}
+	if refreshed, err := store.list(); err != nil || len(refreshed) != 3 || refreshed[2].Installed || refreshed[2].Damaged {
+		t.Fatal("removed copies resurfaced", refreshed, err)
+	}
+	for _, file := range []string{rootCreator, rootOfficial} {
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatal("unexpected placeholder", file, err)
+		}
+	}
+
+	// Zero-byte files left by a failed copy must not hide an intact package.
+	// Removing that package must never silently remove other files for the ID.
+	emptyOfficial := filepath.Join(dir, "ink-frame.abscene")
+	for path, data := range map[string][]byte{
+		emptyOfficial: nil, base + ".abscene": nil, base + ".json": meta,
+		rootCreator: packed, rootOfficial: body,
+	} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	direct, err = store.manage(SceneChange{Action: ImportScene, Files: []string{file, officialUpdate}})
+	if err != nil || len(direct) != 4 || !direct[2].Installed || direct[2].deviceFile != filepath.Base(rootOfficial) ||
+		!direct[3].Installed || !direct[3].rootCopy {
+		t.Fatal("empty ID file masked the localized package", direct, err)
+	}
+	for _, scene := range direct[2:] {
+		if _, err := store.manage(SceneChange{Action: RemoveScene, Expected: scene}); err == nil || !strings.Contains(err.Error(), "同一 ID") {
+			t.Fatal("missing duplicate warning", err)
+		}
+	}
+	for _, path := range []string{emptyOfficial, base + ".abscene"} {
+		if info, err := os.Stat(path); err != nil || info.Size() != 0 {
+			t.Fatal("modified a different file with the same ID", path, err)
+		}
+	}
+	check(".json", meta)
 }
 
 func TestStandaloneOfficialScenes(t *testing.T) {

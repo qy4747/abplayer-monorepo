@@ -72,13 +72,13 @@ namespace ABPlayer.FieldDebug
         bool hasLastHeadMoving;
         static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
         static readonly Regex SecretQueryPattern = new(
-            @"((?:^|[?&;\s,""'`])(?:token|access_token|auth|key|qrcode_key|cookie|sessdata|bili_jct|refresh_token|dedeuserid|dedeuserid__ckmd5|password|secret)\s*=\s*)([^&\s;,""'`]+)",
+            @"((?:^|[?&;\s,""'`])(?:token|access_token|access_key|bilibili_access_key|auth|auth_code|key|qrcode_key|__abp_access_key|__abp_refresh_token|cookie|sessdata|bili_jct|refresh_token|dedeuserid|dedeuserid__ckmd5|password|secret)\s*=\s*)([^&\s;,""'`]+)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex SecretHeaderPattern = new(
             @"(\b(?:Cookie|Set-Cookie|Authorization|X-Access-Token)\s*:\s*)([^\r\n]+)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex SecretJsonFieldPattern = new(
-            @"(""(?:qrcode_key|SESSDATA|bili_jct|DedeUserID|DedeUserID__ckMd5|Cookie|Set-Cookie|Authorization|X-Access-Token|access_token|refresh_token|password|secret)""\s*:\s*"")([^""]*)("")",
+            @"(""(?:qrcode_key|auth_code|access_key|bilibili_access_key|__abp_access_key|__abp_refresh_token|SESSDATA|bili_jct|DedeUserID|DedeUserID__ckMd5|Cookie|Set-Cookie|Authorization|X-Access-Token|access_token|refresh_token|password|secret)""\s*:\s*"")([^""]*)("")",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -867,6 +867,7 @@ namespace ABPlayer.FieldDebug
             }
             // Auth/login endpoints record ONLY safe route names without any query parameters.
             if (routeOnly.IndexOf("/passport-login/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                routeOnly.IndexOf("/passport-tv-login/", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 routeOnly.IndexOf("/auth/bilibili/", StringComparison.OrdinalIgnoreCase) >= 0)
                 return routeOnly;
             return SanitizeUrl(trimmed);

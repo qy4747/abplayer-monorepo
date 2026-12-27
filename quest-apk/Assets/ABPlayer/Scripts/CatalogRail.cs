@@ -21,6 +21,7 @@ namespace ABPlayer
         static readonly RailEntry[] DefaultEntries =
         {
             new("bilibili", "B站", 0),
+            new("browser", "网页浏览器", -1),
             new(AvmFolderBrowser.Tab, "PC 文件夹", -1),
             new("local", "AVM 片匣", 2),
             new(RemoteMediaRules.CloudDriveSourceId, RemoteMediaRules.CloudDriveDisplayName, -1),
@@ -98,9 +99,10 @@ namespace ABPlayer
                 stripes[i] = Surface(stripe, style.accent, false);
                 var icon = b.transform.Find("icon").GetComponent<Image>();
                 icon.enabled = false;
-                if (entry.Route == "lounge")
+                if (entry.Route == "lounge" || entry.Route == "browser")
                 {
-                    var label = Text(icon.transform, "漫听", "漫听", 11, Color.white, true);
+                    string badgeLabel = entry.Route == "browser" ? "网页" : "漫听";
+                    var label = Text(icon.transform, badgeLabel, badgeLabel, 11, Color.white, true);
                     Stretch(label.rectTransform);
                     label.rectTransform.sizeDelta = new Vector2(12, 0);
                 }
@@ -221,7 +223,7 @@ namespace ABPlayer
 
             var type = PlayerApp.GetViewModel()?.CurrentView.Value?.ViewType;
             string selected = type == ViewModel.PlayerViewType.Settings
-                ? "settings" : home.InTasks ? "tasks" : home.Source;
+                ? "settings" : home.BrowserOpen ? "browser" : home.InTasks ? "tasks" : home.Source;
 
             int vIdx = 0;
             for (int i = 0; i < entries.Count; i++)

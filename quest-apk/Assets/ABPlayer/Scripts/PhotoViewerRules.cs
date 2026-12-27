@@ -120,6 +120,42 @@ namespace ABPlayer
             handleHalfH = Math.Max(0.5f * height, MinHandleHalfHeight);
         }
 
+        public const float SwipeMaxAngularHorizTan = 0.16f;
+        public const float SwipeMaxAngularVertTan = 0.125f;
+        public const float SwipeMinWorldThresholdMeters = 0.06f;
+
+        /// <summary>
+        /// Caps screen-normalized swipe thresholds by a comfortable angular ray sweep so enlarging
+        /// the floating screen (or viewing a huge fixed screen) does not require exaggerated wrist flicks,
+        /// while keeping default and smaller screens identical to their tuned base ratios.
+        /// </summary>
+        public static void ComputeEffectiveSwipeLocalThresholds(
+            float baseLocalX,
+            float baseLocalY,
+            float screenWidthMeters,
+            float screenHeightMeters,
+            float rayDistanceMeters,
+            out float effectiveLocalX,
+            out float effectiveLocalY)
+        {
+            float safeBaseX = float.IsFinite(baseLocalX) && baseLocalX > 1e-4f ? baseLocalX : 0.14f;
+            float safeBaseY = float.IsFinite(baseLocalY) && baseLocalY > 1e-4f ? baseLocalY : 0.125f;
+            float safeW = float.IsFinite(screenWidthMeters) && screenWidthMeters > 0.05f ? screenWidthMeters : 1f;
+            float safeH = float.IsFinite(screenHeightMeters) && screenHeightMeters > 0.05f ? screenHeightMeters : 1f;
+            if (!float.IsFinite(rayDistanceMeters) || rayDistanceMeters <= 0.05f)
+            {
+                effectiveLocalX = safeBaseX;
+                effectiveLocalY = safeBaseY;
+                return;
+            }
+            float maxWorldX = Math.Max(SwipeMinWorldThresholdMeters, rayDistanceMeters * SwipeMaxAngularHorizTan);
+            float maxWorldY = Math.Max(SwipeMinWorldThresholdMeters, rayDistanceMeters * SwipeMaxAngularVertTan);
+            float effWorldX = Math.Min(safeBaseX * safeW, maxWorldX);
+            float effWorldY = Math.Min(safeBaseY * safeH, maxWorldY);
+            effectiveLocalX = effWorldX / safeW;
+            effectiveLocalY = effWorldY / safeH;
+        }
+
         /// <summary>
         /// Resolves final swipe direction on release using the release-frame evaluation,
         /// handling both last-frame threshold crossings and drag-back-to-center cancellation.
