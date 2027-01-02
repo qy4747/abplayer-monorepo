@@ -29,10 +29,11 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     internal bool HasContactSample => missingSince < 0;
     public bool GazeTracked { get; private set; }
     public Pose Wrist { get; private set; }
+    ABPlayer.Interaction.HandEarRest earRest;
     internal bool TryWavePose(out Vector3 wrist, out Vector3 index, out Vector3 middle, out Vector3 ring)
     {
         wrist = index = middle = ring = default;
-        if (!isActiveAndEnabled || !handAllowed || Pressed || hands == null || !hands.running || !rig || !rig.trackingSpace)
+        if (earRest.Blocked || !isActiveAndEnabled || !handAllowed || Pressed || hands == null || !hands.running || !rig || !rig.trackingSpace)
             return false;
         var hand = left ? hands.leftHand : hands.rightHand;
         return hand.isTracked && ReadWavePose(hand, rig.trackingSpace, out wrist, out index, out middle, out ring);
@@ -57,18 +58,22 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         return true;
     }
 
-    internal bool TryFistPose(out Vector3 wrist, out Vector3 index1, out Vector3 middle1, out Vector3 ring1,
-        out Vector3 indexTip, out Vector3 middleTip, out Vector3 ringTip)
+    internal ABPlayer.Interaction.InputDetector.FistSample ReadControlPose()
     {
-        wrist = index1 = middle1 = ring1 = indexTip = middleTip = ringTip = default;
-        if (!isActiveAndEnabled || !handAllowed || hands == null || !hands.running || !rig || !rig.trackingSpace)
-            return false;
+        if (earRest.Blocked || !isActiveAndEnabled || !handAllowed || hands == null || !hands.running || !rig || !rig.trackingSpace || !rig.centerEyeAnchor)
+            return default;
         var side = left ? OVRInput.Controller.LTouch : OVRInput.Controller.RTouch;
         if (OVRInput.GetControllerPositionTracked(side) && OVRInput.GetControllerOrientationTracked(side))
-            return false;
+            return default;
         var hand = left ? hands.leftHand : hands.rightHand;
-        return hand.isTracked && ReadFistPose(hand, rig.trackingSpace,
-            out wrist, out index1, out middle1, out ring1, out indexTip, out middleTip, out ringTip);
+        var space = rig.trackingSpace;
+        if (!hand.isTracked || !ReadFistPose(hand, space, out var w, out var i, out var m, out var r,
+                out var it, out var mt, out var rt)) return default;
+        var sample = ABPlayer.Interaction.InputDetector.EvaluateFistPose(rig.centerEyeAnchor, w, i, m, r, it, mt, rt);
+        if (sample.inArmZone && !Pressed && hand.GetJoint(XRHandJointID.ThumbProximal).TryGetPose(out var joint) &&
+            hand.GetJoint(XRHandJointID.ThumbTip).TryGetPose(out var tip))
+            sample.ReadSign(rig.centerEyeAnchor.up, w, i, m, r, it, mt, rt, space.TransformPoint(joint.position), space.TransformPoint(tip.position));
+        return sample;
     }
 
     bool ReadFistPose(XRHand hand, Transform space, out Vector3 wrist, out Vector3 index1, out Vector3 middle1,
@@ -104,15 +109,19 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 #if ABPLAYER_FIELD_DEBUG
         ABPlayer.FieldDebug.PicoFieldTrace.Current?.Pinch(this, "fist_cancel");
 #endif
-        PicoControllerRay.CancelPointer(ray);
-        WhenUnselected?.Invoke();
+        if (selectorSelected)
+        {
+            selectorSelected = false;
+            PicoControllerRay.CancelPointer(ray);
+            WhenUnselected?.Invoke();
+        }
     }
     public event Action WhenSelected;
     public event Action WhenUnselected;
 
     private InputAction rotation, tracking, eyeTracked;
     private XRHandSubsystem hands;
-    private bool armed, eyeAllowed, eyeGranted, handAllowed, handDragging, gazeDragging;
+    private bool armed, eyeAllowed, eyeGranted, handAllowed, handDragging, gazeDragging, selectorSelected;
     enum PressSource { Joints, AimActivate, Pinch }
     enum Contact { Open, Between, Closed }
     PressSource pressSource;
@@ -195,6 +204,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     private const float PressedDropoutGraceSeconds = .10f;
     private const float GazeDragDeadzone = .006f;
     private const float GazeDragGain = 2.5f;
+    private const float WindowRedrawGazeDragGain = 2.6f;
     private const float GazeDragMinGain = 1.0f;
     private const float GazeDragMaxGain = 36.0f;
     private const float OtherHandLockoutSeconds = .30f;
@@ -209,7 +219,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
     private static void RefreshSystemMode()
     {
 #if UNITY_ANDROID && !UNITY_EDITOR
-        if (Time.unscaledTime < nextModeRead) return;
+        if (ABPlayer.PicoDevice.IsFourSeries || Time.unscaledTime < nextModeRead) return;
         nextModeRead = Time.unscaledTime + .4f;
         int mode = -1;
         try
@@ -364,6 +374,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 
     private void ResetHand()
     {
+        earRest.TrackingLost();
         var other = rig ? (left ? rig.rightPinch : rig.leftPinch) : null;
         if (GazeTracked && gazeAim.HasDirection && other && other.GazeTracked && !other.Active)
             other.gazeAim.CopyFrom(gazeAim);
@@ -390,8 +401,12 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 #if ABPLAYER_FIELD_DEBUG
         ABPlayer.FieldDebug.PicoFieldTrace.Current?.Pinch(this, "pinch_cancel");
 #endif
-        PicoControllerRay.CancelPointer(ray);
-        WhenUnselected?.Invoke();
+        if (selectorSelected)
+        {
+            selectorSelected = false;
+            PicoControllerRay.CancelPointer(ray);
+            WhenUnselected?.Invoke();
+        }
     }
 
     // Reject an already closed hand on acquisition. Hysteresis prevents multiple
@@ -524,7 +539,28 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
             lastReportedSource = pressSource;
             Debug.Log($"[PICO input] Hand ray {(left ? "left" : "right")} activation={pressSource}");
         }
-        (down ? WhenSelected : WhenUnselected)?.Invoke();
+        bool passthroughCaptured = ABPlayer.WindowPassthroughController.IsInputCaptured;
+        if (down && !passthroughCaptured)
+        {
+            if (!selectorSelected)
+            {
+                selectorSelected = true;
+                WhenSelected?.Invoke();
+            }
+        }
+        else if (selectorSelected)
+        {
+            selectorSelected = false;
+            if (passthroughCaptured) PicoControllerRay.CancelPointer(ray);
+            WhenUnselected?.Invoke();
+        }
+    }
+
+    bool SuppressAtEar(Transform eye, float now)
+    {
+        if (!earRest.Sample(eye.InverseTransformPoint(Wrist.position), now)) return false;
+        if (Active || Pressed || GazeTracked || armed) ResetHand();
+        return true;
     }
 
     private void Update()
@@ -543,6 +579,12 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
             ResetHand();
             return;
         }
+        if (ABPlayer.WindowPassthroughController.IsInputCaptured && selectorSelected)
+        {
+            selectorSelected = false;
+            PicoControllerRay.CancelPointer(ray);
+            WhenUnselected?.Invoke();
+        }
         RefreshAimSource();
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
         // Preserve the existing isolated hand replay. Native input checks do not inject ReplayInput.
@@ -553,6 +595,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
             {
                 if (!handSource.IsConnected || !handSource.GetPointerPose(out var pointer)) { ResetHand(); return; }
                 Wrist = pointer;
+                if (SuppressAtEar(rig.centerEyeAnchor, Time.unscaledTime)) return;
                 bool closed = handSource.GetFingerIsPinching(Oculus.Interaction.Input.HandFinger.Index);
                 var head = rig.centerEyeAnchor;
                 Quaternion simulated = ReplayGazeTarget is Vector3 target
@@ -593,6 +636,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         var space = rig.trackingSpace;
         var eye = rig.centerEyeAnchor;
         Wrist = new Pose(space.TransformPoint(hand.rootPose.position), space.rotation * hand.rootPose.rotation);
+        if (SuppressAtEar(eye, now)) return;
         bool valid = TryEyeRotation(out var worldGaze);
         ResolveGazeMode(valid, worldGaze, now, out bool useGaze, out bool eyeFrozen, out Quaternion effectiveGaze);
         var gestures = left ? hands.leftHandCommonGestures : hands.rightHandCommonGestures;
@@ -619,8 +663,8 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         if (!AcceptSample(measured && (useGaze || pointerPose.HasValue), now)) return;
         bool suppressPress = now < fistSuppressUntil;
         var vm = ABPlayer.PlayerApp.GetViewModel();
-        if (!suppressPress && !Pressed && vm?.CurrentView.Value?.IsFeedStream == true &&
-            !vm.SettingsOverlayOpen.Value && ABPlayer.GlobalHandGestures.Enabled &&
+        if (!suppressPress && !Pressed && (ABPlayer.SettingsPanelView.Practicing(vm) ||
+            (vm?.CurrentView.Value?.IsFeedStream == true && !vm.SettingsOverlayOpen.Value && ABPlayer.GlobalHandGestures.Enabled)) &&
             ReadFistPose(hand, space, out var fw, out var fi1, out var fm1, out var fr1,
                 out var fiTip, out var fmTip, out var frTip))
         {
@@ -636,8 +680,9 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
             var otherRawHand = left ? hands.rightHand : hands.leftHand;
             var otherGestures = left ? hands.rightHandCommonGestures : hands.leftHandCommonGestures;
             var otherComp = rig ? (left ? rig.rightPinch : rig.leftPinch) : null;
-            if (AreHandsOverlapping(hand, otherRawHand) ||
-                IsSimultaneousFreshPinch(otherComp, otherRawHand, otherGestures, useGaze))
+            if ((!otherComp || !otherComp.earRest.Blocked) &&
+                (AreHandsOverlapping(hand, otherRawHand) ||
+                 IsSimultaneousFreshPinch(otherComp, otherRawHand, otherGestures, useGaze)))
                 suppressPress = true;
         }
         if (suppressPress)
@@ -873,9 +918,10 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
             bool panelGrab = ABPlayer.Interaction.CommonData.IsPanelGrabActive;
             if (panelGrab)
             {
-                gazeDragging |= handMove.sqrMagnitude > GazeDragDeadzone * GazeDragDeadzone;
+                Vector3 delta = ComputePanelGrabDelta(handMove);
+                gazeDragging |= delta.sqrMagnitude > 0f;
                 if (gazeDragging)
-                    transform.SetPositionAndRotation(lockedOrigin + handMove, lockedAim);
+                    transform.SetPositionAndRotation(lockedOrigin + delta, lockedAim);
             }
             else
             {
@@ -912,6 +958,15 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
         return ComputeGazeDragGain(surfaceScale);
     }
 
+    internal static Vector3 ComputePanelGrabDelta(Vector3 handMove)
+    {
+        float distSq = handMove.sqrMagnitude;
+        float deadSq = GazeDragDeadzone * GazeDragDeadzone;
+        if (distSq <= deadSq) return Vector3.zero;
+        float dist = Mathf.Sqrt(distSq);
+        return handMove * (((dist - GazeDragDeadzone) / dist));
+    }
+
     internal static Vector3 ComputeGazeDragDelta(Vector3 handMove, Quaternion aim, float gain)
     {
         // Project out motion along the locked gaze ray: shifting the ray origin along its
@@ -930,6 +985,11 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 
     private bool TryResolveGazeDragGain(out float gain)
     {
+        if (ABPlayer.WindowPassthroughController.IsInputCaptured)
+        {
+            gain = WindowRedrawGazeDragGain;
+            return true;
+        }
         gain = GazeDragGain;
         if (!ray) return false;
         var target = ray.SelectedInteractable ? ray.SelectedInteractable
@@ -1081,6 +1141,18 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
             Step(this, Contact.Open);
             Step(this, Contact.Closed);
             if (Pressed) throw new InvalidOperationException("Idle hand pressed during hand-ray post-release cooldown.");
+            other.lastReleasedTime = float.NegativeInfinity;
+            Step(this, Contact.Open);
+            Step(this, Contact.Closed);
+            if (!Pressed) throw new InvalidOperationException("Ear test pinch was not armed.");
+            Wrist = new Pose(node.transform.TransformPoint(new Vector3(-.14f, -.08f, -.06f)), Quaternion.identity);
+            if (!SuppressAtEar(node.transform, 0) || Active || Pressed || armed || selectorSelected || !other.Active)
+                throw new InvalidOperationException("Ear pose did not cancel only the resting hand.");
+            Wrist = new Pose(node.transform.TransformPoint(Vector3.forward * .3f), Quaternion.identity);
+            if (!SuppressAtEar(node.transform, .01f) || SuppressAtEar(node.transform, .17f))
+                throw new InvalidOperationException("Hand ray did not recover after leaving the ear.");
+            Step(this, Contact.Closed);
+            if (Pressed || !Active) throw new InvalidOperationException("Held pinch fired on ear recovery.");
         }
         finally
         {
@@ -1092,9 +1164,16 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 
     void CheckSingleHandWave()
     {
+        var vm = gameObject.AddComponent<ABPlayer.ViewModel>();
+        vm.SwitchToSearchView();
         foreach (var side in new[] { Handedness.Left, Handedness.Right })
         {
             left = side == Handedness.Left;
+            if (left) vm.SwitchToSettingsView();
+            var previous = vm.CurrentView.Value;
+            int depth = vm.NavigationDepth;
+            vm.SwitchToFeedStreamView();
+            if (!left) vm.SwitchToSettingsView();
             var hand = XRHandProviderUtility.CreateHand(side, Unity.Collections.Allocator.Temp);
             try
             {
@@ -1114,8 +1193,15 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
                     Put(XRHandJointID.RingTip, tilt * new Vector3(.02f, .16f));
                     if (!ReadWavePose(hand, transform, out var w, out var i, out var m, out var r))
                         throw new InvalidOperationException("Open hand required a pointing ray: " + side);
-                    if (InputDetector.TrackOpenHand(ref wave, transform, w, i, m, r, n / 72f)) backs++;
+                    if (InputDetector.TrackOpenHand(ref wave, transform, w, i, m, r, n / 72f))
+                    {
+                        backs++;
+                        if (!vm.ExitPlayback()) throw new InvalidOperationException("PICO wave did not exit playback");
+                    }
                 }
+                if (vm.SettingsOverlayOpen.Value || vm.CurrentView.Value != previous || vm.NavigationDepth != depth || vm.ExitPlayback())
+                    throw new InvalidOperationException("PICO wave lost the pre-playback page: " + side);
+                vm.SwitchToSearchView();
                 Put(XRHandJointID.ThumbTip, Vector3.up * .15f);
                 Put(XRHandJointID.IndexTip, Vector3.up * .16f);
                 if (backs != 1 || ReadWavePose(hand, transform, out _, out _, out _, out _))
@@ -1151,6 +1237,7 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
 
     public static void CheckSelection()
     {
+        HandEarRest.Check();
         PicoGazeAim.Check();
         if (!AllowGaze(3, true, true) || AllowGaze(5, true, true) || AllowGaze(4, true, true) ||
             AllowGaze(-1, true, true) || AllowGaze(3, true, false) || AllowGaze(3, false, true))
@@ -1211,6 +1298,21 @@ public sealed class PicoGazePinch : MonoBehaviour, ISelector, IActiveState
             var tiltedDelta = ComputeGazeDragDelta(new Vector3(.05f, -.1f, .07f), tiltedAim, bigGain);
             if (tiltedDelta.sqrMagnitude <= 1e-4f || Mathf.Abs(Vector3.Dot(tiltedDelta, tiltedAim * Vector3.forward)) > 1e-4f)
                 throw new InvalidOperationException("PICO gaze drag leaked depth drift on a tilted ray");
+            // Verify eye-hand panorama grab bar converts locked-ray origin translation into accurate dome rotation rays.
+            if (ABPlayer.PanoModeController.TryComputeGazeGrabRotationRays(Vector3.forward, Vector3.zero, .85f, out _, out _) ||
+                ABPlayer.PanoModeController.TryComputeGazeGrabRotationRays(Vector3.forward, Vector3.forward * .3f, .85f, out _, out _))
+                throw new InvalidOperationException("PICO gaze panorama grab did not ignore zero/depth-only deltas");
+            if (!ABPlayer.PanoModeController.TryComputeGazeGrabRotationRays(Vector3.forward, Vector3.right * .17f, .85f, out var panoPrev, out var panoCur) ||
+                Mathf.Abs(Vector3.Angle(panoPrev, panoCur) - (.2f * Mathf.Rad2Deg)) > .05f || panoCur.x <= 0f)
+                throw new InvalidOperationException("PICO gaze panorama grab failed horizontal rotation math");
+            var pitchedBase = (Quaternion.Euler(24f, 0f, 0f) * Vector3.forward).normalized;
+            var pitchedUp = Vector3.ProjectOnPlane(Vector3.up * .17f, pitchedBase);
+            if (!ABPlayer.PanoModeController.TryComputeGazeGrabRotationRays(pitchedBase, pitchedUp, .85f, out var pitchPrev, out var pitchCur) ||
+                pitchCur.y <= pitchPrev.y || Mathf.Abs(Vector3.Angle(pitchPrev, pitchCur) - (pitchedUp.magnitude / .85f * Mathf.Rad2Deg)) > .05f)
+                throw new InvalidOperationException("PICO gaze panorama grab failed pitched vertical rotation math");
+            if (!ABPlayer.PanoModeController.TryComputeGazeGrabRotationRays(Vector3.forward, Vector3.right * 10f, .85f, out var clampPrev, out var clampCur) ||
+                Vector3.Angle(clampPrev, clampCur) > 1.2f * Mathf.Rad2Deg + .05f)
+                throw new InvalidOperationException("PICO gaze panorama grab failed single-frame spike clamp");
             Step(.045f); Step(.01f);
             pinch.ResetHand();
             pinch.ResetHand();

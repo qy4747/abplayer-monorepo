@@ -10,6 +10,9 @@ Shader "Canton/Salon"
         _Z ("Write depth", Float) = 1
         _Dst ("Destination", Float) = 0
         _Cull ("Faces", Float) = 2
+        _HideScreenHousing ("Hide fixed screen housing", Float) = 0
+        _ScreenHousingMin ("Housing min", Vector) = (-1.638,.592,3.005,0)
+        _ScreenHousingMax ("Housing max", Vector) = (1.638,2.468,3.083,0)
         _West ("Left slab", Vector) = (0,0,1,1)
         _East ("Right slab", Vector) = (0,0,1,1)
     }
@@ -26,11 +29,15 @@ Shader "Canton/Salon"
             #pragma vertex VS
             #pragma fragment PS
             #pragma multi_compile_instancing
+            // Unmarked materials retain the original _Kind dispatch for built-in venues.
+            #pragma multi_compile_local __ SALON_SOLID SALON_ONYX SALON_COUNTER
             #include "UnityCG.cginc"
             #include "Assets/ABPlayerSceneKit/ABPScene.cginc"
             sampler2D _Map, _Light;
             samplerCUBE _Room;
             float _Kind;
+            half _HideScreenHousing;
+            float4 _ScreenHousingMin, _ScreenHousingMax;
             float4 _West,_East;
             half _Probe;
             struct Input {
@@ -56,11 +63,17 @@ Shader "Canton/Salon"
                 UNITY_SETUP_INSTANCE_ID(v);
                 UNITY_INITIALIZE_OUTPUT(Interp,o);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
-                o.clip=UnityObjectToClipPos(v.p);
+                // Collapse complete triangles before rasterization, including the legacy metal trim.
+                if(_HideScreenHousing>.5h && (_Kind==7 || (_Kind==0 && abs(v.baked.w+.73)<.002)) &&
+                   all(v.p.xyz>=_ScreenHousingMin.xyz) && all(v.p.xyz<=_ScreenHousingMax.xyz)){
+                    o.clip=float4(0,0,-2,1);
+                    return o;
+                }
                 o.maps=float4(v.uv,v.lm);
                 o.pos=v.p.xyz;
                 o.n=v.n;
                 o.color=v.color;o.baked=v.baked;
+                #if !defined(SALON_SOLID) && !defined(SALON_ONYX)
                 if(_Kind==17) {
                     // Project reflected props onto the glass per eye. Keep their depth order within its top millimetre.
                     float3 eye=mul(unity_WorldToObject,float4(_WorldSpaceCameraPos,1)).xyz;
@@ -70,7 +83,10 @@ Shader "Canton/Salon"
                     float3 layer=lerp(contact,eye,.0015*exp2((o.pos.y-.575)*9));
                     float4 screen=UnityObjectToClipPos(float4(layer,1));
                     o.clip.z=screen.z*o.clip.w/max(.001,screen.w);
+                    return o;
                 }
+                #endif
+                o.clip=UnityObjectToClipPos(v.p);
                 return o;
             }
             half3 probe(float3 p,float3 r,half rough) {
@@ -94,7 +110,9 @@ Shader "Canton/Salon"
                 float2 uv=.5+.5*hit*float2(_ABPFilmUp.w,1);
                 // Use the same angular blur at either host mirror resolution.
                 float blur=.0015+.0014*travel;
-                float2 edge=smoothstep(-5*blur,5*blur,min(uv,1-uv));
+                float2 margin=min(uv,1-uv);
+                UNITY_BRANCH if(any(margin<=-5*blur))return 0;
+                half2 edge=smoothstep(-5*blur,5*blur,margin);
                 float lod=log2(max(1,blur*_ABPSceneMirrorInfo.x));
                 half3 film=tex2Dlod(_ABPSceneMirror,float4(saturate(uv),0,lod)).rgb;
                 return film*(_ABPFilmFront.w*edge.x*edge.y*saturate(facing*6)*smoothstep(0,.15,travel));
@@ -102,10 +120,47 @@ Shader "Canton/Salon"
             half4 PS(Interp i):SV_Target {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float3 eye=mul(unity_WorldToObject,float4(_WorldSpaceCameraPos,1)).xyz;
-                float3 world=mul(unity_ObjectToWorld,float4(i.pos,1)).xyz;
                 float3 v=normalize(i.pos-eye);
                 float3 n=normalize(i.n);
                 float2 uv=i.maps.xy;
+                #if defined(SALON_COUNTER)
+                    int k=17;
+                #elif defined(SALON_ONYX)
+                    int k=5;
+                #else
+                    int k=(int)_Kind;
+                #endif
+                half exposure=_ABPSceneMedia.z;
+                UNITY_BRANCH if(k==7){
+                    if(i.baked.w>=0) {
+                        half standby=1-saturate(_ABPSceneMedia.x+_ABPSceneMedia.y);
+                        UNITY_BRANCH if(standby<=0)return half4(0,0,0,1);
+                        return half4(tex2D(_Map,uv).rgb*(1.19h*exposure*standby),1);
+                    }
+                    k=0;
+                }
+                UNITY_BRANCH if(k==6){
+                    float2 sc=float2(.69-.61*atan2(v.z,-v.x),.484+.95*v.y);
+                    half3 city=tex2D(_Map,saturate(sc)).rgb;
+                    return half4((city*1.48h+probe(i.pos,reflect(v,n),.061h)*.103h)*exposure*ABPHouseLight(.36h),1);
+                }
+                #if !defined(SALON_SOLID)
+                float3 actual=i.pos;
+                float2 st=0;
+                bool east=false;
+                if(k==17){
+                    clip(eye.y-.58);
+                    actual.y=1.15-actual.y;
+                    i.pos=lerp(eye,i.pos,(eye.y-.575)/max(.001,eye.y-i.pos.y));
+                    east=i.pos.x>.162;
+                    st=(i.pos.xz-float2(east?1.029:-.705,1.173))/float2(1.514,.849)+.5;
+                    clip(.499-abs(st-.5));
+                }
+                if((k==5||k==17) && i.pos.y>.574) {
+                    float2 corner=max(0,abs(float2(abs(i.pos.x-.162)-.867,i.pos.z-1.173))-float2(.675,.3425));
+                    clip(.0821*.0821-dot(corner,corner));
+                }
+                #endif
                 half3 light=i.baked.rgb;
                 if(i.maps.z>0){
                     half3 b=tex2D(_Light,i.maps.zw).rgb;
@@ -115,45 +170,30 @@ Shader "Canton/Salon"
                 half metal=step(i.baked.w,-.001h);
                 half polish=abs(i.baked.w),rough=1-polish;
                 half glow=i.color.w;
-                int k=(int)_Kind;
                 half dim=ABPHouseLight(.14h);
-                half exposure=_ABPSceneMedia.z;
                 half3 pigment=1;
                 half3 item=0;
                 half coverage=0;
-                if(k==17) {
-                    clip(eye.y-.58);
-                    float3 actual=i.pos;
-                    actual.y=1.15-actual.y;
-                    float3 incoming=v;incoming.y=-v.y;
-                    half3 mirrored=probe(actual,reflect(incoming,n),rough);
-                    item=tint*(light*(1-metal*.72h)+glow)+mirrored*lerp(.12h,tint,metal);
+                #if !defined(SALON_SOLID) && !defined(SALON_ONYX)
+                UNITY_BRANCH if(k==17) {
                     coverage=.36h*saturate(1-(actual.y-.575)*2.3h);
-                    if(glow<0) {
-                        item=mirrored+half3(.04,.03,.02);
-                        coverage*=.36h;
+                    UNITY_BRANCH if(coverage>0) {
+                        float3 incoming=v;incoming.y=-v.y;
+                        half3 mirrored=probe(actual,reflect(incoming,n),rough);
+                        item=tint*(light*(1-metal*.72h)+glow)+mirrored*lerp(.12h,tint,metal);
+                        if(glow<0) {
+                            item=mirrored+half3(.04,.03,.02);
+                            coverage*=.36h;
+                        }
                     }
-                    i.pos=lerp(eye,i.pos,(eye.y-.575)/max(.001,eye.y-i.pos.y));
-                    bool east=i.pos.x>.162;
-                    float2 st=(i.pos.xz-float2(east?1.029:-.705,1.173))/float2(1.514,.849)+.5;
-                    clip(.499-abs(st-.5));
                     float4 region=east?_East:_West;
                     half3 b=tex2D(_Light,region.xy+st*region.zw).rgb;
                     light=4*b*b;
                     uv=east?1-st*float2(.72,.78):st*float2(.78,.837);
                     k=5;n=float3(0,1,0);tint=half3(1,.905,.823);glow=.089;
                     polish=.95;rough=.05;metal=0;
-                    world=mul(unity_ObjectToWorld,float4(i.pos,1)).xyz;
                 }
-                if(k==6){
-                    float2 sc=float2(.69-.61*atan2(v.z,-v.x),.484+.95*v.y);
-                    half3 city=tex2D(_Map,float2(saturate(sc.x),saturate(sc.y))).rgb;
-                    return half4((city*1.48h+probe(i.pos,reflect(v,n),.061h)*.103h)*exposure*ABPHouseLight(.36h),1);
-                }
-                if(k==7){
-                    half standby=1-saturate(_ABPSceneMedia.x+_ABPSceneMedia.y);
-                    return half4(tex2D(_Map,uv).rgb*(1.19h*exposure*standby),1);
-                }
+                #endif
                 if(k>=1 && k<=4 || k==14 || k==16){
                     float2 tile=(k==1||k==14)?float2(0,.5):(k==2||k==16)?float2(.5,.5):k==3?0:float2(.5,0);
                     float2 tc=tile+.006+.488*(1-abs(frac(uv*.5)*2-1));
@@ -171,10 +211,6 @@ Shader "Canton/Salon"
                         float crease=smoothstep(.59,.99,stitch.y)*saturate(.78-stitch.x);
                         pigment*=1+.11*fold*crease;
                     }
-                }
-                if(k==5 && i.pos.y>.574) {
-                    float2 corner=max(0,abs(float2(abs(i.pos.x-.162)-.867,i.pos.z-1.173))-float2(.675,.3425));
-                    clip(.0821*.0821-dot(corner,corner));
                 }
                 if(k==5||k==8)pigment=tex2D(_Map,uv).rgb;
                 if(k==5)pigment*=.25h+.96h*pigment.g;
@@ -201,12 +237,14 @@ Shader "Canton/Salon"
                 tint*=pigment;
                 float3 r=reflect(v,n);
                 half edge=1-saturate(dot(-v,n));
-                half rim=pow(edge,5);
+                half edge2=edge*edge;
+                half rim=edge2*edge2*edge;
                 half3 spec=lerp(half3(.045,.044,.042),tint,metal);
                 half3 reflected=probe(i.pos,r,rough);
                 float3 key=normalize(float3(i.pos.x<0?-1.02:1.02,2.8,1.84)-i.pos);
                 float3 fill=normalize(float3(0,2.8,-.2)-i.pos);
-                float focus=10+pow(polish,4)*330;
+                float polish2=(float)polish*polish;
+                float focus=10+polish2*polish2*330;
                 half glint=pow(saturate(dot(key,r)),focus)+pow(saturate(dot(fill,r)),focus*.6);
                 reflected+=glint*half3(2.15,1.65,1.21)*polish;
                 half3 color=tint*(light*(1-metal*.61h)+glow);
@@ -230,6 +268,7 @@ Shader "Canton/Salon"
                 color=lerp(color,item,coverage);
                 color*=dim*exposure;
                 UNITY_BRANCH if(ABPFilmActive()) {
+                    float3 world=mul(unity_ObjectToWorld,float4(i.pos,1)).xyz;
                     float3 normal=UnityObjectToWorldNormal(n);
                     float3 p=ABPFilmCoords(world);
                     half3 diffuse=ABPFilmDiffuse(world,normal);
@@ -255,7 +294,7 @@ Shader "Canton/Salon"
                             if(k==10)gloss*=.18h+1.38h*pigment.g;
                             color+=film*(-i.maps.w)*(body+gloss);
                         }
-                        UNITY_BRANCH if(k==5 && i.pos.y>.574 && _ABPSceneMirrorInfo.w>.5)
+                        UNITY_BRANCH if(k==5 && i.pos.y>.574 && _ABPSceneMirrorInfo.w>.5 && coverage*3.8h<1)
                             color+=tableFilm(p,UnityObjectToWorldDir(r))*(.065h+.12h*rim)*(1-saturate(coverage*3.8h));
                         else if(k==0 && metal>.5h && tint.b>.5h)
                             color+=ABPFilmSheen(world,normal,.32h*rough)*fresnel*.35h;

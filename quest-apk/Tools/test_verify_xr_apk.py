@@ -99,7 +99,7 @@ def damage_startup(data, apk_path, change):
     return data.replace(original, bytes(patched), 1)
 
 
-def cases(apk):
+def cases(apk, pico=False):
     level = verifier.UNITY + "level0"
     managers = verifier.UNITY + "globalgamemanagers"
     metadata = verifier.UNITY + "Managed/Metadata/global-metadata.dat"
@@ -127,12 +127,38 @@ def cases(apk):
         "detached-method-name-present": ({metadata: detach_method}, "missing managed player methods: ['PrepareSecondaryTrack']"),
     }
     with ZipFile(apk) as archive:
-        provider = next(name for name in archive.namelist() if name.endswith(".dex")
-                        and b"Lcom/abplayer/xr/ExternalProviderBridge;" in archive.read(name))
+        dex_class_map = {
+            name: set(verifier.dex_classes(archive.read(name)))
+            for name in archive.namelist()
+            if name.endswith(".dex")
+        }
+        provider = next(name for name, cls in dex_class_map.items()
+                        if "com.abplayer.xr.ExternalProviderBridge" in cls)
+        ffmpeg_renderer_dex = next((name for name, cls in dex_class_map.items()
+                                    if "androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer" in cls), None) if pico else None
+        ffmpeg_decoder_dex = next((name for name, cls in dex_class_map.items()
+                                   if "androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder" in cls), None) if pico else None
+        ffmpeg_library_dex = next((name for name, cls in dex_class_map.items()
+                                   if "androidx.media3.decoder.ffmpeg.FfmpegLibrary" in cls), None) if pico else None
     result["missing-provider-bridge"] = (
         {provider: lambda data: hide(data, "Lcom/abplayer/xr/ExternalProviderBridge;")}, "missing DEX class definitions")
     result["missing-provider-discovery"] = (
         {provider: lambda data: hide(data, "discoverProvidersJson")}, "missing media provider methods")
+    if pico:
+        result["truncated-ffmpeg-lib"] = (
+            {verifier.ABI + verifier.PICO_FFMPEG_LIB: lambda data: data[:-1]}, "truncated ELF")
+        if ffmpeg_renderer_dex:
+            result["missing-ffmpeg-renderer"] = (
+                {ffmpeg_renderer_dex: lambda data: hide(data, "Landroidx/media3/decoder/ffmpeg/FfmpegAudioRenderer;")},
+                "missing DEX class definitions")
+        if ffmpeg_decoder_dex:
+            result["missing-ffmpeg-grow-output"] = (
+                {ffmpeg_decoder_dex: lambda data: hide(data, "growOutputBuffer")},
+                "missing FFmpeg DEX method definitions")
+        if ffmpeg_library_dex:
+            result["missing-ffmpeg-supports-format"] = (
+                {ffmpeg_library_dex: lambda data: hide(data, "supportsFormat")},
+                "missing FFmpeg DEX method definitions")
     for change, reason in (
         ("empty-both", "sourceCanvases: expected 10 references, got 0"),
         ("empty-canvases", "sourceCanvases: expected 10 references, got 0"),
@@ -164,7 +190,7 @@ def main():
     flags = ["--pico"] if args.pico else []
     if args.native_bridge:
         flags.extend(["--native-bridge", str(args.native_bridge.resolve())])
-    mutations = cases(apk)
+    mutations = cases(apk, pico=args.pico)
     if args.case is not None:
         changes, _ = mutations[args.case]
         original_read = ZipFile.read

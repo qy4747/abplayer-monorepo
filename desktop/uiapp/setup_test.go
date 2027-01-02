@@ -92,6 +92,9 @@ func TestBundledAlternateRuntimeOffline(t *testing.T) {
 	if err := adb.InstallBundled(); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := unpackService(cfg, TabAvm); err != nil {
+		t.Fatal(err)
+	}
 	rt := bootstrap.NewRuntimeManager(nil)
 	py, err := rt.EnsureServiceVenv(t.Context(), cfg.AvmDir, "avm")
 	if err != nil || py != filepath.Join(cfg.RuntimeHome, "venvs", "avm", "Scripts", "python.exe") {

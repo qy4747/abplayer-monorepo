@@ -53,6 +53,8 @@ namespace ABPlayer.SceneKit
                 Box("Ceiling",slate,new(0,6,1),new(14,.2f,15));
                 Box("Back",jade,new(0,3,-6),new(14,6,.2f));
                 Box("Front",slate,new(0,3,8),new(14,6,.2f));
+                var housing=new GameObject(SceneManifest.ScreenHousing);
+                housing.transform.SetParent(root.transform,false);
                 for (int side=-1;side<=1;side+=2)
                 {
                     Box("Wall",slate,new(6.9f*side,3,1),new(.2f,6,14));
@@ -61,8 +63,8 @@ namespace ABPlayer.SceneKit
                         Box("Fin",jade,new(6.72f*side,3,6.6f-j*2.15f),new(.28f,5.8f,1.84f));
                         Box("Wall light",brass,new(6.56f*side,3,6.6f-j*2.15f),new(.05f,3.6f,.035f));
                     }
-                    Box("Border",brass,new(4.08f*side,2.86f,7.32f),new(.024f,4.69f,.025f));
-                    Box("Border",brass,new(0,2.86f+2.335f*side,7.32f),new(8.16f,.024f,.025f));
+                    Box("Border",brass,new(4.08f*side,2.86f,7.32f),new(.024f,4.69f,.025f)).transform.SetParent(housing.transform,false);
+                    Box("Border",brass,new(0,2.86f+2.335f*side,7.32f),new(8.16f,.024f,.025f)).transform.SetParent(housing.transform,false);
                 }
                 var screen=Box(SceneManifest.Screen,slate,new(0,2.86f,7.3f),new(8,4.5f,1));
                 screen.GetComponent<MeshFilter>().sharedMesh=Resources.GetBuiltinResource<Mesh>("Quad.fbx");

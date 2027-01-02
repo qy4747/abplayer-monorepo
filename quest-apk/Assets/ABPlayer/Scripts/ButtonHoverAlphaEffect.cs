@@ -49,6 +49,7 @@ namespace ABPlayer
                 btn.transition == Selectable.Transition.ColorTint && btn.targetGraphic == buttonImage)
             {
                 var colors = btn.colors;
+                colors.fadeDuration = 0f;
                 colors.highlightedColor = colors.normalColor;
                 colors.selectedColor = colors.normalColor;
                 btn.colors = colors;
@@ -88,11 +89,12 @@ namespace ABPlayer
         void UpdateScaleAndSize(bool expand)
         {
             if (useExternalVisual || !rectTransform) return;
+            bool snap = PassthroughFrostedPanel.IsHeadMovingNow();
             if (enableScaleEffect)
             {
                 Vector3 from = rectTransform.localScale, to = expand ? hoverScale : normalScale;
                 if ((from - to).sqrMagnitude <= 1e-6f) scale.Stop(this);
-                else scale.Play(this, scaleDuration, t => rectTransform.localScale = Vector3.Lerp(from, to, t));
+                else scale.Play(this, snap ? 0f : scaleDuration, t => rectTransform.localScale = Vector3.Lerp(from, to, t));
             }
             if (enableSizeEffect)
             {
@@ -102,14 +104,14 @@ namespace ABPlayer
                         rectTransform.sizeDelta = normalSize;
                     Vector3 from = rectTransform.localScale, to = TargetSizeScale(expand);
                     if ((from - to).sqrMagnitude <= 1e-6f) size.Stop(this);
-                    else size.Play(this, sizeDuration, t => rectTransform.localScale = Vector3.Lerp(from, to, t));
+                    else size.Play(this, snap ? 0f : sizeDuration, t => rectTransform.localScale = Vector3.Lerp(from, to, t));
                 }
                 else
                 {
                     Vector2 from = rectTransform.sizeDelta;
                     Vector2 to = normalSize + (expand ? Vector2.one * hoverSizeIncreasePixels : Vector2.zero);
                     if ((from - to).sqrMagnitude <= 1e-4f) size.Stop(this);
-                    else size.Play(this, sizeDuration, t => rectTransform.sizeDelta = Vector2.Lerp(from, to, t));
+                    else size.Play(this, snap ? 0f : sizeDuration, t => rectTransform.sizeDelta = Vector2.Lerp(from, to, t));
                 }
             }
         }
@@ -146,7 +148,8 @@ namespace ABPlayer
                 fade.Stop(this);
                 return;
             }
-            fade.Play(this, fadeDuration, t => SetAlpha(Mathf.Lerp(from, to, t)));
+            float dur = PassthroughFrostedPanel.IsHeadMovingNow() ? 0f : fadeDuration;
+            fade.Play(this, dur, t => SetAlpha(Mathf.Lerp(from, to, t)));
         }
 
         public void SetSelected(bool selected)

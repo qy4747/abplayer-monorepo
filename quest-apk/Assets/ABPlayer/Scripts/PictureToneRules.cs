@@ -16,6 +16,9 @@ namespace ABPlayer
         public const int TemperatureChannel = 2;
         public const int TintChannel = 3;
         public const int SaturationChannel = 4;
+        // Sharpening is independent of colour presets and the legacy five-value preference.
+        public const int SharpenChannel = ChannelCount;
+        public const int SharpenMax = 100;
 
         public const int MinValue = -50;
         public const int MaxValue = 50;
@@ -30,6 +33,8 @@ namespace ABPlayer
             if (value > MaxValue) return MaxValue;
             return value;
         }
+
+        public static int ClampSharpen(int value) => Math.Max(0, Math.Min(SharpenMax, value));
 
         /// <summary>
         /// Maps [-50..+50] to [0.0..1.5]:
@@ -135,6 +140,8 @@ namespace ABPlayer
             if (value == 0) return "0";
             switch (channel)
             {
+                case SharpenChannel:
+                    return ClampSharpen(value).ToString(CultureInfo.InvariantCulture);
                 case TemperatureChannel:
                     return value > 0 ? $"暖 +{value}" : $"冷 {value}";
                 case TintChannel:

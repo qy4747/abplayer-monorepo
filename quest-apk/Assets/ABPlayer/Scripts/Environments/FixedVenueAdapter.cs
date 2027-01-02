@@ -54,17 +54,19 @@ namespace ABPlayer
         public static bool IsFreeScreenUnlocked => Current != null && Current.freeScreenUnlocked;
         public static float ActiveCurveRadius => IsSeated ? Current.activeCurveRadius : 0f;
         public static float CurrentVenueCurveRadius => Current ? Current.activeCurveRadius : 0f;
-        public static float EffectiveFreeScreenMaxDistance => ScreenCurvatureRules.ResolveMaxFreeScreenDistance(
-            IsInFixedVenue,
-            IsFreeScreenUnlocked,
-            Current ? Current.activeFreeScreenMaxDistance : 0f,
-            ScreenSpatialLimits.MaxDistance);
+        public static float EffectiveFreeScreenMaxDistance =>
+            ScreenCurvatureRules.ResolveMaxFreeScreenDistance(
+                IsInFixedVenue,
+                IsFreeScreenUnlocked,
+                Current ? Current.activeFreeScreenMaxDistance : 0f,
+                ScreenSpatialLimits.MaxDistance);
         public static string ActiveVenueId => IsSeated ? Current.descriptorId : "";
         internal static bool IsConcertSeat => IsSeated && Current.concert;
         public static AudienceHall Audience => IsSeated && !Current.seatedPhoto ? Current.audience : null;
         AudienceHall audience;
         public static bool IsInkSeat => IsSeated && !Current.seatedPhoto && Current.ink != null;
         InkFrame ink;
+        StarseaShow starsea;
         internal static float ActiveScreenScale => IsSeated ? Current.screenScale : 1f;
         internal static bool ProtectUI => Current && !Current.paused && Current.isActiveAndEnabled;
         internal static Transform ActiveBottomBarTransform => IsSeated && Current.controls ? Current.controls.transform : null;
@@ -81,6 +83,8 @@ namespace ABPlayer
         static readonly int HideScreenHousing = Shader.PropertyToID("_HideScreenHousing");
         static readonly int ScreenHousingMin = Shader.PropertyToID("_ScreenHousingMin");
         static readonly int ScreenHousingMax = Shader.PropertyToID("_ScreenHousingMax");
+        static readonly int LegacyPlasterProp = Shader.PropertyToID("_Plaster");
+        const string LegacyPlasterKeyword = "PLASTER";
         Material video;
         Material photoMaterial;
         float originalTest;
@@ -94,6 +98,11 @@ namespace ABPlayer
         FixedVenueControls controls;
         bool seated, seatedPhoto, paused, feed, photo, wasHidden, studio, concert, camp, skyline;
         bool freeScreenUnlocked;
+#if ABPLAYER_PICO
+        bool temporaryDouyinScreen;
+#endif
+        bool venueEntered;
+        bool exitingVenue;
         float baseCurveRadius, activeCurveRadius;
         float baseFreeScreenMaxDistance, activeFreeScreenMaxDistance;
         MeshFilter panelMeshFilter;
@@ -119,6 +128,25 @@ namespace ABPlayer
         bool isCreatorScene;
         VenueTuning tuning = VenueTuning.Identity;
         Vector3 roomOffset, roam;
+        struct FilteredHousingSubmesh
+        {
+            public int SubMesh;
+            public int BaseVertex;
+            public int[] OriginalIndices;
+            public int[] HiddenIndices;
+        }
+
+        readonly System.Collections.Generic.List<GameObject> collapsibleHousingObjects = new();
+        readonly System.Collections.Generic.List<MeshRenderer> collapsibleBackingRenderers = new();
+        readonly System.Collections.Generic.List<MeshRenderer> secondaryRoomRenderers = new();
+        readonly System.Collections.Generic.List<Material> legacyPlasterMatteMaterials = new();
+        readonly System.Collections.Generic.List<FilteredHousingSubmesh> filteredHousingSubmeshes = new();
+        Mesh filteredHousingMesh;
+        bool filteredHousingBuilt;
+        MaterialPropertyBlock housingPropertyBlock;
+        bool hasHousingBounds;
+        Vector4 housingBoundsMin, housingBoundsMax;
+        bool? appliedHousingHidden;
 
         internal void SetRoam(Vector3 offset)
         {
@@ -139,6 +167,8 @@ namespace ABPlayer
             descriptorId = context.Descriptor.id;
             isCreatorScene = context.Descriptor.Creator != null;
             freeScreenUnlocked = false;
+            venueEntered = false;
+            exitingVenue = false;
             baseCurveRadius = Mathf.Max(0f, context.Descriptor.EffectiveFixedScreenCurveRadius);
             baseFreeScreenMaxDistance = Mathf.Max(0f, context.Descriptor.EffectiveFreeScreenMaxDistance);
             basePanelLocalPos = panel ? panel.transform.localPosition : Vector3.zero;
@@ -151,7 +181,7 @@ namespace ABPlayer
             hasSpeakers = transform.Find(SceneKit.SceneManifest.Speakers) is Transform speakerRow;
             baseSpeakersLocalPos = hasSpeakers ? transform.Find(SceneKit.SceneManifest.Speakers).localPosition : Vector3.forward * AudienceHall.RowZ;
             roomOffset = Vector3.zero;
-            studio = context.Descriptor.id == "on-air";
+            studio = false;
             var mode = context.Descriptor.Comments;
             concert = mode == SceneKit.CommentPlacement.ProjectedWings;
             audience = mode == SceneKit.CommentPlacement.Audience ? new AudienceHall() : null;
@@ -171,6 +201,8 @@ namespace ABPlayer
             skylineStarted = false;
             skyTime = 0f;
             lighting = new MaterialPropertyBlock();
+            if (isCreatorScene && room) room.GetPropertyBlock(lighting);
+            DiscoverScreenHousingNodes();
             panel.gameObject.layer = 0;
             panel.enabled = false;
             var properties = new MaterialPropertyBlock();
@@ -178,16 +210,21 @@ namespace ABPlayer
             panel.SetPropertyBlock(properties);
             player = MyVulkanSurfacePlugin.Instance;
             if (mode == SceneKit.CommentPlacement.Comic) ink = new InkFrame();
+            if (descriptorId == "starsea" && !isCreatorScene) starsea = new StarseaShow();
             if (context.Descriptor.id == LastBell.Id)
             {
                 Rooftop = new LastBell();
                 if (player) player.OnPlaybackEndedEvent?.AddListener(Rooftop.Finish);
             }
             ApplyTuning(context.Tuning ?? VenueTuning.Identity);
-            feed = PlayerApp.GetViewModel()?.CurrentView.Value?.IsFeedStream == true;
+            feed = false;
+            SetFeedMode(PlayerApp.GetViewModel()?.CurrentView.Value?.IsFeedStream == true);
             photo = CatalogHomeView.Instance?.IsPhotoOpen == true;
             paused = player && player.IsPanoMode.Value;
             Bind();
+            venueEntered = true;
+            if (!seated) ClampFreeScreenToVenueLimits();
+            ApplyScreenBackingPolicy();
         }
 
         public void ApplyTuning(VenueTuning next)
@@ -234,14 +271,37 @@ namespace ABPlayer
                 Fit(aspect);
                 AlignControls();
             }
+            else if (venueEntered)
+            {
+                ClampFreeScreenToVenueLimits();
+            }
+        }
+
+        void SetFeedMode(bool playingView)
+        {
+#if ABPLAYER_PICO
+            // A fixed auditorium disables both handles. Borrow its free screen only while browsing clips.
+            if (playingView && !feed && !freeScreenUnlocked && CatalogHomeView.Instance?.DouyinLayout == true)
+                temporaryDouyinScreen = freeScreenUnlocked = true;
+            else if (!playingView && temporaryDouyinScreen)
+                temporaryDouyinScreen = freeScreenUnlocked = false;
+#endif
+            feed = playingView;
         }
 
         public static void OnFeed(bool playingView)
         {
             if (!Current) return;
-            Current.feed = playingView;
+            bool wasFree = Current.freeScreenUnlocked;
+            Current.SetFeedMode(playingView);
             if (!playingView) Current.skylineStarted = false;
             Current.Bind();
+            if (wasFree != Current.freeScreenUnlocked)
+            {
+                Current.ApplyScreenBackingPolicy();
+                if (Current.freeScreenUnlocked) Current.ClampFreeScreenToVenueLimits();
+                SeatChanged?.Invoke();
+            }
         }
 
         public static void OnPhoto(bool photoOpen)
@@ -289,11 +349,14 @@ namespace ABPlayer
         public static bool SetFreeScreenUnlocked(bool unlocked)
         {
             if (!Current) return false;
+#if ABPLAYER_PICO
+            Current.temporaryDouyinScreen = false;
+#endif
             if (Current.freeScreenUnlocked == unlocked) return true;
             Current.freeScreenUnlocked = unlocked;
             Current.Bind();
             Current.ApplyScreenBackingPolicy();
-            if (unlocked) Current.ClampUnlockedFreeScreenPlacement();
+            if (unlocked) Current.ClampFreeScreenToVenueLimits();
             if (Current.player) Current.player.HandleScreenTransformUpdated();
             SeatChanged?.Invoke();
             EnvironmentDockButton.Instance?.SyncPosition();
@@ -432,10 +495,11 @@ namespace ABPlayer
             }
         }
 
-        void ClampUnlockedFreeScreenPlacement()
+        void ClampFreeScreenToVenueLimits()
         {
+            if (seated) return;
             var scene = Relighted.Instance;
-            var uiParent = parent ? parent : (scene ? scene.uIParentTransform : null);
+            var uiParent = parent ? parent : (scene ? scene.uIParentTransform : CommonData.GetUIParent());
             if (!uiParent) return;
             var eye = ScreenCurvature.ResolveEyeTransform();
             if (!eye) return;
@@ -446,19 +510,27 @@ namespace ABPlayer
             bool invalidOrBehind = dist < 0.05f || Vector3.Dot(eye.forward, eyeToPanel / dist) < 0.25f;
             if (invalidOrBehind)
             {
+                if (CommonData.IsPanelGrabActive) CommonData.CancelPanelInteraction();
+                SizeController.CancelPendingReturn();
+                CommonData.GetPositionController()?.CancelDistanceReturn();
                 float targetDist = Mathf.Min(ScreenSpatialLimits.DefaultDistance, maxDist);
                 Vector3 pos = ScreenSpatialLimits.ComputePlacementPosition(eye, targetDist);
                 uiParent.SetPositionAndRotation(pos, PlaceOnStart.FacingRotation(eye, pos));
                 uiParent.localScale = Vector3.one * ScreenSpatialLimits.ScaleAtDistance(targetDist, ScreenSpatialLimits.DefaultScaleFraction);
+                if (player) player.HandleScreenTransformUpdated();
                 return;
             }
 
             float clampedDist = ScreenSpatialLimits.ClampDistance(dist, maxDist);
             if (Mathf.Abs(clampedDist - dist) > 0.005f)
             {
+                if (CommonData.IsPanelGrabActive) CommonData.CancelPanelInteraction();
+                SizeController.CancelPendingReturn();
+                CommonData.GetPositionController()?.CancelDistanceReturn();
                 float fraction = ScreenSpatialLimits.ScaleFraction(dist, uiParent.localScale.x);
                 uiParent.position = eye.position + (eyeToPanel / dist) * clampedDist;
                 uiParent.localScale = Vector3.one * ScreenSpatialLimits.ScaleAtDistance(clampedDist, fraction);
+                if (player) player.HandleScreenTransformUpdated();
             }
         }
 
@@ -491,6 +563,7 @@ namespace ABPlayer
             if (CommonData.IsPanelGrabActive) CommonData.CancelPanelInteraction();
             SizeController.CancelPendingReturn();
             CommonData.GetPositionController()?.CancelDistanceReturn();
+            if (!exitingVenue) ClampFreeScreenToVenueLimits();
             if (ui) ui.ResetForVenue();
             if (player) player.HandleScreenTransformUpdated();
             SeatChanged?.Invoke();
@@ -574,29 +647,323 @@ namespace ABPlayer
             audience?.Apply(lighting);
             Rooftop?.Tick(lighting, player, feed && !paused, seatedPhoto || (freeScreenUnlocked && photo && !feed));
             ink?.Tick(lighting, player, seated && feed && !paused && !seatedPhoto, in frame, tuning?.comic);
+            starsea?.Tick(lighting, player, feed, !paused && !photo && !freeScreenUnlocked && (!feed || seated), in frame);
             if (room) room.SetPropertyBlock(lighting);
+        }
+
+        internal void DiscoverScreenHousingNodes()
+        {
+            RestoreScreenHousingState();
+            collapsibleHousingObjects.Clear();
+            collapsibleBackingRenderers.Clear();
+            secondaryRoomRenderers.Clear();
+            appliedHousingHidden = null;
+
+            bool hasBaseScale = basePanelLocalScale.sqrMagnitude > 0.01f;
+            Vector3 panelPos = hasBaseScale ? basePanelLocalPos : (panel ? panel.transform.localPosition : Vector3.zero);
+            Vector3 panelScale = hasBaseScale ? basePanelLocalScale : (panel ? panel.transform.localScale : Vector3.zero);
+            if (ScreenCurvatureRules.TryGetCollapsibleScreenHousingBounds(
+                    descriptorId, out float minX, out float minY, out float minZ, out float maxX, out float maxY, out float maxZ) ||
+                ((isCreatorScene || string.IsNullOrEmpty(descriptorId)) && panel &&
+                 ScreenCurvatureRules.TryComputeCreatorScreenHousingBounds(
+                    panelPos.x, panelPos.y, panelPos.z, panelScale.x, panelScale.y,
+                    out minX, out minY, out minZ, out maxX, out maxY, out maxZ)))
+            {
+                hasHousingBounds = true;
+                housingBoundsMin = new Vector4(minX, minY, minZ, 0f);
+                housingBoundsMax = new Vector4(maxX, maxY, maxZ, 0f);
+            }
+            else
+            {
+                hasHousingBounds = false;
+                housingBoundsMin = Vector4.zero;
+                housingBoundsMax = Vector4.zero;
+            }
+
+            Transform panelTx = panel ? panel.transform : null;
+            foreach (var t in transform.GetComponentsInChildren<Transform>(true))
+            {
+                if (!t || t == transform || t == panelTx) continue;
+                if ((skylinePatrol && t == skylinePatrol.transform) ||
+                    (skylineCarrier && t == skylineCarrier.transform) ||
+                    (skylineClouds && t == skylineClouds.transform))
+                    continue;
+                if (string.Equals(t.name, SceneKit.SceneManifest.Speakers, System.StringComparison.Ordinal))
+                    continue;
+
+                bool isHousingNode = (panelTx && t.parent == panelTx) ||
+                    ScreenCurvatureRules.IsCollapsibleScreenHousingNodeName(t.name);
+                if (!isHousingNode || !t.gameObject.activeSelf || IsUnderCollapsibleObject(t.parent))
+                    continue;
+
+                collapsibleHousingObjects.Add(t.gameObject);
+            }
+
+            foreach (var r in transform.GetComponentsInChildren<MeshRenderer>(true))
+            {
+                if (!r || r == panel || r == skylinePatrol || r == skylineCarrier || r == skylineClouds)
+                    continue;
+                if (r.name.IndexOf("Danmaku", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                    continue;
+                if (IsUnderCollapsibleObject(r.transform))
+                    continue;
+                if (r == room)
+                    continue;
+
+                if (hasHousingBounds && r.enabled && r.gameObject.activeInHierarchy &&
+                    !r.GetComponentInParent<Animator>() &&
+                    TryGetVenueLocalMeshBounds(r, out Vector3 bMin, out Vector3 bMax) &&
+                    ScreenCurvatureRules.IsBoundsEnclosedInScreenHousing(
+                        bMin.x, bMin.y, bMin.z, bMax.x, bMax.y, bMax.z,
+                        housingBoundsMin.x, housingBoundsMin.y, housingBoundsMin.z,
+                        housingBoundsMax.x, housingBoundsMax.y, housingBoundsMax.z))
+                {
+                    collapsibleBackingRenderers.Add(r);
+                    continue;
+                }
+
+                secondaryRoomRenderers.Add(r);
+            }
+
+            CollectLegacyPlasterMatteMaterials(room);
+            for (int i = 0; i < secondaryRoomRenderers.Count; i++)
+                CollectLegacyPlasterMatteMaterials(secondaryRoomRenderers[i]);
+        }
+
+        void CollectLegacyPlasterMatteMaterials(MeshRenderer r)
+        {
+            if (!r) return;
+            var mats = r.sharedMaterials;
+            if (mats == null) return;
+            for (int i = 0; i < mats.Length; i++)
+            {
+                var mat = mats[i];
+                if (!mat || legacyPlasterMatteMaterials.Contains(mat)) continue;
+                if (ScreenCurvatureRules.ShouldToggleLegacyPlasterMatte(
+                        mat.HasProperty(LegacyPlasterProp),
+                        mat.IsKeywordEnabled(LegacyPlasterKeyword),
+                        mat.HasProperty(HideScreenHousing)))
+                {
+                    legacyPlasterMatteMaterials.Add(mat);
+                }
+            }
+        }
+
+        void EnsureLegacyHousingMeshFiltered()
+        {
+            if (filteredHousingBuilt) return;
+            filteredHousingBuilt = true;
+            if (isCreatorScene || !hasHousingBounds || !room ||
+                !room.TryGetComponent<MeshFilter>(out var roomMf) ||
+                !roomMf.sharedMesh || !roomMf.sharedMesh.isReadable)
+                return;
+
+            var mesh = roomMf.sharedMesh;
+            int subCount = mesh.subMeshCount;
+            if (subCount <= 0) return;
+
+            var mats = room.sharedMaterials;
+            bool anyLegacySubmesh = false;
+            for (int s = 0; s < subCount; s++)
+            {
+                if (mesh.GetTopology(s) != MeshTopology.Triangles) continue;
+                var mat = mats != null && s < mats.Length ? mats[s] : null;
+                if (!mat || !mat.HasProperty(HideScreenHousing))
+                {
+                    anyLegacySubmesh = true;
+                    break;
+                }
+            }
+            if (!anyLegacySubmesh) return;
+
+            var verts = mesh.vertices;
+            if (verts == null || verts.Length == 0) return;
+            bool needTransform = room.transform != transform;
+            Matrix4x4 roomToVenue = needTransform
+                ? transform.worldToLocalMatrix * room.transform.localToWorldMatrix
+                : Matrix4x4.identity;
+            if (needTransform && roomToVenue.isIdentity) needTransform = false;
+
+            var xyz = new float[verts.Length * 3];
+            for (int v = 0; v < verts.Length; v++)
+            {
+                Vector3 p = needTransform ? roomToVenue.MultiplyPoint3x4(verts[v]) : verts[v];
+                int o = v * 3;
+                xyz[o] = p.x;
+                xyz[o + 1] = p.y;
+                xyz[o + 2] = p.z;
+            }
+
+            for (int s = 0; s < subCount; s++)
+            {
+                if (mesh.GetTopology(s) != MeshTopology.Triangles) continue;
+                var mat = mats != null && s < mats.Length ? mats[s] : null;
+                if (mat && mat.HasProperty(HideScreenHousing)) continue;
+
+                int baseVertex = (int)mesh.GetBaseVertex(s);
+                int[] orig = mesh.GetIndices(s, applyBaseVertex: false);
+                int[] hidden = ScreenCurvatureRules.FilterTrianglesOutsideHousingBounds(
+                    xyz, orig, baseVertex,
+                    housingBoundsMin.x, housingBoundsMin.y, housingBoundsMin.z,
+                    housingBoundsMax.x, housingBoundsMax.y, housingBoundsMax.z,
+                    out int removed);
+                if (removed <= 0 || hidden == null) continue;
+
+                filteredHousingMesh = mesh;
+                filteredHousingSubmeshes.Add(new FilteredHousingSubmesh
+                {
+                    SubMesh = s,
+                    BaseVertex = baseVertex,
+                    OriginalIndices = orig,
+                    HiddenIndices = hidden
+                });
+            }
+        }
+
+        bool IsUnderCollapsibleObject(Transform t)
+        {
+            for (var cur = t; cur && cur != transform; cur = cur.parent)
+            {
+                for (int i = 0; i < collapsibleHousingObjects.Count; i++)
+                    if (collapsibleHousingObjects[i] == cur.gameObject)
+                        return true;
+            }
+            return false;
+        }
+
+        bool TryGetVenueLocalMeshBounds(MeshRenderer r, out Vector3 min, out Vector3 max)
+        {
+            min = max = default;
+            if (!r || !r.TryGetComponent<MeshFilter>(out var mf) || !mf.sharedMesh)
+                return false;
+            Bounds local = mf.sharedMesh.bounds;
+            Vector3 c = local.center;
+            Vector3 e = local.extents;
+            Transform rt = r.transform;
+            min = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            max = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            for (int mask = 0; mask < 8; mask++)
+            {
+                Vector3 corner = new Vector3(
+                    c.x + ((mask & 1) != 0 ? e.x : -e.x),
+                    c.y + ((mask & 2) != 0 ? e.y : -e.y),
+                    c.z + ((mask & 4) != 0 ? e.z : -e.z));
+                Vector3 venuePoint = transform.InverseTransformPoint(rt.TransformPoint(corner));
+                min = Vector3.Min(min, venuePoint);
+                max = Vector3.Max(max, venuePoint);
+            }
+            return true;
+        }
+
+        void RestoreScreenHousingState()
+        {
+            for (int i = 0; i < collapsibleHousingObjects.Count; i++)
+                if (collapsibleHousingObjects[i]) collapsibleHousingObjects[i].SetActive(true);
+            for (int i = 0; i < collapsibleBackingRenderers.Count; i++)
+                if (collapsibleBackingRenderers[i]) collapsibleBackingRenderers[i].enabled = true;
+            for (int i = 0; i < legacyPlasterMatteMaterials.Count; i++)
+            {
+                var mat = legacyPlasterMatteMaterials[i];
+                if (!mat) continue;
+                mat.EnableKeyword(LegacyPlasterKeyword);
+                mat.SetFloat(LegacyPlasterProp, 1f);
+            }
+            legacyPlasterMatteMaterials.Clear();
+            if (filteredHousingMesh)
+            {
+                for (int i = 0; i < filteredHousingSubmeshes.Count; i++)
+                {
+                    var sub = filteredHousingSubmeshes[i];
+                    filteredHousingMesh.SetIndices(
+                        sub.OriginalIndices, MeshTopology.Triangles, sub.SubMesh,
+                        calculateBounds: false, baseVertex: sub.BaseVertex);
+                }
+            }
+            filteredHousingSubmeshes.Clear();
+            filteredHousingMesh = null;
+            filteredHousingBuilt = false;
+            appliedHousingHidden = null;
         }
 
         void ApplyScreenBackingProperties()
         {
-            if (lighting == null) return;
             bool hide = ScreenCurvatureRules.ShouldHideVenueScreenBacking(freeScreenUnlocked, paused);
-            lighting.SetFloat(HideScreenHousing, hide ? 1f : 0f);
-            if (hide && ScreenCurvatureRules.TryGetCollapsibleScreenHousingBounds(
-                descriptorId, out float minX, out float minY, out float minZ, out float maxX, out float maxY, out float maxZ))
+            if (lighting != null)
             {
-                lighting.SetVector(ScreenHousingMin, new Vector4(minX, minY, minZ, 0f));
-                lighting.SetVector(ScreenHousingMax, new Vector4(maxX, maxY, maxZ, 0f));
+                lighting.SetFloat(HideScreenHousing, hide ? 1f : 0f);
+                if (hasHousingBounds)
+                {
+                    lighting.SetVector(ScreenHousingMin, housingBoundsMin);
+                    lighting.SetVector(ScreenHousingMax, housingBoundsMax);
+                }
+            }
+            if (appliedHousingHidden.HasValue && appliedHousingHidden.Value == hide)
+                return;
+            appliedHousingHidden = hide;
+
+            for (int i = 0; i < collapsibleHousingObjects.Count; i++)
+            {
+                var go = collapsibleHousingObjects[i];
+                if (go && go.activeSelf == hide) go.SetActive(!hide);
+            }
+            for (int i = 0; i < collapsibleBackingRenderers.Count; i++)
+            {
+                var r = collapsibleBackingRenderers[i];
+                if (r && r.enabled == hide) r.enabled = !hide;
+            }
+            for (int i = 0; i < legacyPlasterMatteMaterials.Count; i++)
+            {
+                var mat = legacyPlasterMatteMaterials[i];
+                if (!mat) continue;
+                if (hide)
+                {
+                    mat.DisableKeyword(LegacyPlasterKeyword);
+                    mat.SetFloat(LegacyPlasterProp, 0f);
+                }
+                else
+                {
+                    mat.EnableKeyword(LegacyPlasterKeyword);
+                    mat.SetFloat(LegacyPlasterProp, 1f);
+                }
+            }
+            if (hide) EnsureLegacyHousingMeshFiltered();
+            if (filteredHousingMesh && filteredHousingSubmeshes.Count > 0)
+            {
+                for (int i = 0; i < filteredHousingSubmeshes.Count; i++)
+                {
+                    var sub = filteredHousingSubmeshes[i];
+                    filteredHousingMesh.SetIndices(
+                        hide ? sub.HiddenIndices : sub.OriginalIndices,
+                        MeshTopology.Triangles, sub.SubMesh,
+                        calculateBounds: false, baseVertex: sub.BaseVertex);
+                }
+            }
+            if (secondaryRoomRenderers.Count > 0)
+            {
+                housingPropertyBlock ??= new MaterialPropertyBlock();
+                for (int i = 0; i < secondaryRoomRenderers.Count; i++)
+                {
+                    var r = secondaryRoomRenderers[i];
+                    if (!r) continue;
+                    r.GetPropertyBlock(housingPropertyBlock);
+                    housingPropertyBlock.SetFloat(HideScreenHousing, hide ? 1f : 0f);
+                    if (hasHousingBounds)
+                    {
+                        housingPropertyBlock.SetVector(ScreenHousingMin, housingBoundsMin);
+                        housingPropertyBlock.SetVector(ScreenHousingMax, housingBoundsMax);
+                    }
+                    r.SetPropertyBlock(housingPropertyBlock);
+                }
             }
         }
 
         void ApplyScreenBackingPolicy()
         {
-            if (lighting == null || !room) return;
             ApplyScreenBackingProperties();
+            if (lighting == null) return;
             if (camp) lighting.SetFloat(BroadcastLive, seated ? 1f : 0f);
             else if (concert && !seated) lighting.SetFloat(BroadcastLive, 0f);
-            room.SetPropertyBlock(lighting);
+            if (room) room.SetPropertyBlock(lighting);
         }
 
         internal static float PlaybackLevel(float progress) => Mathf.Lerp(1f, .72f, progress);
@@ -675,15 +1042,19 @@ namespace ABPlayer
         {
             paused = value;
             if (paused) ink?.Reset();
+            if (paused) starsea?.Reset();
             Bind();
+            ApplyScreenBackingPolicy();
         }
 
         public override void OnEnvironmentExit()
         {
+            RestoreScreenHousingState();
             if (Rooftop != null && player) player.OnPlaybackEndedEvent?.RemoveListener(Rooftop.Finish);
             Rooftop = null;
             ink?.Reset();
             ink = null;
+            starsea = null;
             if (curvedPanelMesh)
             {
                 if (panelMeshFilter && authoredPanelMesh && panelMeshFilter.sharedMesh == curvedPanelMesh)
@@ -692,7 +1063,12 @@ namespace ABPlayer
                 else DestroyImmediate(curvedPanelMesh);
                 curvedPanelMesh = null;
             }
+            venueEntered = false;
+            exitingVenue = true;
             freeScreenUnlocked = false;
+#if ABPLAYER_PICO
+            temporaryDouyinScreen = false;
+#endif
             if (Current != this) return;
             Release();
             Current = null;

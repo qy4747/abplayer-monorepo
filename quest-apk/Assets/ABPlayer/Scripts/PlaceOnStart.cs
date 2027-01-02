@@ -251,14 +251,44 @@ namespace ABPlayer
             if (ABPlayer.Interaction.CommonData.IsPanelGrabActive) ABPlayer.Interaction.CommonData.CancelPanelInteraction();
             SizeController.CancelPendingReturn();
             ABPlayer.Interaction.CommonData.GetPositionController()?.CancelDistanceReturn();
-            var position = ScreenSpatialLimits.ComputePlacementPosition(CenterEye);
+            float targetDist = ScreenSpatialLimits.ClampDistance(
+                ScreenSpatialLimits.DefaultDistance, FixedVenueAdapter.EffectiveFreeScreenMaxDistance);
+            var position = ScreenSpatialLimits.ComputePlacementPosition(CenterEye, targetDist);
             panel.SetPositionAndRotation(position, FacingRotation(CenterEye, position));
             panel.localScale = Vector3.one * ScreenSpatialLimits.ScaleAtDistance(
-                ScreenSpatialLimits.DefaultDistance, ScreenSpatialLimits.DefaultScaleFraction);
+                targetDist, ScreenSpatialLimits.DefaultScaleFraction);
             FixedVenueAdapter.OnRecenter();
+            if (FixedVenueAdapter.IsSeated) FixedVenueAdapter.Current?.AlignControls();
+            MyVulkanSurfacePlugin.Instance?.HandleScreenTransformUpdated();
 #if UNITY_ANDROID && !UNITY_EDITOR
             userMovedPanel = false;
 #endif
+        }
+
+        public static bool RescueFreeScreen()
+        {
+            if (FixedVenueAdapter.IsSeated)
+            {
+                VirtualEnvironmentManager.Instance?.RefreshAnchorToCurrentViewer();
+                return true;
+            }
+            var scene = Relighted.Instance;
+            var uiParent = scene && scene.uIParentTransform ? scene.uIParentTransform : CommonData.GetUIParent();
+            var eye = ScreenCurvature.ResolveEyeTransform();
+            if (!uiParent || !eye) return false;
+            if (uiParent.parent != null) uiParent.SetParent(null, true);
+            if (CommonData.IsPanelGrabActive) CommonData.CancelPanelInteraction();
+            SizeController.CancelPendingReturn();
+            CommonData.GetPositionController()?.CancelDistanceReturn();
+            float targetDist = ScreenSpatialLimits.ClampDistance(
+                ScreenSpatialLimits.DefaultDistance, FixedVenueAdapter.EffectiveFreeScreenMaxDistance);
+            Vector3 pos = ScreenSpatialLimits.ComputePlacementPosition(eye, targetDist);
+            uiParent.SetPositionAndRotation(pos, FacingRotation(eye, pos));
+            uiParent.localScale = Vector3.one * ScreenSpatialLimits.ScaleAtDistance(
+                targetDist, ScreenSpatialLimits.DefaultScaleFraction);
+            MyVulkanSurfacePlugin.Instance?.HandleScreenTransformUpdated();
+            UIController.GetInstance()?.RefreshHiddenHandles();
+            return true;
         }
 
         internal static Quaternion FacingRotation(Transform eye, Vector3 position) =>

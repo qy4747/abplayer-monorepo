@@ -719,14 +719,16 @@ namespace ABPlayer.Editor
             var updatePosition = typeof(PositionController).GetMethod("Update", BindingFlags.Instance | BindingFlags.NonPublic);
             try
             {
-                // Check the distance and scale at both limits and inside the calibrated range.
+                // Check the distance and damped-perspective scaling across near, mid, and far ranges.
                 root.position = eye.position + eye.forward * 2f;
                 root.localScale = Vector3.one * 1.17f;
-                foreach (var (requested, distance, scale) in new[] { (.1f, .5f, .52f), (6f, 5f, 2.47f), (1.2f, 1.2f, .8233333f) })
+                float baseFraction = ABPlayer.Interaction.ScreenSpatialLimits.ScaleFraction(2f, 1.17f);
+                foreach (var (requested, distance) in new[] { (.1f, .5f), (12f, 12f), (120f, 96f), (2f, 2f) })
                 {
                     position.SetTargetDistanceWithTransition(requested, .1f);
+                    float expectedScaleAtDist = ABPlayer.Interaction.ScreenSpatialLimits.ScaleAtDistance(distance, baseFraction);
                     Require(Mathf.Abs(Vector3.Distance(eye.position, root.position) - distance) < .001f &&
-                        Mathf.Abs(root.localScale.x - scale) < .001f, "Panel distance and size at " + distance + " m");
+                        Mathf.Abs(root.localScale.x - expectedScaleAtDist) < .001f, "Panel distance and size at " + distance + " m");
                     Relighted.GetSyncShaderVariable().Sync();
                     float glowScale = glow.GetFloat("_UIParentSize");
                     Require(Mathf.Approximately(glowScale, root.localScale.x), "Glow material did not follow the panel scale at " + distance + " m");
@@ -763,11 +765,13 @@ namespace ABPlayer.Editor
                     other.StartAdjustingSizeRayInteractor();
                     Require(!ABPlayer.Interaction.CommonData.TryGetPanelRay(other, out _), "second corner stole grab");
                     var before = root.localScale;
+                    var beforePosition = root.position;
                     Aim(corner.transform.position + Vector3.right * 0.3f + Vector3.down * 0.12f);
                     updateSize.Invoke(corner,null);
                     surface.RemoveSelectingInteractor(ray);
                     corner.StopAdjustingSize();
                     Require((root.localScale-before).sqrMagnitude > 0.000000001f, "corner scale delta");
+                    Require((root.position-beforePosition).sqrMagnitude < 1e-8f, "corner resize moved the screen");
                 }
                 var right = corners.Single(c => c.horizontalSide == SizeController.HorizontalSide.Right);
                 var rightSurface = right.sizeControllerInteractable.GetComponent<RayInteractable>();

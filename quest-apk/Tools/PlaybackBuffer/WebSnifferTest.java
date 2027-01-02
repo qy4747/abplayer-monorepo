@@ -16,6 +16,16 @@ public class WebSnifferTest {
         assert WebSniffer.address("BV1xx411c7mD").equals("https://www.bilibili.com/video/BV1xx411c7mD");
         assert WebSniffer.address("BV1xx411c7mD?p=3").equals("https://www.bilibili.com/video/BV1xx411c7mD?p=3");
         assert WebSniffer.address("BV1xx411c7mD?p=1").equals("https://www.bilibili.com/video/BV1xx411c7mD");
+        assert WebSniffer.address("https://m.bilibili.com").equals("https://www.bilibili.com/");
+        String video = "/video/BV1xx411c7mD/?p=3&t=50&from=x%2Fy#reply";
+        assert WebSniffer.address("m.bilibili.com" + video).equals("https://www.bilibili.com" + video);
+        assert WebSniffer.address("https://m.bilibili.com/video/av170001").equals("https://www.bilibili.com/video/av170001");
+        assert WebSniffer.address("https://m.bilibili.com/bangumi/play/ep123?p=3")
+            .equals("https://www.bilibili.com/bangumi/play/ep123?p=3");
+        for (String unchanged : new String[]{"https://m.bilibili.com/login", "https://m.bilibili.com/dynamic/123",
+                "https://m.bilibili.com.evil.example/", "https://m.bilibili.com:9000/", "https://www.bilibili.com/",
+                "https://example.org/?next=https://m.bilibili.com/"})
+            assert WebSniffer.address(unchanged).equals(unchanged) : unchanged;
 
         // Bilibili URL recognition (desktop, mobile, query bvid, bangumi, av, host guard)
         WebSniffer.BiliTarget b1 = WebSniffer.bilibiliTarget("https://www.bilibili.com/video/BV1xx411c7mD/?p=2&vd_source=abc");

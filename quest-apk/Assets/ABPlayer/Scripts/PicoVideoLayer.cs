@@ -22,6 +22,9 @@ namespace ABPlayer
         public bool Panorama { get; set; }
         public bool Cylinder { get; set; }
         public Rect Destination { get; set; } = new Rect(0, 0, 1, 1);
+        public HdrSurfaceFormat SurfaceFormat { get; set; } = HdrSurfaceFormat.Rgba8;
+        public HdrOutputTransfer HdrOutput { get; set; } = HdrOutputTransfer.Sdr;
+        public ulong VulkanFormatOverride { get; set; }
 
         static readonly float[] Identity = { 1,0,0, 0,1,0, 0,0,1, 1,0,0, 0,1,0, 0,0,1 };
         PXR_CompositionLayer.OverlayShape Shape => Panorama
@@ -31,6 +34,7 @@ namespace ABPlayer
         bool bound, failed;
         int warmupFrames;
         IntPtr pendingSurface;
+        public bool IsBound => bound && !failed;
         public bool HasSwappedFrame => bound && packing != 0 && !failed;
         public int Packing => packing;
         bool reportedSubmission;
@@ -45,8 +49,9 @@ namespace ABPlayer
         static extern int Pxr_SubmitLayerCylinder(IntPtr layer);
         [DllImport(PXR_Plugin.PXR_PLATFORM_DLL, CallingConvention = CallingConvention.Cdecl)]
         static extern int Pxr_SubmitLayerEquirect(IntPtr layer);
+        static readonly System.Collections.Generic.List<PicoVideoLayer> activeLayers = new();
         static bool qualitySupersampling = true;
-        int packing, lastFrame = -1;
+        int packing, lastFrame = -1, lateUpdatedFrame = -1;
         double deadline, statsStart, statsLastSubmit;
         int statsSubmissions;
         long statsSubmitTicks;
@@ -66,11 +71,14 @@ namespace ABPlayer
 
         void OnEnable()
         {
+            if (!activeLayers.Contains(this)) activeLayers.Add(this);
+            lateUpdatedFrame = -1;
             if (Application.platform != RuntimePlatform.Android) return;
             deadline = 0;
             failed = reportedSubmission = false;
             submitErrors = 0;
             Application.onBeforeRender += BeforeRender;
+            Camera.onPreCull += Render;
             Camera.onPreRender += Render;
             UnityEngine.Rendering.RenderPipelineManager.beginCameraRendering += RenderSrp;
         }
@@ -134,15 +142,22 @@ namespace ABPlayer
                     surfaceAttempts = 0;
                     TraceSurface("create");
 #endif
-                    var format = QualitySettings.activeColorSpace == ColorSpace.Linear
-                        ? PXR_CompositionLayer.ColorForamt.VK_FORMAT_R8G8B8A8_SRGB
-                        : PXR_CompositionLayer.ColorForamt.VK_FORMAT_R8G8B8A8_UNORM;
+                    ulong format = VulkanFormatOverride != 0UL
+                        ? VulkanFormatOverride
+                        : (ulong)(QualitySettings.activeColorSpace == ColorSpace.Linear
+                            ? PXR_CompositionLayer.ColorForamt.VK_FORMAT_R8G8B8A8_SRGB
+                            : PXR_CompositionLayer.ColorForamt.VK_FORMAT_R8G8B8A8_UNORM);
+                    if (SurfaceFormat != HdrSurfaceFormat.Rgba8 || HdrOutput != HdrOutputTransfer.Sdr)
+                    {
+                        Debug.Log($"[PicoHdr] createLayer id={LayerId} shape={Shape} {externalSurfaceWidth}x{externalSurfaceHeight} " +
+                            $"fmt={SurfaceFormat} vkFmt={format} hdr={HdrOutput}");
+                    }
                     PXR_Plugin.Render.UPxr_CreateLayerParam(new PxrLayerParam
                     {
                         layerId = LayerId, layerShape = Shape,
                         layerType = PXR_CompositionLayer.OverlayType.Underlay,
                         layerLayout = PXR_CompositionLayer.LayerLayout.Mono,
-                        format = (ulong)format, width = (uint)externalSurfaceWidth, height = (uint)externalSurfaceHeight,
+                        format = format, width = (uint)externalSurfaceWidth, height = (uint)externalSurfaceHeight,
                         sampleCount = 1, faceCount = 1, arraySize = 1, mipmapCount = 1,
                         // A single Surface. Eye selection uses only imageRect, never the additional 3D split flag.
                         layerFlags = (uint)PxrLayerCreateFlags.PxrLayerFlagAndroidSurface
@@ -150,6 +165,9 @@ namespace ABPlayer
                     submit = Marshal.AllocHGlobal(Panorama
                         ? Marshal.SizeOf<PxrLayerEquirect2>()
                         : (Cylinder ? Marshal.SizeOf<PxrLayerCylinder2>() : Marshal.SizeOf<PxrLayerQuad2>()));
+                    // UPxr_CreateLayerParam dispatches PICO_CreateLayer asynchronously to the render thread;
+                    // wait until a subsequent frame before querying UPxr_GetLayerAndroidSurface.
+                    return;
                 }
                 IntPtr surface = IntPtr.Zero;
                 int result = PXR_Plugin.Render.UPxr_GetLayerAndroidSurface(LayerId, 0, ref surface);
@@ -178,7 +196,8 @@ namespace ABPlayer
             {
                 packing = state;
                 statsStart = 0;
-                Debug.Log($"[PicoVideo] {Shape} id={LayerId} eye={externalSurfaceWidth / packing}x{externalSurfaceHeight} packing={packing}");
+                int eyeDiv = (!Panorama && packing == 1 && externalSurfaceWidth >= 4 && (externalSurfaceWidth & 1) == 0) ? 2 : packing;
+                Debug.Log($"[PicoVideo] {Shape} id={LayerId} eye={externalSurfaceWidth / eyeDiv}x{externalSurfaceHeight} packing={packing}");
             }
         }
 
@@ -195,13 +214,30 @@ namespace ABPlayer
 
         // OpenXR single-pass does not guarantee an eye-specific pre-render callback.
         // Submit one stereo layer from the tracked center pose, independently of the active eye.
+        // Unity XR invokes onBeforeRender once in PreLateUpdate (before LateUpdate aligns
+        // EnvironmentScreenHole and PicoVideoPlane) and again in PostLateUpdate right before rendering.
+        // Gate on lateUpdatedFrame so eye-buffer hole punch and video layer share the exact same frame pose.
         // After the pose update (100), before the foreground UI stack (200).
         [BeforeRenderOrder(150)]
-        void BeforeRender() => Render(Camera.main);
+        void BeforeRender()
+        {
+            if (lateUpdatedFrame != Time.frameCount) return;
+            Render(Camera.main);
+        }
         void RenderSrp(UnityEngine.Rendering.ScriptableRenderContext context, Camera camera) => Render(camera);
+
+        internal static void SubmitActiveForCamera(Camera camera)
+        {
+            for (int i = 0; i < activeLayers.Count; i++)
+            {
+                var layer = activeLayers[i];
+                if (layer && layer.isActiveAndEnabled) layer.Render(camera);
+            }
+        }
 
         void LateUpdate()
         {
+            lateUpdatedFrame = Time.frameCount;
             if (pendingSurface != IntPtr.Zero && Time.frameCount - lastRenderCallback > 2)
                 Submit(Camera.main);
         }
@@ -220,14 +256,15 @@ namespace ABPlayer
             statsSubmitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - startTicks;
             if (now - statsStart < 3) return;
             double avgMs = statsSubmitTicks * 1000d / System.Diagnostics.Stopwatch.Frequency / statsSubmissions;
-            Debug.Log($"[PicoVideo] {Shape} id={LayerId} depth={compositionDepth} eye={externalSurfaceWidth / packing}x{externalSurfaceHeight} " +
+            int eyeDiv = (!Panorama && packing == 1 && externalSurfaceWidth >= 4 && (externalSurfaceWidth & 1) == 0) ? 2 : Mathf.Max(1, packing);
+            Debug.Log($"[PicoVideo] {Shape} id={LayerId} depth={compositionDepth} eye={externalSurfaceWidth / eyeDiv}x{externalSurfaceHeight} " +
                 $"submitHz={statsSubmissions / (now - statsStart):F1} submitCpuMs={avgMs:F3}");
             statsStart = 0;
         }
 
         void Render(Camera camera)
         {
-            if (!camera || camera != Camera.main) return;
+            if (!camera || camera != Camera.main || lateUpdatedFrame != Time.frameCount) return;
             lastRenderCallback = Time.frameCount;
             Submit(camera);
         }
@@ -241,7 +278,8 @@ namespace ABPlayer
             if (!warmup && (!HasSwappedFrame || hidden || colorScale.w <= 0)) return;
             long startTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             lastFrame = Time.frameCount;
-            int width = externalSurfaceWidth / Mathf.Max(1, packing);
+            bool monoHalf = !Panorama && packing == 1 && externalSurfaceWidth >= 4 && (externalSurfaceWidth & 1) == 0;
+            int width = (packing == 2 || monoHalf) ? (externalSurfaceWidth / 2) : externalSurfaceWidth;
             var pose = OVRCameraRig.LayerPose(transform, camera);
             Vector4 gain = warmup ? Vector4.zero : colorScale;
             Vector4 bias = warmup ? Vector4.zero : colorOffset;
@@ -254,11 +292,16 @@ namespace ABPlayer
                 colorBiasX = bias.x, colorBiasY = bias.y,
                 colorBiasZ = bias.z, colorBiasW = bias.w,
                 layerFlags = (uint)PxrLayerSubmitFlags.PxrLayerFlagSourceAlpha_1_0,
-                useImageRect = packing == 2 ? (uint)1 : 0,
+                useImageRect = (packing == 2 || monoHalf) ? (uint)1 : 0,
                 imageRectLeft = new PxrRecti { width = width, height = externalSurfaceHeight },
-                imageRectRight = new PxrRecti { x = externalSurfaceWidth - width, width = width, height = externalSurfaceHeight }
+                imageRectRight = new PxrRecti { x = monoHalf ? 0 : (externalSurfaceWidth - width), width = width, height = externalSurfaceHeight }
             };
-            if (qualitySupersampling && !Panorama)
+            uint hdrSubmitFlags = HdrColorRules.ResolvePxrSubmitHdrFlags(HdrOutput);
+            header.layerFlags |= hdrSubmitFlags;
+            // Do not combine SDR quality supersampling post-processing with raw PQ/HLG HDR layers,
+            // as compositor supersampling can bypass or distort PQ/HLG EOTF on PICO Space Pro.
+            // Gamma-encoded Display P3 layers use hdrSubmitFlags == 0 and benefit from supersampling.
+            if (qualitySupersampling && !Panorama && hdrSubmitFlags == 0u)
                 header.layerFlags |= (uint)PxrLayerSubmitFlags.PxrLayerFlagEnableQualitySupersampling;
             try
             {
@@ -354,7 +397,10 @@ namespace ABPlayer
 #if ABPLAYER_FIELD_DEBUG
             if (LayerId != 0) TraceSurface("retire");
 #endif
+            activeLayers.Remove(this);
+            lateUpdatedFrame = -1;
             Application.onBeforeRender -= BeforeRender;
+            Camera.onPreCull -= Render;
             Camera.onPreRender -= Render;
             UnityEngine.Rendering.RenderPipelineManager.beginCameraRendering -= RenderSrp;
             // A decoder swap can still own the window after the layer's GameObject

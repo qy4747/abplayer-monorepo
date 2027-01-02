@@ -40,6 +40,49 @@ namespace ABPlayer.Tests
             Assert.Equal(expected, BilibiliStatsRules.FormatCount(count));
         }
 
+        [Theory]
+        [InlineData("mp4a.a5.1")]
+        [InlineData("mp4a.A6.2")]
+        public void RankDashAudioCandidate_DolbyWithProfileRequiresDecoder(string codec)
+        {
+            Assert.Equal(10, BilibiliMediaUrlRules.RankDashAudioCandidate(codec, "audio/mp4", 6, true));
+            Assert.Equal(-1, BilibiliMediaUrlRules.RankDashAudioCandidate(codec, "audio/mp4", 6, false));
+        }
+
+        [Fact]
+        public void RankDashAudioCandidate_PrefersDolbyAndFlac_BlocksAc4_SupportsAacOnlyMode()
+        {
+            // FFmpeg audio + 5.1/7.1 SpatialDsp enabled: Dolby E-AC-3 > Hi-Res FLAC > AAC; AC-4 strictly excluded
+            int dolbyEc3 = BilibiliMediaUrlRules.RankDashAudioCandidate("ec-3", "audio/mp4", 6, allowSurroundHiRes: true);
+            int dolbyAc3 = BilibiliMediaUrlRules.RankDashAudioCandidate("ac-3", "audio/mp4", 6, allowSurroundHiRes: true);
+            int flac = BilibiliMediaUrlRules.RankDashAudioCandidate("fLaC", "audio/mp4", 2, allowSurroundHiRes: true);
+            int aac2 = BilibiliMediaUrlRules.RankDashAudioCandidate("mp4a.40.2", "audio/mp4", 2, allowSurroundHiRes: true);
+            int aacUnk = BilibiliMediaUrlRules.RankDashAudioCandidate("mp4a.40.2", "audio/mp4", 0, allowSurroundHiRes: true);
+            int ac4 = BilibiliMediaUrlRules.RankDashAudioCandidate("ac-4.02.01.00", "audio/mp4", 6, allowSurroundHiRes: true);
+
+            Assert.True(dolbyEc3 > flac);
+            Assert.Equal(dolbyEc3, dolbyAc3);
+            Assert.True(flac > aac2);
+            Assert.True(aac2 > aacUnk);
+            Assert.Equal(-1, ac4);
+            Assert.True(BilibiliMediaUrlRules.IsSurroundOrHiResAudio("ec-3", "audio/mp4"));
+            Assert.True(BilibiliMediaUrlRules.IsSurroundOrHiResAudio("fLaC", "audio/mp4"));
+            Assert.False(BilibiliMediaUrlRules.IsSurroundOrHiResAudio("mp4a.40.2", "audio/mp4"));
+
+            // Standard AAC-only fallback mode: Dolby & FLAC rejected (-1), 2.0 AAC preferred over unknown/mono/5.1 AAC
+            Assert.Equal(-1, BilibiliMediaUrlRules.RankDashAudioCandidate("ec-3", "audio/mp4", 6, allowSurroundHiRes: false));
+            Assert.Equal(-1, BilibiliMediaUrlRules.RankDashAudioCandidate("fLaC", "audio/mp4", 2, allowSurroundHiRes: false));
+            Assert.Equal(-1, BilibiliMediaUrlRules.RankDashAudioCandidate("ac-4", "audio/mp4", 6, allowSurroundHiRes: false));
+            int fbAac2 = BilibiliMediaUrlRules.RankDashAudioCandidate("mp4a.40.2", "audio/mp4", 2, allowSurroundHiRes: false);
+            int fbAacUnk = BilibiliMediaUrlRules.RankDashAudioCandidate("mp4a.40.2", "audio/mp4", 0, allowSurroundHiRes: false);
+            int fbAac1 = BilibiliMediaUrlRules.RankDashAudioCandidate("mp4a.40.2", "audio/mp4", 1, allowSurroundHiRes: false);
+            int fbAac6 = BilibiliMediaUrlRules.RankDashAudioCandidate("mp4a.40.2", "audio/mp4", 6, allowSurroundHiRes: false);
+            Assert.True(fbAac2 > fbAacUnk);
+            Assert.True(fbAacUnk > fbAac1);
+            Assert.True(fbAac1 > fbAac6);
+            Assert.True(fbAac6 > 0);
+        }
+
         [Fact]
         public void FormatCardOverlay_Ugc_ShowsViewsAndDanmaku()
         {

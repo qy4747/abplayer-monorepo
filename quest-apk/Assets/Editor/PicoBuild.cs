@@ -222,6 +222,30 @@ namespace ABPlayer.Editor
             Debug.Log($"[ABPlayerPICO] Music stage straight-alpha check passed ({checkedCount} shaders)");
         }
 
+        static void CheckPanelGlassGrab()
+        {
+            var view = UnityEngine.Object.FindFirstObjectByType<SharedBackgroundPanelView>(FindObjectsInactive.Include);
+            var glass = view.sharedBackgroundPanel.GetComponent<PassthroughFrostedPanel>();
+            var background = glass.GetComponentInChildren<UnityEngine.UI.Image>(true).transform;
+            var eye = Interaction.CommonData.GetOVRCameraRig().centerEyeAnchor;
+            foreach (var owner in new MonoBehaviour[] {
+                UnityEngine.Object.FindFirstObjectByType<PositionController>(FindObjectsInactive.Include),
+                UnityEngine.Object.FindFirstObjectByType<SizeController>(FindObjectsInactive.Include) })
+            {
+                if (!Interaction.CommonData.TryBeginPanelGrab(owner, null, owner.transform, out _))
+                    throw new BuildFailedException("Cannot start panel grab");
+                try
+                {
+                    if (!Interaction.CommonData.IsTransformingPanel(background) ||
+                        Interaction.CommonData.IsTransformingPanel(eye))
+                        throw new BuildFailedException("Panel grab must cover its own glass");
+                }
+                finally { Interaction.CommonData.ReleasePanelGrab(owner); }
+                if (Interaction.CommonData.IsTransformingPanel(background))
+                    throw new BuildFailedException("Glass must resume on panel release");
+            }
+        }
+
         public static void Check()
         {
             var contract = JObject.Parse(File.ReadAllText(Environment.GetEnvironmentVariable("ABPLAYER_PICO_CONTRACT")));
@@ -238,18 +262,25 @@ namespace ABPlayer.Editor
             camera.enabled = true;
             EditorUtility.SetDirty(camera);
             PicoCameraFeature.CheckCalibration();
+            OceanWindowFit.CheckCreatorWindows();
             DanmakuController.CheckPicoDanmakuClock();
+            StarseaShow.CheckSignals();
             SubtitleFont.CheckCatalogFallback();
+            CatalogHomeView.CheckPicoHomeGrid();
+            PicoUiCheck.Run();
             var features = settings.GetFeatures().Where(f => f && f.enabled).Select(f => f.GetType().Name).ToArray();
             if (features.Contains("PICOSceneCapture") || features.Contains("PICOSpatialAnchor"))
                 throw new BuildFailedException("Spatial permission must be deferred until room lighting is requested");
             Debug.Log("[ABPlayerPICO] " + string.Join(", ", features));
             foreach (var name in new [] {"PICOFeature","PassthroughFeature","HandTracking","OpenXRExtensions",
-                "EyeGazeInteraction","HandInteractionProfile","PICO4UltraControllerProfile","OpenXRCompositionLayersFeature",
+                "EyeGazeInteraction","HandInteractionProfile","PICO4ControllerProfile","PICO4UltraControllerProfile","OpenXRCompositionLayersFeature",
                 "PicoRoomFeature","PicoCameraFeature","XrPerformanceSettingsFeature","DisplayRefreshRateFeature"})
                 if (!features.Contains(name)) throw new BuildFailedException("Missing feature " + name);
+            if (settings.GetFeature<ByteDance.PICO.OpenXR.OpenXRExtensions>().ApplyFlipYToAndroidSurface)
+                throw new BuildFailedException("Disable SDK Android Surface flip. ABPlayer corrects video and WebView at the producer.");
             var scene = EditorSceneManager.OpenScene(Scene);
             ABPlayerPicoRig.Configure(scene);
+            CheckPanelGlassGrab();
             CheckCreatorMotion();
             CheckAmbience();
             CheckMusicStageStraightAlpha();

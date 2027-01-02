@@ -15,6 +15,8 @@ namespace ABPlayer.SceneKit
         public const int Version = 1;
         public const string Address = "environment";
         public const string Screen = "FixedScreen";
+        public const string ScreenHousing = "ScreenHousing";
+        public const string RoomRelight = "RoomRelight";
         public const string Speakers = "AudienceRow";
         public const string TuningAsset = "tuning";
         public const string Folder = "Creators";
@@ -24,6 +26,7 @@ namespace ABPlayer.SceneKit
         public string sha256;
         public long bytes;
         public bool fixedScreen, ambience;
+        public bool roomRelight;
         public CommentPlacement comments;
         public Color accent;
         public float reverbSeconds;
@@ -53,7 +56,7 @@ namespace ABPlayer.SceneKit
                 !Regex.IsMatch(sha256??"", @"\A[0-9a-f]{64}\z") || bytes<1 || bytes>MaxBytes ||
                 string.IsNullOrWhiteSpace(title) || title.Length>32 || (subtitle?.Length??0)>54 ||
                 Regex.IsMatch(title+subtitle,@"[<>\p{Cc}\p{Cf}]") || !Enum.IsDefined(typeof(CommentPlacement),comments) ||
-                (!fixedScreen && comments!=CommentPlacement.Standard) || (mirror && !filmLink) ||
+                (!fixedScreen && comments!=CommentPlacement.Standard) || (mirror && !filmLink) || (roomRelight && fixedScreen) ||
                 !float.IsFinite(reverbSeconds) || reverbSeconds<0 || reverbSeconds>3 ||
                 !float.IsFinite(screenCurveRadius) || (screenCurveRadius!=0 && (!fixedScreen || screenCurveRadius<.8f || screenCurveRadius>200f)) ||
                 !float.IsFinite(freeScreenMaxDistance) || freeScreenMaxDistance<0 || freeScreenMaxDistance>5f ||
@@ -64,11 +67,38 @@ namespace ABPlayer.SceneKit
 
         static bool Valid(float v) => v>=0 && v<=1;
 
+        public static bool IsScreenHousingName(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            var s = value.Trim();
+            return s.Equals(ScreenHousing, StringComparison.OrdinalIgnoreCase) ||
+                s.Equals("FixedScreenHousing", StringComparison.OrdinalIgnoreCase) ||
+                s.Equals("ScreenBacking", StringComparison.OrdinalIgnoreCase) ||
+                s.Equals("FixedScreenBacking", StringComparison.OrdinalIgnoreCase) ||
+                s.Equals("ScreenFrame", StringComparison.OrdinalIgnoreCase) ||
+                s.Equals("FixedScreenFrame", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsScreenHousing(Transform node, Transform screen = null)
+        {
+            if (!node || node == screen) return false;
+            if (screen && node.IsChildOf(screen)) return true;
+            for (var t = node; t && t.parent; t = t.parent)
+                if (IsScreenHousingName(t.name)) return true;
+            return false;
+        }
+
         public static MeshRenderer FindRoom(GameObject root, MeshRenderer screen)
         {
+            var screenTx = screen ? screen.transform : null;
+            MeshRenderer fallback = null;
             foreach (var r in root.GetComponentsInChildren<MeshRenderer>(true))
-                if (r!=screen && r.GetComponent<MeshFilter>()?.sharedMesh) return r;
-            return null;
+            {
+                if (r == screen || !r.GetComponent<MeshFilter>()?.sharedMesh) continue;
+                if (!IsScreenHousing(r.transform, screenTx)) return r;
+                fallback ??= r;
+            }
+            return fallback;
         }
 
         public void CheckPrefab(GameObject root)
@@ -95,6 +125,16 @@ namespace ABPlayer.SceneKit
             }
             var panel = root.transform.Find(Screen);
             if ((bool)panel!=fixedScreen) throw new InvalidDataException("FixedScreen does not match manifest");
+            if (roomRelight)
+            {
+                var receiver = root.transform.Find(RoomRelight)?.GetComponent<MeshRenderer>();
+                // Android shaders expose their declarations but not a live pass in the Windows editor.
+                if (!receiver || !receiver.enabled || !receiver.gameObject.activeSelf ||
+                    !receiver.sharedMaterial || !receiver.sharedMaterial.shader ||
+                    receiver.sharedMaterial.shader.FindPropertyIndex("_ABPRoomSurface") < 0 ||
+                    receiver.sharedMaterial.renderQueue is < 2600 or > 2750)
+                    throw new InvalidDataException("RoomRelight needs a transparent _ABPRoomSurface material");
+            }
             if (!panel) return;
             var scale = panel.localScale;
             var pos = panel.localPosition;

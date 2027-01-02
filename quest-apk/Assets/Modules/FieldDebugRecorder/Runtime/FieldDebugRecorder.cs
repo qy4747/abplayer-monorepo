@@ -421,10 +421,16 @@ namespace ABPlayer.FieldDebug
             }
         }
 
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+        void LateUpdate() => PicoFieldTrace.Current?.MarkLateUpdate();
+#endif
+
         void Update()
         {
             if (state == FieldDebugState.Idle || state == FieldDebugState.Finalizing) return;
-
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            PicoFieldTrace.Current?.MarkUpdate();
+#endif
             float now = Time.realtimeSinceStartup;
             DrainUnityLogs();
 

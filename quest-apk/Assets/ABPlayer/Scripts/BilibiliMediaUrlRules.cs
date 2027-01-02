@@ -161,5 +161,58 @@ namespace ABPlayer
             ordered.AddRange(tier2);
             return ordered;
         }
+
+        /// <summary>
+        /// Ranks a Bilibili DASH audio track candidate. Returns -1 for unsupported codecs
+        /// (e.g. Dolby AC-4, or Dolby/FLAC when FFmpeg audio fallback is disabled).
+        /// With bundled FFmpeg + 5.1/7.1 SpatialDsp (allowSurroundHiRes = true):
+        ///   Dolby E-AC-3/AC-3 (10) > Hi-Res FLAC (8) > Multi-ch AAC (6) > Stereo AAC (5) > Unspecified AAC (4) > Mono AAC (3).
+        /// Without FFmpeg fallback (allowSurroundHiRes = false):
+        ///   Standard AAC / implicit audio/mp4 only; Dolby &amp; FLAC are excluded (-1).
+        /// </summary>
+        public static int RankDashAudioCandidate(string codecs, string mimeType, int channels, bool allowSurroundHiRes)
+        {
+            string cLow = (codecs ?? "").Trim().ToLowerInvariant();
+            string mLow = (mimeType ?? "").Trim().ToLowerInvariant();
+            if (cLow == "ac-4" || cLow.StartsWith("ac-4.", StringComparison.Ordinal) || cLow == "ac4"
+                || mLow.IndexOf("ac-4", StringComparison.Ordinal) >= 0 || mLow.IndexOf("ac4", StringComparison.Ordinal) >= 0)
+            {
+                return -1;
+            }
+
+            bool isDolby = cLow == "ec-3" || cLow.StartsWith("ec-3.", StringComparison.Ordinal)
+                || cLow == "ec+3"
+                || cLow == "ac-3" || cLow.StartsWith("ac-3.", StringComparison.Ordinal)
+                || cLow == "mp4a.a5" || cLow.StartsWith("mp4a.a5.", StringComparison.Ordinal)
+                || cLow == "mp4a.a6" || cLow.StartsWith("mp4a.a6.", StringComparison.Ordinal)
+                || mLow.IndexOf("eac3", StringComparison.Ordinal) >= 0
+                || mLow.IndexOf("ec-3", StringComparison.Ordinal) >= 0
+                || mLow.IndexOf("ac-3", StringComparison.Ordinal) >= 0
+                || mLow.IndexOf("ac3", StringComparison.Ordinal) >= 0;
+            bool isFlac = cLow == "flac" || cLow.StartsWith("flac.", StringComparison.Ordinal)
+                || mLow.IndexOf("flac", StringComparison.Ordinal) >= 0;
+            bool isAac = cLow == "aac" || cLow == "mp4a" || cLow == "mp4a.40"
+                || (cLow.StartsWith("mp4a.40.", StringComparison.Ordinal) && cLow != "mp4a.40.34");
+            bool implicitMp4 = cLow.Length == 0 && mLow.IndexOf("audio/mp4", StringComparison.Ordinal) >= 0;
+
+            if (!allowSurroundHiRes)
+            {
+                if (isDolby || isFlac) return -1;
+                if (isAac) return channels == 2 ? 4 : channels == 0 ? 3 : channels == 1 ? 2 : 1;
+                if (implicitMp4) return channels == 2 ? 3 : channels == 0 ? 2 : 1;
+                return 0;
+            }
+
+            if (isDolby) return 10;
+            if (isFlac) return 8;
+            if (isAac) return channels > 2 ? 6 : channels == 2 ? 5 : channels == 1 ? 3 : 4;
+            if (implicitMp4) return 2;
+            return 1;
+        }
+
+        public static bool IsSurroundOrHiResAudio(string codecs, string mimeType)
+        {
+            return RankDashAudioCandidate(codecs, mimeType, 0, allowSurroundHiRes: true) >= 8;
+        }
     }
 }

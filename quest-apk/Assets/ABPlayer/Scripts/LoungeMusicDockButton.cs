@@ -16,7 +16,7 @@ namespace ABPlayer
     /// </summary>
     public sealed class LoungeMusicDockButton : MonoBehaviour
     {
-        // Symmetric mirror of EnvironmentDockButton (-0.199m left / +0.199m right).
+        // The first slot is shared by the library record and the in-video controls.
         // PositionControllerBar visible pill spans [-0.102m, +0.102m]; trim its right collider
         // to +0.120m so this bubble's hit box [+0.130m, +0.268m] stays 10mm strictly clear.
         public const float DockOffsetX = +0.199f;
@@ -185,7 +185,7 @@ namespace ABPlayer
             hasRightSizeOrigBounds = true;
         }
 
-        void SyncRightSizeColliderClearance()
+        void SyncRightSizeColliderClearance(ref Vector3 first, ref Vector3 record, bool paired)
         {
             if (!hasRightSizeOrigBounds) CacheRightSizeCollider();
             if (!rightSizeCollider || !hasRightSizeOrigBounds) return;
@@ -205,34 +205,30 @@ namespace ABPlayer
             }
 
             float hitHalf = hitCollider.size.x * 0.5f;
-            float dockHitRightParent = transform.localPosition.x + hitHalf;
-            float minLeftParent = dockHitRightParent + RightSizeClearanceGap;
+            float clearance = hitHalf + RightSizeClearanceGap;
             float colOriginParentX = rightTr.localPosition.x + colTr.localPosition.x * rightTr.localScale.x;
-            float localMinLeft = (minLeftParent - colOriginParentX) / colScaleX;
+            float localMinLeft = (record.x + clearance - colOriginParentX) / colScaleX;
 
             float origLeft = rightSizeOrigCenter.x - rightSizeOrigSize.x * 0.5f;
             float origRight = rightSizeOrigCenter.x + rightSizeOrigSize.x * 0.5f;
             float maxLeft = Mathf.Max(origLeft, RightSizeMinVisibleArcLeft / colScaleX);
             if (localMinLeft > maxLeft + 1e-4f)
             {
-                float rightEdgeParent = colOriginParentX + origRight * colScaleX;
-                Vector3 pos = transform.localPosition;
-                pos.x = rightEdgeParent + RightSizeClearanceGap + hitHalf;
-                transform.localPosition = pos;
-                float barRightParent = positionBarTransform.localPosition.x + 0.120f;
-                float localBarMinLeft = (barRightParent + RightSizeClearanceGap - colOriginParentX) / colScaleX;
-                float barClampedLeft = Mathf.Clamp(localBarMinLeft, origLeft, maxLeft);
-                if (barClampedLeft > origLeft + 1e-4f)
+                // Keep the resize handle usable between the two pills, or before both on narrow screens.
+                float outside = colOriginParentX + origRight * colScaleX + clearance;
+                float afterFirst = (first.x + clearance - colOriginParentX) / colScaleX;
+                if (paired && afterFirst <= maxLeft + 1e-4f)
                 {
-                    float newWidth = Mathf.Max(0.05f, origRight - barClampedLeft);
-                    rightSizeCollider.size = new Vector3(newWidth, rightSizeOrigSize.y, rightSizeOrigSize.z);
-                    rightSizeCollider.center = new Vector3(barClampedLeft + newWidth * 0.5f, rightSizeOrigCenter.y, rightSizeOrigCenter.z);
+                    record.x = outside;
+                    localMinLeft = afterFirst;
                 }
                 else
                 {
-                    RestoreRightSizeCollider();
+                    first.x = outside;
+                    record.x = outside + (paired ? hitHalf + clearance : 0f);
+                    float barRightParent = positionBarTransform.localPosition.x + 0.120f;
+                    localMinLeft = (barRightParent + RightSizeClearanceGap - colOriginParentX) / colScaleX;
                 }
-                return;
             }
 
             float clampedLeft = Mathf.Clamp(localMinLeft, origLeft, maxLeft);
@@ -423,13 +419,19 @@ namespace ABPlayer
         public void SyncPosition()
         {
             if (!positionBarTransform) return;
+            var controls = PlaybackControlsDockButton.Instance;
+            bool paired = controls && controls.NeedsDockSlot;
             Vector3 barPos = positionBarTransform.localPosition;
-            transform.localPosition = FixedVenueAdapter.IsSeated
+            Vector3 first = FixedVenueAdapter.IsSeated
                 ? new Vector3(SeatedOffsetX, -.57f, barPos.z)
                 : new Vector3(barPos.x + DockOffsetX, barPos.y, barPos.z);
+            Vector3 record = first;
+            if (paired) record.x += HitWidthPx * CanvasScale + RightSizeClearanceGap;
+            SyncRightSizeColliderClearance(ref first, ref record, paired);
+            if (paired) controls.transform.SetLocalPositionAndRotation(first, positionBarTransform.localRotation);
+            transform.localPosition = record;
             transform.localRotation = positionBarTransform.localRotation;
             transform.localScale = Vector3.one;
-            SyncRightSizeColliderClearance();
         }
 
         void OnRayStateChanged(InteractableStateChangeArgs args)

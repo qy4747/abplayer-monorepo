@@ -95,6 +95,41 @@ namespace ABPlayer
             return url;
         }
 
+        public static string BuildChapterImageUrl(string baseUrl, string itemId, int chapterIndex, string imageTag = "", int maxWidth = 480)
+        {
+            if (string.IsNullOrWhiteSpace(itemId) || chapterIndex < 0) return "";
+            string url = BuildEndpointUrl(baseUrl, "/Items/" + Uri.EscapeDataString(itemId.Trim()) +
+                "/Images/Chapter/" + chapterIndex.ToString(CultureInfo.InvariantCulture) +
+                "?format=jpg&quality=88&maxWidth=" +
+                Math.Max(64, maxWidth).ToString(CultureInfo.InvariantCulture));
+            if (url.Length == 0) return "";
+            if (!string.IsNullOrWhiteSpace(imageTag))
+                url += "&tag=" + Uri.EscapeDataString(imageTag.Trim());
+            return url;
+        }
+
+        public static string BuildTrickplayTileUrl(string baseUrl, string itemId, int width, int tileIndex, string mediaSourceId = "")
+        {
+            if (string.IsNullOrWhiteSpace(itemId) || width <= 0 || tileIndex < 0) return "";
+            string rel = "/Videos/" + Uri.EscapeDataString(itemId.Trim()) +
+                "/Trickplay/" + width.ToString(CultureInfo.InvariantCulture) +
+                "/" + tileIndex.ToString(CultureInfo.InvariantCulture) + ".jpg";
+            if (!string.IsNullOrWhiteSpace(mediaSourceId))
+                rel += "?mediaSourceId=" + Uri.EscapeDataString(mediaSourceId.Trim());
+            return BuildEndpointUrl(baseUrl, rel);
+        }
+
+        public static string BuildBifUrl(string baseUrl, string itemId, int width = 320, string mediaSourceId = "")
+        {
+            if (string.IsNullOrWhiteSpace(itemId)) return "";
+            int safeWidth = Math.Max(64, width);
+            string rel = "/Videos/" + Uri.EscapeDataString(itemId.Trim()) +
+                "/index.bif?width=" + safeWidth.ToString(CultureInfo.InvariantCulture);
+            if (!string.IsNullOrWhiteSpace(mediaSourceId))
+                rel += "&mediaSourceId=" + Uri.EscapeDataString(mediaSourceId.Trim());
+            return BuildEndpointUrl(baseUrl, rel);
+        }
+
         public static string ResolveEmbyPlayUrl(string baseUrl, string rawUrl)
         {
             if (string.IsNullOrWhiteSpace(rawUrl)) return "";

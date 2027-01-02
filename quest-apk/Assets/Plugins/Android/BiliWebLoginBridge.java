@@ -20,6 +20,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -75,6 +76,12 @@ public final class BiliWebLoginBridge {
     private static final AtomicReference<String> FOCUS_JSON = new AtomicReference<>("");
     private static final AtomicReference<String> REDIRECT_AUTH_COOKIES = new AtomicReference<>("");
     private static final AtomicLong PARTIAL_AUTH_FIRST_SEEN_MS = new AtomicLong(0L);
+    private static final WebViewClient TEARDOWN_CLIENT = new WebViewClient() {
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            return true;
+        }
+    };
 
     private static final Runnable CAPTURE_TICK = new Runnable() {
         @Override
@@ -241,6 +248,13 @@ public final class BiliWebLoginBridge {
                         }
                         CookieManager.getInstance().flush();
                         injectInputHookOnUiThread();
+                    }
+
+                    @Override
+                    public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                        Log.w(TAG, "render_process_gone didCrash=" + (detail != null && detail.didCrash()));
+                        close(false);
+                        return true;
                     }
                 });
 
@@ -613,7 +627,9 @@ public final class BiliWebLoginBridge {
         if (webView != null) {
             try {
                 webView.stopLoading();
-                webView.loadUrl("about:blank");
+                webView.onPause();
+                webView.setWebChromeClient(null);
+                webView.setWebViewClient(TEARDOWN_CLIENT);
                 webView.removeJavascriptInterface("AbpBridge");
             } catch (Throwable ignored) { }
         }
@@ -629,6 +645,7 @@ public final class BiliWebLoginBridge {
         }
         if (webView != null) {
             try {
+                webView.removeAllViews();
                 webView.destroy();
             } catch (Throwable ignored) { }
             webView = null;

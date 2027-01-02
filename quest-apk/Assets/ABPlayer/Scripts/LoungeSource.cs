@@ -51,11 +51,12 @@ namespace ABPlayer
     {
         internal ILoungeSource Source;
         internal LoungeKind Kind;
-        internal string Id, Title, Artist, Album, Entitlement, Extra, Route, Episode, CardExtra;
+        internal string Id, Title, Artist, Album, Entitlement, Extra, Route, Episode, CardExtra, SourceLabel;
         internal int Index, Seconds;
         internal LoungeFile File, Cover, Lrc;
         internal List<LoungeFile> Children;
         internal string ReadingMode, Direction;
+        internal ComicFavoriteEntry FavoriteTemplate;
         internal string WorkKey => Source.Key + "\n" + Id;
         internal string Label => string.IsNullOrEmpty(Title) ? Id : Title;
     }
@@ -63,7 +64,7 @@ namespace ABPlayer
     internal sealed class LoungeDetail
     {
         internal List<(string id, string title, List<LoungeItem> items)> Routes = new();
-        internal string ResumeRoute, Title, Description;
+        internal string ResumeRoute, Title, Description, ItemId, Author, CoverUrl, ExtraJson;
         internal int ResumeChapter, ResumePage;
     }
 

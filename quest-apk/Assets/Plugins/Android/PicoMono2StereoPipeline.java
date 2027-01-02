@@ -18,6 +18,8 @@ import android.opengl.GLES11Ext;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
@@ -61,16 +63,32 @@ final class PicoMono2StereoPipeline {
     private static final int IMAGE_READER_MAX_IMAGES = 8;
     private static final int DATASPACE_TRANSFER_MASK = 0x07c00000;
     private static final int DEFAULT_AUDIO_SYNC_DELAY_MS = 55;
+    private static final float MIN_TRUSTED_TRACK_FPS = 5f;
+    private static final float AUDIO_SYNC_EMA_ALPHA = 0.02f;
+    private static final int AUDIO_SYNC_HYSTERESIS_MS = 25;
+    private static final long AUDIO_SYNC_UPDATE_COOLDOWN_MS = 4000L;
+    private static final int AUDIO_SYNC_MAX_STEP_MS = 25;
     private static final int MAX_CONSECUTIVE_SUBMIT_ERRORS = 12;
     private static final int MIN_MONO2STEREO_DIM = 100;
     private static final int MAX_PHOTO_INPUT_DIM = 2048;
     private static final int EGL_OPENGL_ES3_BIT = 0x00000040;
     private static final Object PHOTO_LOCK = new Object();
+    static final float MIN_STRENGTH = 0.006f;
+    static final float MAX_STRENGTH = 0.030f;
+    static final float MIN_NATIVE_STEREO_MODE = 0.35f;
+    static final float MAX_NATIVE_STEREO_MODE = 2.25f;
+    static final float DEFAULT_NATIVE_STEREO_MODE = 1.30f;
+    private static final float PAUSED_RESUBMIT_MODE_EPSILON = 0.005f;
+    private static final long PAUSED_RESUBMIT_DEBOUNCE_MS = 24L;
+    private static final long PAUSED_IDLE_THRESHOLD_NS = 90_000_000L;
+    private static final long PAUSED_SYNTHETIC_STEP_NS = 33_333_333L;
 
     interface Callbacks {
         boolean ensureGlCurrent();
         void onSwapVideoSurface(VideoOutput.Input input, Surface surface);
         void onSbsFrameAvailable(VideoOutput.Input input, long mediaMs);
+        default void onDv5InputDetected(VideoOutput.Input input, int dv5Mode, int imageDataSpace) {}
+        default void onPlanRebuildRequested(VideoOutput.Input owner) {}
         void onReady(VideoOutput.Input input, String backend, String profile, int audioSyncDelayMs);
         void onFallbackToZipDepth(VideoOutput.Input input, String reason);
         void onStopped(VideoOutput.Input input);
@@ -363,79 +381,172 @@ final class PicoMono2StereoPipeline {
         private static int ensureInitializedLocked(Context appContext) {
             if (initialized) return 0;
             if (loadFailed) return -1002;
-            File baseDir;
+            int prevPrio = Process.THREAD_PRIORITY_DEFAULT;
+            boolean changedPrio = false;
             try {
-                baseDir = Mono2StereoModelStore.prepare(appContext);
-                String ver = Mono2StereoModelStore.readDirVersion(baseDir);
-                loadedModelVersion = ver != null ? ver : "unknown";
-            } catch (Throwable err) {
-                Log.w(TAG, "Failed to prepare Mono2Stereo model: " + err.getMessage());
-                return -1001;
-            }
-            if (jni == null) {
+                prevPrio = Process.getThreadPriority(Process.myTid());
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                changedPrio = true;
+            } catch (Throwable ignored) {}
+            try {
+                File baseDir;
                 try {
-                    jni = new Mono2StereoJNI();
+                    baseDir = Mono2StereoModelStore.prepare(appContext);
+                    String ver = Mono2StereoModelStore.readDirVersion(baseDir);
+                    loadedModelVersion = ver != null ? ver : "unknown";
                 } catch (Throwable err) {
-                    loadFailed = true;
-                    Log.e(TAG, "Failed to load Mono2Stereo native libraries", err);
+                    Log.w(TAG, "Failed to prepare Mono2Stereo model: " + err.getMessage());
+                    return -1001;
+                }
+                if (jni == null) {
+                    try {
+                        jni = new Mono2StereoJNI();
+                    } catch (Throwable err) {
+                        loadFailed = true;
+                        Log.e(TAG, "Failed to load Mono2Stereo native libraries", err);
+                        return -1002;
+                    }
+                }
+                String configPath = new File(baseDir, Mono2StereoModelStore.CONFIG_FILE).getAbsolutePath();
+                long t0 = SystemClock.elapsedRealtime();
+                int rc;
+                try {
+                    rc = jni.tryStartMono2StereoPipeline(configPath, baseDir.getAbsolutePath(), baseDir.getAbsolutePath());
+                } catch (Throwable err) {
+                    Log.e(TAG, "tryStartMono2StereoPipeline threw", err);
                     return -1002;
                 }
-            }
-            String configPath = new File(baseDir, Mono2StereoModelStore.CONFIG_FILE).getAbsolutePath();
-            long t0 = SystemClock.elapsedRealtime();
-            int rc;
-            try {
-                rc = jni.tryStartMono2StereoPipeline(configPath, baseDir.getAbsolutePath(), baseDir.getAbsolutePath());
-            } catch (Throwable err) {
-                Log.e(TAG, "tryStartMono2StereoPipeline threw", err);
-                return -1002;
-            }
-            long elapsed = SystemClock.elapsedRealtime() - t0;
-            Log.i(TAG, "tryStartMono2StereoPipeline rc=" + rc + " elapsedMs=" + elapsed
-                + " modelVersion=" + loadedModelVersion);
-            if (rc == 0) {
-                initialized = true;
-                try {
-                    jni.setProcessCallback((frameIdx, resultData) -> {
-                        RuntimeSession cur = activeSession;
-                        if (cur != null) cur.onNativeProcessed(frameIdx);
-                    });
-                } catch (Throwable err) {
-                    Log.w(TAG, "setProcessCallback failed", err);
+                long elapsed = SystemClock.elapsedRealtime() - t0;
+                Log.i(TAG, "tryStartMono2StereoPipeline rc=" + rc + " elapsedMs=" + elapsed
+                    + " modelVersion=" + loadedModelVersion);
+                if (rc == 0) {
+                    initialized = true;
+                    try {
+                        jni.setProcessCallback((frameIdx, resultData) -> {
+                            RuntimeSession cur = activeSession;
+                            if (cur != null) cur.onNativeProcessed(frameIdx);
+                        });
+                    } catch (Throwable err) {
+                        Log.w(TAG, "setProcessCallback failed", err);
+                    }
+                    try {
+                        jni.procMono2StereoTracker((eventName, eventData) ->
+                            Log.d(TAG, "tracker event=" + eventName + " data=" + eventData));
+                    } catch (Throwable err) {
+                        Log.w(TAG, "procMono2StereoTracker failed", err);
+                    }
+                    try {
+                        jni.setStringOption("feathering", "0");
+                    } catch (Throwable err) {
+                        Log.w(TAG, "setStringOption(feathering=0) failed", err);
+                    }
                 }
-                try {
-                    jni.procMono2StereoTracker((eventName, eventData) ->
-                        Log.d(TAG, "tracker event=" + eventName + " data=" + eventData));
-                } catch (Throwable err) {
-                    Log.w(TAG, "procMono2StereoTracker failed", err);
-                }
-                try {
-                    jni.setStringOption("feathering", "0");
-                } catch (Throwable err) {
-                    Log.w(TAG, "setStringOption(feathering=0) failed", err);
+                return rc;
+            } finally {
+                if (changedPrio) {
+                    try { Process.setThreadPriority(prevPrio); } catch (Throwable ignored) {}
                 }
             }
-            return rc;
+        }
+    }
+
+    private static final class RetainedFrame {
+        final Image image;
+        final HardwareBuffer hardwareBuffer;
+        final int width;
+        final int height;
+        final Rect cropRect;
+        final int imageDataSpace;
+        final Integer transform;
+        final float metaFps;
+        final FrameRateSource fpsSource;
+        final int transferHint;
+        final boolean bt2020Hint;
+        final JSONObject staticHdr;
+        final float algoFps;
+        final long baseTimestampNs;
+        final long mediaMs;
+        private int refCount;
+        private boolean closed;
+
+        RetainedFrame(
+            Image image,
+            HardwareBuffer hardwareBuffer,
+            int width,
+            int height,
+            Rect cropRect,
+            int imageDataSpace,
+            Integer transform,
+            float metaFps,
+            FrameRateSource fpsSource,
+            int transferHint,
+            boolean bt2020Hint,
+            JSONObject staticHdr,
+            float algoFps,
+            long baseTimestampNs,
+            long mediaMs,
+            int initialRefs
+        ) {
+            this.image = image;
+            this.hardwareBuffer = hardwareBuffer;
+            this.width = width;
+            this.height = height;
+            this.cropRect = cropRect != null ? new Rect(cropRect) : null;
+            this.imageDataSpace = imageDataSpace;
+            this.transform = transform;
+            this.metaFps = metaFps;
+            this.fpsSource = fpsSource;
+            this.transferHint = transferHint;
+            this.bt2020Hint = bt2020Hint;
+            this.staticHdr = staticHdr;
+            this.algoFps = algoFps;
+            this.baseTimestampNs = baseTimestampNs;
+            this.mediaMs = mediaMs;
+            this.refCount = initialRefs;
+        }
+
+        synchronized boolean tryAcquire() {
+            if (closed || refCount <= 0 || hardwareBuffer == null || hardwareBuffer.isClosed()) {
+                return false;
+            }
+            refCount++;
+            return true;
+        }
+
+        void release() {
+            boolean shouldClose = false;
+            synchronized (this) {
+                if (closed) return;
+                if (--refCount <= 0) {
+                    closed = true;
+                    shouldClose = true;
+                }
+            }
+            if (shouldClose) {
+                if (hardwareBuffer != null) {
+                    try { hardwareBuffer.close(); } catch (Throwable ignored) {}
+                }
+                if (image != null) {
+                    try { image.close(); } catch (Throwable ignored) {}
+                }
+            }
         }
     }
 
     private static final class PendingFrame {
-        final Image image;
-        final HardwareBuffer hardwareBuffer;
+        final RetainedFrame retained;
         final long submittedAtNs;
+        final boolean isResubmit;
 
-        PendingFrame(Image image, HardwareBuffer hardwareBuffer, long submittedAtNs) {
-            this.image = image;
-            this.hardwareBuffer = hardwareBuffer;
+        PendingFrame(RetainedFrame retained, long submittedAtNs, boolean isResubmit) {
+            this.retained = retained;
             this.submittedAtNs = submittedAtNs;
+            this.isResubmit = isResubmit;
         }
 
         void closeQuietly() {
-            if (hardwareBuffer != null) {
-                try { hardwareBuffer.close(); } catch (Throwable ignored) {}
-            }
-            if (image != null) {
-                try { image.close(); } catch (Throwable ignored) {}
+            if (retained != null) {
+                retained.release();
             }
         }
     }
@@ -449,15 +560,19 @@ final class PicoMono2StereoPipeline {
         final Surface sbsSurface;
         final boolean expectsTenBit;
         final AtomicBoolean closed = new AtomicBoolean(false);
+        final AtomicInteger dv5Epoch = new AtomicInteger(0);
         final ConcurrentHashMap<Integer, PendingFrame> pendingFrames = new ConcurrentHashMap<>();
         final FrameRateDetector fpsDetector = new FrameRateDetector();
         final AtomicInteger lastSubmittedIndex = new AtomicInteger(0);
+        final Object retainedLock = new Object();
+        final Runnable pausedResubmitTask = this::resubmitLatestIfIdle;
         final Map<Long, Long> tsToMediaMs = new LinkedHashMap<Long, Long>(64, 0.75f, false) {
             @Override protected boolean removeEldestEntry(Map.Entry<Long, Long> eldest) {
                 return size() > 64;
             }
         };
 
+        RetainedFrame latestRetained;
         volatile ImageReader imageReader;
         volatile Surface inputSurface;
         volatile HandlerThread readerThread;
@@ -467,6 +582,11 @@ final class PicoMono2StereoPipeline {
         volatile int seekMinIndex;
         volatile float detectedFps;
         volatile long lastSubmittedMediaMs = -1L;
+        volatile long lastInputImageNs;
+        volatile long lastSubmittedTimestampNs;
+        volatile float lastSubmittedStereoMode = Float.NaN;
+        volatile boolean extreme;
+        volatile boolean downscaleRebuildRequested;
         volatile JSONObject cachedStaticHdr;
         volatile int hdrReadAttempts;
         volatile int consecutiveSubmitErrors;
@@ -491,7 +611,121 @@ final class PicoMono2StereoPipeline {
             float latencyMs = Math.max(0f, (nowNs - pending.submittedAtNs) / 1e6f);
             pending.closeQuietly();
             consecutiveSubmitErrors = 0;
-            recordProcessedSample(latencyMs, nowNs);
+            if (!pending.isResubmit) {
+                recordProcessedSample(latencyMs, nowNs, extreme);
+            }
+        }
+
+        private void replaceLatestRetained(RetainedFrame next, int inputEpoch) {
+            RetainedFrame toRelease;
+            synchronized (retainedLock) {
+                // A seek can release the slot while this frame is still being submitted.
+                if (closed.get() || inputEpoch != dv5Epoch.get()) {
+                    toRelease = next;
+                } else {
+                    toRelease = latestRetained;
+                    latestRetained = next;
+                }
+            }
+            if (toRelease != null) {
+                toRelease.release();
+            }
+        }
+
+        private RetainedFrame acquireLatestRetained() {
+            synchronized (retainedLock) {
+                if (closed.get() || latestRetained == null) return null;
+                return latestRetained.tryAcquire() ? latestRetained : null;
+            }
+        }
+
+        void releaseRetainedFrame() {
+            RetainedFrame old;
+            synchronized (retainedLock) {
+                old = latestRetained;
+                latestRetained = null;
+            }
+            if (old != null) {
+                old.release();
+            }
+        }
+
+        void schedulePausedResubmit() {
+            if (closed.get()) return;
+            Handler rh = readerHandler;
+            if (rh == null) return;
+            rh.removeCallbacks(pausedResubmitTask);
+            rh.postDelayed(pausedResubmitTask, PAUSED_RESUBMIT_DEBOUNCE_MS);
+        }
+
+        void resubmitLatestIfIdle() {
+            int inputEpoch = dv5Epoch.get();
+            if (closed.get() || !registered || pendingSeek || !owner.live || owner.dvProfile5) return;
+            long nowNs = SystemClock.elapsedRealtimeNanos();
+            long waitNs = PAUSED_IDLE_THRESHOLD_NS - (nowNs - lastInputImageNs);
+            if (lastInputImageNs > 0L && waitNs > 0L) {
+                // A single adjustment just after pausing still needs a redraw if no new image arrives.
+                Handler rh = readerHandler;
+                if (rh != null) rh.postDelayed(pausedResubmitTask, (waitNs + 999_999L) / 1_000_000L);
+                return;
+            }
+            float targetMode = resolveVideoStereoMode(strength, extreme);
+            if (Float.isFinite(lastSubmittedStereoMode)
+                && Math.abs(targetMode - lastSubmittedStereoMode) < PAUSED_RESUBMIT_MODE_EPSILON) {
+                return;
+            }
+            RetainedFrame frame = acquireLatestRetained();
+            if (frame == null) return;
+
+            int frameIdx = NativeRuntime.nextFrameIndex();
+            boolean pendingOwnsRef = false;
+            try {
+                long syntheticTsNs = Math.max(frame.baseTimestampNs, lastSubmittedTimestampNs) + PAUSED_SYNTHETIC_STEP_NS;
+                if (frame.mediaMs >= 0L) {
+                    synchronized (tsToMediaMs) {
+                        tsToMediaMs.put(syntheticTsNs, frame.mediaMs);
+                    }
+                }
+                String metadataJson = buildMetadataJson(
+                    syntheticTsNs, frame.cropRect, frame.imageDataSpace, frame.transform,
+                    frame.metaFps, frame.fpsSource, frame.transferHint, frame.bt2020Hint, frame.staticHdr
+                );
+                if (closed.get() || inputEpoch != dv5Epoch.get() || owner.dvProfile5) return;
+                PendingFrame pending = new PendingFrame(frame, nowNs, true);
+                pendingFrames.put(frameIdx, pending);
+                pendingOwnsRef = true;
+                int rc = NativeRuntime.submit(
+                    this,
+                    frameIdx,
+                    frame.width,
+                    frame.height,
+                    targetMode,
+                    0,
+                    0,
+                    frame.algoFps,
+                    frame.hardwareBuffer,
+                    metadataJson
+                );
+                if (rc < 0) {
+                    if (pendingFrames.remove(frameIdx) != null) {
+                        pendingOwnsRef = false;
+                    }
+                    Log.w(TAG, "Mono2Stereo paused resubmit failed rc=" + rc);
+                } else {
+                    lastSubmittedTimestampNs = syntheticTsNs;
+                    lastSubmittedStereoMode = targetMode;
+                    lastSubmittedIndex.set(frameIdx);
+                }
+            } catch (Throwable err) {
+                Log.w(TAG, "Mono2Stereo paused resubmit threw: " + err.getMessage());
+                if (pendingOwnsRef && pendingFrames.remove(frameIdx) != null) {
+                    pendingOwnsRef = false;
+                }
+            } finally {
+                if (!pendingOwnsRef) {
+                    frame.release();
+                }
+            }
         }
 
         void onImageAvailable(ImageReader reader) {
@@ -505,8 +739,15 @@ final class PicoMono2StereoPipeline {
             }
             if (image == null) return;
 
-            boolean keepImage = false;
+            Handler rh = readerHandler;
+            if (rh != null) {
+                rh.removeCallbacks(pausedResubmitTask);
+            }
+
             HardwareBuffer hb = null;
+            RetainedFrame retained = null;
+            boolean pendingOwnsRef = false;
+            boolean retainedSlotAssigned = false;
             int submittedFrameIdx = -1;
             try {
                 if (closed.get()) return;
@@ -514,8 +755,26 @@ final class PicoMono2StereoPipeline {
                 if (hb == null || hb.isClosed()) {
                     return;
                 }
+                long nowNs = SystemClock.elapsedRealtimeNanos();
                 long timestampNs = image.getTimestamp();
-                long mediaMs = owner.takeTime(timestampNs);
+                int imageDataSpace = Build.VERSION.SDK_INT >= 33 ? image.getDataSpace() : 0;
+                final int capturedDv5Epoch = dv5Epoch.get();
+                long[] mediaOut = new long[1];
+                int dv5Mode = owner.takeTimeAndCheckDv5(timestampNs, imageDataSpace, mediaOut);
+                if (dv5Mode >= 0) {
+                    final int detectedMode = dv5Mode;
+                    final int detectedDs = imageDataSpace;
+                    gl.post(() -> {
+                        if (activeSession != Session.this || closed.get() || dv5Epoch.get() != capturedDv5Epoch) return;
+                        callbacks.onDv5InputDetected(owner, detectedMode, detectedDs);
+                    });
+                    return;
+                }
+                long mediaMs = mediaOut[0];
+                if (mediaMs < 0L && owner.dv5Allowed && owner.dv5StaticRestoreEnabled && owner.dvProfile5) {
+                    // Metadata missed while input is already in DV5 state; do not forward an unverified DV5 frame to NPU.
+                    return;
+                }
                 if (mediaMs >= 0L) {
                     synchronized (tsToMediaMs) {
                         tsToMediaMs.put(timestampNs, mediaMs);
@@ -523,7 +782,6 @@ final class PicoMono2StereoPipeline {
                     lastSubmittedMediaMs = mediaMs;
                 }
                 Rect cropRect = image.getCropRect();
-                int imageDataSpace = Build.VERSION.SDK_INT >= 33 ? image.getDataSpace() : 0;
                 Integer transform = readImageTransform(image);
 
                 if (expectsTenBit && cachedStaticHdr == null && hdrReadAttempts < 30 && inputSurface != null) {
@@ -534,7 +792,7 @@ final class PicoMono2StereoPipeline {
                 float trackFps = owner.frameRate;
                 float metaFps;
                 FrameRateSource fpsSource;
-                if (Float.isFinite(trackFps) && trackFps > 0f && trackFps <= 120f) {
+                if (Float.isFinite(trackFps) && trackFps >= MIN_TRUSTED_TRACK_FPS && trackFps <= 120f) {
                     metaFps = trackFps;
                     fpsSource = FrameRateSource.DECODER_TRACK;
                 } else {
@@ -543,6 +801,24 @@ final class PicoMono2StereoPipeline {
                         detectedFps = d;
                         metaFps = d;
                         fpsSource = FrameRateSource.TIMESTAMP_STATISTICS;
+                        if (!downscaleRebuildRequested && d > 30f) {
+                            DecodePlan better = resolveDecodePlan(owner.width, owner.height, d);
+                            if (better != null && (better.inputWidth < plan.inputWidth || better.inputHeight < plan.inputHeight)) {
+                                downscaleRebuildRequested = true;
+                                final float detectedForPlan = d;
+                                gl.post(() -> {
+                                    if (activeSession != Session.this || closed.get() || !owner.live) return;
+                                    if (!Float.isFinite(owner.frameRate) || owner.frameRate < MIN_TRUSTED_TRACK_FPS) {
+                                        owner.frameRate = detectedForPlan;
+                                    }
+                                    if (!matchesSize(owner)) {
+                                        Log.i(TAG, "Mono2Stereo detected high-FPS stream (" + detectedForPlan
+                                            + " fps) on " + owner.width + "x" + owner.height + "; requesting downscaled plan rebuild");
+                                        callbacks.onPlanRebuildRequested(owner);
+                                    }
+                                });
+                            }
+                        }
                     } else {
                         metaFps = 0f;
                         fpsSource = FrameRateSource.UNKNOWN;
@@ -565,19 +841,28 @@ final class PicoMono2StereoPipeline {
                     minIdx = seekMinIndex;
                 }
 
-                PendingFrame pending = new PendingFrame(image, hb, SystemClock.elapsedRealtimeNanos());
-                pendingFrames.put(frameIdx, pending);
-                submittedFrameIdx = frameIdx;
-                keepImage = true;
-
                 int imgW = image.getWidth() > 0 ? image.getWidth() : plan.inputWidth;
                 int imgH = image.getHeight() > 0 ? image.getHeight() : plan.inputHeight;
+                float stereoMode = resolveVideoStereoMode(strength, extreme);
+                long resolvedMediaMs = mediaMs >= 0L ? mediaMs : lastSubmittedMediaMs;
+
+                // 2 refs: 1 for this pending native submission, 1 for latestRetained slot.
+                retained = new RetainedFrame(
+                    image, hb, imgW, imgH, cropRect, imageDataSpace, transform,
+                    metaFps, fpsSource, transferHint, bt2020Hint, cachedStaticHdr,
+                    algoFps, timestampNs, resolvedMediaMs, 2
+                );
+                PendingFrame pending = new PendingFrame(retained, nowNs, false);
+                pendingFrames.put(frameIdx, pending);
+                submittedFrameIdx = frameIdx;
+                pendingOwnsRef = true;
+
                 int rc = NativeRuntime.submit(
                     this,
                     frameIdx,
                     imgW,
                     imgH,
-                    resolveNativeStereoMode(strength),
+                    stereoMode,
                     seek,
                     minIdx,
                     algoFps,
@@ -586,20 +871,32 @@ final class PicoMono2StereoPipeline {
                 );
                 if (rc < 0) {
                     if (pendingFrames.remove(frameIdx) != null) {
-                        keepImage = false;
+                        pendingOwnsRef = false;
                     }
                     handleSubmitError(this, rc);
                 } else {
+                    lastInputImageNs = nowNs;
+                    lastSubmittedTimestampNs = timestampNs;
+                    lastSubmittedStereoMode = stereoMode;
                     lastSubmittedIndex.set(frameIdx);
                     consecutiveSubmitErrors = 0;
+                    retainedSlotAssigned = true;
+                    replaceLatestRetained(retained, capturedDv5Epoch);
                 }
             } catch (Throwable err) {
                 Log.w(TAG, "Mono2Stereo frame submit failed: " + err.getMessage());
-                if (keepImage && submittedFrameIdx >= 0 && pendingFrames.remove(submittedFrameIdx) != null) {
-                    keepImage = false;
+                if (pendingOwnsRef && submittedFrameIdx >= 0 && pendingFrames.remove(submittedFrameIdx) != null) {
+                    pendingOwnsRef = false;
                 }
             } finally {
-                if (!keepImage) {
+                if (retained != null) {
+                    if (!pendingOwnsRef) {
+                        retained.release();
+                    }
+                    if (!retainedSlotAssigned) {
+                        retained.release();
+                    }
+                } else {
                     if (hb != null) {
                         try { hb.close(); } catch (Throwable ignored) {}
                     }
@@ -650,14 +947,18 @@ final class PicoMono2StereoPipeline {
     private volatile String lastFailureReason = "";
 
     private float emaLatencyMs;
+    private float audioSyncEmaMs;
     private float liveNativeFps;
     private long statsWindowStartNs;
     private int statsWindowFrames;
     private long lastDiagLogMs;
+    private long lastAudioSyncUpdateMs;
     private int currentAudioSyncDelayMs;
 
     private static volatile boolean imageTransformResolved;
     private static volatile Method imageTransformMethod;
+    private static volatile boolean surfaceTextureBufferFormatResolved;
+    private static volatile Method surfaceTextureBufferFormatMethod;
 
     PicoMono2StereoPipeline(Context context, Handler glHandler, Callbacks callbacks) {
         this.appContext = context.getApplicationContext();
@@ -670,22 +971,7 @@ final class PicoMono2StereoPipeline {
     }
 
     static boolean isB3110Device() {
-        if (Build.VERSION.SDK_INT < 34) return false;
-        boolean arm64 = false;
-        for (String abi : Build.SUPPORTED_64_BIT_ABIS) {
-            if ("arm64-v8a".equals(abi)) {
-                arm64 = true;
-                break;
-            }
-        }
-        if (!arm64) return false;
-        String model = Build.MODEL != null ? Build.MODEL : "";
-        String product = Build.PRODUCT != null ? Build.PRODUCT : "";
-        String device = Build.DEVICE != null ? Build.DEVICE : "";
-        return "B3110".equalsIgnoreCase(model)
-            || "swan".equalsIgnoreCase(device)
-            || product.toLowerCase(Locale.ROOT).contains("swan")
-            || model.toLowerCase(Locale.ROOT).contains("b3110");
+        return DecodeCapabilities.isB3110Device();
     }
 
     static boolean isSupportedOnDevice(Context context) {
@@ -709,10 +995,22 @@ final class PicoMono2StereoPipeline {
     }
 
     static float resolveNativeStereoMode(float strength) {
-        if (!Float.isFinite(strength)) return 2.0f;
-        if (strength < 0.015f) return 1.0f; // 舒适 / 柔和
-        if (strength < 0.022f) return 2.0f; // 标准
-        return 3.0f;                         // 强烈
+        if (!Float.isFinite(strength)) return DEFAULT_NATIVE_STEREO_MODE;
+        float t = (strength - MIN_STRENGTH) / (MAX_STRENGTH - MIN_STRENGTH);
+        float clampedT = Math.max(0f, Math.min(1f, t));
+        return MIN_NATIVE_STEREO_MODE + clampedT * (MAX_NATIVE_STEREO_MODE - MIN_NATIVE_STEREO_MODE);
+    }
+
+    // Keep the old maximum out of the regular slider, still photos and ZipDepth.
+    static float resolveVideoStereoMode(float strength, boolean extreme) {
+        return extreme ? 3.0f : resolveNativeStereoMode(strength);
+    }
+
+    void setExtreme(boolean enabled) {
+        Session cur = activeSession;
+        if (cur == null || cur.closed.get() || !readySent || cur.extreme == enabled) return;
+        cur.extreme = enabled;
+        cur.schedulePausedResubmit();
     }
 
     boolean canAttempt(VideoOutput.Input input) {
@@ -756,12 +1054,26 @@ final class PicoMono2StereoPipeline {
 
     boolean matchesSize(VideoOutput.Input input) {
         if (activeSession == null || input == null || activeSession.owner != input) return false;
-        return activeSession.plan.sourceWidth == input.width && activeSession.plan.sourceHeight == input.height;
+        DecodePlan expected = resolveDecodePlan(input.width, input.height, input.frameRate);
+        if (expected == null) return false;
+        return activeSession.plan.sourceWidth == expected.sourceWidth
+            && activeSession.plan.sourceHeight == expected.sourceHeight
+            && activeSession.plan.inputWidth == expected.inputWidth
+            && activeSession.plan.inputHeight == expected.inputHeight;
     }
 
     void setStrength(float strength) {
-        if (Float.isFinite(strength)) {
-            this.strength = Math.max(0.006f, Math.min(0.030f, strength));
+        if (!Float.isFinite(strength)) return;
+        float clamped = Math.max(MIN_STRENGTH, Math.min(MAX_STRENGTH, strength));
+        float prevMode = resolveNativeStereoMode(this.strength);
+        this.strength = clamped;
+        float newMode = resolveNativeStereoMode(clamped);
+        Session cur = activeSession;
+        if (cur != null && !cur.closed.get()
+            && (Math.abs(newMode - prevMode) >= PAUSED_RESUBMIT_MODE_EPSILON
+                || (Float.isFinite(cur.lastSubmittedStereoMode)
+                    && Math.abs(newMode - cur.lastSubmittedStereoMode) >= PAUSED_RESUBMIT_MODE_EPSILON))) {
+            cur.schedulePausedResubmit();
         }
     }
 
@@ -771,9 +1083,10 @@ final class PicoMono2StereoPipeline {
         DecodePlan plan = resolveDecodePlan(owner.width, owner.height, owner.frameRate);
         if (plan == null) return false;
 
+        boolean prevExtreme = activeSession != null && activeSession.owner == owner && activeSession.extreme;
         setStrength(initialStrength);
         if (activeSession != null) {
-            disableInternal(false, false);
+            disableInternal(activeSession.owner == owner && owner.live, false);
         }
 
         int[] texIds = new int[1];
@@ -797,6 +1110,7 @@ final class PicoMono2StereoPipeline {
 
         final int sid = ++sessionSeq;
         final Session session = new Session(sid, owner, plan, texId, st, sbsSurf, expectsTenBit);
+        session.extreme = prevExtreme;
         activeSession = session;
         hasSbsFrame = false;
         readySent = false;
@@ -805,9 +1119,11 @@ final class PicoMono2StereoPipeline {
         currentAudioSyncDelayMs = 0;
         synchronized (statsLock) {
             emaLatencyMs = 0f;
+            audioSyncEmaMs = 0f;
             liveNativeFps = 0f;
             statsWindowStartNs = 0L;
             statsWindowFrames = 0;
+            lastAudioSyncUpdateMs = 0L;
         }
         android.opengl.Matrix.setIdentityM(sbsMatrix, 0);
 
@@ -837,18 +1153,35 @@ final class PicoMono2StereoPipeline {
         readySent = false;
         sbsDataSpace = 0;
         currentAudioSyncDelayMs = 0;
+        synchronized (statsLock) {
+            audioSyncEmaMs = 0f;
+            lastAudioSyncUpdateMs = 0L;
+        }
         SpatialAudio.setSyncDelayMs(0);
 
         if (old.closed.compareAndSet(false, true)) {
             try { old.sbsTexture.setOnFrameAvailableListener(null); } catch (Throwable ignored) {}
+            boolean swappedBack = restoreVideoSurface && old.owner != null && old.owner.live;
             ImageReader reader = old.imageReader;
+            Handler rh = old.readerHandler;
             if (reader != null) {
-                try { reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
+                if (swappedBack && rh != null) {
+                    try {
+                        reader.setOnImageAvailableListener(ir -> {
+                            try {
+                                Image img = ir.acquireNextImage();
+                                if (img != null) img.close();
+                            } catch (Throwable ignored) {}
+                        }, rh);
+                    } catch (Throwable ignored) {}
+                } else {
+                    try { reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
+                }
             }
-            if (restoreVideoSurface && old.owner != null && old.owner.live) {
+            if (swappedBack) {
                 callbacks.onSwapVideoSurface(old.owner, null);
             }
-            controlHandler.post(() -> teardownSessionOnControlThread(old));
+            controlHandler.post(() -> teardownSessionOnControlThread(old, swappedBack));
             if (emitStopped) {
                 callbacks.onStopped(old.owner);
             }
@@ -860,7 +1193,13 @@ final class PicoMono2StereoPipeline {
         Session cur = activeSession;
         if (cur == null || cur.closed.get()) return;
         cur.pendingSeek = true;
+        cur.dv5Epoch.incrementAndGet();
         cur.seekMinIndex = Math.max(cur.lastSubmittedIndex.get() - 2, 0);
+        Handler rh = cur.readerHandler;
+        if (rh != null) {
+            rh.removeCallbacks(cur.pausedResubmitTask);
+        }
+        cur.releaseRetainedFrame();
         controlHandler.post(() -> {
             if (cur.closed.get()) return;
             NativeRuntime.resetQueue(cur);
@@ -885,9 +1224,9 @@ final class PicoMono2StereoPipeline {
         int readyFlag = (cur != null && hasSbsFrame) ? 1 : 0;
         String sbsDim = cur != null ? (cur.plan.outputWidth + "x" + cur.plan.outputHeight) : "0x0";
         return String.format(Locale.ROOT,
-            "active=%d ready=%d backend=PicoMono2Stereo profile=B3110-HTP-V81 model=%s sbs=%s mode=%.0f "
+            "active=%d ready=%d backend=PicoMono2Stereo profile=B3110-HTP-V81 model=%s sbs=%s mode=%.2f "
                 + "inferMs=%.1f depthFps=%.1f syncDelayMs=%d flatHz=%.1f flat=%dx%d err=%s",
-            activeFlag, readyFlag, NativeRuntime.modelVersion(), sbsDim, resolveNativeStereoMode(strength),
+            activeFlag, readyFlag, NativeRuntime.modelVersion(), sbsDim, resolveVideoStereoMode(strength, cur != null && cur.extreme),
             lat, fps, currentAudioSyncDelayMs, observedFlatHz, flatWidth, flatHeight,
             lastFailureReason != null ? lastFailureReason : "");
     }
@@ -942,7 +1281,7 @@ final class PicoMono2StereoPipeline {
             reader.setOnImageAvailableListener(session::onImageAvailable, rh);
 
             if (session.closed.get()) {
-                teardownSessionOnControlThread(session);
+                teardownSessionOnControlThread(session, false);
                 return;
             }
             gl.post(() -> {
@@ -953,7 +1292,7 @@ final class PicoMono2StereoPipeline {
         } catch (Throwable err) {
             Log.e(TAG, "Failed to create Mono2Stereo ImageReader", err);
             lastFailureReason = "ImageReader init failed: " + err.getClass().getSimpleName();
-            teardownSessionOnControlThread(session);
+            teardownSessionOnControlThread(session, false);
             gl.post(() -> {
                 if (activeSession == session) {
                     disableInternal(false, false);
@@ -963,7 +1302,7 @@ final class PicoMono2StereoPipeline {
         }
     }
 
-    private void teardownSessionOnControlThread(Session session) {
+    private void teardownSessionOnControlThread(Session session, boolean awaitMainSurfaceSwap) {
         if (session.registered) {
             session.registered = false;
             NativeRuntime.unregisterSession(session);
@@ -971,9 +1310,16 @@ final class PicoMono2StereoPipeline {
         final Handler rh = session.readerHandler;
         final HandlerThread rt = session.readerThread;
         Runnable closeReader = () -> {
-            session.drainPendingImages();
+            if (rh != null) {
+                rh.removeCallbacks(session.pausedResubmitTask);
+            }
             ImageReader reader = session.imageReader;
             session.imageReader = null;
+            if (reader != null) {
+                try { reader.setOnImageAvailableListener(null, null); } catch (Throwable ignored) {}
+            }
+            session.releaseRetainedFrame();
+            session.drainPendingImages();
             if (reader != null) {
                 try { reader.close(); } catch (Throwable ignored) {}
             }
@@ -987,11 +1333,23 @@ final class PicoMono2StereoPipeline {
             }
             releaseGlResourcesLater(session);
         };
-        if (rh != null && rt != null && rt.isAlive()) {
-            rh.post(closeReader);
-        } else {
-            closeReader.run();
+        Runnable dispatchClose = () -> {
+            if (rh != null && rt != null && rt.isAlive()) {
+                if (!rh.post(closeReader)) closeReader.run();
+            } else {
+                closeReader.run();
+            }
+        };
+        if (awaitMainSurfaceSwap) {
+            try {
+                Looper mainLooper = Looper.getMainLooper();
+                if (mainLooper != null) {
+                    new Handler(mainLooper).post(dispatchClose);
+                    return;
+                }
+            } catch (Throwable ignored) {}
         }
+        dispatchClose.run();
     }
 
     private void releaseGlResourcesLater(Session session) {
@@ -1041,6 +1399,9 @@ final class PicoMono2StereoPipeline {
             if (!readySent) {
                 readySent = true;
                 currentAudioSyncDelayMs = DEFAULT_AUDIO_SYNC_DELAY_MS;
+                synchronized (statsLock) {
+                    lastAudioSyncUpdateMs = SystemClock.elapsedRealtime();
+                }
                 SpatialAudio.setSyncDelayMs(currentAudioSyncDelayMs);
                 callbacks.onReady(session.owner, "PicoMono2Stereo", "B3110-HTP-V81", currentAudioSyncDelayMs);
             }
@@ -1050,10 +1411,23 @@ final class PicoMono2StereoPipeline {
         }
     }
 
-    private void recordProcessedSample(float latencyMs, long nowNs) {
+    static int nextAudioSyncDelayMs(int currentDelayMs, float smoothedLatencyMs, long elapsedSinceUpdateMs) {
+        if (currentDelayMs <= 0 || !Float.isFinite(smoothedLatencyMs)) return -1;
+        if (elapsedSinceUpdateMs >= 0L && elapsedSinceUpdateMs < AUDIO_SYNC_UPDATE_COOLDOWN_MS) return -1;
+        int desiredDelay = Math.max(35, Math.min(120, Math.round(smoothedLatencyMs)));
+        int delta = desiredDelay - currentDelayMs;
+        if (Math.abs(delta) < AUDIO_SYNC_HYSTERESIS_MS) return -1;
+        int step = Math.max(-AUDIO_SYNC_MAX_STEP_MS, Math.min(AUDIO_SYNC_MAX_STEP_MS, delta));
+        return currentDelayMs + step;
+    }
+
+    private void recordProcessedSample(float latencyMs, long nowNs, boolean extreme) {
         int updatedDelay = -1;
         synchronized (statsLock) {
             emaLatencyMs = emaLatencyMs <= 0f ? latencyMs : (emaLatencyMs * 0.85f + latencyMs * 0.15f);
+            audioSyncEmaMs = audioSyncEmaMs <= 0f
+                ? latencyMs
+                : (audioSyncEmaMs * (1f - AUDIO_SYNC_EMA_ALPHA) + latencyMs * AUDIO_SYNC_EMA_ALPHA);
             if (statsWindowStartNs == 0L) statsWindowStartNs = nowNs;
             statsWindowFrames++;
             long elapsedNs = nowNs - statsWindowStartNs;
@@ -1064,17 +1438,21 @@ final class PicoMono2StereoPipeline {
                 statsWindowStartNs = nowNs;
                 statsWindowFrames = 0;
             }
-            int desiredDelay = Math.max(35, Math.min(120, Math.round(emaLatencyMs)));
-            if (readySent && currentAudioSyncDelayMs > 0 && Math.abs(desiredDelay - currentAudioSyncDelayMs) >= 18) {
-                currentAudioSyncDelayMs = desiredDelay;
-                updatedDelay = desiredDelay;
-            }
             long nowMs = SystemClock.elapsedRealtime();
+            if (readySent && currentAudioSyncDelayMs > 0) {
+                long sinceUpdateMs = lastAudioSyncUpdateMs > 0L ? Math.max(0L, nowMs - lastAudioSyncUpdateMs) : AUDIO_SYNC_UPDATE_COOLDOWN_MS;
+                int nextDelay = nextAudioSyncDelayMs(currentAudioSyncDelayMs, audioSyncEmaMs, sinceUpdateMs);
+                if (nextDelay >= 0) {
+                    currentAudioSyncDelayMs = nextDelay;
+                    lastAudioSyncUpdateMs = nowMs;
+                    updatedDelay = nextDelay;
+                }
+            }
             if (nowMs - lastDiagLogMs >= 3000L) {
                 lastDiagLogMs = nowMs;
                 Log.i(TAG, String.format(Locale.ROOT,
-                    "Mono2Stereo stats inferMs=%.1f nativeFps=%.1f mode=%.0f syncDelayMs=%d",
-                    emaLatencyMs, liveNativeFps, resolveNativeStereoMode(strength), currentAudioSyncDelayMs));
+                    "Mono2Stereo stats inferMs=%.1f nativeFps=%.1f mode=%.2f syncDelayMs=%d",
+                    emaLatencyMs, liveNativeFps, resolveVideoStereoMode(strength, extreme), currentAudioSyncDelayMs));
             }
         }
         if (updatedDelay >= 0) {
@@ -1194,11 +1572,26 @@ final class PicoMono2StereoPipeline {
     }
 
     private static void applySurfaceTextureBufferFormat(SurfaceTexture st, int format) {
+        if (!surfaceTextureBufferFormatResolved) {
+            synchronized (PicoMono2StereoPipeline.class) {
+                if (!surfaceTextureBufferFormatResolved) {
+                    try {
+                        Method m = SurfaceTexture.class.getDeclaredMethod("setDefaultBufferFormat", int.class);
+                        m.setAccessible(true);
+                        surfaceTextureBufferFormatMethod = m;
+                    } catch (Throwable err) {
+                        Log.w(TAG, "SurfaceTexture.setDefaultBufferFormat unavailable: " + err.getMessage());
+                    }
+                    surfaceTextureBufferFormatResolved = true;
+                }
+            }
+        }
+        Method m = surfaceTextureBufferFormatMethod;
+        if (m == null) return;
         try {
-            Method m = SurfaceTexture.class.getDeclaredMethod("setDefaultBufferFormat", int.class);
-            m.setAccessible(true);
             m.invoke(st, format);
         } catch (Throwable err) {
+            surfaceTextureBufferFormatMethod = null;
             Log.w(TAG, "SurfaceTexture.setDefaultBufferFormat(" + format + ") unavailable: " + err.getMessage());
         }
     }

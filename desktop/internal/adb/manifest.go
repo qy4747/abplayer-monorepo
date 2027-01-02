@@ -38,7 +38,7 @@ func checkAPKPlatform(path string, pico bool) error {
 		}
 	}
 	if pico && (pxr != 1 || ovr != 0) {
-		return errors.New("请选择 PICO Space Pro 专用 APK，已拦截不匹配的安装包")
+		return errors.New("请选择 PICO 专用 APK，已拦截不匹配的安装包")
 	}
 	if !pico && (ovr != 1 || pxr != 0) {
 		return errors.New("请选择 Quest 专用 APK，已拦截不匹配的安装包")

@@ -116,8 +116,8 @@ namespace ABPlayer
             BilibiliClient.ClassifyQualityTier(125, 3840, 2160, 30, out var hdr4, out var label4, out int rank4);
             BilibiliClient.ClassifyQualityTier(125, 1920, 1080, 30, out var hdr1, out var label1, out int rank1);
             BilibiliClient.ClassifyQualityTier(116, 1920, 1080, 60, out var highRate, out _, out int rank60);
-            Require(hdr4 == "4k" && hdr1 == "1080p" && highRate == "1080p60" && label4.Contains("HDR 转 SDR") &&
-                label1.Contains("HDR 转 SDR") && rank4 > rank60 && rank60 > rank1, "HDR resolution/rate tiers");
+            Require(hdr4 == "4k_hdr" && hdr1 == "1080p_hdr" && highRate == "1080p60" && label4.Contains("HDR") &&
+                label1.Contains("HDR") && rank4 > rank60 && rank60 > rank1, "HDR resolution/rate tiers");
             PlaybackSourceDescriptor source = null;
             yield return bili.ResolveOnlineSource(plain, 1, "4k", d => source = d, forceRefresh: true);
             RequirePicoBiliStream(source);
@@ -130,8 +130,11 @@ namespace ABPlayer
                 hdr = probe.CallStatic<bool>("supports", "video/hevc", 3840, 2160, 30f, true);
             }
             var four = source.Qualities.SingleOrDefault(q => q.Key == "4k" && q.Available);
-            Require(sdr || hdr ? four != null && four.Qn == (sdr ? 120 : 125) && source.ActiveQuality == "4k"
-                : four == null && source.ActiveQuality != "4k", "DASH tiers disagree with hardware capabilities");
+            var fourHdr = source.Qualities.SingleOrDefault(q => q.Key == "4k_hdr" && q.Available);
+            Require((sdr ? four != null && four.Qn == 120 : four == null) &&
+                    (hdr ? fourHdr != null && fourHdr.Qn == 125 : fourHdr == null) &&
+                    (sdr ? source.ActiveQuality == "4k" : (hdr ? source.ActiveQuality == "4k_hdr" : source.ActiveQuality != "4k" && source.ActiveQuality != "4k_hdr")),
+                "DASH tiers disagree with hardware capabilities");
             Record("bili-quality", new { sdr4k = sdr, hdr4k = hdr, label4, label1, source.ActiveQuality, source.IsDurl,
                 available = source.Qualities.Where(q => q.Available).Select(q => q.Qn).ToArray() });
             var resume = new CatalogMedia { Source = "bilibili", Uri = plain.Uri, BilibiliCid = 3000000, ResumeSeconds = 4.5 };

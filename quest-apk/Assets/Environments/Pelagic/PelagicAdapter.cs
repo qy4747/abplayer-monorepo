@@ -85,7 +85,7 @@ namespace ABPlayer
                 // The common playback fade already lowers the house lights. Keep
                 // only a gentle falloff near the screen and retain deep-blue detail.
                 cinema *= .30f;
-                exposure += .18f * Mathf.Clamp01(1f - exposure);
+                exposure += frame.PlaybackBlend * .18f * Mathf.Clamp01(1f - exposure);
             }
 #endif
             Color tint = frame.HasVideo && frame.FilmLinkEnabled ?

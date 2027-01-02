@@ -38,7 +38,8 @@ namespace ABPlayer.FieldDebug
             "room_mean_ready,room_tint_state,room_gain_r,room_gain_g,room_gain_b,room_fill_r,room_fill_g,room_fill_b," +
             "edge_focus_1000,edge_slider_1000,edge_outward," +
             "xr_state,can_submit_video,scene_panel,scene_layout,flat_visible,video_buffer,scene_video_seq,scene_video_pts_ms," +
-            "room_requested,room_sdk_enabled,popup_create_id,popup_create_us,popup_layer_id,popup_copy_us,popup_copy_miss";
+            "room_requested,room_sdk_enabled,popup_create_id,popup_create_us,popup_layer_id,popup_copy_us,popup_copy_miss," +
+            "cover_memory_hits,cover_disk_hits,cover_bili_web,cover_prefetches,cover_wait_us";
 
 #if UNITY_ANDROID && !UNITY_EDITOR
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
@@ -71,6 +72,7 @@ namespace ABPlayer.FieldDebug
             internal int pointer, dragBegin, moves, dragEnd, binds, windows, windowUs;
             internal float dragY;
             internal int coverStarts, coverReady, coverFailed, coverUs, pixels;
+            internal int memoryHits, diskHits, biliWeb, prefetches, coverWaitUs;
             internal int redraws, cursors, poses, redrawUs, quads, errors, quadUs, panels, panelResult, panelValid;
             internal int headMove, headTurn, panelMove, panelTurn;
             internal int videos, videoResult, videoUs, panorama, warmup, packing, width, height;
@@ -178,7 +180,15 @@ namespace ABPlayer.FieldDebug
         }
 
         internal void Bind() => counts.binds++;
-        internal void CoverStart() => counts.coverStarts++;
+        internal void CoverStart(bool speculative)
+        {
+            counts.coverStarts++;
+            if (speculative) counts.prefetches++;
+        }
+        internal void CoverMemoryHit() => counts.memoryHits++;
+        internal void CoverDiskHit() => counts.diskHits++;
+        internal void CoverWeb() => counts.biliWeb++;
+        internal void CoverShown(double start) => counts.coverWaitUs = Math.Max(counts.coverWaitUs, Elapsed(start));
         internal void CoverFailed() => counts.coverFailed++;
         internal void CoverReady(double start, int width, int height)
         {
@@ -187,6 +197,29 @@ namespace ABPlayer.FieldDebug
             counts.pixels += width * height;
         }
         static int Elapsed(double start) => (int)((Time.realtimeSinceStartupAsDouble - start) * 1e6);
+
+        // Store only slow calls and the two audio boundaries needed to separate a cold start from resume.
+        internal readonly struct Stage : IDisposable
+        {
+            readonly string stage;
+            readonly double start;
+            readonly bool always;
+
+            internal Stage(string stage, bool always = false)
+            {
+                this.stage = stage;
+                this.always = always;
+                start = Current != null ? Time.realtimeSinceStartupAsDouble : 0;
+            }
+
+            public void Dispose()
+            {
+                if (start == 0 || Current == null) return;
+                int us = Elapsed(start);
+                if (always || us >= 4000)
+                    FieldDebugRecorder.RecordCustomEvent("pico_stage", new { stage, us });
+            }
+        }
 
         internal void PopupCreated(int id, double start)
         {
@@ -207,9 +240,12 @@ namespace ABPlayer.FieldDebug
             counts.windowUs += Elapsed(start);
         }
 
-        internal void Redraw(double start, bool cursor, bool pose, int w, int h)
+        internal void Redraw(double start, bool cursor, bool pose, int w, int h, Component canvas)
         {
-            counts.redrawUs += Elapsed(start);
+            int us = Elapsed(start);
+            counts.redrawUs += us;
+            if (us >= 8000)
+                FieldDebugRecorder.RecordCustomEvent("pico_redraw", new { layer = canvas.name, w, h, us });
             if (cursor) counts.cursors++;
             else { counts.redraws++; rtW = w; rtH = h; }
             if (pose) counts.poses++;
@@ -295,9 +331,21 @@ namespace ABPlayer.FieldDebug
             Add(ray ? ray.Identifier : -1); Add(ray && ray.isActiveAndEnabled ? (int)ray.State : -1);
         }
 
+        double lastEnd, update, late;
+        internal void MarkUpdate() => update = Time.realtimeSinceStartupAsDouble;
+        internal void MarkLateUpdate() => late = Time.realtimeSinceStartupAsDouble;
+
         void Sample()
         {
             double now = Time.realtimeSinceStartupAsDouble;
+            // dt_us reports this stall on the following frame. Keep these spans on the work frame.
+            if (lastEnd > 0 && now - lastEnd >= .030 && update >= lastEnd && late >= update)
+                FieldDebugRecorder.RecordCustomEvent("pico_slow_frame", new {
+                    toUpdateUs = (int)((update - lastEnd) * 1e6),
+                    toLateUs = (int)((late - update) * 1e6),
+                    toEndUs = (int)((now - late) * 1e6)
+                });
+            lastEnd = now;
             if (!rig && (frames % 60) == 0) rig = Interaction.CommonData.GetOVRCameraRig();
             rowLength = 0;
             Add(Time.frameCount); Add((long)((now - started) * 1000)); Add((long)(Time.unscaledDeltaTime * 1e6));
@@ -384,6 +432,7 @@ namespace ABPlayer.FieldDebug
             Add(ByteDance.PICO.OpenXR.PassthroughFeature.EnableVideoSeeThrough);
             Add(counts.popupCreateId); Add(counts.popupCreateUs); Add(counts.popupLayerId);
             Add(counts.popupCopyUs); Add(counts.popupCopyMiss);
+            Add(counts.memoryHits); Add(counts.diskHits); Add(counts.biliWeb); Add(counts.prefetches); Add(counts.coverWaitUs);
             row[rowLength - 1] = '\n';
             output.Write(row, 0, rowLength);
             counts = default;

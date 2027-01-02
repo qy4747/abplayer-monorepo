@@ -13,6 +13,7 @@ Shader "Hidden/ABPlayer/EnvironmentScreenHole"
         _GlowReach ("Ambient Halo Reach", Range(0.05, 0.85)) = 0.38
         [HideInInspector] _PortalMask ("Portal Stencil Mask", Float) = 0
         [HideInInspector] _PortalComp ("Portal Stencil Comp", Float) = 8
+        [HideInInspector] _ScreenZTest ("Screen depth comparison", Float) = 8
     }
     SubShader
     {
@@ -21,7 +22,7 @@ Shader "Hidden/ABPlayer/EnvironmentScreenHole"
         Tags { "Queue"="Transparent-120" "RenderType"="Transparent" "IgnoreProjector"="True" }
         Cull Off
         ZWrite Off
-        ZTest Always
+        ZTest [_ScreenZTest]
 
         CGINCLUDE
         #include "UnityCG.cginc"

@@ -275,6 +275,7 @@ namespace ABPlayer
         void ClearPlayback()
         {
             ForceAbortOnDevice3D();
+            ForceAbortRvmMatting("playback_cleared");
             ClearSecondary();
             ActiveDescriptor = null;
             HasNativeSubtitleTrack = false;
@@ -293,6 +294,7 @@ namespace ABPlayer
             BoundVideoPtsMs = -1L;
             picoWaitForQuad = false;
             picoSceneLayout = -1;
+            ResetPicoHdrTrackState();
 #endif
             desktopGeneration++;
             SetFlatOverlayVisible(false);
@@ -476,20 +478,27 @@ namespace ABPlayer
         {
             if (IsAndroidPlayer && !string.IsNullOrEmpty(secondaryTrack))
             {
-                bool sent = CallPlayerApi("CancelSecondaryTrack");
-                if (sent && switchPending && !cancelRequested)
+                if (switchPending)
                 {
-                    // Brief bounded wait so the render thread can resolve a cancellation racing a presented switch.
-                    cancelRequested = true;
-                    ClearStereoUpgradeFeatherHandoff();
-                    switchDeadline = Math.Min(switchDeadline, Time.realtimeSinceStartupAsDouble + 1.5);
+                    // Idempotent while cancellation is racing a live commit on the render thread:
+                    // keep secondaryTrack & switchPending alive until Java replies with OnTrackSwitchCommitted
+                    // or OnSecondaryTrackFailed (duplicate cancels must never drop a racing real commit).
+                    if (!cancelRequested)
+                    {
+                        bool sent = CallPlayerApi("CancelSecondaryTrack");
+                        if (!sent) { ClearSecondary(); return; }
+                        cancelRequested = true;
+                        ClearStereoUpgradeFeatherHandoff();
+                        switchDeadline = Math.Min(switchDeadline, Time.realtimeSinceStartupAsDouble + 1.5);
+                    }
                     return;
                 }
+                CallPlayerApi("CancelSecondaryTrack");
             }
             ClearSecondary();
         }
 
-        void ClearSecondary(bool syncFeather = true)
+        void ClearSecondary(bool syncFeather = true, bool committed = false)
         {
             bool hadHandoff = stereoUpgradeHandoffActive;
             stereoUpgradeHandoffActive = false;
@@ -502,6 +511,7 @@ namespace ABPlayer
             SecondaryError = null;
             secondaryDesktop?.Dispose();
             secondaryDesktop = null;
+            ClearPicoCandidateHdrState(committed: committed, reevaluate: !committed);
             if (hadHandoff && syncFeather) SyncFlatOverlayGeometryParameters(false);
         }
 
@@ -534,7 +544,9 @@ namespace ABPlayer
         [UnityEngine.Scripting.Preserve]
         public void OnTrackSwitchCommitted(string payload)
         {
-            if (!switchPending || cancelRequested || !ReadTag(payload, secondaryTrack, currentTrackedContentId, currentTrackedPlaySessionId, out string value)) return;
+            // Accept a real Java commit even if CancelSecondaryTrack() raced it (cancelRequested == true):
+            // Java's VideoOutput.cancelCommit is a no-op once active==input, so Java will NOT emit OnSecondaryTrackFailed.
+            if (!switchPending || !ReadTag(payload, secondaryTrack, currentTrackedContentId, currentTrackedPlaySessionId, out string value)) return;
             string[] fields = value.Split(',');
             if (fields.Length != 3 || !int.TryParse(fields[0], out int layout) || layout != secondaryLayout ||
                 !float.TryParse(fields[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float aspect) ||
@@ -545,7 +557,7 @@ namespace ABPlayer
             ActiveVideoWidth = ActiveVideoHeight = 0;
             ActiveVideoFrameRate = 0f;
             ClearNativeSubtitleCues();
-            ClearSecondary(syncFeather: layout == 0);
+            ClearSecondary(syncFeather: layout == 0, committed: true);
             SetStereoLayout(layout);
             lastNativeAspect = aspect;
             RefreshDisplayAspect();
@@ -901,6 +913,34 @@ namespace ABPlayer
             if (secondaryTrack != null && (!SecondaryReady || switchPending) && now > switchDeadline)
             {
                 bool wasCancelling = cancelRequested;
+                if (IsAndroidPlayer && _playerAPI != null && switchPending)
+                {
+                    int switchState = 0;
+                    try { switchState = _playerAPI.Call<int>("QueryTrackSwitchState", secondaryTrack); }
+                    catch (Exception) { switchState = 0; }
+                    if (switchState == 2)
+                    {
+                        // Main thread already committed secondaryTrack before the timeout elapsed; adopt authoritative native identity.
+                        int layout = secondaryLayout;
+                        CurrentTrackId = secondaryTrack;
+                        nativeBuffering = false;
+                        ActiveDescriptor = secondaryDescriptor;
+                        ActiveVideoWidth = ActiveVideoHeight = 0;
+                        ActiveVideoFrameRate = 0f;
+                        ClearNativeSubtitleCues();
+                        ClearSecondary(syncFeather: layout == 0, committed: true);
+                        SetStereoLayout(layout);
+                        TrackSwitchCommitted?.Invoke(currentTrackedContentId, currentTrackedPlaySessionId, CurrentTrackId);
+                        return;
+                    }
+                    if (switchState == 1)
+                    {
+                        // GL thread ALREADY switched active=secondaryTrack and is awaiting AHB publish acknowledgement
+                        // (retryPicoSwitch guarantees bounded terminal delivery <= 2.0s). Never clear switchPending prematurely.
+                        switchDeadline = now + 0.5;
+                        return;
+                    }
+                }
                 if (IsAndroidPlayer) CallPlayerApi("CancelSecondaryTrack");
                 ClearSecondary();
                 if (!wasCancelling) SecondaryError = "等待副轨对齐超时";
@@ -965,6 +1005,7 @@ namespace ABPlayer
         void OnDestroy()
         {
             if (Instance != this) return;
+            DisposePicoHdrState();
             ClearSecondary();
 #if ABPLAYER_PICO
             PicoRoomFeature.RequestVideoAlpha(false);
@@ -972,9 +1013,11 @@ namespace ABPlayer
             {
                 if (_flatOverlay) _flatOverlay.enabled = false;
                 if (panoOverlay) panoOverlay.enabled = false;
+                if (retiringPanoOverlay) retiringPanoOverlay.enabled = false;
             }
 #endif
             if (_flatOverlay) _flatOverlay.externalSurfaceObjectCreated -= BindFlat;
+            DestroyRetiringPanoOverlay();
             if (panoOverlay) Destroy(panoOverlay.gameObject);
             ReleaseDesktopPlayback();
             if (IsAndroidPlayer && _playerAPI != null)

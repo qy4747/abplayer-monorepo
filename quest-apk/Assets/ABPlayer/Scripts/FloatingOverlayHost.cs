@@ -26,6 +26,7 @@ namespace ABPlayer
         public const int Pairing = 17;
 #if ABPLAYER_PICO
         public const int CardHover = 21; // 17–19 are also used by the extra pointers, 20 by scenery.
+        public const int Douyin = 25;
 #endif
         // Layers 17, 18, 19 are dynamically claimed by CursorUnderlayRenderer for multi-cursor capture (i = 1, 2, 3).
         // Layer 20 is reserved for VirtualEnvironmentManager.EnvironmentRenderLayer.
@@ -42,6 +43,9 @@ namespace ABPlayer
     internal sealed class FloatingOverlayHost : IDisposable
     {
         static readonly Dictionary<int, FloatingOverlayHost> ActiveByLayer = new();
+#if ABPLAYER_PICO
+        static readonly Dictionary<int, FloatingOverlayHost> WarmByLayer = new();
+#endif
         readonly int captureLayer;
         readonly Transform uiParent;
         readonly RectTransform barCanvas;
@@ -130,7 +134,14 @@ namespace ABPlayer
 
             Overlay = Front.gameObject.AddComponent<PlayerOverlayCanvas>();
             Overlay._overlayEnabled = true;
+#if ABPLAYER_PICO
+            // Keep at most one recently used PlaybackPopover OpenXR swapchain warm per capture
+            // layer so reopening Environment picker / Tone popup avoids PICO_CreateLayer +
+            // 118-256ms compositor jank without accumulating idle popup VRAM.
+            Overlay.releaseOnDisable = captureLayer != OverlayCaptureLayers.PlaybackPopover;
+#else
             Overlay.releaseOnDisable = true;
+#endif
             Overlay.maxTextureSize = maxTextureSize;
             Overlay.renderInterval = 1;
             Overlay.layer = 5;
@@ -221,6 +232,14 @@ namespace ABPlayer
             if (!Root) return;
             if (ActiveByLayer.TryGetValue(captureLayer, out var peer) && peer != this && peer.IsOpen)
                 peer.Close(peer.lastOwner ? peer.lastOwner : owner);
+#if ABPLAYER_PICO
+            if (captureLayer == OverlayCaptureLayers.PlaybackPopover)
+            {
+                if (WarmByLayer.TryGetValue(captureLayer, out var warmPeer) && warmPeer != this)
+                    warmPeer.ReleaseOverlayResources();
+                WarmByLayer[captureLayer] = this;
+            }
+#endif
             ActiveByLayer[captureLayer] = this;
             lastOwner = owner;
             anchorTarget = customAnchor;
@@ -275,6 +294,27 @@ namespace ABPlayer
             if (!anchor) return;
 
             float scale = inPano ? 1f : (uiParent ? Mathf.Max(.2f, uiParent.lossyScale.x) : 1f);
+            var eye = !inPano ? ScreenCurvature.ResolveEyeTransform() : null;
+            if (eye)
+            {
+                Vector3 toAnchor = anchor.position - eye.position;
+                float anchorDist = toAnchor.magnitude;
+                if (ScreenCurvatureRules.ResolveFarPopupPlacement(anchorDist, scale, out float popupDist, out float popupScale))
+                {
+                    Vector3 dir = anchorDist > 1e-4f ? toAnchor / anchorDist : eye.forward;
+                    Vector3 pos = eye.position + dir * popupDist;
+                    Root.SetPositionAndRotation(pos, PlaceOnStart.FacingRotation(eye, pos));
+                    Root.localScale = Vector3.one * popupScale;
+                    if (Front)
+                    {
+                        Front.localPosition = Vector3.zero;
+                        Front.localRotation = Quaternion.identity;
+                        Front.localScale = Vector3.one * .001f;
+                    }
+                    return;
+                }
+            }
+
             Root.localScale = Vector3.one * scale;
             float popupHalfH = panelSize.y * .0005f * scale;
             float gapMetres = 0.024f * scale;
@@ -312,10 +352,41 @@ namespace ABPlayer
             if (topBar) topBar.RefreshHoverState();
         }
 
+#if ABPLAYER_PICO
+        internal void ReleaseOverlayResources()
+        {
+            if (WarmByLayer.TryGetValue(captureLayer, out var warm) && warm == this)
+                WarmByLayer.Remove(captureLayer);
+            if (Overlay) Overlay.ReleaseOwnedResources();
+        }
+
+        internal static void ReleaseAllWarmLayers()
+        {
+            if (WarmByLayer.Count == 0) return;
+            var entries = new List<KeyValuePair<int, FloatingOverlayHost>>(WarmByLayer);
+            foreach (var entry in entries)
+            {
+                var host = entry.Value;
+                if (host == null)
+                {
+                    WarmByLayer.Remove(entry.Key);
+                    continue;
+                }
+                if (host.IsOpen) continue;
+                WarmByLayer.Remove(entry.Key);
+                if (host.Overlay) host.Overlay.ReleaseOwnedResources();
+            }
+        }
+#endif
+
         public void Dispose()
         {
             if (ActiveByLayer.TryGetValue(captureLayer, out var active) && active == this)
                 ActiveByLayer.Remove(captureLayer);
+#if ABPLAYER_PICO
+            if (WarmByLayer.TryGetValue(captureLayer, out var warm) && warm == this)
+                WarmByLayer.Remove(captureLayer);
+#endif
             if (RayInteractable) RayInteractable.WhenStateChanged -= OnRayStateChanged;
             if (Root) UnityEngine.Object.Destroy(Root.gameObject);
         }

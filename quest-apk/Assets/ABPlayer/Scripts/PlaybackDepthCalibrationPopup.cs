@@ -39,6 +39,9 @@ namespace ABPlayer
         Button toggle3DButton;
         TMP_Text toggle3DStatus;
         readonly Button[] presetButtons = new Button[3];
+#if ABPLAYER_PICO
+        Button picoExtremeButton;
+#endif
         Slider strengthSlider, convergenceSlider, contrastSlider, adaptiveSlider;
         TMP_Text strengthValue, convergenceValue, contrastValue, adaptiveValue;
         Button filterToggleButton, smoothToggleButton, edgeBlendToggleButton;
@@ -148,6 +151,18 @@ namespace ABPlayer
                 presetButtons[i] = btn;
             }
 
+#if ABPLAYER_PICO
+            picoExtremeButton = PillButton(front, "极限", () =>
+            {
+                var depth = ResolveDepthController();
+                if (!depth || !depth.CanSelectPicoExtreme) return;
+                Haptics.Click();
+                depth.SetPicoExtreme(!depth.PicoExtreme);
+            }, style, false, false, 16f);
+            picoExtremeButton.name = "DepthPreset_Extreme";
+            Box((RectTransform)picoExtremeButton.transform, LeftControlX + 246f, 128f, 74f, 38f);
+            picoExtremeButton.gameObject.SetActive(false);
+#endif
             // Depth Strength slider: 6..30 (0.60%..3.00%, default 18 = 1.80%)
             BuildSliderRow(
                 "深度强度", "DepthStrength",
@@ -483,6 +498,17 @@ namespace ABPlayer
             if (txt) txt.text = on ? "开" : "关";
         }
 
+#if ABPLAYER_PICO
+        void LayoutPicoDepthPresets(bool showExtreme)
+        {
+            if (!picoExtremeButton || picoExtremeButton.gameObject.activeSelf == showExtreme) return;
+            picoExtremeButton.gameObject.SetActive(showExtreme);
+            float stride = showExtreme ? 82f : 108f;
+            for (int i = 0; i < presetButtons.Length; i++)
+                Box((RectTransform)presetButtons[i].transform, LeftControlX + i * stride, 128f, stride - 8f, 38f);
+        }
+#endif
+
         public void RefreshVisuals()
         {
             EnsureDepthSubscription();
@@ -511,9 +537,14 @@ namespace ABPlayer
                     if (presetButtons[i]) SetPillSelected(presetButtons[i], ctrl.MatchesPreset(Presets[i]));
                 }
 
+#if ABPLAYER_PICO
+                bool showExtreme = onDeviceActive && ctrl.CanSelectPicoExtreme;
+                LayoutPicoDepthPresets(showExtreme);
+                if (showExtreme) SetPillSelected(picoExtremeButton, ctrl.PicoExtreme);
+#endif
                 int strVal = Mathf.RoundToInt(ctrl.StereoStrength * 1000f);
                 if (strengthSlider) strengthSlider.SetValueWithoutNotify(strVal);
-                if (strengthValue) strengthValue.text = $"{ctrl.StereoStrength * 100f:0.00}%";
+                if (strengthValue) strengthValue.text = ctrl.StereoStrengthLabel;
 
                 int convVal = Mathf.RoundToInt(ctrl.Convergence * 100f);
                 if (convergenceSlider) convergenceSlider.SetValueWithoutNotify(convVal);
@@ -540,7 +571,7 @@ namespace ABPlayer
                 if (rightHint)
                 {
                     rightHint.text = nativeMono
-                        ? "当前使用 Space Pro 原生 NPU 引擎：深度对比度、自适应对比度与右侧后处理滤镜由 NPU 内置管理，已置灰；左侧预设、强度与会聚实时生效。"
+                        ? "原生 NPU 自动处理滤镜。极限使用旧版最强视差，直线可能弯曲。拖动强度即可退出，也可以在设置里换回自带模型。"
                         : "右侧滤镜与融合项默认开启，可保持静止字幕稳定与轮廓顺滑；关闭后边缘更锐利，但可能出现轻微抖动或折痕。";
                 }
 
@@ -550,7 +581,7 @@ namespace ABPlayer
                 if (finishDemoButton) finishDemoButton.gameObject.SetActive(inDemo);
                 if (footerHint)
                 {
-                    footerHint.text = inDemo
+                    footerHint.text = ctrl.PicoExtreme ? "极限仅对本次原生 3D 生效，点选其他预设或调整强度即可退出。" : inDemo
                         ? "示例调校模式：实时查看巨幕 3D 效果，所有改动自动保存并应用于全部端侧 3D 视频"
                         : "实时调校中：改动立即生效并自动保存；关闭面板后可继续在巨幕欣赏";
                 }

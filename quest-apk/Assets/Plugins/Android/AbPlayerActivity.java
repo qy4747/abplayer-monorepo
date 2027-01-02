@@ -3,7 +3,9 @@ package com.abplayer.xr;
 import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.KeyEvent;
@@ -40,6 +42,18 @@ public class AbPlayerActivity extends UnityPlayerActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        boolean pico = "pico".equalsIgnoreCase(Build.BRAND) || "pico".equalsIgnoreCase(Build.MANUFACTURER);
+        if (Build.VERSION.SDK_INT >= 26 && getWindow() != null && (!pico || DecodeCapabilities.isB3110Device())) {
+            // ActivityInfo.COLOR_MODE_HDR (2) on API 34+, fallback COLOR_MODE_WIDE_COLOR_GAMUT (1)
+            // so wide-gamut / HDR Micro-OLED headsets (e.g. PICO Space Pro B3110) stay in Display P3/HDR.
+            try {
+                getWindow().setColorMode(Build.VERSION.SDK_INT >= 34 ? 2 : ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT);
+            } catch (RuntimeException e) {
+                try {
+                    getWindow().setColorMode(ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT);
+                } catch (RuntimeException ignored) { }
+            }
+        }
         if (savedInstanceState != null) {
             lastHandledIntentFingerprint = savedInstanceState.getString(STATE_LAST_HANDLED_FP, "");
         }

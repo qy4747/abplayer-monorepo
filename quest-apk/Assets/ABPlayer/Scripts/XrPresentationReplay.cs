@@ -349,18 +349,20 @@ namespace ABPlayer
 #if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
         IEnumerator CheckPicoFeatherControl(OVRPassthroughLayer layer)
         {
-            var icon = GameObject.Find("ImmersiveToggle");
-            var toggle = icon ? icon.GetComponentInChildren<Toggle>(true) : null;
+            var brightness = Find<BrightnessController>();
+            bool open = !brightness.brightnessMode;
             var sync = Relighted.GetSyncShaderVariable();
-            Require(toggle && toggle.isActiveAndEnabled && sync,"missing toolbar immersion toggle");
-            bool saved = toggle.isOn;
+            bool saved = Relighted.GetImmersiveHaloMode();
             bool relight = Relighted.GetImmersiveRelightMode();
             float expected = Relighted.GetSptialVideoGlowingMaterial().GetFloat("_SliderValue");
             try
             {
+                if (open) yield return Click(brightness.brightnessButton, "open-halo");
+                var halo = brightness.HaloButton;
+                Require(halo && halo.isActiveAndEnabled && sync, "missing screen halo in brightness");
                 foreach (bool selected in new[] { true,false })
                 {
-                    toggle.isOn = selected;
+                    if (Relighted.GetImmersiveHaloMode() != selected) yield return Click(halo, "set-halo");
                     yield return Until("feather-focus",() => Mathf.Abs(sync.CurrentImmersive-(selected?1:0))<.008f, 8);
                     yield return Frames(2);
                     var focus = Shader.GetGlobalVector("_ABPFocus");
@@ -372,7 +374,11 @@ namespace ABPlayer
                         shade=layer.RoomMask.a,relight=sync.CurrentRelightBlend });
                 }
             }
-            finally { if (toggle) toggle.isOn=saved; }
+            finally
+            {
+                if (Relighted.GetImmersiveHaloMode() != saved) brightness.HaloButton.onClick.Invoke();
+                if (open && brightness.brightnessMode) brightness.ToggleBrightnessMode();
+            }
         }
 #endif
 

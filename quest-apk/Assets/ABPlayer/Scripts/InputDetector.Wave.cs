@@ -67,6 +67,10 @@ namespace ABPlayer.Interaction
             if (!DetectBackWave(common, legacyAllowed || globalAllowed, OVRManager.hasInputFocus, Time.unscaledTime,
                     !legacyAllowed && globalAllowed ? .40f : .25f))
                 return;
+#if ABPLAYER_PICO
+            // A wave leaves playback in one step. The controller back button still dismisses panels first.
+            if (vm && vm.ExitPlayback()) return;
+#endif
             var room = VirtualEnvironmentManager.Instance;
             if (!legacyAllowed && vm?.SettingsOverlayOpen.Value != true && room && !room.IsHiddenForPano &&
                 !room.IsTransitioning && room.ActiveEnvironmentInstance &&
@@ -206,7 +210,7 @@ namespace ABPlayer.Interaction
             VolumeChanged, VolumeCeilingHint, Released, Cancelled
         }
 
-        internal struct FistSample
+        internal partial struct FistSample
         {
             public bool tracked;
             public bool inArmZone;
@@ -333,10 +337,7 @@ namespace ABPlayer.Interaction
         {
 #if ABPLAYER_PICO
             var pinch = left ? rig.leftPinch : rig.rightPinch;
-            if (!pinch || !pinch.TryFistPose(out var wrist, out var i1, out var m1, out var r1,
-                    out var iTip, out var mTip, out var rTip))
-                return default;
-            return EvaluateFistPose(rig.centerEyeAnchor, wrist, i1, m1, r1, iTip, mTip, rTip);
+            return pinch ? pinch.ReadControlPose() : default;
 #else
             if (IsSystemGestureInProgress(left, now)) return default;
             var hand = left ? common.leftHand : common.rightHand;
@@ -540,7 +541,13 @@ namespace ABPlayer.Interaction
                     }
                     seekCancelled = false;
                     float travel = Mathf.Max(0f, absX - .022f);
-                    float secs = travel > .003f ? Mathf.Max(1f, Mathf.Round(travel * 140f + travel * travel * 1250f)) : 0f;
+                    float seconds = travel * 140f + travel * travel * 1250f;
+#if ABPLAYER_PICO
+                    // Keep fine seeks and clips up to ten minutes unchanged. A wide drag spans a movie.
+                    float reach = Mathf.Max(0f, absX - .08f) / .23f;
+                    seconds += Mathf.Max(0f, durationMs * .001f - 600f) * reach * reach * reach;
+#endif
+                    float secs = travel > .003f ? Mathf.Max(1f, Mathf.Round(seconds)) : 0f;
                     float signed = delta.x >= 0f ? secs : -secs;
                     long target = Math.Clamp(basePosMs + (long)Math.Round(signed * 1000d), 0L, durationMs);
                     bool capped = false;
@@ -610,7 +617,7 @@ namespace ABPlayer.Interaction
             bool blocked = !isFeed || !focused || !player || !player.HasFrame || player.PlaybackError != null ||
                            CommonData.IsPanelGrabActive || AnyRaySelectingUI(common) || sliderActive ||
                            (playbackBar && playbackBar.Adjusting) ||
-                           home?.Drawer?.IsOpen == true ||
+                           (home?.Drawer is { } fistDrawer && (fistDrawer.IsModalOpen || fistDrawer.IsCommentDragging || fistDrawer.IsCommentEditing || fistDrawer.IsCommentsPointed)) ||
                            ABPlayer.EnvironmentDockButton.Instance?.IsPopupOpen == true ||
                            ABPlayer.LoungeMusicDockButton.Instance?.IsPopupOpen == true ||
                            heldDirection != Vector2Int.zero ||
@@ -647,9 +654,21 @@ namespace ABPlayer.Interaction
             }
 
             FistSample activeSample = default;
+#if ABPLAYER_PICO
+            var rightSample = ReadFistSample(common, rig, false, now);
+            var leftSample = ReadFistSample(common, rig, true, now);
+            if (fistTracker.Phase < FistPhase.Seek && owner == Source.None &&
+                SampleSign(leftSample, rightSample, now, null))
+            {
+                if (IsFistControlActive) ResetFistControl();
+                return;
+            }
+#endif
             if (fistHand == FistHand.None)
             {
+#if !ABPLAYER_PICO
                 var rightSample = ReadFistSample(common, rig, false, now);
+#endif
                 if (rightSample.tracked && rightSample.inArmZone && rightSample.fistEnter && CanSupersede(false))
                 {
                     fistHand = FistHand.Right;
@@ -657,7 +676,9 @@ namespace ABPlayer.Interaction
                 }
                 else
                 {
+#if !ABPLAYER_PICO
                     var leftSample = ReadFistSample(common, rig, true, now);
+#endif
                     if (leftSample.tracked && leftSample.inArmZone && leftSample.fistEnter && CanSupersede(true))
                     {
                         fistHand = FistHand.Left;
@@ -668,7 +689,11 @@ namespace ABPlayer.Interaction
             }
             else
             {
+#if ABPLAYER_PICO
+                activeSample = fistHand == FistHand.Left ? leftSample : rightSample;
+#else
                 activeSample = ReadFistSample(common, rig, fistHand == FistHand.Left, now);
+#endif
             }
 
             if (fistHand == FistHand.Left)
@@ -961,6 +986,9 @@ namespace ABPlayer.Interaction
                 var eye = eyeGo.transform;
                 eye.position = Vector3.zero;
                 eye.rotation = Quaternion.identity;
+#if ABPLAYER_PICO
+                CheckPicoSigns(eye);
+#endif
 
                 Vector3 w = new(0f, -.05f, .40f);
                 Vector3 i1 = w + new Vector3(-.022f, .088f, 0f);
@@ -1057,6 +1085,24 @@ namespace ABPlayer.Interaction
                     if (!previewed || !committed || committedMs <= 65_000)
                         throw new InvalidOperationException($"Fist seek commit failed at {hz} Hz (ms={committedMs})");
 
+#if ABPLAYER_PICO
+                    long MovieSeek(float x, float cap = 1f)
+                    {
+                        FistTracker tracker = default;
+                        FistAction result = default;
+                        for (int i = 0; i < hz; i++)
+                            tracker.Step(MakeFist(Vector3.zero), Quaternion.identity, i * dt, true, 3_600_000, 7_200_000, .8f, false, 1f);
+                        for (int i = 1; i <= 5; i++)
+                            result = tracker.Step(MakeFist(Vector3.right * (x * i / 5f)),
+                                Quaternion.identity, 1f + i * dt, true, 3_600_000, 7_200_000, .8f, cap < 1f, cap);
+                        return result.deltaMs;
+                    }
+                    long wide = MovieSeek(.20f);
+                    if (committedMs != 137_000 || MovieSeek(.06f) != 7_000 || wide < 900_000 ||
+                        MovieSeek(-.20f) != -wide || MovieSeek(.26f) < 3 * wide ||
+                        MovieSeek(.32f) != 3_600_000 || MovieSeek(.20f, .5625f) != 450_000)
+                        throw new InvalidOperationException($"Fist long-film acceleration failed at {hz} Hz");
+#endif
                     // 2) Tracking loss during Seek must CANCEL, never commit.
                     t += .5f;
                     for (int f = 0; f < Mathf.CeilToInt(.20f * hz); f++, t += dt)

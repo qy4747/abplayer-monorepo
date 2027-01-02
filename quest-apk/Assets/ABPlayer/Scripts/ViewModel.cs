@@ -118,8 +118,17 @@ namespace ABPlayer
             SyncStateFromStack(NavigationKind.Tab);
         }
 
+        internal bool ExitPlayback()
+        {
+            if (CurrentView.Value?.IsFeedStream != true || WindowPassthroughController.IsInputCaptured) return false;
+            SettingsOverlayOpen.Value = false;
+            return NavigateBack();
+        }
+
         public bool NavigateBack()
         {
+            if (WindowPassthroughController.IsInputCaptured)
+                return false;
             if (SettingsOverlayOpen.Value)
             {
                 SettingsOverlayOpen.Value = false;

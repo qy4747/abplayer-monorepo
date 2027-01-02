@@ -5,15 +5,130 @@
 #include <atomic>
 #include <cstring>
 #include <cmath>
+#include <vector>
 
 #define ROOM_API extern "C" __attribute__((visibility("default")))
 
 namespace {
 std::atomic<PFN_xrGetInstanceProcAddr> getProc;
+std::atomic<XrInstance> currentInstance{XR_NULL_HANDLE};
 std::atomic<PFN_xrEndFrame> downstream;
 std::atomic<XrSession> current;
 std::atomic<XrTime> display;
 std::atomic<bool> skipPausedRoom;
+constexpr int hdrCapRgb10A2 = 1 << 0;
+constexpr int hdrCapRgba16F = 1 << 1;
+constexpr int hdrCapRec2020 = 1 << 2;
+constexpr int hdrCapA2R10G10B10 = 1 << 3;
+constexpr int hdrCapDisplayP3 = 1 << 4;
+constexpr int hdrCapProbed = 1 << 8;
+constexpr int64_t vkFormatA2R10G10B10Unorm = 58;
+constexpr int64_t vkFormatA2B10G10R10Unorm = 64;
+constexpr int64_t vkFormatR16G16B16A16Sfloat = 97;
+std::atomic<int> hdrCaps{0};
+std::atomic<int> colorSpaceMask{0};
+std::atomic<int> nativeColorSpace{-1};
+
+void probeHdrCaps(XrInstance inst, XrSession session) {
+    if (!inst || !session) {
+        hdrCaps.store(0);
+        colorSpaceMask.store(0);
+        nativeColorSpace.store(-1);
+        return;
+    }
+    auto lookup = getProc.load();
+    if (!lookup) {
+        hdrCaps.store(0);
+        colorSpaceMask.store(0);
+        nativeColorSpace.store(-1);
+        return;
+    }
+    int caps = 0;
+    int csMask = 0;
+    int nativeCs = -1;
+    PFN_xrVoidFunction rawEnumFormats = nullptr;
+    if (XR_SUCCEEDED(lookup(inst, "xrEnumerateSwapchainFormats", &rawEnumFormats)) && rawEnumFormats) {
+        auto enumFormats = reinterpret_cast<PFN_xrEnumerateSwapchainFormats>(rawEnumFormats);
+        uint32_t count = 0;
+        if (XR_SUCCEEDED(enumFormats(session, 0, &count, nullptr))) {
+            bool enumerated = false;
+            if (count == 0) {
+                enumerated = true;
+            } else {
+                std::vector<int64_t> formats;
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    formats.assign(count, 0);
+                    uint32_t readCount = 0;
+                    const XrResult r = enumFormats(session, count, &readCount, formats.data());
+                    if (r == XR_ERROR_SIZE_INSUFFICIENT && readCount > count) {
+                        count = readCount;
+                        continue;
+                    }
+                    if (XR_SUCCEEDED(r)) {
+                        const uint32_t limit = std::min(readCount, static_cast<uint32_t>(formats.size()));
+                        for (uint32_t i = 0; i < limit; ++i) {
+                            if (formats[i] == vkFormatA2B10G10R10Unorm) caps |= hdrCapRgb10A2;
+                            else if (formats[i] == vkFormatR16G16B16A16Sfloat) caps |= hdrCapRgba16F;
+                            else if (formats[i] == vkFormatA2R10G10B10Unorm) caps |= hdrCapA2R10G10B10;
+                        }
+                        enumerated = true;
+                    }
+                    break;
+                }
+            }
+            if (enumerated) caps |= hdrCapProbed;
+        }
+    }
+#if defined(XR_FB_color_space)
+    PFN_xrVoidFunction rawGetSystem = nullptr;
+    PFN_xrVoidFunction rawGetSystemProps = nullptr;
+    if (XR_SUCCEEDED(lookup(inst, "xrGetSystem", &rawGetSystem)) && rawGetSystem &&
+        XR_SUCCEEDED(lookup(inst, "xrGetSystemProperties", &rawGetSystemProps)) && rawGetSystemProps) {
+        auto getSystem = reinterpret_cast<PFN_xrGetSystem>(rawGetSystem);
+        auto getSystemProps = reinterpret_cast<PFN_xrGetSystemProperties>(rawGetSystemProps);
+        XrSystemGetInfo sysInfo{XR_TYPE_SYSTEM_GET_INFO, nullptr, XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};
+        XrSystemId sysId = XR_NULL_SYSTEM_ID;
+        if (XR_SUCCEEDED(getSystem(inst, &sysInfo, &sysId)) && sysId != XR_NULL_SYSTEM_ID) {
+            XrSystemColorSpacePropertiesFB csProps{XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB, nullptr, XR_COLOR_SPACE_UNMANAGED_FB};
+            XrSystemProperties sysProps{XR_TYPE_SYSTEM_PROPERTIES, &csProps};
+            if (XR_SUCCEEDED(getSystemProps(inst, sysId, &sysProps))) {
+                nativeCs = static_cast<int>(csProps.colorSpace);
+                if (csProps.colorSpace == XR_COLOR_SPACE_P3_FB) caps |= hdrCapDisplayP3;
+            }
+        }
+    }
+    PFN_xrVoidFunction rawEnumColors = nullptr;
+    if (XR_SUCCEEDED(lookup(inst, "xrEnumerateColorSpacesFB", &rawEnumColors)) && rawEnumColors) {
+        auto enumColors = reinterpret_cast<PFN_xrEnumerateColorSpacesFB>(rawEnumColors);
+        uint32_t count = 0;
+        if (XR_SUCCEEDED(enumColors(session, 0, &count, nullptr)) && count > 0) {
+            std::vector<XrColorSpaceFB> spaces;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                spaces.assign(count, XR_COLOR_SPACE_UNMANAGED_FB);
+                uint32_t readCount = 0;
+                const XrResult r = enumColors(session, count, &readCount, spaces.data());
+                if (r == XR_ERROR_SIZE_INSUFFICIENT && readCount > count) {
+                    count = readCount;
+                    continue;
+                }
+                if (XR_SUCCEEDED(r)) {
+                    const uint32_t limit = std::min(readCount, static_cast<uint32_t>(spaces.size()));
+                    for (uint32_t i = 0; i < limit; ++i) {
+                        const int v = static_cast<int>(spaces[i]);
+                        if (v >= 0 && v < 16) csMask |= (1 << v);
+                        if (spaces[i] == XR_COLOR_SPACE_REC2020_FB) caps |= hdrCapRec2020;
+                        if (spaces[i] == XR_COLOR_SPACE_P3_FB) caps |= hdrCapDisplayP3;
+                    }
+                }
+                break;
+            }
+        }
+    }
+#endif
+    hdrCaps.store(caps);
+    colorSpaceMask.store(csMask);
+    nativeColorSpace.store(nativeCs);
+}
 // Unity's opaque environment blend mode and a projection's own texture
 // alpha are independent. Only the latter must change for a video aperture.
 enum VideoAlpha { Off, Waiting, Submitted, Rejected };
@@ -190,6 +305,7 @@ XrResult XRAPI_CALL submit(XrSession session, const XrFrameEndInfo* frame) {
 }
 
 XrResult XRAPI_CALL resolve(XrInstance instance,const char* name,PFN_xrVoidFunction* proc) {
+    if (instance) currentInstance.store(instance);
     auto r = getProc.load()(instance,name,proc);
     if (XR_SUCCEEDED(r) && proc && *proc && name && !std::strcmp(name,"xrEndFrame")) {
         auto end = reinterpret_cast<PFN_xrEndFrame>(*proc);
@@ -289,8 +405,11 @@ struct Scan {
                 running=true;
                 // Ask for existing surfaces only. Never start an interactive capture.
                 XrSemanticLabelPICO labels[]{XR_SEMANTIC_LABEL_WALL_PICO,XR_SEMANTIC_LABEL_FLOOR_PICO,
-                    XR_SEMANTIC_LABEL_CEILING_PICO,XR_SEMANTIC_LABEL_TABLE_PICO,XR_SEMANTIC_LABEL_CABINET_PICO};
-                XrSenseDataFilterSemanticPICO filter{XR_TYPE_SENSE_DATA_FILTER_SEMANTIC_PICO,nullptr,5,labels};
+                    XR_SEMANTIC_LABEL_CEILING_PICO,XR_SEMANTIC_LABEL_TABLE_PICO,XR_SEMANTIC_LABEL_CABINET_PICO,
+                    XR_SEMANTIC_LABEL_CHAIR_PICO,XR_SEMANTIC_LABEL_SOFA_PICO,XR_SEMANTIC_LABEL_BED_PICO,
+                    XR_SEMANTIC_LABEL_SCREEN_PICO,XR_SEMANTIC_LABEL_DOOR_PICO,XR_SEMANTIC_LABEL_CURTAIN_PICO};
+                XrSenseDataFilterSemanticPICO filter{XR_TYPE_SENSE_DATA_FILTER_SEMANTIC_PICO,nullptr,
+                    uint32_t(sizeof(labels)/sizeof(labels[0])),labels};
                 XrSenseDataQueryInfoPICO q{XR_TYPE_SENSE_DATA_QUERY_INFO_PICO,nullptr,
                     reinterpret_cast<XrSenseDataFilterBaseHeaderPICO*>(&filter)};
                 phase=5;
@@ -331,20 +450,30 @@ struct Scan {
         constexpr auto valid=XR_SPACE_LOCATION_POSITION_VALID_BIT|XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
         if ((location.location.locationFlags & valid)!=valid) return 0;
         out={}; out.kind=int(labels[0]); out.pose=location.location.pose;
-        if (out.kind==XR_SEMANTIC_LABEL_TABLE_PICO || out.kind==XR_SEMANTIC_LABEL_CABINET_PICO) {
+        const bool panel=out.kind==XR_SEMANTIC_LABEL_SCREEN_PICO || out.kind==XR_SEMANTIC_LABEL_CURTAIN_PICO;
+        if (panel || out.kind==XR_SEMANTIC_LABEL_BED_PICO ||
+            out.kind==XR_SEMANTIC_LABEL_TABLE_PICO || out.kind==XR_SEMANTIC_LABEL_CABINET_PICO ||
+            out.kind==XR_SEMANTIC_LABEL_CHAIR_PICO || out.kind==XR_SEMANTIC_LABEL_SOFA_PICO) {
             XrSpatialEntityBoundingBox3DDataPICO box{XR_TYPE_SPATIAL_ENTITY_BOUNDING_BOX_3D_DATA_PICO};
-            if (!read(XrSpatialEntityBoundingBox3DGetInfoPICO{XR_TYPE_SPATIAL_ENTITY_BOUNDING_BOX_3D_GET_INFO_PICO,
-                    nullptr,id,XR_SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_3D_PICO},box)) return 0;
-            out.box=box.boundingBox3D.center;
-            out.extent=box.boundingBox3D.extents;
-            return 1;
+            if (read(XrSpatialEntityBoundingBox3DGetInfoPICO{XR_TYPE_SPATIAL_ENTITY_BOUNDING_BOX_3D_GET_INFO_PICO,
+                    nullptr,id,XR_SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_3D_PICO},box)) {
+                out.box=box.boundingBox3D.center;
+                out.extent=box.boundingBox3D.extents;
+                return 1;
+            }
+            if (!panel) return 0;
         }
-        if (out.kind==XR_SEMANTIC_LABEL_WALL_PICO) {
+        if (panel || out.kind==XR_SEMANTIC_LABEL_DOOR_PICO || out.kind==XR_SEMANTIC_LABEL_WALL_PICO) {
             XrSpatialEntityBoundingBox2DDataPICO box{XR_TYPE_SPATIAL_ENTITY_BOUNDING_BOX_2D_DATA_PICO};
             if (!read(XrSpatialEntityBoundingBox2DGetInfoPICO{XR_TYPE_SPATIAL_ENTITY_BOUNDING_BOX_2D_GET_INFO_PICO,
                     nullptr,id,XR_SPATIAL_ENTITY_COMPONENT_TYPE_BOUNDING_BOX_2D_PICO},box)) return 0;
             auto c=box.boundingBox2D.offset;
             float x=box.boundingBox2D.extent.width*.5f,y=box.boundingBox2D.extent.height*.5f;
+            if (panel) {
+                out.box={{0,0,0,1},{c.x,c.y,0}};
+                out.extent={2*x,2*y,.02f};
+                return 1;
+            }
             points[0]={c.x-x,c.y-y}; points[1]={c.x+x,c.y-y};
             points[2]={c.x+x,c.y+y}; points[3]={c.x-x,c.y+y};
             return 4;
@@ -387,7 +516,26 @@ ROOM_API void PicoRoomSession(XrSession session,int enabled) {
 #endif
     tintCaps.store(enabled); preferMatrix.store(false);
     rgb.store(white); tintState.store(0); display.store(0);
+    probeHdrCaps(currentInstance.load(), session);
     current.store(session);
+}
+ROOM_API int PicoRoomHdrCaps() { return hdrCaps.load(); }
+ROOM_API int PicoRoomColorSpaceMask() { return colorSpaceMask.load(); }
+ROOM_API int PicoRoomNativeColorSpace() { return nativeColorSpace.load(); }
+ROOM_API int PicoRoomSetColorSpace(int cs) {
+#if defined(XR_FB_color_space)
+    auto inst = currentInstance.load();
+    auto session = current.load();
+    auto lookup = getProc.load();
+    if (!inst || !session || !lookup) return XR_ERROR_SESSION_NOT_RUNNING;
+    PFN_xrVoidFunction rawSet = nullptr;
+    if (XR_FAILED(lookup(inst, "xrSetColorSpaceFB", &rawSet)) || !rawSet) return XR_ERROR_FUNCTION_UNSUPPORTED;
+    auto setFn = reinterpret_cast<PFN_xrSetColorSpaceFB>(rawSet);
+    return static_cast<int>(setFn(session, static_cast<XrColorSpaceFB>(cs)));
+#else
+    (void)cs;
+    return XR_ERROR_FUNCTION_UNSUPPORTED;
+#endif
 }
 ROOM_API void PicoRoomSkipPaused(int enabled) { skipPausedRoom.store(enabled!=0); }
 // A rejection latches until the caller leaves the scene or disables the mode.

@@ -24,6 +24,10 @@ func (a *App) renderModelsPage(c *ui.Context, pal Palette) {
 	encoding := a.queue.animating
 	mode := a.jobMode
 	pico := a.outputProfileLocked() == "pico_space_pro"
+	model := a.pairedModelLocked()
+	if d := a.primaryDeviceLocked(); d != nil {
+		model = d.PicoModel()
+	}
 	submitQuality := a.submitQuality
 	if submitQuality != "fast" && submitQuality != "quality" {
 		submitQuality = "quality"
@@ -101,7 +105,7 @@ func (a *App) renderModelsPage(c *ui.Context, pal Palette) {
 				}
 				rtNote := "实时边转边看：最高每眼 1080P（3840×1080）· 28 Mbps，60fps 自动降级保流畅"
 				if pico {
-					rtNote = "PICO Space Pro 实时转换会先测速，再从每眼 4K 起逐档选择。实际分辨率见下方任务。"
+					rtNote = model + " 实时转换会先测速，再从每眼 4K 起逐档选择。实际分辨率见下方任务。"
 				}
 				ui.Text(c, rtNote).FontSize(11.5).TextColor(pal.TextMuted).SingleLine().Tooltip(rtNote)
 				ui.Box(c).FillWidth().Height(1).Background(pal.Divider)

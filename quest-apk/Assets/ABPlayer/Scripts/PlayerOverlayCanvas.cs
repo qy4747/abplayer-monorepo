@@ -67,6 +67,7 @@ namespace ABPlayer
         public int Depth => depth;
 
         internal void SetFixedTextureBounds(Vector2 bounds) => fixedTextureBounds = bounds;
+        internal void ReleaseOwnedResources() => flat?.ReleaseResources();
 
         private void Awake()
         {
@@ -129,8 +130,12 @@ namespace ABPlayer
                     if (mainCam) flat.SetViewer(mainCam);
                 }
                 var rect = (RectTransform)canvas.transform;
-                float bw = fixedTextureBounds.x > 0f ? fixedTextureBounds.x : rect.rect.width * Mathf.Abs(rect.lossyScale.x);
-                float bh = fixedTextureBounds.y > 0f ? fixedTextureBounds.y : rect.rect.height * Mathf.Abs(rect.lossyScale.y);
+                Vector3 lossy = rect.lossyScale;
+                float sx = Mathf.Abs(lossy.x), sy = Mathf.Abs(lossy.y);
+                bool uniformScale = fixedTextureBounds.x <= 0f && fixedTextureBounds.y <= 0f &&
+                    Mathf.Abs(sx - sy) <= Mathf.Max(sx, sy) * 1e-4f;
+                float bw = fixedTextureBounds.x > 0f ? fixedTextureBounds.x : rect.rect.width * (uniformScale ? 1f : sx);
+                float bh = fixedTextureBounds.y > 0f ? fixedTextureBounds.y : rect.rect.height * (uniformScale ? 1f : sy);
                 float aspect = Mathf.Max(0.001f, bw) / Mathf.Max(0.001f, bh);
                 int edge = Mathf.Clamp(maxTextureSize > 0 ? maxTextureSize : 1024, 16, SystemInfo.maxTextureSize);
 #if ABPLAYER_PICO

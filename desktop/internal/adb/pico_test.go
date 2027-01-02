@@ -185,7 +185,7 @@ func TestDualPlatformSignedInstall(t *testing.T) {
 		wrongPin                 bool
 	}{
 		{"pico-on-quest", "quest", pico, "Quest 专用 APK", false},
-		{"quest-on-pico", "swan", quest, "PICO Space Pro 专用 APK", false},
+		{"quest-on-pico", "swan", quest, "PICO 专用 APK", false},
 		{"wrong-pico-key", "swan", pico, "APK 签名与当前平台不匹配", true},
 		{"wrong-quest-key", "quest", quest, "APK 签名与当前平台不匹配", true},
 		{"wireless", "192.0.2.1:5555", pico, "未连接或未授权", false},
@@ -289,9 +289,37 @@ func TestPicoSignedInstall(t *testing.T) {
 	}
 }
 
+func TestPico4Selection(t *testing.T) {
+	for _, tc := range []struct{ line, want string }{
+		{"product:Phoenix_ovs model:A8110 device:PICOA8110", "PICO 4"},
+		{"product:sparrow model:A9210 device:sparrow", "PICO 4 Ultra"},
+		{"model:A9210 device:PICOA9210", "PICO 4 Ultra"},
+	} {
+		d := ParseDevices("usb device " + tc.line)[0]
+		if d.OnlineHeadset() {
+			t.Fatal("unconfirmed numeric headset model accepted", d)
+		}
+		d.Brand = "Pico"
+		if !d.OnlineHeadset() || d.OnlineQuest() || d.PicoModel() != tc.want || !(Device{Model: tc.want}).IsPico() {
+			t.Fatal("headset or saved identity mismatch", d)
+		}
+	}
+	for _, d := range ParseDevices("usb device model:PICO_4\nother device model:PICO_4_Ultra") {
+		if !d.OnlineHeadset() || !d.IsPico() {
+			t.Fatal(d)
+		}
+	}
+	for _, d := range ParseDevices("bad device model:A9210 device:panther\nphone device model:A8110 device:other\n192.0.2.1:5555 device model:PICO_4\nemulator-5554 device model:PICO_4_Ultra") {
+		d.Brand = "Pico"
+		if d.OnlineHeadset() {
+			t.Fatal(d)
+		}
+	}
+}
+
 func TestSpaceProSelection(t *testing.T) {
 	t.Setenv("ABPLAYER_PICO_EMULATOR_SERIAL", "")
-	devs := ParseDevices("space device model:PICO_Space_Pro\nquest device model:Quest_3\nphone device model:Android\nold device model:PICO_4_Ultra\n192.168.2.2:5555 device model:PICO_Space_Pro\noff offline model:PICO_Space_Pro\nun unauthorized model:PICO_Space_Pro\nemulator-5582 device model:PICO_Space_Pro\nemulator-5584 device model:Quest_3\n")
+	devs := ParseDevices("space device model:PICO_Space_Pro\nquest device model:Quest_3\nphone device model:Android\nold device model:PICO_Neo_3\n192.168.2.2:5555 device model:PICO_Space_Pro\noff offline model:PICO_Space_Pro\nun unauthorized model:PICO_Space_Pro\nemulator-5582 device model:PICO_Space_Pro\nemulator-5584 device model:Quest_3\n")
 	if SelectHeadset(devs, "") != nil || SelectHeadset(devs, "space") != &devs[0] ||
 		!devs[0].IsPico() || SelectHeadset(devs, "quest") != &devs[1] || devs[1].IsPico() {
 		t.Fatal("selection or platform mismatch")

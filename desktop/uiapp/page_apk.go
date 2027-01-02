@@ -79,7 +79,7 @@ func (a *App) renderApkSection(c *ui.Context, pal Palette) {
 		rel, relErr, relLoading = nil, "", false
 		repo = "请使用本地 Quest APK"
 		if pico {
-			repo = "请使用 ABPlayer-PICO.apk 更新 Space Pro"
+			repo = "请使用 ABPlayer-PICO.apk 更新 PICO 头显"
 		}
 	}
 	a.mu.Unlock()

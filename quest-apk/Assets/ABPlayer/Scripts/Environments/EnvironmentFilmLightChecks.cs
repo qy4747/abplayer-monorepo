@@ -184,7 +184,7 @@ namespace ABPlayer
                                 photoHouse=ScreeningRoom.Fade(photoHouse,true,false,.05f);
                             }
                         Color[] Capture(bool swap, bool black, float blend=1, bool white=false, bool catalogView=false,
-                            float slider=0, bool photo=false)
+                            float slider=0, bool photo=false, bool fullHouse=false)
                         {
                             Fill(0,swap,black,desc.id=="emberlake",white,photo);
                             var frame=new EnvironmentFilmFrame {
@@ -195,6 +195,8 @@ namespace ABPlayer
                                 ImmersiveRelightBlend=blend, ArrivalProgress=1
                             };
                             VirtualEnvironmentManager.ConfigureLighting(ref frame,desc,catalogView ? 0f : 1f,!catalogView);
+                            if (fullHouse) frame.EnvironmentBrightness=1f;
+                            if (desc.id=="ktv") CreatorScenes.Publish(in frame,false,0,0);
                             if (photo)
                             {
                                 frame.FilmMirrorTexture=null;
@@ -264,22 +266,25 @@ namespace ABPlayer
                                 foreach (var pixel in image) sum+=pixel.grayscale;
                                 return sum/image.Length;
                             }
-                            double idle=-1, regular=-1, immersive=-1;
+                            // Use full house lights as the range reference even when playback exceeds the catalog level.
+                            double full=Luma(Capture(false,true,0,catalogView:true,fullHouse:true));
+                            double idle=Luma(normal), regular=-1, immersive=-1;
+                            // The ocean animals keep swimming between readbacks.
+                            double tolerance=idle*(adapter is PelagicAdapter ? .005 : .001);
                             foreach (float slider in new[] {0f,.2f,BrightnessController.DEFAULT_BRIGHTNESS,.7f,1f})
                             {
                                 double a=Luma(Capture(false,true,0,catalogView:true,slider:slider));
                                 double b=Luma(Capture(false,true,0,slider:slider));
                                 double c=Luma(Capture(false,true,slider:slider));
-                                if (a<=idle || b<=regular || c<=immersive || b>=a || c>=a)
+                                if (Math.Abs(a-idle)>tolerance || b<=regular || c<=immersive || b>=full || c>=full)
                                     lightingFailures+=$" {desc.id}@{slider:F1}({a:F6}/{b:F6}/{c:F6})";
-                                idle=a; regular=b; immersive=c;
+                                regular=b; immersive=c;
                             }
                             double regularWhite=Luma(Capture(false,false,0,true,slider:1));
                             double immersiveWhite=Luma(Capture(false,false,1,true,slider:1));
                             if (adapter is PelagicAdapter)
-                                CheckThat(regular>.5*idle && immersive>.38*idle,
+                                CheckThat(regular>.5*full && immersive>.38*full,
                                     "Pelagic lighting applied the cinema dimmer twice");
-                            double idleDefault=Luma(normal);
                             double whiteDefault=Luma(Capture(false,false,1,true,slider:BrightnessController.DEFAULT_BRIGHTNESS));
                             var ordinary=Capture(false,false,0,slider:1);
                             var cinema=Capture(false,false,1,slider:1);
@@ -289,10 +294,10 @@ namespace ABPlayer
                                 var d=cinema[j]-ordinary[j];
                                 difference+=Mathf.Abs(d.r)+Mathf.Abs(d.g)+Mathf.Abs(d.b);
                             }
-                            difference/=3*cinema.Length*idle;
-                            Debug.Log($"[FilmLight] slider {desc.id} idle={idle:F6} off={regular/idle:F3} on={immersive/idle:F3} whiteOff={regularWhite/idle:F3} whiteOn={immersiveWhite/idle:F3} whiteDefault={whiteDefault/idleDefault:F3} splitDelta={difference:F3}");
-                            if (regular>=.95*idle || immersive>=.9*regular || immersive<.35*regular ||
-                                regularWhite>=.92*idle || immersiveWhite>=.92*idle || whiteDefault>=idleDefault || difference<.05)
+                            difference/=3*cinema.Length*full;
+                            Debug.Log($"[FilmLight] slider {desc.id} idle={idle:F6} full={full:F6} off={regular/full:F3} on={immersive/full:F3} whiteOff={regularWhite/full:F3} whiteOn={immersiveWhite/full:F3} whiteDefault={whiteDefault/idle:F3} splitDelta={difference:F3}");
+                            if (regular>=.95*full || immersive>=.9*regular || immersive<.35*regular ||
+                                regularWhite>=.92*full || immersiveWhite>=.92*full || whiteDefault>=idle || difference<.05)
                                 lightingFailures+=" "+desc.id+"@full";
                         }
                         // Isolate the receivers from the panel itself. A photo must
@@ -408,7 +413,11 @@ namespace ABPlayer
                         if (fixedRoom) count++;
                         else { free++; adapter.OnEnvironmentExit(); }
                     }
-                    finally { Object.DestroyImmediate(root); }
+                    finally
+                    {
+                        if (desc.id=="ktv") CreatorScenes.ClearMirror();
+                        Object.DestroyImmediate(root);
+                    }
                 }
                 CheckThat(count>=9 && free>=7 && catalog.FindById(PelagicAdapter.WindowId) &&
                     catalog.FindById("skyline") && catalog.FindById(ScreeningRoom.Id),"Venue coverage");
@@ -603,13 +612,25 @@ namespace ABPlayer
             CheckThat(progress==0f,"Catalog lights did not recover");
             foreach (float slider in new[] {0f,.2f,.4f,.7f,1f})
             {
-                var frame=new EnvironmentFilmFrame { EnvironmentBrightness=slider, ImmersiveRelightBlend=1 };
+                var frame=new EnvironmentFilmFrame { EnvironmentBrightness=slider, ImmersiveRelightBlend=1, ImmersiveRelightEnabled=true };
                 var idle=frame;
-                idle.ApplyPlaybackLighting(0);
-                frame.ApplyPlaybackLighting(1);
-                CheckThat(idle.EnvironmentBrightness>frame.EnvironmentBrightness && idle.HouseDimming==0f &&
+                var dimmed=frame;
+                var halfway=frame;
+                idle.ApplyPlaybackLighting(0, browsingLight:1f);
+                dimmed.ApplyPlaybackLighting(0, browsingLight:.5f);
+                halfway.ApplyPlaybackLighting(.5f, browsingLight:1f);
+                frame.ApplyPlaybackLighting(1, browsingLight:.5f);
+                CheckThat(Mathf.Approximately(idle.EnvironmentBrightness,1f) &&
+                    Mathf.Approximately(dimmed.EnvironmentBrightness,.5f) &&
+                    !idle.ImmersiveRelightEnabled && idle.HouseDimming==0f &&
+                    Mathf.Approximately(halfway.EnvironmentBrightness, (1f+.76f*slider)*.5f) &&
+                    Mathf.Approximately(frame.EnvironmentBrightness,.76f*slider) && frame.ImmersiveRelightEnabled &&
                     ScreenPower(in idle)==0f && ScreenPower(in frame)>1f,"Playback range and light at "+slider);
             }
+            float cloudNative=EnvironmentFilmFrame.CatalogEnvironmentBrightness(
+                ScriptableObject.CreateInstance<VirtualEnvironmentDescriptor>(), 1f);
+            CheckThat(Mathf.Approximately(cloudNative,BrightnessController.DEFAULT_BRIGHTNESS),
+                "Built-in venue native catalog baseline");
         }
 
         static void CheckPipelines()
@@ -847,6 +868,107 @@ namespace ABPlayer
                 material.shader=Resources.Load<Shader>("Shaders/ABPlayerFixedScreenHole");
                 Measure(true);
                 Measure(true,.5f);
+                var depth = new Material(Resources.Load<Shader>("Shaders/ABPlayerScreenDepth"));
+                var occluder = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                var mask = new GameObject("Opaque interior",typeof(MeshFilter),typeof(MeshRenderer));
+                var surface = new Mesh();
+                var interior = new Mesh();
+                var wall = new Material(Shader.Find("Unlit/Texture")) { mainTexture=Texture2D.blackTexture };
+                try
+                {
+                    UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(occluder, camera.scene);
+                    occluder.GetComponent<Renderer>().sharedMaterial = depth;
+                    camera.transform.rotation = Quaternion.identity;
+                    panel.transform.position = camera.transform.position + Vector3.forward * 96f;
+                    panel.transform.localScale = new Vector3(96f,54f,1f);
+                    renderer.SetPropertyBlock(null);
+                    material.shader = Resources.Load<Shader>("Shaders/ABPlayerEnvironmentScreenHole");
+                    material.SetFloat("_HoleAlpha", 1f);
+                    void Probe(float distance, CompareFunction comparison, float expected)
+                    {
+                        occluder.transform.position = camera.transform.position + Vector3.forward * distance;
+                        occluder.transform.localScale = Vector3.one * (.2f * distance);
+                        material.SetFloat("_ScreenZTest", (float)comparison);
+                        camera.Render();
+                        RenderTexture.active = camera.targetTexture;
+                        pixels.ReadPixels(new Rect(pixels.width / 2, pixels.height / 2, 1, 1), 0, 0);
+                        float alpha = pixels.GetPixel(0,0).a;
+                        CheckThat(Mathf.Abs(alpha - expected) < .01f, $"Free screen {comparison} at {distance} m, alpha {alpha}");
+                    }
+                    Probe(2f, CompareFunction.LessEqual, 1f);
+                    Probe(120f, CompareFunction.LessEqual, 0f);
+                    Probe(2f, CompareFunction.Always, 0f);
+                    // Red clear colour exposes any depth that spills into the feather or rejects the movie.
+                    camera.backgroundColor=Color.red;
+                    occluder.GetComponent<Renderer>().sharedMaterial=wall;
+                    UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(mask, camera.scene);
+                    mask.transform.SetParent(panel.transform,false);
+                    mask.GetComponent<MeshFilter>().sharedMesh=interior;
+                    var prepass=mask.GetComponent<MeshRenderer>();
+                    prepass.sharedMaterial=depth;
+                    panel.GetComponent<MeshFilter>().sharedMesh=surface;
+                    Color[] Frame(bool early)
+                    {
+                        prepass.enabled=early;
+                        camera.Render();
+                        RenderTexture.active=camera.targetTexture;
+                        pixels.ReadPixels(new Rect(0,0,pixels.width,pixels.height),0,0);
+                        return pixels.GetPixels();
+                    }
+                    foreach (var (d, ratio, aspect, curved) in new[] {
+                        (.5f,1.5f,16f/9,false), (3f,.65f,.56f,true), (96f,1.5f,16f/9,false), (96f,5f,2.35f,true) })
+                    {
+                        float w=d*ratio, h=w/aspect;
+                        float radius=curved ? ScreenCurvatureRules.ResolveFreeScreenRadius(ScreenCurvaturePreset.Wrap,w,d,0) : 0;
+                        var size=new Vector3(w,h,d);
+                        panel.transform.position=camera.transform.position+Vector3.forward*d;
+                        panel.transform.localScale=size;
+                        var scale=EnvironmentScreenHole.ComputeOpaqueInterior(aspect,.08f,.12f);
+                        ScreenCurvatureMesh.BuildCurvedQuad(interior,w*scale.x,h*scale.y,radius,size,32);
+                        occluder.transform.localScale=Vector3.one*d*8;
+                        occluder.transform.position=camera.transform.position+Vector3.forward*d*2;
+                        renderer.enabled=false;
+                        CheckThat(Frame(true)[pixels.width*(pixels.height/2)+pixels.width/2].r>.99f,"Wall behind screen was not rejected");
+                        renderer.enabled=true;
+                        foreach (bool hole in new[]{true,false})
+                        {
+                            material.shader=hole ? Resources.Load<Shader>("Shaders/ABPlayerEnvironmentScreenHole") : Shader.Find("Unlit/SpatialVideo");
+                            if (hole) material.SetFloat("_HoleAlpha",1);
+                            else
+                            {
+                                material.mainTexture=Texture2D.whiteTexture;
+                                material.SetFloat("_OnDevice3D",0);
+                                material.SetFloat("_PhotoFeather",1);
+                                material.SetFloat("_VirtualEnvFeather",1);
+                                material.SetFloat("_ResolutionPaywallAlpha",1);
+                            }
+                            material.SetFloat("_ScreenAspect",aspect);
+                            material.SetFloat("_CornerRNorm",.08f);
+                            material.SetFloat("_FeatherWidth",.12f);
+                            float pad=hole ? .55f*h : 0;
+                            if (hole) material.SetVector("_QuadScale",new Vector4(1+2*pad/w,1+2*pad/h,0,0));
+                            ScreenCurvatureMesh.BuildCurvedHoleQuad(surface,w,w+2*pad,h+2*pad,radius,size);
+                            foreach (var comparison in new[]{CompareFunction.LessEqual,CompareFunction.Always})
+                            {
+                                material.SetFloat("_ScreenZTest",(float)comparison);
+                                var reference=Frame(false);
+                                var actual=Frame(true);
+                                for(int j=0;j<actual.Length;j++)
+                                    if(actual[j]!=reference[j]) throw new InvalidOperationException($"Screen depth changed pixel {j} at {d} m, hole={hole}, {comparison}");
+                            }
+                        }
+                    }
+                    Debug.Log("[FilmLight] Screen depth passed foreground, background, flat, curved, portrait and magnified mesh/underlay comparisons through 96 m");
+                }
+                finally
+                {
+                    Object.DestroyImmediate(mask);
+                    Object.DestroyImmediate(surface);
+                    Object.DestroyImmediate(interior);
+                    Object.DestroyImmediate(wall);
+                    Object.DestroyImmediate(occluder);
+                    Object.DestroyImmediate(depth);
+                }
                 Debug.Log("[FilmLight] Fixed upper edge verified for mono, stereo, device depth, transition, fade, underlay and free-screen control");
             }
             finally

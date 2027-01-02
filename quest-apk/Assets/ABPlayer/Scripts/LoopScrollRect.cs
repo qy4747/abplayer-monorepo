@@ -130,7 +130,7 @@ namespace ABPlayer
                 int dataIdx = itemTypeStart + i;
                 if (dataIdx >= 0 && (totalCount < 0 || dataIdx < totalCount))
                 {
-                    dataSource.ProvideData(m_Content.GetChild(i), dataIdx);
+                    ProvideCellData(m_Content.GetChild(i), dataIdx);
                 }
             }
         }
@@ -193,10 +193,16 @@ namespace ABPlayer
             cell.localPosition = new Vector3(position.x, position.y, 0);
             go.SetActive(true);
             go.name = $"DiscoveryCell_{index}";
+            ProvideCellData(cell, index);
+        }
+
+        protected void ProvideCellData(Transform cell, int index)
+        {
+            if (dataSource == null) return;
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
             FieldDebug.PicoFieldTrace.Current?.Bind();
 #endif
-            dataSource?.ProvideData(cell, index);
+            dataSource.ProvideData(cell, index);
         }
 
         public int GetFirstItem(out float offset)
@@ -346,7 +352,7 @@ namespace ABPlayer
             {
                 // ISDK starts dragging at the threshold. Recover the travel without seeding a fling.
                 start = eventData.pressPosition;
-                handMotion.Begin(Time.unscaledTime);
+                handMotion.Begin(Time.unscaledTime, dragHand.GazeTracked && CatalogHomeView.Instance?.Grid == this);
             }
 #endif
             m_Dragging = true;
@@ -440,15 +446,16 @@ namespace ABPlayer
     }
 
 #if ABPLAYER_PICO
-    // Keep the drag itself 1:1. Only a recent, deliberate flick gets a short
-    // coast. ISDK skips stationary samples, so use real sample intervals.
+    // Keep the drag itself 1:1. ISDK skips stationary samples, so use real sample intervals.
     public struct PicoScrollMotion
     {
         const float CoastTime = .16f;
         float lastMove, remaining;
+        bool gazeGrid;
 
-        internal void Begin(float now)
+        internal void Begin(float now, bool gazeGrid)
         {
+            this.gazeGrid = gazeGrid;
             lastMove = now;
             remaining = 0;
         }
@@ -459,15 +466,19 @@ namespace ABPlayer
             if (dt <= 0) return speed;
             lastMove = now;
             if (dt > .06f) return 0;
-            if (speed * dy < 0) speed = 0;
+            // A small fingertip recoil while opening the pinch shouldn't erase the swipe.
+            if (speed * dy < 0 && (!gazeGrid || Mathf.Abs(dy) >= .25f * Mathf.Abs(speed) * dt)) speed = 0;
             return Mathf.Lerp(speed, dy / dt, 1 - Mathf.Exp(-dt / .032f));
         }
 
         internal float Release(float velocity, float height, float now)
         {
-            if (height <= 0 || now - lastMove > .055f) return 0;
+            float age = now - lastMove;
+            if (height <= 0 || (!gazeGrid && age > .055f)) return 0;
             float flick = Mathf.Clamp(Mathf.Abs(velocity) / height - .65f, 0, 4f);
-            remaining = CoastTime;
+            remaining = gazeGrid ? .60f : CoastTime;
+            // Allow time for the pinch to open, then fade to zero for a deliberate stop.
+            if (gazeGrid) flick *= 2f * Mathf.InverseLerp(.10f, .055f, age);
             return Mathf.Sign(velocity) * flick * height;
         }
 
@@ -490,7 +501,7 @@ namespace ABPlayer
             {
                 var motion = new PicoScrollMotion();
                 float dt = 1f / hz, v = 0;
-                motion.Begin(0);
+                motion.Begin(0, gazeGrid: false);
                 if (motion.Sample(0, 62, 0) != 0)
                     throw new InvalidOperationException("PICO first drag movement seeded a fling.");
                 for (int i = 1; i <= hz; i++) v = motion.Sample(v, -3000 * dt, i * dt);
@@ -506,6 +517,27 @@ namespace ABPlayer
                 speed = motion.Release(50000, 1000, 1);
                 if (Mathf.Abs(motion.Coast(ref speed, .25f) - 4000 * CoastTime / 3) > .1f || speed != 0)
                     throw new InvalidOperationException("PICO flick limit failed.");
+
+                motion.Begin(0, gazeGrid: true);
+                v = motion.Sample(0, 62, 0);
+                if (v != 0 || motion.Release(450, 1000, 0) != 0)
+                    throw new InvalidOperationException("PICO gaze short or slow drag seeded a fling.");
+                int frames = Mathf.RoundToInt(.1f * hz);
+                for (int i = 1; i <= frames; i++) v = motion.Sample(v, 3000 * dt, i * dt);
+                float end = frames * dt;
+                speed = motion.Release(v, 1000, end + dt);
+                distance = 0;
+                for (int i = 0; i < hz; i++) distance += motion.Coast(ref speed, dt);
+                if (speed != 0 || distance < 850 || distance > 950)
+                    throw new InvalidOperationException($"PICO gaze flick travel at {hz} Hz: {distance}");
+                if (motion.Release(v, 1000, end + .07f) <= 0 || motion.Release(v, 1000, end + .11f) != 0)
+                    throw new InvalidOperationException("PICO gaze delayed release or hold failed.");
+                v = motion.Sample(v, -2, end + dt);
+                if (motion.Release(v, 1000, end + dt) <= 0 || motion.Sample(v, -3000 * dt, end + 2 * dt) >= 0)
+                    throw new InvalidOperationException("PICO gaze recoil or direction change failed.");
+                speed = motion.Release(-50000, 1000, end + 2 * dt);
+                if (Mathf.Abs(motion.Coast(ref speed, 1f) + 1600) > .1f || speed != 0)
+                    throw new InvalidOperationException("PICO gaze flick limit failed.");
             }
         }
 #endif

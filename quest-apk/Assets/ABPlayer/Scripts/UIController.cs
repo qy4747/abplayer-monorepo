@@ -4,6 +4,7 @@ using UnityEngine;
 
 namespace ABPlayer
 {
+    [DefaultExecutionOrder(60)]
     public class UIController : MonoBehaviour
     {
         public MyVulkanSurfacePlugin myVulkanSurfacePlugin;
@@ -34,6 +35,9 @@ namespace ABPlayer
         bool IsGazeVideoSwipe => pressedWithGaze && !photoViewing;
         bool pressedWithGaze, gazePreTapImmersive;
         float lastGazeScreenClickAt = float.NegativeInfinity;
+        DouyinPlayback douyin;
+        internal DouyinPlayback DouyinActions => douyin ??= new DouyinPlayback(this);
+        bool narrowLibrary;
 
         public enum GazeVideoClickAction
         {
@@ -97,11 +101,47 @@ namespace ABPlayer
         const float ScreenSwipeVertLocalThreshold = 0.125f;
         const float ScreenSwipeHandThreshold = 0.10f;
         const float ScreenSwipePreloadRatio = 0.35f;
-        const float ScreenRayMaxDistance = 60f;
+        const float ScreenRayMaxDistance = 1000f;
         TopBarPanelView topBar;
+        internal TopBarPanelView TopBar => topBar;
         readonly Tween topbarFade = new();
         readonly System.Collections.Generic.Dictionary<CanvasGroup, Tween> handleFades = new();
         public bool ChromeVisible { get; private set; } = true;
+        SharedPanelTransitionManager hiddenPanels;
+        int sceneryFrame;
+        internal bool SceneryOnly => hiddenPanels;
+        internal bool CanHidePanels => !InMediaView && !comicViewing && !settingsOverlay &&
+            CatalogHomeView.Instance is { BrowserOpen: false, Presentation: { HoldsLibrary: false } } &&
+            !WindowPassthroughController.IsInputCaptured;
+
+        internal void HidePanels()
+        {
+            if (!CanHidePanels || SceneryOnly) return;
+            hiddenPanels = FindFirstObjectByType<SharedPanelTransitionManager>();
+            if (!hiddenPanels) return;
+            sceneryFrame = Time.frameCount;
+            topBar?.CloseAllAdjustments();
+            CatalogHomeView.Instance.Remember();
+            hiddenPanels.SetSceneryOnly(true);
+            ShowChrome(false, 0);
+        }
+
+        internal bool RestorePanels()
+        {
+            if (!SceneryOnly) return false;
+            var panels = hiddenPanels;
+            hiddenPanels = null;
+            panels.SetSceneryOnly(false);
+            ShowChrome(true, .15f);
+            return true;
+        }
+        // Douyin keeps the parameter bar and environment button, with the usual hover-only handles.
+        internal bool ScreenToolsVisible => ChromeVisible ||
+            (inFeed && isImmersiveUIMode && !settingsOverlay && !photoViewing && !comicViewing &&
+             CatalogHomeView.Instance?.DouyinLayout == true && myVulkanSurfacePlugin && !myVulkanSurfacePlugin.IsPanoMode.Value &&
+             PlayerApp.GetAppModel()?.CurrentFeed.Value?.catalogMedia?.Source == ExternalSourceRules.SourceId &&
+             PlaybackControlsController.Instance?.IsHandLocked != true &&
+             !WindowPassthroughController.IsInputCaptured);
         public float ChromeAlpha { get; private set; } = 1f;
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
         internal bool DebugSettingsOpen => settingsOverlay;
@@ -109,7 +149,7 @@ namespace ABPlayer
 #endif
         public bool IsPhotoViewing => photoViewing;
         public bool IsComicViewing => comicViewing;
-        bool InMediaView => inFeed || photoViewing;
+        internal bool InMediaView => inFeed || photoViewing;
         public Vector3 CurrentSwipeTiltOffset => currentTiltPos;
         public Quaternion CurrentSwipeTiltRotation => currentTiltRot;
         internal bool IsTrackingScreenSwipe => screenSwipeTracking;
@@ -161,6 +201,7 @@ namespace ABPlayer
             ScreenCurvature.Changed += OnScreenCurvatureChanged;
             EnvironmentDockButton.EnsureCreated(this);
             LoungeMusicDockButton.EnsureCreated(this);
+            PlaybackControlsDockButton.EnsureCreated(this);
         }
 
         void OnDestroy()
@@ -180,6 +221,7 @@ namespace ABPlayer
             }
 #if ABPLAYER_PICO
             PointableCanvasModule.WhenSelected -= OnAnyUiSelected;
+            douyin?.Dispose();
 #endif
             if (instance == this) instance = null;
         }
@@ -187,8 +229,14 @@ namespace ABPlayer
         public void OnViewChanged(ViewModel.PlayerView view)
         {
             if (view == null) return;
+            RestorePanels();
             bool wasInFeed = inFeed;
             inFeed = view.IsFeedStream;
+#if ABPLAYER_PICO
+            if (!inFeed) douyin?.Close();
+            else if (narrowLibrary) SetXY(LeftTabPanelTransform, standard[0].x, standard[0].y);
+            narrowLibrary = false;
+#endif
             if (inFeed)
             {
                 photoViewing = false;
@@ -363,6 +411,9 @@ namespace ABPlayer
         internal void OnUserPauseChanged(bool paused)
         {
             if (!inFeed || settingsOverlay || !myVulkanSurfacePlugin || myVulkanSurfacePlugin.IsPanoMode.Value) return;
+#if ABPLAYER_PICO
+            if (douyin?.Visible == true) return;
+#endif
             if (paused)
             {
                 if (!isImmersiveUIMode && !hideOnFirstFrame) return;
@@ -576,34 +627,42 @@ namespace ABPlayer
                     if (sizeControllers[i]) sizeControllers[i].ResetAfterVenueExit();
             }
             if (groups == null || surfaces == null || chrome == null) return;
+            bool handLocked = PlaybackControlsController.Instance?.IsHandLocked == true;
             for (int i = 0; i < groups.Length; i++)
             {
                 if (!groups[i] || !handleFades.ContainsKey(groups[i])) continue;
-                bool visible = !settingsOverlay && ChromeVisible;
+                bool visible = !settingsOverlay && !handLocked && ChromeVisible;
                 groups[i].blocksRaycasts = groups[i].interactable = visible;
                 FadeHandle(groups[i], visible, 0f);
                 if (surfaces[i] != null)
                 {
                     foreach (var ray in surfaces[i])
-                        if (ray) ray.enabled = !settingsOverlay && (visible || ray.transform == chrome[i]);
+                        if (ray) ray.enabled = !SceneryOnly && !settingsOverlay && !handLocked && (visible || ray.transform == chrome[i]);
                 }
             }
         }
 
         internal bool UsingPlaybackTools => settingsOverlay || (topBar && (topBar.Adjusting ||
             (topBar.videoProgressController && topBar.videoProgressController.isDraggingSlider))) ||
-            CatalogHomeView.Instance?.Drawer?.IsOpen == true || EnvironmentDockButton.Instance?.IsPopupOpen == true ||
-            LoungeMusicDockButton.Instance?.IsPopupOpen == true;
+            (CatalogHomeView.Instance?.Drawer is { } d && (d.IsModalOpen || d.IsCommentDragging || d.IsCommentEditing)) ||
+            EnvironmentDockButton.Instance?.IsPopupOpen == true ||
+            LoungeMusicDockButton.Instance?.IsPopupOpen == true ||
+            PlaybackControlsDockButton.Instance?.IsPopupOpen == true;
 
         bool CanRunScreenSwipe()
         {
             if (settingsOverlay) return false;
+            if (WindowPassthroughController.IsInputCaptured) return false;
+            if (PlaybackControlsController.Instance?.IsHandLocked == true) return false;
+            if (PlaybackControlsController.Instance?.IsPreSelectSeekActive == true) return false;
             if (ABPlayer.Interaction.CommonData.IsPanelGrabActive) return false;
             if (!topBar) topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
             if (topBar && topBar.Adjusting) return false;
-            if (CatalogHomeView.Instance?.Drawer?.IsOpen == true) return false;
+            if (CatalogHomeView.Instance?.Drawer is { } swipeDrawer &&
+                (swipeDrawer.IsModalOpen || swipeDrawer.IsCommentDragging || swipeDrawer.IsCommentEditing)) return false;
             if (EnvironmentDockButton.Instance?.IsPopupOpen == true) return false;
             if (LoungeMusicDockButton.Instance?.IsPopupOpen == true) return false;
+            if (PlaybackControlsDockButton.Instance?.IsPopupOpen == true) return false;
             if (photoViewing)
                 return CatalogHomeView.Instance?.IsPhotoOpen == true;
             if (!inFeed || !myVulkanSurfacePlugin || !myVulkanSurfacePlugin.HasFrame || myVulkanSurfacePlugin.IsPanoMode.Value)
@@ -704,6 +763,27 @@ namespace ABPlayer
             swipeTiltActive = false;
         }
 
+#if ABPLAYER_PICO
+        void SyncDouyinTools(CatalogHomeView home)
+        {
+            bool phone = home && home.DouyinLayout && !photoViewing && !comicViewing;
+            bool narrow = phone && !inFeed && !home.HasPopupOpen &&
+                PlayerApp.GetViewModel()?.CurrentView.Value?.ViewType == ViewModel.PlayerViewType.Search;
+            if (narrow != narrowLibrary)
+            {
+                narrowLibrary = narrow;
+                float half = narrow ? home.PanelWidth * .0005f : 0f;
+                SetXY(LeftTabPanelTransform, narrow ? -half - .092f : standard[0].x, standard[0].y);
+                if (!InMediaView && !comicViewing)
+                {
+                    SetXY(SizeControllerTransform, narrow ? half - .04f : standard[1].x, standard[1].y);
+                    SetXY(LeftSizeControllerTransform, narrow ? .04f - half : standard[2].x, standard[2].y);
+                    NotifyControllerPositionsUpdated();
+                }
+            }
+        }
+#endif
+
         void Update()
         {
             if (inFeed && !photoViewing && !comicViewing && !FixedVenueAdapter.IsSeated &&
@@ -722,6 +802,17 @@ namespace ABPlayer
                          !myVulkanSurfacePlugin.resumeTransitionActive)
                     HideForSwipe();
             }
+#if ABPLAYER_PICO
+            var home = CatalogHomeView.Instance;
+            SyncDouyinTools(home);
+            if (inFeed && home && home.DouyinLayout && myVulkanSurfacePlugin &&
+                !myVulkanSurfacePlugin.IsPanoMode.Value && !photoViewing && !comicViewing)
+            {
+                DouyinActions.Update(home, myVulkanSurfacePlugin, isImmersiveUIMode && !settingsOverlay &&
+                    PlaybackControlsController.Instance?.IsHandLocked != true && !WindowPassthroughController.IsInputCaptured);
+            }
+            else douyin?.Close();
+#endif
             if (!screenSwipeTracking && !swipeTiltActive) return;
             if (!screenSwipeTracking)
             {
@@ -987,10 +1078,12 @@ namespace ABPlayer
             var vpm = photoViewing ? null : PlayerApp.GetVideoPlayerManager();
             var home = photoViewing ? CatalogHomeView.Instance : null;
             CatalogMedia previewTarget = null;
+            string previewPartLabel = null;
+            bool isPartStep = false;
             string boundaryHint = null;
             bool hasTarget = candidateDir != 0 && (photoViewing
                 ? (home != null && home.TryPeekAdjacentPhoto(candidateDir, out previewTarget, out boundaryHint))
-                : (vpm != null && vpm.TryPeekAdjacentTarget(candidateDir, out previewTarget, out boundaryHint)));
+                : (vpm != null && vpm.TryPeekAdjacentNavigation(candidateDir, out isPartStep, out previewPartLabel, out previewTarget, out boundaryHint)));
 
             UpdateSwipeTiltTarget(normXY, dominantMag, hasTarget);
 
@@ -1003,7 +1096,7 @@ namespace ABPlayer
                     if (photoViewing) home.PreloadAdjacentPhoto(candidateDir);
                     else vpm.PreloadAdjacentMedia(candidateDir);
                     if (!IsGazeVideoSwipe)
-                        ShowScreenSwipePreview(candidateDir, committed: false, previewTarget, boundaryHint);
+                        ShowScreenSwipePreview(candidateDir, committed: false, previewTarget, boundaryHint, isPartStep, previewPartLabel);
                 }
             }
 
@@ -1012,13 +1105,13 @@ namespace ABPlayer
                 screenSwipePreviewDir = candidateDir;
                 swipeWasArmed = true;
                 Haptics.Tick();
-                ShowScreenSwipePreview(candidateDir, committed: true, previewTarget, boundaryHint);
+                ShowScreenSwipePreview(candidateDir, committed: true, previewTarget, boundaryHint, isPartStep, previewPartLabel);
             }
             else if (!IsGazeVideoSwipe && !commitReady && screenSwipePreviewDir != 0 && dominantMag < 0.72f)
             {
                 screenSwipePreviewDir = 0;
                 if (!returnedToCenter && hasTarget)
-                    ShowScreenSwipePreview(candidateDir, committed: false, previewTarget, boundaryHint);
+                    ShowScreenSwipePreview(candidateDir, committed: false, previewTarget, boundaryHint, isPartStep, previewPartLabel);
             }
 
             if (returnedToCenter && (screenSwipePreloadDir != 0 || screenSwipePreviewDir != 0))
@@ -1032,36 +1125,41 @@ namespace ABPlayer
             }
         }
 
-        static string FormatSwipeTitle(CatalogMedia media)
+        static string FormatSwipeLabel(string raw)
         {
-            string t = (media?.Title ?? "").Trim();
+            string t = (raw ?? "").Trim();
             if (string.IsNullOrEmpty(t)) return "";
             return t.Length > 18 ? t.Substring(0, 18) + "…" : t;
         }
 
-        void ShowScreenSwipePreview(int dir, bool committed, CatalogMedia previewTarget, string boundaryHint)
+        void ShowScreenSwipePreview(int dir, bool committed, CatalogMedia previewTarget, string boundaryHint,
+            bool isPartStep = false, string partLabel = null)
         {
             if (!topBar) topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
             if (!topBar) return;
-            if (previewTarget == null)
+            if (!isPartStep && previewTarget == null)
             {
                 if (!string.IsNullOrEmpty(boundaryHint))
                     topBar.ShowFeedback(boundaryHint, 1.2f);
                 return;
             }
-            string shortTitle = FormatSwipeTitle(previewTarget);
+            string shortTitle = isPartStep ? FormatSwipeLabel(partLabel) : FormatSwipeLabel(previewTarget?.Title);
             if (committed)
             {
                 string action = photoViewing
                     ? (dir > 0 ? "松手切换下一张" : "松手切换上一张")
-                    : (dir > 0 ? "松手切换下一部" : "松手切换上一部");
+                    : isPartStep
+                        ? (dir > 0 ? "松手切换下一集" : "松手切换上一集")
+                        : (dir > 0 ? "松手切换下一部" : "松手切换上一部");
                 topBar.ShowFeedback(string.IsNullOrEmpty(shortTitle) ? action : $"{action}：{shortTitle}", 1.35f);
             }
             else
             {
                 string action = photoViewing
                     ? (dir > 0 ? "继续拖切换下一张" : "继续拖回看上一张")
-                    : (dir > 0 ? "继续拖切换下一部" : "继续拖回看上一部");
+                    : isPartStep
+                        ? (dir > 0 ? "继续拖切换下一集" : "继续拖回看上一集")
+                        : (dir > 0 ? "继续拖切换下一部" : "继续拖回看上一部");
                 topBar.ShowFeedback(string.IsNullOrEmpty(shortTitle) ? action : $"{action}：{shortTitle}", 1.15f);
             }
         }
@@ -1107,7 +1205,19 @@ namespace ABPlayer
 
         void OnPinchClick()
         {
-            if (CatalogHomeView.Instance?.Drawer?.CommentsOpen == true) return;
+            if (SceneryOnly)
+            {
+                // Ignore the release which selected the scenery button.
+                if (Time.frameCount > sceneryFrame + 1) RestorePanels();
+                return;
+            }
+            if (WindowPassthroughController.IsInputCaptured) return;
+            if (PlaybackControlsController.Instance?.IsHandLocked == true)
+            {
+                PlaybackControlsController.Instance.NotifyLockedInputBlocked();
+                return;
+            }
+            if (CatalogHomeView.Instance?.Drawer?.IsCommentEditing == true) return;
             if (suppressNextPinchClick)
             {
                 suppressNextPinchClick = false;
@@ -1140,7 +1250,7 @@ namespace ABPlayer
             }
 #if ABPLAYER_PICO
             var activeRay = detector ? detector.ActiveGestureRay : null;
-            if (pressedWithGaze || PicoGazePinch.IsGazeRay(activeRay))
+            if (douyin?.Visible != true && (pressedWithGaze || PicoGazePinch.IsGazeRay(activeRay)))
             {
                 if (detector && !detector.ConfirmedScreenClick) return;
                 bool stillOnScreen = PointingAtScreen(activeRay);
@@ -1181,7 +1291,14 @@ namespace ABPlayer
 
         void OnControllerClick()
         {
-            if (CatalogHomeView.Instance?.Drawer?.CommentsOpen == true) return;
+            if (RestorePanels()) return;
+            if (WindowPassthroughController.IsInputCaptured) return;
+            if (PlaybackControlsController.Instance?.IsHandLocked == true)
+            {
+                PlaybackControlsController.Instance.NotifyLockedInputBlocked();
+                return;
+            }
+            if (CatalogHomeView.Instance?.Drawer?.IsCommentEditing == true) return;
             if (settingsOverlay) return;
             if (ABPlayer.Interaction.CommonData.IsPanelGrabActive || PointingAtUI())
                 return;
@@ -1206,6 +1323,7 @@ namespace ABPlayer
             topBar?.CloseAllAdjustments();
             EnvironmentDockButton.Instance?.ClosePopup();
             LoungeMusicDockButton.Instance?.ClosePopup();
+            PlaybackControlsDockButton.Instance?.ClosePopup();
             isImmersiveUIMode = true;
             ShowChrome(false, .3f);
         }
@@ -1219,7 +1337,8 @@ namespace ABPlayer
 
         public void PeekTopbar(bool show, bool allowWhenSwipeHidden = false)
         {
-            if (settingsOverlay || !InMediaView || !isImmersiveUIMode || !groups[3]) return;
+            if (show && PlaybackControlsController.Instance?.IsHandLocked == true) return;
+            if (settingsOverlay || !InMediaView || !isImmersiveUIMode || !groups[3] || ScreenToolsVisible) return;
             if (inFeed && ((swipeHidden && !allowWhenSwipeHidden) || (show && screenSwipeTracking))) return;
             if (!show) topBar?.videoProgressController?.CancelSliderInteraction();
             var bar = groups[3];
@@ -1239,6 +1358,7 @@ namespace ABPlayer
 #endif
             EnvironmentDockButton.Instance?.ClosePopup();
             LoungeMusicDockButton.Instance?.ClosePopup();
+            PlaybackControlsDockButton.Instance?.ClosePopup();
             if (open)
             {
 #if ABPLAYER_PICO
@@ -1247,46 +1367,40 @@ namespace ABPlayer
                 restoreChrome = ChromeVisible;
                 CancelScreenSwipe();
                 topBar?.CloseAllAdjustments();
+                if (CatalogHomeView.Instance?.Drawer?.CommentsOpen == true) CatalogHomeView.Instance.Drawer.Close();
             }
             ShowChrome(!open && restoreChrome, 0f);
         }
 
         public void ShowChrome(bool visible, float duration)
         {
-            visible &= !settingsOverlay;
+            bool handLocked = PlaybackControlsController.Instance?.IsHandLocked == true;
+            visible &= !settingsOverlay && !handLocked && !SceneryOnly;
             ChromeVisible = visible;
-            if (!visible) topBar?.videoProgressController?.CancelSliderInteraction();
+            bool showBar = ScreenToolsVisible && (!comicViewing || comicTopBarVisible) &&
+                (InMediaView || CatalogHomeView.Instance?.BrowserOpen != true);
+            if (!showBar) topBar?.videoProgressController?.CancelSliderInteraction();
             topbarFade.Stop(this);
-            for (int i = 0; i < groups.Length; i++)
-            {
-                if (!groups[i]) continue;
-                bool hideLeftRail = (photoViewing || comicViewing) && chrome[i] == LeftTabPanelTransform;
-                bool hideComicTopBar = comicViewing && !comicTopBarVisible && chrome[i] == TopbarTransform;
-                bool itemVisible = visible && !hideLeftRail && !hideComicTopBar;
-                groups[i].blocksRaycasts = groups[i].interactable = itemVisible;
-                bool handle = handleFades.ContainsKey(groups[i]);
-                if (handle) FadeHandle(groups[i], itemVisible || (positionController && positionController.IsHoveredHandle(groups[i])), duration);
-                foreach (var ray in surfaces[i])
-                    ray.enabled = !settingsOverlay && !hideLeftRail && !hideComicTopBar && (itemVisible || (handle && ray.transform == chrome[i]));
-            }
-            float from = ChromeAlpha;
-            float target = visible ? 1f : 0f;
-            float topBarTarget = (comicViewing && !comicTopBarVisible) ? 0f : target;
             var groupStarts = new float[groups.Length];
             var groupTargets = new float[groups.Length];
             for (int i = 0; i < groups.Length; i++)
             {
-                groupStarts[i] = groups[i] ? groups[i].alpha : from;
+                if (!groups[i]) continue;
                 bool hideLeftRail = (photoViewing || comicViewing) && chrome[i] == LeftTabPanelTransform;
-                bool hideComicTopBar = comicViewing && !comicTopBarVisible && chrome[i] == TopbarTransform;
-                groupTargets[i] = (hideLeftRail || hideComicTopBar) ? 0f : target;
+                bool handle = handleFades.ContainsKey(groups[i]);
+                bool itemVisible = chrome[i] == TopbarTransform ? showBar : visible && !hideLeftRail;
+                groupStarts[i] = groups[i].alpha;
+                groupTargets[i] = itemVisible ? 1f : 0f;
+                groups[i].blocksRaycasts = groups[i].interactable = itemVisible;
+                if (handle) FadeHandle(groups[i], !SceneryOnly && !handLocked && (itemVisible || (positionController && positionController.IsHoveredHandle(groups[i]))), duration);
+                foreach (var ray in surfaces[i])
+                    ray.enabled = !SceneryOnly && !settingsOverlay && !handLocked && (itemVisible || (handle && ray.transform == chrome[i]));
             }
+            float from = ChromeAlpha;
+            float target = visible ? 1f : 0f;
             // Drive TopBar alpha exclusively through topbarFade so PeekTopbar never races with ShowChrome fade.
             if (groups.Length > 3 && groups[3])
-            {
-                float barStart = groups[3].alpha;
-                topbarFade.Play(this, duration, t => groups[3].alpha = Mathf.Lerp(barStart, topBarTarget, t));
-            }
+                topbarFade.Play(this, duration, t => groups[3].alpha = Mathf.Lerp(groupStarts[3], groupTargets[3], t));
             fade.Play(this, duration, t =>
             {
                 ChromeAlpha = Mathf.Lerp(from, target, t);
@@ -1314,9 +1428,26 @@ namespace ABPlayer
 
         internal void RefreshHiddenHandles()
         {
-            if (ChromeVisible || !positionController) return;
+            if (SceneryOnly || ChromeVisible || !positionController || WindowPassthroughController.IsInputCaptured || PlaybackControlsController.Instance?.IsHandLocked == true) return;
             foreach (var pair in handleFades)
                 FadeHandle(pair.Key, positionController.IsHoveredHandle(pair.Key));
+        }
+
+        internal void OnHandLockChanged(bool locked)
+        {
+            if (locked)
+            {
+#if ABPLAYER_PICO
+                lastGazeScreenClickAt = float.NegativeInfinity;
+#endif
+                CancelScreenSwipe();
+                ResetTiltImmediate();
+                EnterImmersiveUIMode();
+            }
+            else
+            {
+                ShowChrome(ChromeVisible, 0.15f);
+            }
         }
     }
 }

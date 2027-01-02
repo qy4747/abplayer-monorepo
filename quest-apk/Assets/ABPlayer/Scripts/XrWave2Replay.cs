@@ -13,6 +13,9 @@ namespace ABPlayer
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         static void RegisterFlatPlayback()
         {
+#if ABPLAYER_PICO
+            RegisterExternalPreset("pico-ui", (host, home, player) => host.Wave2(home, player));
+#endif
             foreach (var name in new[] { "wave2-live", "wave2-repeat", "wave2-pc", "wave2-long", "wave2-parts", "wave2-seek" })
                 RegisterExternalPreset(name, (host, home, player) => host.Wave2(home, player));
         }
@@ -61,12 +64,23 @@ namespace ABPlayer
                     enabled=Enabled(), manager.ConversionMessage, manager.CurrentProjection, player.PositionMs });
 #endif
             }
-            void UpgradePcButton() => Press(home.Presentation.PlayControls, "升级 PC 3D");
+            IEnumerator UpgradePcButton()
+            {
+#if ABPLAYER_PICO
+                yield return Format("PC 3D 转换");
+#else
+                Press(home.Presentation.PlayControls, "升级 PC 3D");
+                yield break;
+#endif
+            }
             IEnumerator Format(string label)
             {
                 if (!popup.IsOpen) Press(home.Presentation.PlayControls, "格式");
                 yield return Frames(4);
                 Require(popup.IsOpen, "Closed spatial format popup");
+#if ABPLAYER_PICO
+                Press(popup.Front, "立体与 3D");
+#endif
                 Press(popup.Front, label);
                 if (popup.IsOpen) popup.Close();
             }
@@ -91,6 +105,66 @@ namespace ABPlayer
             }
             string Tag(string id, string value) => string.Join(((char)31).ToString(),
                 id, player.currentTrackedContentId, player.currentTrackedPlaySessionId, value);
+#if ABPLAYER_PICO
+            if (preset == "pico-ui")
+            {
+                IEnumerator Tap(Component root, string name)
+                {
+                    yield return Until("ready-" + name, () => root.GetComponentsInChildren<Button>()
+                        .Any(b => b.name == name && b.isActiveAndEnabled && b.IsInteractable()));
+                    Press(root, name);
+                }
+                IEnumerator Visit(Component root, string tab, string expected, string stage)
+                {
+                    yield return Tap(root, tab);
+                    yield return Frames(8);
+                    Require(root.GetComponentsInChildren<Button>().Any(b => b.name == expected),
+                        tab + " missing " + expected);
+                    yield return CaptureStep(stage);
+                }
+                var vm = Find<ViewModel>();
+                var settings = Find<SettingsPanelView>().versionCode.transform.parent.parent;
+                vm.SwitchToSettingsView();
+                yield return Visit(settings, "播放与画面", "OpenDepthCalibrationDemo", "ui-video");
+                yield return Visit(settings, "声音与环境", "SettingsSpatialEnvironment", "ui-sound");
+                yield return Visit(settings, "界面与手势", "ManageSidebarButton", "ui-input");
+                yield return Visit(settings, "兼容性和屏幕方向", "TogglePicoUiFlip", "ui-orientation");
+                yield return Visit(settings, "连接与账号", "SaveConnections", "ui-connection");
+                vm.NavigateBack();
+                yield return Until("settings-back", () => home.Grid.isActiveAndEnabled);
+                yield return StartClip(Clip("offline"), true);
+                manager.Pause();
+                var controls = home.Presentation.PlayControls;
+                var tools = controls.GetComponentsInChildren<Button>().Select(b => b.name).ToArray();
+                Require(tools.Contains("弹幕") && tools.Contains("色调") && !tools.Contains("更多") &&
+                    !tools.Contains("升级 PC 3D"), "PICO direct playback actions");
+                yield return CaptureStep("ui-primary");
+                var brightness = top.brightnessController;
+                yield return Click(brightness.brightnessButton, "ui-open-brightness");
+                yield return Until("ui-brightness-ready", () => brightness.HaloButton.isActiveAndEnabled &&
+                    Mathf.Abs(brightness.topBarBackGround.rect.width - BrightnessController.BrightnessModeTopBarWidth) < .5f);
+                yield return CaptureStep("ui-brightness");
+                yield return Click(brightness.backButton, "ui-close-brightness");
+                yield return Until("ui-brightness-closed", () => !brightness.HaloButton.gameObject.activeSelf &&
+                    Mathf.Abs(brightness.topBarBackGround.rect.width - BrightnessController.StandardTopBarWidth) < .5f);
+                yield return Tap(controls, "格式");
+                yield return Visit(popup.Front, "投影与视角", "重新识别", "ui-projection");
+                yield return Visit(popup.Front, "立体与 3D", "左右 3D", "ui-stereo");
+                yield return Visit(popup.Front, "透视与抠像", "ChromaKey_GreenScreen", "ui-keying");
+                top.CloseAllAdjustments();
+                yield return Tap(controls, "字幕");
+                var sub = top.SubtitlePopup.Front;
+                yield return Visit(sub, "字幕轨道", "刷新字幕", "ui-tracks");
+                yield return Visit(sub, "转写与翻译", "离线模型管理", "ui-asr");
+                yield return Visit(sub, "样式与位置", "字幕下移", "ui-style");
+                top.CloseAllAdjustments();
+                yield return Tap(controls, "色调");
+                yield return Visit(top.TonePopup.Front, "播放与增强", "超分_Anime4K", "ui-enhance");
+                yield return Visit(top.TonePopup.Front, "色彩与锐化", "锐化+", "ui-color");
+                Check("ui-playback-preserved", Frame());
+                yield break;
+            }
+#endif
             if (preset != "wave2-repeat")
             {
                 PlayerPrefs.DeleteKey(VideoPlayerManager.FlatPreferenceKey);
@@ -105,7 +179,7 @@ namespace ABPlayer
                 manager.Pause();
                 MainButton();
                 yield return Until("seek-device", Device, 16);
-                UpgradePcButton();
+                yield return UpgradePcButton();
                 yield return Until("seek-pc", Pc, 30);
                 var slider = top.videoProgressController;
                 string track = player.CurrentTrackId;
@@ -338,7 +412,7 @@ namespace ABPlayer
                 yield return Preview("avm-scrub-18", false);
                 Require(manager.SwitchPart(1), "Cannot return to AVM segment");
                 yield return Until("part-two-return-device", () => manager.CurrentFileId == 17 && Device(), 24);
-                UpgradePcButton();
+                yield return UpgradePcButton();
                 yield return Until("part-two-return", () => manager.CurrentFileId == 17 && Pc(), 24);
                 Check("3D-14-local/13", repo.FindJob(partTwo.Id).Retained);
                 yield return StartClip(new CatalogMedia { Source = "bilibili", Uri = "https://www.bilibili.com/video/BV1p1a1n0001", Title = "Parts" });
@@ -370,7 +444,7 @@ namespace ABPlayer
             yield return StartClip(queued);
             MainButton();
             yield return Until("device-before-pc", Device);
-            UpgradePcButton();
+            yield return UpgradePcButton();
             yield return Until("submitted", () => repo.Find(queued)?.Active == true);
             yield return Until("device-during-conversion", Device);
             Check("3D-02", Enabled() && Device());
@@ -405,7 +479,7 @@ namespace ABPlayer
                 yield return StartClip(queued);
                 MainButton();
                 yield return Until("concurrent", Device, 15);
-                UpgradePcButton();
+                yield return UpgradePcButton();
                 yield return Until("conversion-monitored", () => manager.IsConverting);
                 Check("3D-04", manager.IsConverting);
                 yield return ChangeFault(origin, "finish-queued");
@@ -426,7 +500,7 @@ namespace ABPlayer
                 Check("3D-23-cache", Mono() && !Enabled());
                 MainButton();
                 yield return Until("manual-device-before-cache", Device, 15);
-                UpgradePcButton();
+                yield return UpgradePcButton();
                 yield return Until("manual-cache", Pc, 20);
                 MainButton();
                 yield return Until("cache-off", Mono, 20);

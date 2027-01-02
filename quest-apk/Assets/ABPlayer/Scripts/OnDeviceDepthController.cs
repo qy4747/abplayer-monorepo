@@ -52,6 +52,17 @@ namespace ABPlayer
         public const int PicoSharpnessSharp = 2;
         public const int PicoSharpnessCount = 3;
         public const string PicoDepthSharpnessPrefsKey = "ABPlayer.Pico.DepthSharpness.v1";
+        public const string PicoUseNativeMono2StereoPrefsKey = "ABPlayer.Pico.UseNativeMono2Stereo.v1";
+
+        public static bool PicoUseNativeMono2Stereo
+        {
+            get => PlayerPrefs.GetInt(PicoUseNativeMono2StereoPrefsKey, 1) != 0;
+            set
+            {
+                PlayerPrefs.SetInt(PicoUseNativeMono2StereoPrefsKey, value ? 1 : 0);
+                PlayerPrefs.Save();
+            }
+        }
 
         public static readonly string[] PicoSharpnessShortLabels =
         {
@@ -81,9 +92,11 @@ namespace ABPlayer
 #if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
         public const int MaxRingRgbWidth = 3840;
         public const int MaxRingRgbHeight = 2160;
-        // The translated ARM player has no device GPU delegate. Physical PICO devices still try GPU first.
-        static int AndroidGpu => MyVulkanSurfacePlugin.Instance && MyVulkanSurfacePlugin.Instance.IsPicoEmulator() ? 0 : 1;
-        static int AndroidWorkers => AndroidGpu == 0 ? 1 : Mathf.Clamp(SystemInfo.processorCount, 1, 6);
+        // Leave the first-generation XR2 GPU available for drawing the stereo pair.
+        static int AndroidGpu => PicoDevice.Platform == HeadsetPlatformId.Pico4 ||
+            (MyVulkanSurfacePlugin.Instance && MyVulkanSurfacePlugin.Instance.IsPicoEmulator()) ? 0 : 1;
+        static int AndroidWorkers => PicoDevice.Platform == HeadsetPlatformId.Pico4 ? 3 :
+            AndroidGpu == 0 ? 1 : Mathf.Clamp(SystemInfo.processorCount, 1, 6);
 #else
         public const int MaxRingRgbWidth = 1280;
         public const int MaxRingRgbHeight = 720;
@@ -327,6 +340,23 @@ namespace ABPlayer
 
         public float TargetInferenceHz { get; set; } = DefaultInferenceHz;
         public float StereoStrength { get; private set; } = DefaultStereoStrength;
+        // Only an explicit click in a live native video session can select the old maximum.
+        public bool PicoExtreme { get; private set; }
+        public bool CanSelectPicoExtreme => UsingAndroidNativeOverlay && HasValidDepth &&
+            ActiveBackendName == "PicoMono2Stereo";
+        public string StereoStrengthLabel => PicoExtreme ? "极限" : $"{StereoStrength * 100f:0.00}%";
+
+        public void SetPicoExtreme(bool enabled)
+        {
+#if ABPLAYER_PICO
+            if (enabled == PicoExtreme || (enabled && !CanSelectPicoExtreme)) return;
+            var player = MyVulkanSurfacePlugin.Instance;
+            if (Application.isPlaying && (!player || player.OnDeviceDepth != this ||
+                !player.SetPicoNativeExtreme(enabled))) return;
+            PicoExtreme = enabled;
+            StateChanged?.Invoke();
+#endif
+        }
         public float Convergence { get; private set; } = DefaultConvergence;
         public float DepthContrast { get; private set; } = DefaultDepthContrast;
         public float AdaptiveContrast { get; private set; } = DefaultAdaptiveContrast;
@@ -335,7 +365,7 @@ namespace ABPlayer
         public bool EdgeBlendEnabled { get; private set; } = DefaultEdgeBlendEnabled;
         public float DepthMix => currentDepthMix;
 
-        public bool IsAllDefaults =>
+        public bool IsAllDefaults => !PicoExtreme &&
             Mathf.Abs(StereoStrength - DefaultStereoStrength) < 0.0002f &&
             Mathf.Abs(Convergence - DefaultConvergence) < 0.002f &&
             Mathf.Abs(DepthContrast - DefaultDepthContrast) < 0.005f &&
@@ -596,6 +626,8 @@ namespace ABPlayer
 
         public void SyncAndroidNativeState(bool active, bool ready, string backend, string profile, string error)
         {
+            // A new native session always starts on the saved ordinary strength.
+            PicoExtreme = false;
             UsingAndroidNativeOverlay = active;
             IsActive = active;
             HasValidDepth = active && ready;
@@ -635,12 +667,14 @@ namespace ABPlayer
 
         public bool MatchesPreset(OnDeviceDepthPreset preset)
         {
+            if (PicoExtreme) return false;
             GetPresetValues(preset, out float s, out float c);
             return Mathf.Abs(StereoStrength - s) < 0.0006f && Mathf.Abs(DepthContrast - c) < 0.03f;
         }
 
         public string ActivePresetSummaryLabel()
         {
+            if (PicoExtreme) return "极限";
             if (MatchesPreset(OnDeviceDepthPreset.Comfort)) return "舒适";
             if (MatchesPreset(OnDeviceDepthPreset.Standard)) return "标准";
             if (MatchesPreset(OnDeviceDepthPreset.Strong)) return "强烈";
@@ -649,6 +683,7 @@ namespace ABPlayer
 
         public void ApplyPreset(OnDeviceDepthPreset preset, bool persist = true)
         {
+            SetPicoExtreme(false);
             GetPresetValues(preset, out float targetStrength, out float targetContrast);
             bool changed = Mathf.Abs(StereoStrength - targetStrength) >= 0.0001f ||
                            Mathf.Abs(DepthContrast - targetContrast) >= 0.001f;
@@ -663,6 +698,7 @@ namespace ABPlayer
         public void SetStereoStrength(float strength, bool persist = true)
         {
             if (!float.IsFinite(strength)) return;
+            SetPicoExtreme(false);
             float clamped = Mathf.Clamp(strength, MinStereoStrength, MaxStereoStrength);
             if (Mathf.Abs(clamped - StereoStrength) < 0.0001f) return;
             StereoStrength = clamped;
@@ -736,6 +772,7 @@ namespace ABPlayer
 
         public void ResetAllSettings(bool persist = true)
         {
+            SetPicoExtreme(false);
             StereoStrength = DefaultStereoStrength;
             Convergence = DefaultConvergence;
             DepthContrast = DefaultDepthContrast;

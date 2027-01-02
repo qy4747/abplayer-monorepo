@@ -34,18 +34,18 @@ namespace ABPlayer.FieldDebug
             if (build.GetStatic<string>("MODEL") != "B3110") return;
             var probe = root.gameObject.AddComponent<PicoColourProbe>();
             probe.feedback = status;
-            Button Control(string title,float x,Action click)
+            Button Control(string title,float x,float w,Action click)
             {
-                var button = CatalogWidgets.PillButton(root,title,click,style,false,false,19f);
+                var button = CatalogWidgets.PillButton(root,title,click,style,false,false,18f);
                 var rect = (RectTransform)button.transform;
                 rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(.5f,.5f);
-                rect.anchoredPosition = new Vector2(x,-365);
-                rect.sizeDelta = new Vector2(170,48);
+                rect.anchoredPosition = new Vector2(x,140f);
+                rect.sizeDelta = new Vector2(w,62f);
                 return button;
             }
-            probe.run = Control("单测色温",610,probe.StartProbe);
-            probe.changed = Control("有变色",610,() => probe.Report(true));
-            probe.unchanged = Control("无变色",800,() => probe.Report(false));
+            probe.run = Control("单测色温",-138f,284f,probe.StartProbe);
+            probe.changed = Control("有变色",-148f,264f,() => probe.Report(true));
+            probe.unchanged = Control("无变色",144f,264f,() => probe.Report(false));
             probe.changed.gameObject.SetActive(false);
             probe.unchanged.gameObject.SetActive(false);
         }

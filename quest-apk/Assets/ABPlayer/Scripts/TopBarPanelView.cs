@@ -27,7 +27,8 @@ namespace ABPlayer
         private IDisposable _feedSub;
         private IDisposable _viewSub;
         PlaybackToolbar toolbar;
-        internal bool Adjusting => toolbar?.AdjustingTone==true || toolbar?.AdjustingFormat==true || toolbar?.AdjustingDepthCalibration==true || toolbar?.AdjustingSubtitle==true || toolbar?.AdjustingDanmaku==true || toolbar?.AdjustingParts==true || (brightnessController && brightnessController.brightnessMode);
+        internal bool Adjusting =>
+            toolbar?.AdjustingTone==true || toolbar?.AdjustingFormat==true || toolbar?.AdjustingDepthCalibration==true || toolbar?.AdjustingSubtitle==true || toolbar?.AdjustingDanmaku==true || toolbar?.AdjustingParts==true || PlaybackControlsDockButton.Instance?.IsPopupOpen == true || (brightnessController && brightnessController.brightnessMode);
         public PlaybackTonePopup TonePopup => toolbar?.TonePopup;
         public PlaybackFormatPopup FormatPopup => toolbar?.FormatPopup;
         public PlaybackDepthCalibrationPopup DepthCalibrationPopup => toolbar?.DepthCalibrationPopup;
@@ -56,6 +57,10 @@ namespace ABPlayer
         internal void TogglePartsPopup(Transform customAnchor = null, bool placeAbove = false) =>
             toolbar?.SetPartsMenu(!(toolbar?.AdjustingParts == true), customAnchor, placeAbove);
         internal void ClosePartsPopup() => toolbar?.SetPartsMenu(false);
+#if ABPLAYER_PICO
+        internal void ReactWithHand(HandAction action, Vector3 tip) => toolbar?.ReactWithHand(action, tip);
+#endif
+
         internal void ShowFeedback(string message, float seconds = 2.4f, bool peekInImmersive = false,
             float meter01 = -1f, float meterOrigin01 = -1f)
         {
@@ -222,6 +227,7 @@ namespace ABPlayer
         {
             if (EnvironmentDockButton.Instance?.ClosePopup() == true) return true;
             if (LoungeMusicDockButton.Instance?.ClosePopup() == true) return true;
+            if (PlaybackControlsDockButton.Instance?.ClosePopup() == true) return true;
             if (toolbar?.AdjustingParts==true) { toolbar.SetPartsMenu(false); return true; }
             if (toolbar?.AdjustingDanmaku==true) { toolbar.SetDanmakuMenu(false); return true; }
             if (toolbar?.AdjustingSubtitle==true) { toolbar.SetSubtitleMenu(false); return true; }
@@ -236,6 +242,7 @@ namespace ABPlayer
         {
             EnvironmentDockButton.Instance?.ClosePopup();
             LoungeMusicDockButton.Instance?.ClosePopup();
+            PlaybackControlsDockButton.Instance?.ClosePopup();
             if (toolbar?.AdjustingParts == true) toolbar.SetPartsMenu(false);
             if (toolbar?.AdjustingDanmaku == true) toolbar.SetDanmakuMenu(false);
             if (toolbar?.AdjustingSubtitle == true) toolbar.SetSubtitleMenu(false);
@@ -248,6 +255,7 @@ namespace ABPlayer
         internal void CloseFlatOnlyAdjustments()
         {
             if (brightnessController && brightnessController.brightnessMode) brightnessController.ToggleBrightnessMode();
+            if (CatalogHomeView.Instance?.Drawer?.CommentsOpen == true) CatalogHomeView.Instance.Drawer.Close();
         }
 
         /// <summary>

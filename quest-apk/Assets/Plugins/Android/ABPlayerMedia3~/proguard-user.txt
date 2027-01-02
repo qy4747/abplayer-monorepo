@@ -1,10 +1,13 @@
 # Unity calls public methods by name. The native renderer returns ImageReader leases by id.
--keep class com.abplayer.xr.PlayerAPI { public *; private native <methods>; }
+-keep class com.abplayer.xr.PlayerAPI { public *; private native <methods>; static native <methods>; }
 -keepclassmembers class com.abplayer.xr.PlayerAPI {
     public void SetPlaybackSpeed(float);
     public void SetUnityRgbOutput(boolean, boolean, int, int);
     public void SetOnDevice3DEnabled(boolean, boolean, float, float);
     public void SetOnDevice3DParams(float, float);
+    public void SetOnDevice3DSharpness(int);
+    public void SetPicoMono2StereoEnabled(boolean);
+    public void SetPicoMono2StereoExtreme(boolean);
     public void SetOnDevice3DAdvancedParams(float, float, float, float, boolean, boolean, boolean);
     public void NotifyOnDevice3DDiscontinuity();
     public java.lang.String GetOnDevice3DStatus();
@@ -12,8 +15,15 @@
     public byte[] InferMono2StereoPhoto(byte[], int, int, float);
     public void ClearFlatOVRSurface();
     public void SetVideoEnhanceConfig(int, float);
+    public void SetVideoEnhanceConfig(int, float, int, int);
+    public java.lang.String GetVideoEnhanceStatus();
+    public int GetRenderedEnhancement();
     public void RefreshDisplayTiming();
+    public void RefreshDisplayTiming(float);
     public int GetThermalStatus();
+    public void SetPanoVerticalOffset(float);
+    public void SetChromaKeyConfig(int, float, float, float);
+    public void SetStereoEyeSwap(boolean);
 }
 -keep class com.abplayer.xr.NativeDepthPipeline { private static native <methods>; }
 -keep,allowoptimization class com.abplayer.xr.HardwareFrames
@@ -35,7 +45,10 @@
 -keep,allowoptimization class com.abplayer.xr.MusicScoreAnalyzer
 -keep class com.abplayer.xr.DeviceMediaBridge { public static *; }
 -keep,allowoptimization class com.abplayer.xr.VideoOutput
+-keep,allowoptimization class com.abplayer.xr.VfiFrameRing
 -keep,allowoptimization class com.abplayer.xr.NativeVideoEnhancePipeline
+-keep,allowoptimization class com.abplayer.xr.Anime4kEngine
+-keep,allowoptimization class com.abplayer.xr.Anime4kShaders
 -keep,allowoptimization class com.abplayer.xr.SpatialAudioProcessor
 -keep,allowoptimization class com.abplayer.xr.SpatialDsp
 -keep class com.abplayer.xr.OutputProbe { public *; }

@@ -38,7 +38,7 @@ PRESETS = ("motion", "tour", "left", "hand", "avm-only", "avm", "formats", "pres
            "blocked-ray", "faults", "player-contract", "stage3", "depth-timing", "wave2-live", "wave2-repeat",
            "wave2-pc", "wave2-parts", "wave2-seek", "wave2-long", "pico-depth", "pico-space",
            "pico-scenes", "pico-visuals", "pico-input", "pico-input-switch", "pico-hand-drag", "pico-controller", "pico-photos", "pico-bili",
-           "pico-loopback", "pico-gpu")
+           "pico-loopback", "pico-gpu", "pico-ui")
 DEFAULT = ("motion", "avm-only", "tour", "left", "hand", "avm", "formats", "player-contract")
 SCENES = {"scene-obsidian-lake", "scene-lecture-301", "scene-passthrough",
           "scene-mist-meadow", "scene-mist-meadow-wheat", "scene-screening-room"}

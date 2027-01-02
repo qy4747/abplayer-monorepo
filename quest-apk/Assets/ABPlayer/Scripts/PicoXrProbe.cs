@@ -62,7 +62,16 @@ public sealed class PicoXrProbe
             q.sizeLeft.x != q.sizeRight.x || q.sizeLeft.y != q.sizeRight.y ||
             (Position(q.poseLeft) - Position(q.poseRight)).sqrMagnitude > 1e-10f ||
             Rotation(q.poseLeft) != Rotation(q.poseRight)) return false;
-        if (packing == 1) return q.header.useImageRect == 0;
+        if (packing == 1)
+        {
+            if (q.header.useImageRect == 0) return true;
+            var ml = q.header.imageRectLeft;
+            var mr = q.header.imageRectRight;
+            return width > 0 && height > 0 &&
+                ml.x == 0 && ml.y == 0 && mr.x == 0 && mr.y == 0 &&
+                ml.width == mr.width && ml.width * 2 == width &&
+                ml.height == height && mr.height == height;
+        }
         var l = q.header.imageRectLeft;
         var r = q.header.imageRectRight;
         return packing == 2 && q.header.useImageRect == 1 && width > 0 && height > 0 &&
@@ -137,6 +146,8 @@ public sealed class PicoXrProbe
         if (!ValidAs(2) || ValidAs(1)) throw new InvalidOperationException("Bad stereo split");
         q.header.imageRectRight.x--;
         if (ValidAs(2)) throw new InvalidOperationException("Eye image overlap undetected");
+        q.header.imageRectRight = q.header.imageRectLeft;
+        if (!ValidAs(1) || ValidAs(2)) throw new InvalidOperationException("Bad mono-half shared quad");
         Debug.Log("[ABPlayerPICO] Mono/SBS quad checks and injected faults passed");
     }
 #endif

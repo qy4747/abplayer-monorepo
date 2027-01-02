@@ -15,8 +15,8 @@ namespace ABPlayer
     [DefaultExecutionOrder(116)]
     public sealed class PicoExternalSurfaceLayer : MonoBehaviour
     {
-        public int externalSurfaceWidth = 1920;
-        public int externalSurfaceHeight = 1080;
+        public int externalSurfaceWidth = CatalogHomeView.BrowserSurfaceWidth;
+        public int externalSurfaceHeight = CatalogHomeView.BrowserSurfaceHeight;
         public int compositionDepth = -4;
         public Vector4 colorScale = Vector4.one;
         public Vector4 colorOffset;
@@ -41,10 +41,12 @@ namespace ABPlayer
         int submitErrors;
         int lastFrame = -1;
         int lastRenderCallback = -1;
+        int lateUpdatedFrame = -1;
         double deadline;
 
         void OnEnable()
         {
+            lateUpdatedFrame = -1;
             if (Application.platform != RuntimePlatform.Android) return;
             deadline = 0;
             failed = reportedSubmission = false;
@@ -118,19 +120,24 @@ namespace ABPlayer
             catch (Exception e) { Reject(e.Message); }
         }
 
-        [BeforeRenderOrder(150)]
-        void BeforeRender() => Render(Camera.main);
+        [BeforeRenderOrder(175)]
+        void BeforeRender()
+        {
+            if (lateUpdatedFrame != Time.frameCount) return;
+            Render(Camera.main);
+        }
         void RenderSrp(UnityEngine.Rendering.ScriptableRenderContext context, Camera camera) => Render(camera);
 
         void LateUpdate()
         {
+            lateUpdatedFrame = Time.frameCount;
             if (pendingSurface != IntPtr.Zero && Time.frameCount - lastRenderCallback > 2)
                 Submit(Camera.main);
         }
 
         void Render(Camera camera)
         {
-            if (!camera || camera != Camera.main) return;
+            if (!camera || camera != Camera.main || lateUpdatedFrame != Time.frameCount) return;
             lastRenderCallback = Time.frameCount;
             Submit(camera);
         }
@@ -212,6 +219,7 @@ namespace ABPlayer
 
         void OnDisable()
         {
+            lateUpdatedFrame = -1;
             Application.onBeforeRender -= BeforeRender;
             Camera.onPreRender -= Render;
             UnityEngine.Rendering.RenderPipelineManager.beginCameraRendering -= RenderSrp;

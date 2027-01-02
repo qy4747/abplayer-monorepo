@@ -26,15 +26,30 @@ namespace ABPlayer
             public readonly string CacheUrl;
             public readonly string RawUrl;
             public readonly CatalogMedia Cloud;
+#if ABPLAYER_PICO
+            public bool IsAvatar => Cloud == null && CacheUrl.IndexOf(".hdslb.com/bfs/face/", System.StringComparison.OrdinalIgnoreCase) >= 0;
+#endif
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            public readonly double BoundAt;
+#endif
             public PendingLoad(string cacheUrl, string rawUrl, CatalogMedia cloud)
             {
                 CacheUrl = cacheUrl;
                 RawUrl = rawUrl;
                 Cloud = cloud;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                BoundAt = Time.realtimeSinceStartupAsDouble;
+#endif
             }
         }
         readonly HashSet<string> loading = new();
         readonly Queue<PendingLoad> queue = new();
+#if ABPLAYER_PICO
+        static BilibiliCoverStore disk;
+        readonly Queue<PendingLoad> avatars = new();
+        readonly List<PendingLoad> nextRow = new(5);
+        int nextIndex, readyCovers;
+#endif
         readonly Dictionary<string, float> failedUntil = new();
         readonly List<RawImage> deadTargets = new();
         long totalBytes;
@@ -43,7 +58,7 @@ namespace ABPlayer
         internal int ActiveLoads => activeLoads;
 #endif
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
-        internal int DebugQueue => queue.Count;
+        internal int DebugQueue => queue.Count + avatars.Count;
         internal int DebugLoads => activeLoads;
         internal int DebugTextures => textures.Count;
 #endif
@@ -94,7 +109,57 @@ namespace ABPlayer
         {
             foreach (var pair in targets)
                 if (pair.Value.CacheUrl == url && pair.Key && pair.Key.isActiveAndEnabled) return true;
+#if ABPLAYER_PICO
+            foreach (var item in nextRow)
+                if (item.CacheUrl == url) return true;
+#endif
             return false;
+        }
+
+#if ABPLAYER_PICO
+        internal void CancelPrefetch()
+        {
+            nextRow.Clear();
+            nextIndex = 0;
+        }
+
+        internal void PrefetchRow(List<CatalogMedia> items, int start, int columns)
+        {
+            CancelPrefetch();
+            if (items == null || !Application.isPlaying) return;
+            for (int i = start; i < items.Count && i < start + columns; i++)
+            {
+                var media = items[i];
+                if (media?.Source != "bilibili" || media.Group != null) continue;
+                string raw = BilibiliClient.NormalizeImageUrl(media.Cover);
+                string key = ResizeBilibiliThumbnailUrl(raw);
+                if (!BilibiliCoverStore.Eligible(key) || textures.ContainsKey(key)) continue;
+                nextRow.Add(new PendingLoad(key, raw, null));
+            }
+            PumpQueue();
+        }
+#endif
+
+        void Enqueue(PendingLoad item)
+        {
+#if ABPLAYER_PICO
+            if (item.IsAvatar)
+            {
+                avatars.Enqueue(item);
+                return;
+            }
+#endif
+            queue.Enqueue(item);
+        }
+
+        void ClearQueue()
+        {
+            queue.Clear();
+#if ABPLAYER_PICO
+            avatars.Clear();
+            readyCovers = 0;
+            CancelPrefetch();
+#endif
         }
 
         static bool IsBilibiliImageHost(string url)
@@ -138,7 +203,7 @@ namespace ABPlayer
             }
         }
 
-        static string ResizeBilibiliThumbnailUrl(string url)
+        internal static string ResizeBilibiliThumbnailUrl(string url)
         {
             if (string.IsNullOrEmpty(url) || url.IndexOf('@') >= 0 || url.IndexOf('?') >= 0 || url.IndexOf('#') >= 0)
                 return url;
@@ -164,7 +229,12 @@ namespace ABPlayer
             if (dot < 0 || dot >= path.Length - 1) return url;
             string ext = path.Substring(dot).ToLowerInvariant();
             if (ext != ".jpg" && ext != ".jpeg" && ext != ".png") return url;
-            int width = path.IndexOf("/bfs/face/", System.StringComparison.OrdinalIgnoreCase) >= 0 ? 160 : 672;
+#if ABPLAYER_PICO
+            const int coverWidth = 960;
+#else
+            const int coverWidth = 672;
+#endif
+            int width = path.IndexOf("/bfs/face/", System.StringComparison.OrdinalIgnoreCase) >= 0 ? 160 : coverWidth;
             string outExt = ext == ".png" ? ".png" : ".jpg";
             return url + "@" + width + "w" + outExt;
         }
@@ -173,11 +243,7 @@ namespace ABPlayer
         {
             if (!target) return;
             string rawUrl = BilibiliClient.NormalizeImageUrl(url);
-#if ABPLAYER_PICO
-            string cacheUrl = rawUrl;
-#else
             string cacheUrl = ResizeBilibiliThumbnailUrl(rawUrl);
-#endif
             if (++bindCounter >= 32 || targets.Count > 128)
             {
                 bindCounter = 0;
@@ -196,13 +262,16 @@ namespace ABPlayer
             if (placeholder) placeholders[target] = placeholder;
             else placeholders.Remove(target);
             var image = Get(cacheUrl);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            if (image) FieldDebug.PicoFieldTrace.Current?.CoverMemoryHit();
+#endif
             Set(target, image ? image : placeholder ? placeholder : Texture2D.grayTexture);
             if (!image && !string.IsNullOrEmpty(cacheUrl) && Application.isPlaying && network && network.isActiveAndEnabled)
             {
                 if (failedUntil.TryGetValue(cacheUrl, out float retryAt) && Time.unscaledTime < retryAt) return;
                 if (loading.Add(cacheUrl))
                 {
-                    queue.Enqueue(pending);
+                    Enqueue(pending);
                     PumpQueue();
                 }
             }
@@ -242,17 +311,27 @@ namespace ABPlayer
             }
         }
 
+        bool CanStart => activeLoads < MaxConcurrentLoads && (queue.Count > 0
+#if ABPLAYER_PICO
+            || avatars.Count > 0 || (nextIndex < nextRow.Count && activeLoads < 2)
+#endif
+        );
+
         // Recycled cards or freshly opened playlists can request dozens of covers in one layout pass.
         // Pace request dispatch smoothly across frames so main-thread UI and VR frame times stay flat.
         IEnumerator PumpPaced(int version)
         {
             try
             {
-                while (queue.Count > 0 && activeLoads < MaxConcurrentLoads)
+                while (CanStart)
                 {
                     yield return null;
                     if (generation != version || !network || !network.isActiveAndEnabled) yield break;
-                    StartQueued(Scrolling ? 2 : 3);
+#if ABPLAYER_PICO
+                    StartQueued(Scrolling ? 1 : 2);
+#else
+                    StartQueued(3);
+#endif
                 }
             }
             finally
@@ -263,8 +342,7 @@ namespace ABPlayer
 
         void PumpQueue()
         {
-            if (!network || !network.isActiveAndEnabled || queue.Count == 0 ||
-                activeLoads >= MaxConcurrentLoads || pacedGeneration == generation) return;
+            if (!network || !network.isActiveAndEnabled || !CanStart || pacedGeneration == generation) return;
             // Bind runs once per card. Wait for the whole layout pass before spending a frame's budget.
             pacedGeneration = generation;
             network.StartCoroutine(PumpPaced(generation));
@@ -272,9 +350,24 @@ namespace ABPlayer
 
         void StartQueued(int budget)
         {
-            while (budget > 0 && activeLoads < MaxConcurrentLoads && queue.Count > 0)
+            while (budget > 0 && CanStart)
             {
-                var item = queue.Dequeue();
+                PendingLoad item;
+#if ABPLAYER_PICO
+                bool speculative = queue.Count == 0 && avatars.Count == 0;
+                if (speculative)
+                {
+                    // Reserve the URL only at dispatch so a real bind always goes first.
+                    item = nextRow[nextIndex++];
+                    if (textures.ContainsKey(item.CacheUrl) ||
+                        (failedUntil.TryGetValue(item.CacheUrl, out float retry) && Time.unscaledTime < retry) ||
+                        !loading.Add(item.CacheUrl)) continue;
+                }
+                else item = (queue.Count > 0 ? queue : avatars).Dequeue();
+#else
+                const bool speculative = false;
+                item = queue.Dequeue();
+#endif
                 string nextUrl = item.CacheUrl;
                 // A queued URL may outlive its drawer, filter or recycled card. Other visible
                 // consumers can still share the download; otherwise release the dedup slot.
@@ -286,9 +379,9 @@ namespace ABPlayer
                 activeLoads++;
                 budget--;
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
-                FieldDebug.PicoFieldTrace.Current?.CoverStart();
+                FieldDebug.PicoFieldTrace.Current?.CoverStart(speculative);
 #endif
-                network.StartCoroutine(Load(item, generation, trimEpoch));
+                network.StartCoroutine(Load(item, generation, trimEpoch, speculative));
             }
         }
 
@@ -334,19 +427,16 @@ namespace ABPlayer
             return true;
         }
 
+        static UnityWebRequest TextureRequest(string url)
+        {
+            var options = DownloadedTextureParams.Default;
+            options.readable = false; options.mipmapChain = true;
+            return UnityWebRequestTexture.GetTexture(url, options);
+        }
+
         UnityWebRequest CreateRequest(string url, CatalogMedia cloud, bool includeBiliReferer, bool rawBytes, out bool isBiliImage)
         {
-            UnityWebRequest request;
-            if (rawBytes)
-            {
-                request = UnityWebRequest.Get(url);
-            }
-            else
-            {
-                var options = DownloadedTextureParams.Default;
-                options.readable = false; options.mipmapChain = true;
-                request = UnityWebRequestTexture.GetTexture(url, options);
-            }
+            var request = rawBytes ? UnityWebRequest.Get(url) : TextureRequest(url);
             try
             {
                 string token = cloud == null ? network.Connections.TokenForRequest(network.avmOrigin, url) : "";
@@ -528,7 +618,7 @@ namespace ABPlayer
 
 #endif
 
-        IEnumerator Load(PendingLoad pending, int version, int loadTrimEpoch)
+        IEnumerator Load(PendingLoad pending, int version, int loadTrimEpoch, bool speculative)
         {
             string url = pending.CacheUrl;
             string rawFallbackUrl = pending.RawUrl;
@@ -542,6 +632,9 @@ namespace ABPlayer
             bool triedReferer = false;
             bool unityFallback = false;
             bool releasedSlot = false;
+#if ABPLAYER_PICO
+            bool checkedDisk = false;
+#endif
             try
             {
                 for (int attempt = 0; attempt < 3 && !string.IsNullOrEmpty(requestUrl); attempt++)
@@ -569,8 +662,31 @@ namespace ABPlayer
 
                     long responseCode = 0;
                     byte[] rawData = null;
+#if ABPLAYER_PICO
+                    bool fromDisk = false;
+#endif
                     try
                     {
+#if ABPLAYER_PICO
+                        // Check only after CreateRequest has ruled out authenticated origins.
+                        if (isBiliImage && !checkedDisk && BilibiliCoverStore.Eligible(url))
+                        {
+                            checkedDisk = true;
+                            disk ??= new BilibiliCoverStore(Application.temporaryCachePath);
+                            while (!disk.Indexed.IsCompleted) yield return null;
+                            if (version != generation || !HasDemand(url)) { canceledRetry = true; break; }
+                            string cached = disk.Lookup(url);
+                            if (cached != null)
+                            {
+                                request.Dispose();
+                                request = TextureRequest(cached);
+                                fromDisk = true;
+                            }
+                        }
+#if ABPLAYER_FIELD_DEBUG
+                        if (!fromDisk && isBiliImage) FieldDebug.PicoFieldTrace.Current?.CoverWeb();
+#endif
+#endif
                         var operation = request.SendWebRequest();
                         if (cloud == null) yield return operation;
                         else while (!operation.isDone)
@@ -595,9 +711,18 @@ namespace ABPlayer
                             }
                             else
                             {
-                                // Always cap main-thread texture handoff to 1 per frame (both static open and scroll).
+                                // A completed cover must not wait behind a burst of ready avatars.
+#if ABPLAYER_PICO
+                                bool urgent = isBiliImage && !pending.IsAvatar && !speculative;
+                                if (urgent) readyCovers++;
+                                while (version == generation && (lastTextureFrame == Time.frameCount ||
+                                    (isBiliImage && !urgent && readyCovers > 0)))
+                                    yield return null;
+                                if (urgent && version == generation) readyCovers--;
+#else
                                 while (version == generation && lastTextureFrame == Time.frameCount)
                                     yield return null;
+#endif
                                 if (version != generation) break;
                                 if (!HasDemand(url)) { canceledRetry = true; break; }
                                 lastTextureFrame = Time.frameCount;
@@ -609,8 +734,15 @@ namespace ABPlayer
                                 image = DownloadHandlerTexture.GetContent(request);
                                 ok = image != null;
                                 RecordCoverUploadMs(start, unityFallback);
+#if ABPLAYER_PICO
+                                if (ok && checkedDisk && !fromDisk && isBiliImage && request.url == url &&
+                                    request.downloadedBytes <= BilibiliCoverStore.MaxImageBytes &&
+                                    BilibiliCoverStore.Cacheable(request.GetResponseHeader("Cache-Control")))
+                                    _ = disk.Save(url, request.downloadHandler.data);
+#endif
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
                                 if (ok) trace?.CoverReady(traceStart, image.width, image.height);
+                                if (ok && fromDisk) trace?.CoverDiskHit();
 #endif
                             }
                         }
@@ -620,6 +752,10 @@ namespace ABPlayer
                         request.Dispose();
                     }
 
+#if ABPLAYER_PICO
+                    // Android can evict cached files independently. Preserve all network retries.
+                    if (fromDisk && !ok) { attempt--; continue; }
+#endif
 #if UNITY_ANDROID && !UNITY_EDITOR
                     if (useOffThreadDecode && rawData != null && rawData.Length > 0 && version == generation)
                     {
@@ -720,7 +856,7 @@ namespace ABPlayer
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
                     FieldDebug.PicoFieldTrace.Current?.CoverFailed();
 #endif
-                    failedUntil[url] = Time.unscaledTime + FailureRetryDelaySeconds;
+                    if (!speculative) failedUntil[url] = Time.unscaledTime + FailureRetryDelaySeconds;
                 }
                 PumpQueue();
                 yield break;
@@ -747,7 +883,13 @@ namespace ABPlayer
             foreach (var binding in targets)
             {
                 if (!binding.Key) deadTargets.Add(binding.Key);
-                else if (binding.Value.CacheUrl == url) Set(binding.Key, image);
+                else if (binding.Value.CacheUrl == url)
+                {
+                    Set(binding.Key, image);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                    if (image.width >= 400) FieldDebug.PicoFieldTrace.Current?.CoverShown(binding.Value.BoundAt);
+#endif
+                }
             }
             for (int i = 0; i < deadTargets.Count; i++)
             {
@@ -783,6 +925,9 @@ namespace ABPlayer
 
         public void TrimUnused()
         {
+#if ABPLAYER_PICO
+            CancelPrefetch();
+#endif
             trimEpoch++;
             PruneDeadTargets();
             bool evictedAny = false;
@@ -818,7 +963,7 @@ namespace ABPlayer
             generation++;
             activeLoads = 0;
             loading.Clear();
-            queue.Clear();
+            ClearQueue();
 
             var toRemove = textures.Keys.Where(u => MatchesOriginPrefix(prefix, u)).ToList();
             for (int i = 0; i < toRemove.Count; i++)
@@ -855,7 +1000,7 @@ namespace ABPlayer
                     if (!originStillActive && MatchesOriginPrefix(prefix, u)) continue;
                     if (textures.ContainsKey(u)) continue;
                     if (failedUntil.TryGetValue(u, out float retryAt) && Time.unscaledTime < retryAt) continue;
-                    if (loading.Add(u)) queue.Enqueue(pair.Value);
+                    if (loading.Add(u)) Enqueue(pair.Value);
                 }
                 PumpQueue();
             }
@@ -918,7 +1063,7 @@ namespace ABPlayer
             foreach (var pair in targets)
                 if (pair.Key) RestorePlaceholder(pair.Key);
             foreach (var texture in textures.Values) if (texture) Object.Destroy(texture);
-            textures.Clear(); textureBytes.Clear(); totalBytes = 0L; order.Clear(); recent.Clear(); loading.Clear(); queue.Clear(); failedUntil.Clear(); targets.Clear(); placeholders.Clear();
+            textures.Clear(); textureBytes.Clear(); totalBytes = 0L; order.Clear(); recent.Clear(); loading.Clear(); ClearQueue(); failedUntil.Clear(); targets.Clear(); placeholders.Clear();
         }
     }
 }

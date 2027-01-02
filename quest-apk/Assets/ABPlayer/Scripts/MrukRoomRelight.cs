@@ -54,8 +54,13 @@ namespace ABPlayer
         internal const string SpatialPermission = "com.picovr.permission.SPATIAL_DATA";
         readonly List<Mesh> shell = new List<Mesh>();
         Vector3[] floorOutline, ceilingOutline;
+        internal Vector3[] WindowFloor => floorOutline;
         internal readonly List<Vector3> ReceiverVertices = new List<Vector3>();
         internal readonly List<Vector3> ReceiverTops = new List<Vector3>();
+        readonly List<Vector3> foreground = new();
+        Mesh foregroundMesh;
+        internal readonly List<WindowBox> WindowBoxes = new();
+        internal readonly List<(Matrix4x4 pose, Rect box)> WindowDoors = new();
         int receiverSpaceRevision;
         internal bool ScreenSpillActive => false;
 #if DEVELOPMENT_BUILD
@@ -93,10 +98,58 @@ namespace ABPlayer
         // turn on film relighting or change its saved preference.
 #if ABPLAYER_PICO
         internal Transform WindowRoom => mrukHost ? mrukHost.transform : null;
+        internal bool HasForeground => hasRoomMesh && WindowRoom && foreground.Count > 0;
+        static Mesh ForegroundMesh(List<Vector3> points)
+        {
+            var mesh = new Mesh { name = "Scanned room foreground", hideFlags = HideFlags.DontSave,
+                indexFormat = UnityEngine.Rendering.IndexFormat.UInt32 };
+            mesh.SetVertices(points);
+            var indices = new int[points.Count];
+            for (int i = 0; i < indices.Length; i++) indices[i] = i;
+            mesh.triangles = indices;
+            return mesh;
+        }
+        internal void DrawForeground(RenderParams rp)
+        {
+            if (!foregroundMesh) foregroundMesh = ForegroundMesh(foreground);
+            Graphics.RenderMesh(rp, foregroundMesh, 0, WindowRoom.localToWorldMatrix);
+        }
+        // PICO OpenXR VST uses straight-alpha projection without additive passthrough/LUT effects;
+        // drawing transparent room overlays over VST camera feeds only produces a foggy veil.
+        internal void DrawCreatorLight(MeshRenderer source) { }
         internal readonly List<(Matrix4x4 pose, bool ceiling, List<Vector2> boundary)> WindowPlanes = new();
 #else
+        internal bool HasForeground => false;
+        internal void DrawForeground(RenderParams rp) { }
+        MaterialPropertyBlock creatorLight;
+        internal void DrawCreatorLight(MeshRenderer source)
+        {
+            if (!hasRoomMesh || !effectMesh || !WindowRoom || !source || !source.sharedMaterial) return;
+            creatorLight ??= new MaterialPropertyBlock();
+            creatorLight.Clear();
+            if (source.HasPropertyBlock()) source.GetPropertyBlock(creatorLight);
+            creatorLight.SetFloat("_ABPRoomSurface", 1f);
+            creatorLight.SetMatrix("_ABPRoomFromWorld", source.transform.parent.worldToLocalMatrix);
+            foreach (var pair in effectMesh.EffectMeshObjects)
+            {
+                var part = pair.Value;
+                if (part?.effectMeshGO && part.mesh)
+                    Graphics.RenderMesh(new RenderParams(source.sharedMaterial)
+                    {
+                        layer = source.gameObject.layer, matProps = creatorLight,
+                        shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off
+                    }, part.mesh, 0, part.effectMeshGO.transform.localToWorldMatrix);
+            }
+        }
         internal MRUKRoom WindowRoom => mruk ? mruk.GetCurrentRoom() : null;
 #endif
+        internal void RequestOcclusionRoom()
+        {
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            RequestSpatialPermission();
+            RequestWindowRoom();
+#endif
+        }
         internal bool WindowRequestPending
         {
             get
@@ -164,7 +217,7 @@ namespace ABPlayer
 
 #if ABPLAYER_PICO
 #if UNITY_ANDROID && !UNITY_EDITOR
-        // Only selecting a room-based MR card can prompt. Restoring a preference,
+        // Only an explicit room feature action can prompt. Restoring a preference,
         // refocusing or retrying the provider must be silent.
         internal void RequestSpatialPermission()
         {
@@ -204,9 +257,14 @@ namespace ABPlayer
             hasRoomMesh = false;
             foreach (var mesh in shell) if (mesh) Destroy(mesh);
             WindowPlanes.Clear();
+            WindowDoors.Clear();
+            WindowBoxes.Clear();
             shell.Clear();
             ReceiverVertices.Clear();
             ReceiverTops.Clear();
+            foreground.Clear();
+            if (foregroundMesh) Destroy(foregroundMesh);
+            foregroundMesh = null;
             floorOutline = ceilingOutline = null;
             if (mrukHost) Destroy(mrukHost);
             mrukHost = null;
@@ -264,7 +322,8 @@ namespace ABPlayer
                     await PXR_MixedReality.StartSenseDataProvider(provider, destroyCancellationToken) != PxrResult.SUCCESS) return;
                 if (!this) return;
                 var labels = new[] {PxrSemanticLabel.Wall, PxrSemanticLabel.Floor, PxrSemanticLabel.Ceiling,
-                    PxrSemanticLabel.Table, PxrSemanticLabel.Cabinet};
+                    PxrSemanticLabel.Table, PxrSemanticLabel.Cabinet, PxrSemanticLabel.Chair, PxrSemanticLabel.Sofa,
+                    PxrSemanticLabel.Bed, PxrSemanticLabel.Screen, PxrSemanticLabel.Door, PxrSemanticLabel.Curtain};
                 var result = await PXR_MixedReality.QuerySceneAnchorAsync(labels, destroyCancellationToken);
                 if (this && result.result != PxrResult.SUCCESS)
                 {
@@ -287,14 +346,17 @@ namespace ABPlayer
                     if (PXR_MixedReality.LocateAnchor(id, out var pos, out var rot) != PxrResult.SUCCESS) continue;
                     if (PXR_MixedReality.GetSceneSemanticLabel(id, out var kind) != PxrResult.SUCCESS ||
                         Array.IndexOf(labels, kind) < 0) continue;
-                    if (kind == PxrSemanticLabel.Table || kind == PxrSemanticLabel.Cabinet)
+                    if (IsFurniture(kind))
                     {
                         if (PXR_MixedReality.GetSceneBox3DData(id, out var offset, out var orientation, out var box) == PxrResult.SUCCESS)
-                            AddRoomTop(pos, rot, offset, orientation, box);
+                            AddRoomTop(pos, rot, offset, orientation, box, kind);
+                        else if ((kind is PxrSemanticLabel.Screen or PxrSemanticLabel.Curtain) &&
+                            PXR_MixedReality.GetSceneBox2DData(id, out var c, out var extent) == PxrResult.SUCCESS)
+                            AddRoomTop(pos,rot,c,Quaternion.identity,new Vector3(extent.x,extent.y,.02f),kind);
                         continue;
                     }
                     Vector2[] polygon;
-                    if (kind == PxrSemanticLabel.Wall)
+                    if (kind is PxrSemanticLabel.Wall or PxrSemanticLabel.Door)
                     {
                         if (PXR_MixedReality.GetSceneBox2DData(id, out var center, out var size) != PxrResult.SUCCESS) continue;
                         Vector2 a = size * .5f, b = new Vector2(a.x, -a.y);
@@ -318,9 +380,65 @@ namespace ABPlayer
             }
         }
 
+        // Stage snapshots separately: the first query during scene-provider startup
+        // can contain only a floor and two walls. Never merge two versions of a room.
+        sealed class RoomSnapshot
+        {
+            internal int count = -1, walls;
+            internal readonly List<(PicoRoomFeature.Receiver data, Vector2[] outline)> items = new();
+            internal bool BetterThan(RoomSnapshot other) => count >= 0 &&
+                (walls > other.walls || (walls == other.walls && items.Count >= other.items.Count));
+        }
+
+#if UNITY_EDITOR
+        internal static void CheckWindowSnapshots()
+        {
+            var early = new RoomSnapshot { count=4, walls=2 };
+            var complete = new RoomSnapshot { count=11, walls=6 };
+            if (!complete.BetterThan(early) || early.BetterThan(complete) || new RoomSnapshot().BetterThan(early))
+                throw new InvalidOperationException("Incomplete PICO scan replaced usable walls");
+            var mesh = new List<Vector3>();
+            var q = Quaternion.Euler(90,0,0);
+            var size = new Vector3(1.2f,.6f,.8f);
+            OceanWindowFit.AppendWindowBox(mesh, WindowBoxKind.Table, Vector3.up*.4f, q, size);
+            if (mesh.Count!=36 || mesh.Exists(p=>p.y<.754f || p.y>.801f))
+                throw new InvalidOperationException("Z-up table filled the legroom");
+            OceanWindowFit.AppendWindowBox(mesh, WindowBoxKind.Solid, Vector3.zero, q, size);
+            OceanWindowFit.AppendWindowBox(mesh, WindowBoxKind.Seating, Vector3.zero, Quaternion.identity, Vector3.zero);
+            if (mesh.Count!=72 || !mesh.Exists(p=>p.y<-.39f))
+                throw new InvalidOperationException("Missing cabinet or accepted invalid furniture");
+        }
+#endif
         async Task<bool> TryOpenXrRoom()
         {
             float deadline = Time.realtimeSinceStartup + 8f;
+            var best = new RoomSnapshot();
+            if (!await ReadSnapshot(best,deadline)) return false;
+            if (best.count < 0) return true;
+            if (best.walls < 3 && VirtualEnvironmentManager.RoomWindowsRequested)
+            {
+                await Task.Delay(350, destroyCancellationToken);
+                var retry = new RoomSnapshot();
+                await ReadSnapshot(retry,deadline);
+                Debug.Log($"[ABPLight] Rechecked partial room walls={best.walls} next={retry.walls}");
+                if (retry.BetterThan(best)) best = retry;
+            }
+            if (!this || !PicoRoomFeature.Ready || receiverSpaceRevision != PicoRoomFeature.SpaceRevision) return true;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (!Permission.HasUserAuthorizedPermission(SpatialPermission)) return true;
+#endif
+            foreach (var (item,outline) in best.items)
+            {
+                if (outline == null)
+                    AddRoomTop(item.position,item.rotation,item.boxCenter,item.boxRotation,item.extent,item.label);
+                else AddRoomPlane(item.label,item.position,item.rotation,outline);
+            }
+            FinishPicoScan(best.count);
+            return true;
+        }
+
+        async Task<bool> ReadSnapshot(RoomSnapshot snapshot, float deadline)
+        {
             try
             {
                 while (this && PicoRoomFeature.Ready && receiverSpaceRevision == PicoRoomFeature.SpaceRevision)
@@ -346,6 +464,13 @@ namespace ABPlayer
                         Debug.LogWarning("[ABPLight] " + diagnosticStatus);
                         return true;
                     }
+                    // Phase 3 starts the provider. Polling it also submits the query,
+                    // so let the initial PICO anchor updates arrive before that poll.
+                    if (phase == 3 && VirtualEnvironmentManager.RoomWindowsRequested)
+                    {
+                        await Task.Delay(180, destroyCancellationToken);
+                        continue;
+                    }
                     if (phase != 7) { await Task.Yield(); continue; }
                     var polygon = new Vector2[256];
                     for (int i=0; i<count; i++)
@@ -357,16 +482,19 @@ namespace ABPlayer
                         pos.z = -pos.z;
                         rot.z = -rot.z;
                         rot.w = -rot.w;
-                        if (item.label == PxrSemanticLabel.Table || item.label == PxrSemanticLabel.Cabinet)
-                            AddRoomTop(pos,rot,item.boxCenter,item.boxRotation,item.extent);
+                        if (!OVRCameraRig.ValidPosition(pos) || !OVRCameraRig.ValidRotation(rot)) continue;
+                        item.position = pos;
+                        item.rotation = rot;
+                        if (IsFurniture(item.label)) snapshot.items.Add((item,null));
                         else if (n >= 3)
                         {
                             var outline = new Vector2[n];
                             Array.Copy(polygon,outline,n);
-                            AddRoomPlane(item.label,pos,rot,outline);
+                            snapshot.items.Add((item,outline));
+                            if (item.label == PxrSemanticLabel.Wall) snapshot.walls++;
                         }
                     }
-                    FinishPicoScan(count);
+                    snapshot.count = count;
                     return true;
                 }
                 return true;
@@ -391,18 +519,37 @@ namespace ABPlayer
             }
         }
 
-        void AddRoomTop(Vector3 pos, Quaternion rot, Vector3 offset, Quaternion orientation, Vector3 box)
+        static bool IsFurniture(PxrSemanticLabel label) => label is PxrSemanticLabel.Table or PxrSemanticLabel.Cabinet
+            or PxrSemanticLabel.Chair or PxrSemanticLabel.Sofa or PxrSemanticLabel.Bed
+            or PxrSemanticLabel.Screen or PxrSemanticLabel.Curtain;
+
+        void AddRoomTop(Vector3 pos, Quaternion rot, Vector3 offset, Quaternion orientation, Vector3 box,
+            PxrSemanticLabel label = PxrSemanticLabel.Table)
         {
             if (!OVRCameraRig.ValidPosition(pos) || !OVRCameraRig.ValidRotation(rot) ||
-                !OVRCameraRig.ValidPosition(offset) || !OVRCameraRig.ValidRotation(orientation) ||
-                !(box.x >= .2f && box.x <= 5f && box.z >= .2f && box.z <= 5f && box.y >= .03f && box.y <= 3.5f)) return;
+                !OVRCameraRig.ValidPosition(offset)) return;
             // SDK 6.3.2 QuerySceneAnchorAsync converts the anchor pose to Unity
             // but leaves its local Box3D pose in right-handed coordinates.
             offset.z = -offset.z;
             orientation.z = -orientation.z;
             orientation.w = -orientation.w;
             rot = rot.normalized;
-            var axes = rot * orientation.normalized;
+            // Some PICO box components omit the optional local rotation (all zero).
+            bool omitted = Quaternion.Dot(orientation,orientation) == 0;
+            if (!omitted && !OVRCameraRig.ValidRotation(orientation)) return;
+            var axes = omitted ? rot : rot * orientation.normalized;
+            // Wall-mounted curtains cover real windows and must not punch stencil holes out of virtual wall mounts.
+            if (label != PxrSemanticLabel.Curtain &&
+                box.x >= .01f && box.x <= 6f && box.y >= .01f && box.y <= 6f && box.z >= .01f && box.z <= 6f)
+            {
+                var boxKind = label == PxrSemanticLabel.Table ? WindowBoxKind.Table
+                    : (label is PxrSemanticLabel.Bed or PxrSemanticLabel.Sofa or PxrSemanticLabel.Chair) ? WindowBoxKind.Seating
+                    : label == PxrSemanticLabel.Screen ? WindowBoxKind.Panel
+                    : WindowBoxKind.Solid;
+                WindowBoxes.Add(new WindowBox(pos + rot * offset, axes, box, boxKind));
+            }
+            if (omitted || (label is PxrSemanticLabel.Screen or PxrSemanticLabel.Curtain or PxrSemanticLabel.Bed) ||
+                !(box.x >= .2f && box.x <= 5f && box.z >= .2f && box.z <= 5f && box.y >= .03f && box.y <= 3.5f)) return;
             var n = axes * Vector3.up;
             if (Mathf.Abs(n.y) < .94f) return;
             // Use only an upward-facing surface. The box sides are unreliable,
@@ -413,6 +560,20 @@ namespace ABPlayer
             var v = axes * Vector3.forward * (sign * box.z);
             var a = center - (u + v) * .5f;
             EnsureReceiverSpace();
+            void Face(Vector3 p, Vector3 x, Vector3 y)
+            {
+                foreground.Add(p); foreground.Add(p+x); foreground.Add(p+y);
+                foreground.Add(p+y); foreground.Add(p+x); foreground.Add(p+x+y);
+            }
+            Face(a,u,v);
+            // Keep the space between table legs open. Seat bounds are not light receivers.
+            if (label != PxrSemanticLabel.Table)
+            {
+                var down = -n * (sign * box.y);
+                Face(a,u,down); Face(a+v,u,down);
+                Face(a,v,down); Face(a+u,v,down);
+            }
+            if (label is PxrSemanticLabel.Chair or PxrSemanticLabel.Sofa) return;
             ReceiverTops.Add(a);
             ReceiverTops.Add(a + v);
             ReceiverTops.Add(a + u);
@@ -421,6 +582,16 @@ namespace ABPlayer
         void AddRoomPlane(PxrSemanticLabel kind, Vector3 pos, Quaternion rot, Vector2[] polygon)
         {
             if (!OVRCameraRig.ValidPosition(pos) || !OVRCameraRig.ValidRotation(rot)) return;
+            if (kind == PxrSemanticLabel.Door)
+            {
+                if (polygon.Length == 4)
+                {
+                    Vector2 size = polygon[2]-polygon[0];
+                    if (size.x > .25f && size.y > .25f && size.x < 6 && size.y < 6 && polygon[0].sqrMagnitude < 1e4f)
+                        WindowDoors.Add((Matrix4x4.TRS(pos,rot.normalized,Vector3.one),new Rect(polygon[0],size)));
+                }
+                return;
+            }
             var mesh = PlaneMesh(polygon);
             if (!mesh) return;
             EnsureReceiverSpace();
@@ -439,7 +610,11 @@ namespace ABPlayer
                 else ceilingOutline = outline;
             }
             foreach (int index in mesh.triangles)
-                ReceiverVertices.Add(pos + rotation * vertices[index]);
+            {
+                var point = pos + rotation * vertices[index];
+                ReceiverVertices.Add(point);
+                if (kind == PxrSemanticLabel.Floor) foreground.Add(point);
+            }
         }
 
         void FinishPicoScan(int count)
@@ -451,12 +626,15 @@ namespace ABPlayer
             // The inferred segments can receive light, never host windows.
             int inferred = walls == 0 && floors == 1 && ceilings == 1
                 ? AppendBoundaryWalls(ReceiverVertices, ReceiverTops.Count/3, floorOutline, ceilingOutline) : 0;
-            floorOutline = ceilingOutline = null;
-            hasRoomMesh = shell.Count > 0 || ReceiverTops.Count > 0;
+            // Keep one measured floor perimeter for creator windows only. This
+            // does not add inferred planes to the ocean windows or the light mesh.
+            if (floors != 1) floorOutline = null;
+            ceilingOutline = null;
+            hasRoomMesh = shell.Count > 0 || foreground.Count > 0;
             diagnosticStatus = hasRoomMesh ? $"active:RoomShell({shell.Count})" :
                 count == 0 ? "fallback:no_room" : "fallback:unlocated";
             Debug.Log($"[ABPLight] {diagnosticStatus} entities={count} walls={walls} floors={floors} " +
-                $"ceilings={ceilings} inferred={inferred} tops={ReceiverTops.Count/3}");
+                $"ceilings={ceilings} inferred={inferred} tops={ReceiverTops.Count/3} windowBoxes={WindowBoxes.Count} doors={WindowDoors.Count}");
         }
 
         internal static int AppendBoundaryWalls(List<Vector3> receivers, int tops, Vector3[] floor, Vector3[] ceiling)
@@ -510,7 +688,8 @@ namespace ABPlayer
             AddRoomTop(Vector3.zero,Quaternion.identity,offset,Quaternion.identity,box);
             AddRoomTop(Vector3.zero,Quaternion.identity,offset,Quaternion.Euler(90,0,0),box);
             AddRoomTop(Vector3.zero,Quaternion.identity,offset,Quaternion.identity,Vector3.zero);
-            hasRoomMesh = shell.Count == 3 && triangles == 10 && ReceiverTops.Count == 3 &&
+            AddRoomTop(Vector3.zero,Quaternion.identity,offset,Quaternion.identity,box,PxrSemanticLabel.Chair);
+            hasRoomMesh = shell.Count == 3 && triangles == 10 && ReceiverTops.Count == 3 && foreground.Count == 48 &&
                 (ReceiverTops[1]+ReceiverTops[2])*.5f == new Vector3(0,.76f,1.05f);
             diagnosticStatus = hasRoomMesh ? "active:RoomShell(3)" : "fallback:invalid_fixture";
         }
@@ -817,7 +996,7 @@ namespace ABPlayer
             if (!passthroughRelight) passthroughRelight = scene.GetComponentInChildren<PassThroughRelight>(true);
 
             bool suppressForVirtualEnv = VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible;
-            bool needsRoom = VirtualEnvironmentManager.RoomWindowsRequested;
+            bool needsRoom = VirtualEnvironmentManager.RoomWindowsRequested || EnvironmentScreenHole.OccludeRoom;
 #if !ABPLAYER_PICO
             bool immersiveMode = !suppressForVirtualEnv && Relighted.GetImmersiveRelightMode();
             needsRoom |= immersiveMode;

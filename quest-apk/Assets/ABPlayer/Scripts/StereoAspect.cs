@@ -8,6 +8,19 @@ namespace ABPlayer
     // Layout selects the eye rectangles. Packing only changes the shape of the flat screen.
     internal static class StereoAspect
     {
+        // VR180 writes two square eyes side by side, even when the decoder delivers OU or mono.
+        internal static int PanoSurfaceWidth(HeadsetPlatformId platform, bool vr180, int layout, int width, int height)
+        {
+            if (!vr180 || (platform != HeadsetPlatformId.Quest3 && platform != HeadsetPlatformId.Quest3S
+                && platform != HeadsetPlatformId.PicoSpacePro && platform != HeadsetPlatformId.Pico4
+                && platform != HeadsetPlatformId.Pico4Ultra)
+                || width <= 0 || height <= 0 || layout < 0 || layout > 2) return 7680;
+            int eyeWidth = layout == 1 ? (width + 1) / 2 : width;
+            int eyeHeight = layout == 2 ? (height + 1) / 2 : height;
+            int edge = Math.Max(eyeWidth, eyeHeight);
+            return edge <= 1920 ? 3840 : edge <= 2160 ? 4320 : 7680;
+        }
+
         static readonly Regex Sbs = PackingTag("sbs", "宽");
         static readonly Regex Ou = PackingTag("ou|tb|tab", "高(?!清)");
         static readonly Regex SbsLayout = LayoutTag("左右", "宽");

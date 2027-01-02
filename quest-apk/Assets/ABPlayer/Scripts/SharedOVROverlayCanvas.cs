@@ -42,7 +42,7 @@ namespace ABPlayer
                 dirty = true;
             }
 
-            public bool Sample(in Matrix4x4 worldToPanel)
+            public bool Sample(in Matrix4x4 worldToPanel, float panelTolScale)
             {
                 var renderer = graphic.canvasRenderer;
                 Color next = renderer.GetColor();
@@ -59,9 +59,12 @@ namespace ABPlayer
                 }
                 if (animated && !renderer.cull) return true;
                 var relative = worldToPanel * graphic.rectTransform.localToWorldMatrix;
-                if (!changed && (relative.GetColumn(3) - pose.GetColumn(3)).sqrMagnitude < 1e-10f &&
-                    (relative.GetColumn(0) - pose.GetColumn(0)).sqrMagnitude < 1e-14f &&
-                    (relative.GetColumn(1) - pose.GetColumn(1)).sqrMagnitude < 1e-14f) return false;
+                Vector4 rc3 = relative.GetColumn(3), pc3 = pose.GetColumn(3);
+                float posTolSq = Mathf.Max(1e-10f, (panelTolScale + pc3.x * pc3.x + pc3.y * pc3.y + pc3.z * pc3.z) * 1e-11f);
+                float basisTolSq = Mathf.Max(1e-10f, (pose.GetColumn(0).sqrMagnitude + pose.GetColumn(1).sqrMagnitude) * 1e-10f);
+                if (!changed && (rc3 - pc3).sqrMagnitude < posTolSq &&
+                    (relative.GetColumn(0) - pose.GetColumn(0)).sqrMagnitude < basisTolSq &&
+                    (relative.GetColumn(1) - pose.GetColumn(1)).sqrMagnitude < basisTolSq) return false;
                 pose = relative;
                 return true;
             }
@@ -69,7 +72,10 @@ namespace ABPlayer
 
         readonly List<Watch> watches = new();
         int count;
+        bool scrolling;
         Matrix4x4 worldToPanel;
+        float panelTolScale = 1f;
+        public float PanelTolScale => panelTolScale;
         public bool Dirty { get; private set; } = true;
 #if UNITY_EDITOR || DEVELOPMENT_BUILD || ABPLAYER_FIELD_DEBUG
         public string LastDirtyGraphic { get; private set; }
@@ -88,9 +94,16 @@ namespace ABPlayer
             LastDirtyGraphic = null;
 #endif
         }
-        public void Begin(Transform panel)
+        public void Begin(Transform panel, bool gridMoved = false)
         {
-            worldToPanel = panel.worldToLocalMatrix;
+            if (gridMoved || scrolling) Invalidate(gridMoved ? "grid_scroll" : "grid_settle");
+            scrolling = gridMoved;
+            if (!scrolling)
+            {
+                worldToPanel = panel.worldToLocalMatrix;
+                Vector4 wp3 = worldToPanel.GetColumn(3);
+                panelTolScale = 1f + wp3.x * wp3.x + wp3.y * wp3.y + wp3.z * wp3.z;
+            }
             count = 0;
         }
         public void Observe(Graphic graphic)
@@ -103,7 +116,10 @@ namespace ABPlayer
                 watch.Bind(graphic);
                 changed = true;
             }
-            if (watch.Sample(worldToPanel)) changed = true;
+            // A moving grid already requires a fresh capture. Keep new TMP masks
+            // and callbacks bound, then sample poses and tints once motion stops.
+            if (scrolling) return;
+            if (watch.Sample(worldToPanel, panelTolScale)) changed = true;
             if (changed)
             {
                 Dirty = true;
@@ -201,6 +217,7 @@ namespace ABPlayer
         private bool hasFrame;
 #if ABPLAYER_PICO
         private bool frameFlipped;
+        private int lateUpdatedFrame = -1;
 #endif
         private bool forceImmediateRedraw;
         readonly OverlayCanvasChanges changes = new();
@@ -209,7 +226,7 @@ namespace ABPlayer
         internal bool releaseResourcesOnDisable;
         readonly List<(Renderer renderer, Color tint, Matrix4x4 pose, Vector3 scale)> rendererStates = new();
         Vector3 capturedCenter;
-        Vector3 capturedExtent;
+        Vector2 capturedLocalExtent;
         Vector3 surfaceCenter;
         float lastQuadW, lastQuadH, lastQuadR;
         int requestedSamples;
@@ -229,6 +246,9 @@ namespace ABPlayer
         private Bounds bounds;
         private bool hasBounds;
         Canvas libraryCanvas, toolbarCanvas, seekCanvas;
+#if ABPLAYER_PICO
+        float lastGridY;
+#endif
         bool useLibraryCenter;
         Vector3 libraryCenter;
 
@@ -363,6 +383,10 @@ namespace ABPlayer
             hasFrame = false;
             forceImmediateRedraw = false;
             lastRenderFrame = int.MinValue;
+            capturedLocalExtent = Vector2.zero;
+#if ABPLAYER_PICO
+            lateUpdatedFrame = -1;
+#endif
             if (parkedMap.Count > 0) RestoreLayers();
             if (overlay) overlay.hidden = true;
             if (hole) hole.enabled = false;
@@ -411,7 +435,10 @@ namespace ABPlayer
 
         private void PresentPicoLayer(Camera cam)
         {
-            if (DrawsInWorld || !overlay || !hasFrame || overlay.hidden) return;
+            // Unity XR fires onBeforeRender once in PreLateUpdate (before LateUpdate runs PositionLayer
+            // and capture.Render) and again in PostLateUpdate before eye rendering. Only submit after
+            // LateUpdate so UI quad pose/scale and video hole punch stay locked to the exact same frame.
+            if (DrawsInWorld || !overlay || !hasFrame || overlay.hidden || lateUpdatedFrame != Time.frameCount) return;
             overlay.Present(cam);
             if (!overlay.isOverlayVisible && Parked) RestoreLayers();
         }
@@ -420,6 +447,9 @@ namespace ABPlayer
         private static void BeginEye(Camera cam)
         {
             if (renderingEye != null || !cam.stereoEnabled || cam.cameraType != CameraType.Game) return;
+#if ABPLAYER_PICO
+            PicoVideoLayer.SubmitActiveForCamera(cam);
+#endif
             int hide = 0, show = 0;
             foreach (var group in active)
             {
@@ -589,7 +619,7 @@ namespace ABPlayer
                         multisampledCapture.DiscardContents(true, true);
                     }
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
-                    trace?.Redraw(start, isCursorLayer || alwaysRedraw, poseChanged, texture.width, texture.height);
+                    trace?.Redraw(start, isCursorLayer || alwaysRedraw, poseChanged, texture.width, texture.height, this);
 #endif
                     changes.Consume();
                     lastRenderFrame = Time.frameCount;
@@ -619,6 +649,9 @@ namespace ABPlayer
             overlay.compositionDepth = compositionDepth;
             overlay.hidden = !composite || !IsViewerInFrontOfQuad();
             if (composite && !overlay.enabled) overlay.enabled = true;
+#if ABPLAYER_PICO
+            lateUpdatedFrame = Time.frameCount;
+#endif
             if (!loggedSubmission && overlay.isOverlayVisible)
             {
                 loggedSubmission = true;
@@ -638,7 +671,20 @@ namespace ABPlayer
 
         private void CollectVisuals()
         {
-            changes.Begin(transform);
+            bool gridMoved = false;
+#if ABPLAYER_PICO
+            if (libraryCanvas && libraryCanvas.isActiveAndEnabled)
+            {
+                var home = CatalogHomeView.Instance;
+                if (home && home.Grid && home.Grid.isActiveAndEnabled)
+                {
+                    float y = home.Offset;
+                    gridMoved = lastGridY != y;
+                    lastGridY = y;
+                }
+            }
+#endif
+            changes.Begin(transform, gridMoved);
             visuals.Clear();
             collected.Clear();
             hasBounds = false;
@@ -667,7 +713,8 @@ namespace ABPlayer
                     var tint = renderer is SpriteRenderer sprite ? sprite.color : Color.white;
                     if (rendererCount == rendererStates.Count) rendererStates.Add(default);
                     var old = rendererStates[rendererCount];
-                    bool changed = old.renderer != renderer || old.tint != tint || (!isCursorLayer && old.pose != pose);
+                    bool changed = old.renderer != renderer || old.tint != tint ||
+                        (!isCursorLayer && RendererPoseChanged(in old.pose, in pose, changes.PanelTolScale));
                     if (changed)
                     {
                         changes.Invalidate(renderer.name);
@@ -806,42 +853,61 @@ namespace ABPlayer
             parkedMap.Clear();
         }
 
+        static bool RendererPoseChanged(in Matrix4x4 prev, in Matrix4x4 next, float panelTolScale)
+        {
+            Vector4 nc3 = next.GetColumn(3), pc3 = prev.GetColumn(3);
+            float posTolSq = Mathf.Max(1e-10f, (panelTolScale + pc3.x * pc3.x + pc3.y * pc3.y + pc3.z * pc3.z) * 1e-11f);
+            if ((nc3 - pc3).sqrMagnitude >= posTolSq) return true;
+            float basisTolSq = Mathf.Max(1e-10f, (prev.GetColumn(0).sqrMagnitude + prev.GetColumn(1).sqrMagnitude + prev.GetColumn(2).sqrMagnitude) * 1e-10f);
+            return (next.GetColumn(0) - prev.GetColumn(0)).sqrMagnitude >= basisTolSq ||
+                   (next.GetColumn(1) - prev.GetColumn(1)).sqrMagnitude >= basisTolSq ||
+                   (next.GetColumn(2) - prev.GetColumn(2)).sqrMagnitude >= basisTolSq;
+        }
+
         private bool PositionLayer()
         {
             Vector3 scale = transform.lossyScale;
+            float sx = Mathf.Max(.00001f, Mathf.Abs(scale.x));
+            float sy = Mathf.Max(.00001f, Mathf.Abs(scale.y));
+            float sz = Mathf.Max(.00001f, Mathf.Abs(scale.z));
             float pad = isCursorLayer
                 ? Mathf.Max(1e-4f, Mathf.Max(bounds.size.x, bounds.size.y) * 0.06f)
                 : Mathf.Max(0f, boundsPadding);
             float aspect = (float)texture.width / texture.height;
-            float width = (bounds.size.x + pad * 2f) * Mathf.Abs(scale.x);
-            float height = Mathf.Max((bounds.size.y + pad * 2f) * Mathf.Abs(scale.y), width / aspect, 0.001f);
-            var localCenter=bounds.center;
-            if(useLibraryCenter)
+            float scaleAspect = Mathf.Max(1e-5f, aspect * (sy / sx));
+            float localWidth = bounds.size.x + pad * 2f;
+            float localHeight = Mathf.Max(bounds.size.y + pad * 2f, Mathf.Max(localWidth / scaleAspect, 0.001f / sy));
+            Vector2 localExtent = new Vector2(localHeight * scaleAspect, localHeight);
+            var localCenter = bounds.center;
+            if (useLibraryCenter)
             {
                 // Keep the original texel grid while a toolbar fits in the unused margins
                 // of the 4:3 render target. Move only if a visible edge would be clipped.
-                float halfX=height*aspect/(2f*Mathf.Abs(scale.x))-pad;
-                float halfY=height/(2f*Mathf.Abs(scale.y))-pad;
-                localCenter.x=Mathf.Clamp(libraryCenter.x,bounds.max.x-halfX,bounds.min.x+halfX);
-                localCenter.y=Mathf.Clamp(libraryCenter.y,bounds.max.y-halfY,bounds.min.y+halfY);
+                float halfX = localExtent.x * 0.5f - pad;
+                float halfY = localExtent.y * 0.5f - pad;
+                localCenter.x = Mathf.Clamp(libraryCenter.x, bounds.max.x - halfX, bounds.min.x + halfX);
+                localCenter.y = Mathf.Clamp(libraryCenter.y, bounds.max.y - halfY, bounds.min.y + halfY);
             }
             Vector3 center = transform.TransformPoint(localCenter);
             Quaternion rotation = transform.rotation;
             surfaceCenter = center;
             // The quad/cylinder, its mask and its texels stay in the panel's coordinate system.
             // The camera never pans a capture window across the text or the posters.
-            helpers.transform.localScale = new Vector3(1f / Mathf.Max(.00001f, Mathf.Abs(scale.x)),
-                1f / Mathf.Max(.00001f, Mathf.Abs(scale.y)), 1f / Mathf.Max(.00001f, Mathf.Abs(scale.z)));
-            Vector3 extent = new Vector3(height * aspect, height, 1f);
-            // Cursor quads scale uniformly with eye distance while keeping identical normalized framing
-            // inside the 128x128 capture texture; only update the overlay quad transform without re-rendering.
+            helpers.transform.localScale = new Vector3(1f / sx, 1f / sy, 1f / sz);
+            float height = localExtent.y * sy;
+            Vector3 extent = new Vector3(localExtent.x * sx, height, 1f);
+            // Pure translation, rotation, and uniform scale changes keep identical normalized local framing
+            // inside the capture texture; update only the compositor layer extent & pose without re-rendering.
+            float refSq = changes.PanelTolScale + localExtent.sqrMagnitude;
+            float extentTolSq = Mathf.Max(1e-10f, refSq * 1e-10f);
+            float centerTolSq = Mathf.Max(1e-10f, refSq * 1e-11f);
             bool changed = !isCursorLayer &&
-                ((capturedExtent - extent).sqrMagnitude > 0.000001f ||
-                 (localCenter - capturedCenter).sqrMagnitude > 1e-10f);
+                ((capturedLocalExtent - localExtent).sqrMagnitude > extentTolSq ||
+                 (localCenter - capturedCenter).sqrMagnitude > centerTolSq);
             if (changed || !hasFrame)
             {
                 capturedCenter = localCenter;
-                capturedExtent = extent;
+                capturedLocalExtent = localExtent;
             }
 
             float safeR = curveRadius > 0f && float.IsFinite(curveRadius)
@@ -934,6 +1000,11 @@ namespace ABPlayer
 #endif
             int samples = SystemInfo.GetRenderTextureSupportedMSAASampleCount(descriptor);
 #if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            if (requested == 2 && samples < 2)
+            {
+                descriptor.msaaSamples = 4;
+                samples = SystemInfo.GetRenderTextureSupportedMSAASampleCount(descriptor);
+            }
             // PXR samples the resolved image via Blit in linear space. Resolve
             // while ending the render pass instead of storing a separate 4x MSAA
             // surface in DRAM and resolving it in a second pass on every redraw
@@ -1078,13 +1149,16 @@ namespace ABPlayer
             return true;
         }
 
-        private void ReleaseResources()
+        internal void ReleaseResources()
         {
             hasFrame = false;
             forceImmediateRedraw = false;
             lastRenderFrame = int.MinValue;
             loggedSubmission = false;
-            capturedExtent = Vector3.zero;
+            capturedLocalExtent = Vector2.zero;
+#if ABPLAYER_PICO
+            lateUpdatedFrame = -1;
+#endif
             lastQuadW = lastQuadH = lastQuadR = 0f;
             if (overlay != null) overlay.enabled = false;
             if (capture != null) capture.targetTexture = null;

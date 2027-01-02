@@ -39,6 +39,14 @@ namespace ABPlayer
         public const float MinVenueFreeScreenMaxDistance = 1.2f;
         public const float MaxVenueFreeScreenMaxDistance = 5.0f;
 
+        public const float MinPanelDistance = 0.5f;
+        public const float MaxPanelDistance = 96.0f;
+        public const float MinPanelScale = 0.24f;
+        public const float NearReferencePanelScale = 0.8f;
+        public const float PerspectiveGrowthExponent = 0.55f;
+        public const float MaxPanelAngularScale = 3.5f;
+        public const float MaxPanelScaleFraction = 5.0f;
+
         const float Deg2Rad = (float)(Math.PI / 180.0);
         const float Rad2Deg = (float)(180.0 / Math.PI);
 
@@ -89,7 +97,8 @@ namespace ABPlayer
 
             float maxArcRad = Clamp(maxArcDegrees, 5f, MaxHardCylinderArcDegrees) * Deg2Rad;
             float minRadius = Math.Max(MinCylinderRadius, arcWidth / maxArcRad);
-            float radius = Math.Max(desiredRadius, minRadius);
+            // A very wide free screen may need a gentler curve than the authored radius limit.
+            float radius = Clamp(desiredRadius, minRadius, MaxCylinderRadius);
 
             if (float.IsFinite(eyeForwardDist) && eyeForwardDist > 0.15f)
             {
@@ -108,7 +117,7 @@ namespace ABPlayer
                 }
 
                 // Wing-in-face guard: wing protrusion dz = R * (1 - cos(W / (2R))) <= d - clearance.
-                float maxWingProtrusion = eyeForwardDist - MinWingEyeClearanceMeters;
+                float maxWingProtrusion = Math.Min(eyeForwardDist * .5f, eyeForwardDist - MinWingEyeClearanceMeters);
                 if (maxWingProtrusion > 0.02f)
                 {
                     float halfW = arcWidth * 0.5f;
@@ -129,7 +138,7 @@ namespace ABPlayer
                 }
             }
 
-            return Clamp(radius, minRadius, MaxCylinderRadius);
+            return radius;
         }
 
         public static float ResolveFreeScreenRadius(
@@ -314,18 +323,97 @@ namespace ABPlayer
 
         /// <summary>
         /// Computes the maximum allowed free-screen distance from the viewer.
-        /// Inside a fixed venue with free screen unlocked, caps distance to the venue's safe limit
-        /// (default 3.0m) so the floating screen never punches behind front walls.
+        /// Any fixed venue (catalog browsing or unlocked free screen) caps distance to the venue's
+        /// safe indoor limit (default 3.0m, up to 5.0m) so panels never punch behind front walls;
+        /// all non-fixed environments allow the full far-horizon distance.
         /// </summary>
         public static float ResolveMaxFreeScreenDistance(
             bool inFixedVenue, bool freeScreenUnlocked, float venueConfiguredMaxDist, float defaultGlobalMaxDist)
         {
-            if (!inFixedVenue || !freeScreenUnlocked)
+            if (!inFixedVenue)
                 return defaultGlobalMaxDist;
             float configured = float.IsFinite(venueConfiguredMaxDist) && venueConfiguredMaxDist > 0f
                 ? venueConfiguredMaxDist
                 : DefaultVenueFreeScreenMaxDistance;
             return Clamp(configured, MinVenueFreeScreenMaxDistance, Math.Min(MaxVenueFreeScreenMaxDistance, defaultGlobalMaxDist));
+        }
+
+        /// <summary>
+        /// Unified intuitive panel distance clamp and damped-perspective scaling (scale ∝ d^0.55)
+        /// shared across catalog browsing and floating media playback out to the render-safe 96 m
+        /// horizon. Pulling closer always increases apparent angular size, pushing farther always
+        /// decreases it naturally while growing physical size enough to keep handles usable, and
+        /// corner resizing allows full-FOV cinema screens (MaxPanelAngularScale * d) at any distance.
+        /// </summary>
+        public static float ClampPanelDistance(
+            float distance, float maxDistance = MaxPanelDistance, float fallback = 1.15f)
+        {
+            float safeMax = float.IsFinite(maxDistance) ? maxDistance : MaxPanelDistance;
+            float hi = Clamp(safeMax, MinPanelDistance, MaxPanelDistance);
+            float safeDist = float.IsFinite(distance) ? distance : fallback;
+            return Clamp(safeDist, MinPanelDistance, hi);
+        }
+
+        public static void GetPanelScaleRange(float distance, out float minScale, out float referenceScale)
+        {
+            float clamped = ClampPanelDistance(distance);
+            float growth = (float)Math.Pow(clamped / MinPanelDistance, PerspectiveGrowthExponent);
+            minScale = MinPanelScale * growth;
+            referenceScale = NearReferencePanelScale * growth;
+        }
+
+        public static float ComputeMaxPanelScale(float distance)
+        {
+            float clamped = ClampPanelDistance(distance);
+            return MaxPanelAngularScale * clamped;
+        }
+
+        public static float ComputePanelScaleFraction(float distance, float scale)
+        {
+            float clampedDist = ClampPanelDistance(distance);
+            GetPanelScaleRange(clampedDist, out float min, out _);
+            float max = ComputeMaxPanelScale(clampedDist);
+            float safeScale = float.IsFinite(scale) ? scale : min;
+            float clampedScale = Clamp(safeScale, min, max);
+            return clampedScale / (float)Math.Pow(clampedDist, PerspectiveGrowthExponent);
+        }
+
+        public static float ComputePanelScaleAtDistance(float distance, float fraction)
+        {
+            float clampedDist = ClampPanelDistance(distance);
+            GetPanelScaleRange(clampedDist, out float min, out _);
+            float max = ComputeMaxPanelScale(clampedDist);
+            float safeCoeff = float.IsFinite(fraction) && fraction > 0f ? fraction : 0f;
+            float target = safeCoeff * (float)Math.Pow(clampedDist, PerspectiveGrowthExponent);
+            return Clamp(target, min, max);
+        }
+
+        /// <summary>
+        /// Symmetric multiplicative depth step for hand push/pull so moving +X cm and -X cm
+        /// always cancels cleanly at both 1 m and 60 m without collapsing back to MinDistance.
+        /// </summary>
+        public static float ComputeExponentialDragDistance(
+            float currentDist, float handDeltaZ, float depthRate, float minDist, float maxDist)
+        {
+            float lo = float.IsFinite(minDist) && minDist > 0.05f ? minDist : MinPanelDistance;
+            float hi = float.IsFinite(maxDist) && maxDist >= lo ? maxDist : MaxPanelDistance;
+            float safeDist = float.IsFinite(currentDist) ? Clamp(currentDist, lo, hi) : lo;
+            if (!float.IsFinite(handDeltaZ) || !float.IsFinite(depthRate) || depthRate <= 0f)
+                return safeDist;
+            float exponent = Clamp(handDeltaZ * depthRate, -2.5f, 2.5f);
+            return Clamp(safeDist * (float)Math.Exp(exponent), lo, hi);
+        }
+
+        public static float ComputeExponentialThumbstickDistance(
+            float currentDist, float stickInput, float logSpeed, float dt, float minDist, float maxDist)
+        {
+            float lo = float.IsFinite(minDist) && minDist > 0.05f ? minDist : MinPanelDistance;
+            float hi = float.IsFinite(maxDist) && maxDist >= lo ? maxDist : MaxPanelDistance;
+            float safeDist = float.IsFinite(currentDist) ? Clamp(currentDist, lo, hi) : lo;
+            if (!float.IsFinite(stickInput) || !float.IsFinite(logSpeed) || !float.IsFinite(dt) || logSpeed <= 0f || dt <= 0f)
+                return safeDist;
+            float exponent = Clamp(stickInput * logSpeed * dt, -2.5f, 2.5f);
+            return Clamp(safeDist * (float)Math.Exp(exponent), lo, hi);
         }
 
         public static float ComputeSubtitleCurveRadius(float screenCurveRadius, float depthPull)
@@ -416,11 +504,178 @@ namespace ABPlayer
         }
 
         /// <summary>
+        /// Determines whether PICO's screen-aperture packing veil has reached its target state and can begin
+        /// settling/fading out. When entering on-device 3D (e.g. B3110 Mono2Stereo), waits for both the
+        /// compositor packing swap AND native 3D ready acknowledgement (unless 3D was aborted).
+        /// </summary>
+        public static bool IsPicoPackingVeilTargetReady(
+            int currentPacking,
+            int targetPacking,
+            bool waitForOnDevice3DReady,
+            bool onDevice3DOverlayActive,
+            bool onDevice3DRequested)
+        {
+            if (currentPacking != targetPacking)
+                return false;
+            if (waitForOnDevice3DReady && !onDevice3DOverlayActive && onDevice3DRequested)
+                return false;
+            return true;
+        }
+
+        /// <summary>
+        /// Computes proportional world-space scale for the 1440x260 subtitle canvas across near (0.6 m)
+        /// and giant (out to 96 m) free/fixed screens so angular legibility stays constant without
+        /// hitting legacy 2.1 m screen-height ceilings.
+        /// </summary>
+        public static float ComputeSubtitleWorldScale(float screenH, float venueScale)
+        {
+            float safeVenue = float.IsFinite(venueScale) && venueScale > 0.05f ? venueScale : 1f;
+            float safeH = float.IsFinite(screenH) && screenH > 0.05f ? screenH : 1f;
+            float minScale = 0.00045f * safeVenue;
+            float maxScale = Math.Max(0.0022f * safeVenue, 0.12f);
+            return Clamp(safeH * 0.00105f, minScale, maxScale);
+        }
+
+        /// <summary>
+        /// Returns whether Auto stereo subtitle placement should keep subtitles inside the video picture.
+        /// Without per-cue depth tracks, stereo subtitles fall back to the below-screen band so they
+        /// never collide with burned-in subtitles; users can still pick Overlay or fine-tune height.
+        /// </summary>
+        public static bool ShouldKeepAutoStereoSubtitleInPicture(
+            bool isStereoVideo,
+            bool hasDepthSamples,
+            bool seatedScreenFrame) =>
+            !isStereoVideo || hasDepthSamples;
+
+        public const int SubtitleVerticalOffsetMinPct = -40;
+        public const int SubtitleVerticalOffsetMaxPct = 40;
+
+        public static int ClampSubtitleVerticalOffsetPct(int pct) =>
+            pct < SubtitleVerticalOffsetMinPct ? SubtitleVerticalOffsetMinPct :
+            (pct > SubtitleVerticalOffsetMaxPct ? SubtitleVerticalOffsetMaxPct : pct);
+
+        public static float ApplyFlatSubtitleVerticalOffset(float baseY, float screenH, int offsetPct)
+        {
+            float safeH = float.IsFinite(screenH) && screenH > 0.05f ? screenH : 1f;
+            float safeBase = float.IsFinite(baseY) ? baseY : 0f;
+            int clampedPct = ClampSubtitleVerticalOffsetPct(offsetPct);
+            float shifted = safeBase + safeH * (clampedPct * 0.01f);
+            return Clamp(shifted, -safeH * 1.15f, safeH * 0.60f);
+        }
+
+        public static float ApplyPanoSubtitlePitchOffset(float basePitchDeg, int offsetPct)
+        {
+            float safeBase = float.IsFinite(basePitchDeg) ? basePitchDeg : 14f;
+            int clampedPct = ClampSubtitleVerticalOffsetPct(offsetPct);
+            return Clamp(safeBase - clampedPct * 0.45f, -55f, 45f);
+        }
+
+        /// <summary>
+        /// Computes a comfortable shallow foreground Z plane (in meters from viewer) for seated stereo
+        /// screens when precomputed per-cue depth frames are unavailable, handling close tabletop screens
+        /// (&lt; 1 m) without pushing the subtitle behind the screen plane.
+        /// </summary>
+        public static float ComputeSeatedStereoFallbackSubtitleZ(float screenM, float nearM)
+        {
+            float safeScreen = float.IsFinite(screenM) && screenM > 0.35f ? screenM : 2f;
+            float safeNear = float.IsFinite(nearM) && nearM > 0.35f ? nearM : 1f;
+            float pull = Clamp(safeScreen * 0.022f, 0.014f, 0.28f);
+            float effectiveNear = Math.Max(0.35f, Math.Min(safeNear, safeScreen * 0.96f));
+            return Math.Max(effectiveNear, safeScreen - pull);
+        }
+
+        /// <summary>
+        /// Smoothly resolves below-screen subtitle Y in screen-local normalized coordinates (y / screenH)
+        /// so dragging/resizing/pushing the screen out to 96 m maintains zero-lag rigid attachment, while
+        /// toolbar fade-in/fade-out glides smoothly with bar alpha instead of teleporting in 1 frame.
+        /// </summary>
+        public static float ResolveSmoothedBelowScreenSubtitleY(
+            float screenH,
+            float plateHalfH,
+            bool hasProjectedBar,
+            float barTopY,
+            float barBottomY,
+            float barVisualAlpha,
+            ref float smoothedYNorm,
+            ref bool hasSmoothedYNorm,
+            float dt)
+        {
+            float safeH = float.IsFinite(screenH) && screenH > 0.05f ? screenH : 1f;
+            float noBarY = ResolveBelowScreenSubtitleY(safeH, plateHalfH, false, 0f, 0f);
+            float withBarY = hasProjectedBar
+                ? ResolveBelowScreenSubtitleY(safeH, plateHalfH, true, barTopY, barBottomY)
+                : noBarY;
+            float a = Clamp(float.IsFinite(barVisualAlpha) ? barVisualAlpha : 0f, 0f, 1f);
+            float smoothA = a * a * (3f - 2f * a);
+            float targetY = noBarY + (withBarY - noBarY) * smoothA;
+            float targetNorm = targetY / safeH;
+
+            if (!hasSmoothedYNorm || !float.IsFinite(smoothedYNorm))
+            {
+                smoothedYNorm = targetNorm;
+                hasSmoothedYNorm = true;
+            }
+            else
+            {
+                float step = float.IsFinite(dt) && dt > 0f
+                    ? (1f - (float)Math.Exp(-18.0 * Math.Min(dt, 0.1f)))
+                    : 1f;
+                smoothedYNorm += (targetNorm - smoothedYNorm) * step;
+                if (Math.Abs(targetNorm - smoothedYNorm) < 1e-4f)
+                    smoothedYNorm = targetNorm;
+            }
+
+            return smoothedYNorm * safeH;
+        }
+
+        /// <summary>
+        /// Returns whether live video subtitles should hide while a large screen-occluding modal panel
+        /// covers the playback view (leaving subtitles visible for non-modal toolbar popovers like Subtitle/Tone).
+        /// </summary>
+        public static bool ShouldHideSubtitlesForModalOverlay(
+            bool catalogDrawerOpen,
+            bool environmentPopupOpen,
+            bool loungeMusicPopupOpen,
+            bool photoOrComicViewing) =>
+            catalogDrawerOpen || environmentPopupOpen || loungeMusicPopupOpen || photoOrComicViewing;
+
+        /// <summary>
         /// Returns whether a fixed venue should hide its built-in screen backing / housing
         /// when the user unlocks the floating free screen.
         /// </summary>
         public static bool ShouldHideVenueScreenBacking(bool freeScreenUnlocked, bool paused) =>
             freeScreenUnlocked && !paused;
+
+        /// <summary>
+        /// Returns whether the main floating UI panel (catalog grid + chrome) should render in the
+        /// Underlay stack with eye-buffer ZTest LEqual so virtual-environment foreground scenery
+        /// (window mullions, sofas, walls) occludes distant enlarged panels naturally.
+        /// Popups and cursors always remain in Overlay so controls stay reachable.
+        /// </summary>
+        public const float FarPopupDistanceThreshold = 4.5f;
+        public const float FarPopupEyeDistance = 1.85f;
+        public const float FarPopupScale = 0.85f;
+
+        /// <summary>
+        /// Keeps floating popups (environment picker, format settings, rescue button) comfortably
+        /// readable in front of the viewer when the main free screen has been pushed far away (> 4.5 m).
+        /// </summary>
+        public static bool ResolveFarPopupPlacement(
+            float anchorDistance,
+            float uiScale,
+            out float popupDistance,
+            out float popupScale)
+        {
+            if (float.IsFinite(anchorDistance) && anchorDistance > FarPopupDistanceThreshold)
+            {
+                popupDistance = FarPopupEyeDistance;
+                popupScale = FarPopupScale;
+                return true;
+            }
+            popupDistance = float.IsFinite(anchorDistance) && anchorDistance > 0f ? anchorDistance : FarPopupEyeDistance;
+            popupScale = float.IsFinite(uiScale) && uiScale > 0.2f ? uiScale : 1f;
+            return false;
+        }
 
         /// <summary>
         /// Resolves _BroadcastLive for venues whose shader uses it to lower a projection screen (camp),
@@ -462,9 +717,14 @@ namespace ABPlayer
             {
                 case "exhibit-07":
                 case "table-08":
-                case "on-air":
                     minX = -2.240f; minY = 0.515f; minZ = 4.020f;
                     maxX = 2.240f; maxY = 3.105f; maxZ = 4.155f;
+                    return true;
+                case "ktv":
+                    // Encloses Television Idle (z=3.012) and the dark metal TV bezel (z=[3.0065,3.0815]),
+                    // staying strictly ahead of the brass wall trim (z>=3.0915) and fabric wall (z=3.110).
+                    minX = -1.642f; minY = 0.588f; minZ = 3.000f;
+                    maxX = 1.642f; maxY = 2.472f; maxZ = 3.088f;
                     return true;
                 case "rain-crossing":
                     minX = -5.935f; minY = -0.695f; minZ = 10.660f;
@@ -476,10 +736,373 @@ namespace ABPlayer
                     minX = -2.240f; minY = 0.848f; minZ = 4.530f;
                     maxX = 2.240f; maxY = 3.465f; maxZ = 4.6615f;
                     return true;
+                case "screening-room":
+                    // Stretch frame, passive projection surface and black velvet masking border around (0,1.48,2.99),
+                    // ahead of the Ash front wall (z=3.40).
+                    minX = -1.735f; minY = 0.463f; minZ = 2.982f;
+                    maxX = 1.735f; maxY = 2.497f; maxZ = 3.158f;
+                    return true;
+                case "starsea":
+                    // Stage idle LED quad (z=18.824) and black LED cabinet box (x=[-10.94,10.94], y=[0.915,13.335], z=[18.845,19.255]),
+                    // revealing the closed arena bowl behind z=19.255.
+                    minX = -10.950f; minY = 0.910f; minZ = 18.820f;
+                    maxX = 10.950f; maxY = 13.340f; maxZ = 19.260f;
+                    return true;
+                case "last-bell":
+                    // Rooftop projection board and dark steel frame behind Centre (0,1.90,4.05).
+                    minX = -2.755f; minY = 0.325f; minZ = 4.060f;
+                    maxX = 2.755f; maxY = 3.475f; maxZ = 4.195f;
+                    return true;
+                case "danmaku-audience":
+                    // Auditorium stretch frame, passive projection fabric and velvet masking border around (0,3.60,10.0),
+                    // ahead of the Ash front wall (z=10.64).
+                    minX = -5.660f; minY = 0.305f; minZ = 9.985f;
+                    maxX = 5.660f; maxY = 6.895f; maxZ = 10.270f;
+                    return true;
                 default:
                     minX = minY = minZ = maxX = maxY = maxZ = 0f;
                     return false;
             }
+        }
+
+        /// <summary>
+        /// Recognizes conventional child/sibling GameObject names used by official and creator
+        /// fixed-screen venues for collapsible screen frames, bezels and black backings.
+        /// Never matches "FixedScreen" itself or "AudienceRow".
+        /// </summary>
+        public static bool IsCollapsibleScreenHousingNodeName(string nodeName)
+        {
+            if (string.IsNullOrWhiteSpace(nodeName))
+                return false;
+            string trimmed = nodeName.Trim();
+            return trimmed.Equals("ScreenHousing", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.Equals("FixedScreenHousing", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.Equals("ScreenBacking", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.Equals("FixedScreenBacking", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.Equals("ScreenFrame", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.Equals("FixedScreenFrame", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Computes a tight venue-local housing AABB around a creator scene's authored FixedScreen quad
+        /// for shader injection (_ScreenHousingMin/_ScreenHousingMax) and enclosed backing-plate detection.
+        /// </summary>
+        public static bool TryComputeCreatorScreenHousingBounds(
+            float centerX, float centerY, float centerZ,
+            float width, float height,
+            out float minX, out float minY, out float minZ,
+            out float maxX, out float maxY, out float maxZ)
+        {
+            if (!float.IsFinite(centerX) || !float.IsFinite(centerY) || !float.IsFinite(centerZ) ||
+                !float.IsFinite(width) || !float.IsFinite(height) ||
+                width <= 0.1f || height <= 0.1f)
+            {
+                minX = minY = minZ = maxX = maxY = maxZ = 0f;
+                return false;
+            }
+
+            float padX = Math.Max(0.08f, width * 0.04f);
+            float padY = Math.Max(0.08f, height * 0.04f);
+            float frontPad = 0.03f;
+            float backPad = Clamp(width * 0.045f, 0.08f, 0.45f);
+            minX = centerX - 0.5f * width - padX;
+            maxX = centerX + 0.5f * width + padX;
+            minY = centerY - 0.5f * height - padY;
+            maxY = centerY + 0.5f * height + padY;
+            minZ = centerZ - frontPad;
+            maxZ = centerZ + backPad;
+            return true;
+        }
+
+        /// <summary>
+        /// Returns true when a static mesh's venue-local AABB fits completely inside the collapsible
+        /// screen-housing envelope (e.g. a dedicated black backing quad or 4-bar bezel around FixedScreen,
+        /// excluding full-room walls/floors/ceilings that extend beyond the housing box).
+        /// </summary>
+        public static bool IsBoundsEnclosedInScreenHousing(
+            float bMinX, float bMinY, float bMinZ,
+            float bMaxX, float bMaxY, float bMaxZ,
+            float hMinX, float hMinY, float hMinZ,
+            float hMaxX, float hMaxY, float hMaxZ)
+        {
+            if (!float.IsFinite(bMinX) || !float.IsFinite(bMinY) || !float.IsFinite(bMinZ) ||
+                !float.IsFinite(bMaxX) || !float.IsFinite(bMaxY) || !float.IsFinite(bMaxZ) ||
+                bMaxX < bMinX || bMaxY < bMinY || bMaxZ < bMinZ)
+                return false;
+
+            return bMinX >= hMinX && bMaxX <= hMaxX &&
+                   bMinY >= hMinY && bMaxY <= hMaxY &&
+                   bMinZ >= hMinZ && bMaxZ <= hMaxZ;
+        }
+
+        /// <summary>
+        /// Returns true when a legacy creator venue material uses the local PLASTER projection-surface
+        /// keyword (_Plaster) to black out the fixed screen area on the wall/curtain and has not yet
+        /// adopted _HideScreenHousing.
+        /// </summary>
+        public static bool ShouldToggleLegacyPlasterMatte(
+            bool hasPlasterProperty,
+            bool plasterKeywordEnabled,
+            bool shaderSupportsHideScreenHousing) =>
+            hasPlasterProperty && plasterKeywordEnabled && !shaderSupportsHideScreenHousing;
+
+        /// <summary>
+        /// Returns true when all three vertices of a triangle lie inside the collapsible screen-housing AABB.
+        /// Matches the vertex-shader housing collapse predicate for legacy pre-42f4e5f official .abscene packs
+        /// (such as LastBell and DanmakuAudience) whose shaders do not read _HideScreenHousing.
+        /// </summary>
+        public static bool IsTriangleEnclosedInScreenHousing(
+            float x0, float y0, float z0,
+            float x1, float y1, float z1,
+            float x2, float y2, float z2,
+            float hMinX, float hMinY, float hMinZ,
+            float hMaxX, float hMaxY, float hMaxZ) =>
+            x0 >= hMinX && x0 <= hMaxX && y0 >= hMinY && y0 <= hMaxY && z0 >= hMinZ && z0 <= hMaxZ &&
+            x1 >= hMinX && x1 <= hMaxX && y1 >= hMinY && y1 <= hMaxY && z1 >= hMinZ && z1 <= hMaxZ &&
+            x2 >= hMinX && x2 <= hMaxX && y2 >= hMinY && y2 <= hMaxY && z2 >= hMinZ && z2 <= hMaxZ;
+
+        /// <summary>
+        /// Filters out triangles completely enclosed in the screen-housing AABB.
+        /// Returns null when no triangle is removed so untouched submeshes require no GPU upload.
+        /// </summary>
+        public static int[] FilterTrianglesOutsideHousingBounds(
+            float[] vertexXyz,
+            int[] indices,
+            int baseVertex,
+            float hMinX, float hMinY, float hMinZ,
+            float hMaxX, float hMaxY, float hMaxZ,
+            out int removedTriangleCount)
+        {
+            removedTriangleCount = 0;
+            if (vertexXyz == null || indices == null || indices.Length < 3 || vertexXyz.Length < 3)
+                return null;
+            int vertexCount = vertexXyz.Length / 3;
+            int triCount = indices.Length / 3;
+            bool[] drop = null;
+            for (int t = 0; t < triCount; t++)
+            {
+                int o = t * 3;
+                int v0 = indices[o] + baseVertex;
+                int v1 = indices[o + 1] + baseVertex;
+                int v2 = indices[o + 2] + baseVertex;
+                if ((uint)v0 >= (uint)vertexCount || (uint)v1 >= (uint)vertexCount || (uint)v2 >= (uint)vertexCount)
+                    continue;
+                int p0 = v0 * 3, p1 = v1 * 3, p2 = v2 * 3;
+                if (IsTriangleEnclosedInScreenHousing(
+                        vertexXyz[p0], vertexXyz[p0 + 1], vertexXyz[p0 + 2],
+                        vertexXyz[p1], vertexXyz[p1 + 1], vertexXyz[p1 + 2],
+                        vertexXyz[p2], vertexXyz[p2 + 1], vertexXyz[p2 + 2],
+                        hMinX, hMinY, hMinZ, hMaxX, hMaxY, hMaxZ))
+                {
+                    drop ??= new bool[triCount];
+                    drop[t] = true;
+                    removedTriangleCount++;
+                }
+            }
+            if (removedTriangleCount == 0)
+                return null;
+
+            int[] kept = new int[(triCount - removedTriangleCount) * 3];
+            int cursor = 0;
+            for (int t = 0; t < triCount; t++)
+            {
+                if (drop[t]) continue;
+                int o = t * 3;
+                kept[cursor++] = indices[o];
+                kept[cursor++] = indices[o + 1];
+                kept[cursor++] = indices[o + 2];
+            }
+            return kept;
+        }
+
+        public const int PicoFlatRankLandscape1080 = 0;
+        public const int PicoFlatRankLandscape4K = 1;
+        public const int PicoFlatRankUhd8K = 2;
+        public const int PicoFlatRankPortrait1080 = 3;
+        public const int PicoFlatRankPortrait4K = 4;
+        public const int PicoFlatRankLandscape1440 = 5;
+        public const int PicoFlatRankPortrait1440 = 6;
+
+        /// <summary>
+        /// Computes the effective per-eye output dimensions when B3110 native Mono2Stereo
+        /// downscales &gt;30fps streams with short side &gt;1440p (matching PicoMono2StereoPipeline.resolveDecodePlan).
+        /// </summary>
+        public static void ResolvePicoMono2StereoEffectiveEyeDimensions(
+            int sourceEyeWidth, int sourceEyeHeight, float frameRate,
+            bool mono2StereoActive,
+            out int effectiveEyeWidth, out int effectiveEyeHeight, out bool downscaledTo1440)
+        {
+            effectiveEyeWidth = sourceEyeWidth;
+            effectiveEyeHeight = sourceEyeHeight;
+            downscaledTo1440 = false;
+            if (!mono2StereoActive || sourceEyeWidth <= 0 || sourceEyeHeight <= 0)
+                return;
+            if (sourceEyeWidth > 4096 || sourceEyeHeight > 4096 || (long)sourceEyeWidth * sourceEyeHeight >= 16_777_216L)
+                return;
+            int shortSide = Math.Min(sourceEyeWidth, sourceEyeHeight);
+            if (float.IsFinite(frameRate) && frameRate > 30f && shortSide > 1440)
+            {
+                float scale = 1440f / shortSide;
+                effectiveEyeWidth = Math.Max(2, (int)Math.Round(sourceEyeWidth * scale, MidpointRounding.AwayFromZero) & ~1);
+                effectiveEyeHeight = Math.Max(2, (int)Math.Round(sourceEyeHeight * scale, MidpointRounding.AwayFromZero) & ~1);
+                downscaledTo1440 = effectiveEyeWidth < sourceEyeWidth || effectiveEyeHeight < sourceEyeHeight;
+            }
+        }
+
+        /// <summary>
+        /// Resolves the PICO flat-overlay surface rank from single-eye source dimensions,
+        /// preserving portrait/landscape orientation so portrait 1080p (1080x1920) converges
+        /// to 2160x1920 (4.15M px, 1:1 per eye) and portrait 4K (2160x3840) stays at 4320x3840
+        /// (16.59M px, 1:1 per eye) instead of escalating to 7680x4320 (8K).
+        /// </summary>
+        public static int ResolvePicoFlatSourceRank(int eyeWidth, int eyeHeight, bool allow8K) =>
+            ResolvePicoFlatSourceRank(eyeWidth, eyeHeight, allow8K, match1440Exact: false);
+
+        public static int ResolvePicoFlatSourceRank(int eyeWidth, int eyeHeight, bool allow8K, bool match1440Exact)
+        {
+            if (eyeWidth <= 0 || eyeHeight <= 0)
+                return PicoFlatRankLandscape1080;
+            if (eyeHeight > eyeWidth)
+            {
+                if (allow8K && (eyeWidth > 2160 || eyeHeight > 4096))
+                    return PicoFlatRankUhd8K;
+                if (eyeWidth <= 1152 && eyeHeight <= 2048)
+                    return PicoFlatRankPortrait1080;
+                if (match1440Exact && eyeWidth <= 1440 && eyeHeight <= 2560)
+                    return PicoFlatRankPortrait1440;
+                return PicoFlatRankPortrait4K;
+            }
+            if (allow8K && (eyeHeight > 2160 || eyeWidth > 4096))
+                return PicoFlatRankUhd8K;
+            if (eyeWidth <= 2048 && eyeHeight <= 1152)
+                return PicoFlatRankLandscape1080;
+            if (match1440Exact && eyeWidth <= 2560 && eyeHeight <= 1440)
+                return PicoFlatRankLandscape1440;
+            return PicoFlatRankLandscape4K;
+        }
+
+        /// <summary>
+        /// Resolves the PICO flat-overlay full SBS buffer dimensions for a given rank and fallback tier.
+        /// </summary>
+        public static void ResolvePicoFlatSurfaceDimensions(
+            int sourceRank, int fallbackTier,
+            int landscape4KWidth, int landscape4KHeight, int landscapeFallbackWidth,
+            int landscape1080Width, int landscape1080Height,
+            out int width, out int height)
+        {
+            if (sourceRank == PicoFlatRankUhd8K && fallbackTier <= 0)
+            {
+                width = landscape4KWidth;
+                height = 4320;
+                return;
+            }
+            if (sourceRank == PicoFlatRankPortrait1080)
+            {
+                width = 2160;
+                height = 1920;
+                return;
+            }
+            if (sourceRank == PicoFlatRankPortrait1440)
+            {
+                if (fallbackTier <= 0)
+                {
+                    width = 2880;
+                    height = 2560;
+                }
+                else
+                {
+                    width = 2160;
+                    height = 1920;
+                }
+                return;
+            }
+            if (sourceRank == PicoFlatRankPortrait4K)
+            {
+                if (fallbackTier <= 0)
+                {
+                    width = 4320;
+                    height = 3840;
+                }
+                else if (fallbackTier == 1)
+                {
+                    width = 2880;
+                    height = 2560;
+                }
+                else
+                {
+                    width = 2160;
+                    height = 1920;
+                }
+                return;
+            }
+            if (sourceRank == PicoFlatRankLandscape1440)
+            {
+                if (fallbackTier <= 0)
+                {
+                    width = 5120;
+                    height = 1440;
+                }
+                else
+                {
+                    width = landscape1080Width;
+                    height = landscape1080Height;
+                }
+                return;
+            }
+            if (sourceRank <= PicoFlatRankLandscape1080)
+            {
+                width = landscape1080Width;
+                height = landscape1080Height;
+                return;
+            }
+            width = fallbackTier <= 0 ? landscape4KWidth :
+                fallbackTier == 1 ? 5120 : landscapeFallbackWidth;
+            height = landscape4KHeight;
+        }
+
+        /// <summary>
+        /// Keeps flat video 100% opaque while dragging inside opaque virtual environments so
+        /// EnvironmentScreenHole.DrawScreenDepth stays active (avoiding ~4.5 ms GPU overdraw behind the screen
+        /// and preventing environment bleed-through), while preserving subtle translucency in passthrough/MR windows.
+        /// </summary>
+        public static float ResolveControllerDragVideoAlpha(
+            bool dragging, float configuredAlpha, bool virtualEnvVisible, bool roomWindowsVisible)
+        {
+            if (!dragging) return 1f;
+            if (virtualEnvVisible && !roomWindowsVisible) return 1f;
+            return Clamp(float.IsFinite(configuredAlpha) ? configuredAlpha : 1f, 0f, 1f);
+        }
+
+        /// <summary>
+        /// Computes UV scale/offset for Graphics.Blit single-eye snapshot extraction without
+        /// adding a second subshader pass to PicoPackingVeil's MeshRenderer material.
+        /// </summary>
+        public static void ResolveSnapshotBlitScaleOffset(
+            int stereoLayout, int texWidth, int texHeight,
+            out float scaleX, out float scaleY, out float offsetX, out float offsetY)
+        {
+            if (stereoLayout == 1)
+            {
+                float insetX = texWidth > 4 ? Math.Min(0.02f, 0.5f / texWidth) : 0f;
+                scaleX = Math.Max(0.1f, 0.5f - 2f * insetX);
+                scaleY = 1f;
+                offsetX = insetX;
+                offsetY = 0f;
+                return;
+            }
+            if (stereoLayout == 2)
+            {
+                float insetY = texHeight > 4 ? Math.Min(0.02f, 0.5f / texHeight) : 0f;
+                scaleX = 1f;
+                scaleY = Math.Max(0.1f, 0.5f - 2f * insetY);
+                offsetX = 0f;
+                offsetY = 0.5f + insetY;
+                return;
+            }
+            scaleX = 1f;
+            scaleY = 1f;
+            offsetX = 0f;
+            offsetY = 0f;
         }
 
         static float Clamp(float v, float min, float max) => v < min ? min : (v > max ? max : v);

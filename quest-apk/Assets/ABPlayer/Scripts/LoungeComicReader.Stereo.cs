@@ -78,6 +78,9 @@ namespace ABPlayer
         RenderTexture stereoSbsRt;
         ComicStereoSurfaceLayout activeStereoLayout;
         bool stereoReady;
+#if ABPLAYER_PICO
+        bool bakedFlipY;
+#endif
         int lastTurnDirection = 1;
 
         // Route 1: PC spatial-3d-server Full-SBS cache & serialized prefetch worker.
@@ -409,6 +412,10 @@ namespace ABPlayer
                     return;
                 }
 
+#if ABPLAYER_PICO
+                if (stereoReady && bakedFlipY != PicoUiOrientation.FlipY)
+                    InvalidatePresentedStereo();
+#endif
                 // If we are already displaying the requested route, handle live settings + background prefetch.
                 if (stereoReady && ActiveStereoRoute == decision.Route)
                 {
@@ -728,7 +735,7 @@ namespace ABPlayer
         {
 #if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
             var player = MyVulkanSurfacePlugin.Instance;
-            return player != null && player.IsPicoMono2StereoAvailable;
+            return player != null && player.IsPicoMono2StereoPreferredAndAvailable;
 #else
             return false;
 #endif
@@ -876,7 +883,7 @@ namespace ABPlayer
         {
 #if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
             var player = MyVulkanSurfacePlugin.Instance;
-            if (!player || !player.IsPicoMono2StereoAvailable || !sourceTex) return false;
+            if (!player || !player.IsPicoMono2StereoPreferredAndAvailable || !sourceTex) return false;
             if (!TryExtractComicRgbaForMono2Stereo(sourceTex, out sbyte[] rgba, out int inW, out int inH))
                 return false;
             OnDeviceDepthController.ReadEffectiveSettings(out float strength, out _, out _, out _, out _, out _);
@@ -1243,6 +1250,9 @@ namespace ABPlayer
 
         bool EnsureStereoDisplay(int sbsWidth, int sbsHeight)
         {
+#if ABPLAYER_PICO
+            bakedFlipY = PicoUiOrientation.FlipY;
+#endif
             if (!stereoBakeMat)
             {
                 var sh = Resources.Load<Shader>("Shaders/ABPlayerComicStereo");
@@ -1454,11 +1464,15 @@ namespace ABPlayer
 
         void BlitSubRect(Texture src, in ComicStereoPageSlot slot, float eyeOffsetX, int pass)
         {
-            stereoBakeMat.SetVector(PropDestRect, new Vector4(
+            var dest = new Vector4(
                 eyeOffsetX + slot.NormX * 0.5f,
                 slot.NormY,
                 slot.NormW * 0.5f,
-                slot.NormH));
+                slot.NormH);
+#if ABPLAYER_PICO
+            if (bakedFlipY) dest = PicoUiOrientation.ReflectDestinationY(dest);
+#endif
+            stereoBakeMat.SetVector(PropDestRect, dest);
             Graphics.Blit(src, stereoSbsRt, stereoBakeMat, pass);
         }
 
@@ -1489,6 +1503,10 @@ namespace ABPlayer
             {
                 stereoQuadRenderer.transform.localPosition = localPos;
                 stereoQuadRenderer.transform.localRotation = Quaternion.identity;
+#if ABPLAYER_PICO
+                // The fallback mesh samples the same SBS texture outside the compositor.
+                if (bakedFlipY) localScale.y = -localScale.y;
+#endif
                 stereoQuadRenderer.transform.localScale = localScale;
             }
 

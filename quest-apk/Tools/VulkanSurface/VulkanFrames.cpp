@@ -12,15 +12,21 @@ VulkanFrames::VulkanFrames(VkDevice device, uint32_t family, PFN_vkGetAndroidHar
                            ReturnImage returnImage)
     : device(device), family(family), properties(properties), returnImage(returnImage) {}
 
+static bool isSupportedAhbFormat(VkFormat fmt) {
+    return fmt == VK_FORMAT_R8G8B8A8_UNORM ||
+           fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+           fmt == VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+
 bool VulkanFrames::import(Slot& slot, AHardwareBuffer* buffer) {
     AHardwareBuffer_Desc desc{};
     AHardwareBuffer_describe(buffer, &desc);
     VkAndroidHardwareBufferFormatPropertiesANDROID format{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID};
     VkAndroidHardwareBufferPropertiesANDROID props{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, &format};
     if (!checked(properties(device, buffer, &props), "query hardware buffer")) return false;
-    if (format.format != VK_FORMAT_R8G8B8A8_UNORM || !desc.width || !desc.height || desc.layers != 1 ||
+    if (!isSupportedAhbFormat(format.format) || !desc.width || !desc.height || desc.layers != 1 ||
         !(desc.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE) || !props.memoryTypeBits || !props.allocationSize) {
-        __android_log_print(ANDROID_LOG_ERROR, "ABPlayerVulkan", "Invalid RGBA lighting buffer (format %d, %ux%ux%u)",
+        __android_log_print(ANDROID_LOG_ERROR, "ABPlayerVulkan", "Invalid RGBA/HDR hardware buffer (format %d, %ux%ux%u)",
                             int(format.format), desc.width, desc.height, desc.layers);
         return false;
     }
@@ -52,6 +58,8 @@ bool VulkanFrames::import(Slot& slot, AHardwareBuffer* buffer) {
     slot.memory = imported;
     if (!checked(vkBindImageMemory(device, slot.image, slot.memory, 0), "bind image")) return false;
     slot.buffer = buffer;
+    slot.format = format.format;
+    slot.ahbFormat = desc.format;
     slot.width = static_cast<int32_t>(desc.width);
     slot.height = static_cast<int32_t>(desc.height);
     return true;
@@ -85,7 +93,7 @@ FrameView VulkanFrames::acquire(VkCommandBuffer commands, AHardwareBuffer* buffe
         const int32_t inW = static_cast<int32_t>(incoming.width);
         const int32_t inH = static_cast<int32_t>(incoming.height);
         for (auto it = slots.begin(); it != slots.end(); ) {
-            if (it->id == 0 && (it->width != inW || it->height != inH)) {
+            if (it->id == 0 && (it->width != inW || it->height != inH || it->ahbFormat != incoming.format)) {
                 destroy(*it);
                 it = slots.erase(it);
             } else {

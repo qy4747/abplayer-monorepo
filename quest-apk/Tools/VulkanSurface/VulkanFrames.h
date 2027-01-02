@@ -30,6 +30,8 @@ private:
         AHardwareBuffer* buffer = nullptr; // Kept alive by the imported VkDeviceMemory.
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImage image = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        uint32_t ahbFormat = 0;
         int32_t width = 0, height = 0, id = 0;
         bool retiring = false;
         uint64_t lastFrame = 0;

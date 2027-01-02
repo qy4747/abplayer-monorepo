@@ -7,10 +7,16 @@ import java.nio.ByteBuffer;
 final class FilmDynamics {
     static final int IMPACT = 1, TENSION = 2;
     static final int FLAGS_MASK = IMPACT | TENSION;
+    // Bits 2..7 carry fast kick accents independently of the long impact cooldown.
+    static final int KICK_SHIFT = 2;
     static final int IMPACT_SHIFT = 8, TENSION_SHIFT = 16, BASS_BUILDUP_SHIFT = 24;
+    private volatile long kickUntil;
+    private volatile int kick;
+    private int kickHold;
     private volatile long requestedUntil, impactUntil, tensionUntil;
     private volatile int impactStrength, tensionStrength, bassBuildup;
-    private long lastBlock;
+    private volatile long lastBlock;
+    private volatile int level;
     private int samples, windows, held, refractory;
     private float power, bassPower, average, bassAverage, prevMean, prevBass;
     private final float[] low = new float[8];
@@ -20,6 +26,7 @@ final class FilmDynamics {
         requestedUntil = now + 350_000_000L;
         if (!fresh) return 0;
         int out = 0;
+        if (now < kickUntil) out |= kick << KICK_SHIFT;
         if (now < impactUntil) {
             out |= IMPACT | ((impactStrength & 0xFF) << IMPACT_SHIFT);
         }
@@ -33,10 +40,19 @@ final class FilmDynamics {
         return out;
     }
 
+    // The low word stays compatible with InkFrame. Measure the source before the user's volume control.
+    long pollScene(long now) {
+        int events = poll(now);
+        long stamp = lastBlock;
+        if (stamp == 0 || now - stamp > 350_000_000L) return 0;
+        return ((long)level << 32) | (events & 0xffffffffL);
+    }
+
     void flush() {
         samples = windows = held = refractory = 0;
+        kickUntil = kick = kickHold = 0;
         lastBlock = impactUntil = tensionUntil = 0;
-        impactStrength = tensionStrength = bassBuildup = 0;
+        impactStrength = tensionStrength = bassBuildup = level = 0;
         power = bassPower = average = bassAverage = prevMean = prevBass = 0;
         java.util.Arrays.fill(low, 0);
     }
@@ -66,8 +82,16 @@ final class FilmDynamics {
             if (++samples == window) {
                 float inv = 1f / (window * channels);
                 float mean = power * inv;
+                level = Math.max(0, Math.min(255, Math.round(((float)Math.sqrt(mean) - .008f) * 1200f)));
                 float bassMean = bassPower * inv;
                 if (refractory > 0) refractory--;
+                if (kickHold > 0) kickHold--;
+                if (windows >= 18 && kickHold == 0 && bassMean > .0015f && bassMean > .24f * mean &&
+                        bassMean > 1.75f * bassAverage && bassMean > 1.40f * prevBass) {
+                    kick = Math.min(63, Math.round(19f + 44f * (bassMean - bassAverage) / .026f));
+                    kickUntil = now + 105_000_000L;
+                    kickHold = 10;
+                }
                 // Catch both full-band transients (+6.5 dB over mix) and sub-150 Hz
                 // punch/explosions riding on top of loud compressed anime BGM.
                 if (windows >= 18 && refractory == 0) {

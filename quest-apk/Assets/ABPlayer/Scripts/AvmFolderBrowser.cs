@@ -25,6 +25,7 @@ namespace ABPlayer
         readonly Stack<Location> parents = new();
         Location here = new();
         string libraryId;
+        internal string LibraryId => libraryId;
         public int Total { get; private set; }
         public bool Scanning { get; private set; }
         public bool IsRoot => parents.Count == 0;
@@ -152,7 +153,7 @@ namespace ABPlayer
                         if ((string)row["kind"] != "file" || id < FirstFileId || (int?)row["movie_id"] != id || IsRoot)
                             throw new FormatException();
                         page.Items.Add(new CatalogMedia { Source = "local", LibraryId = library, MovieId = id, FileId = id,
-                            Title = name, Uri = CatalogMedia.AvmPartUri(id, id), FileBytes = (long?)row["size"] ?? 0 });
+                            Value = here.Id, Title = name, Uri = CatalogMedia.AvmPartUri(id, id), FileBytes = (long?)row["size"] ?? 0 });
                     }
                 }
                 Total = (int)json["total"];

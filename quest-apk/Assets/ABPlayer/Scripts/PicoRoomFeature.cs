@@ -14,7 +14,7 @@ namespace ABPlayer
 #if UNITY_EDITOR
     [OpenXRFeature(UiName = "AB Player room lighting", Company = "AB Player",
         BuildTargetGroups = new[] { UnityEditor.BuildTargetGroup.Android }, Priority = -99999,
-        OpenxrExtensionStrings = PICOSceneCapture.extensionString + " XR_PICO_spatial_anchor",
+        OpenxrExtensionStrings = PICOSceneCapture.extensionString + " XR_PICO_spatial_anchor XR_FB_color_space",
         Version = "1.0.0", FeatureId = "com.abplayer.xr.room")]
 #endif
     public sealed class PicoRoomFeature : OpenXRFeature
@@ -27,6 +27,7 @@ namespace ABPlayer
         // VISIBLE (4) still has a display, even when a modal system tool
         // owns all XR input. Do not infer visibility from Android window focus.
         internal static int SessionState { get; private set; }
+        internal static int SessionGeneration { get; private set; }
         protected override void OnSessionStateChange(int oldState, int newState) => SessionState = newState;
         static ulong instance, appSpace;
         internal static int TintState { get; private set; }
@@ -48,8 +49,19 @@ namespace ABPlayer
         [DllImport("vulkansurface")] static extern void PicoRoomSession(ulong session, int canTint);
         [DllImport("vulkansurface")] static extern void PicoRoomSkipPaused(int enabled);
         [DllImport("vulkansurface")] static extern int PicoRoomVideoAlpha(int enabled);
+        [DllImport("vulkansurface")] static extern int PicoRoomHdrCaps();
+        [DllImport("vulkansurface")] static extern int PicoRoomColorSpaceMask();
+        [DllImport("vulkansurface")] static extern int PicoRoomNativeColorSpace();
+        [DllImport("vulkansurface")] static extern int PicoRoomSetColorSpace(int cs);
+        internal static int HdrCaps => active ? PicoRoomHdrCaps() : 0;
+        internal static int ColorSpaceMask => active ? PicoRoomColorSpaceMask() : 0;
+        internal static int NativeColorSpace => active ? PicoRoomNativeColorSpace() : -1;
+        internal static int SetColorSpace(int cs) => active ? PicoRoomSetColorSpace(cs) : -1;
+        internal static bool DisplayP3Locked { get; private set; }
+        internal static bool IsFeatureActive => active;
         static bool videoAlphaRequested, videoAlphaTimedOut;
         static int pendingAlphaFrames;
+        internal static bool IsVideoAlphaRejected => videoAlphaTimedOut;
 
         // Keep the quad during the first submissions. A missing xrEndFrame hook
         // or a runtime rejection falls back to scene RGB until the next visit.
@@ -108,6 +120,7 @@ namespace ABPlayer
         protected override void OnSessionCreate(ulong session)
         {
             SessionState = 0;
+            SessionGeneration++;
 #if UNITY_ANDROID && !UNITY_EDITOR
             // Room windows use the session and frame time. Leave the optional
             // colour bridge disconnected even if the SDK enables an extension.
@@ -117,6 +130,16 @@ namespace ABPlayer
             pendingAlphaFrames = 0;
             active = true;
             created = false;
+            const int XrColorSpaceP3Fb = 6;
+            int csMask = PicoRoomColorSpaceMask();
+            int nativeCs = PicoRoomNativeColorSpace();
+            int p3LockResult = -1;
+            if (!PicoDevice.IsFourSeries && (csMask & (1 << XrColorSpaceP3Fb)) != 0)
+            {
+                p3LockResult = PicoRoomSetColorSpace(XrColorSpaceP3Fb);
+            }
+            DisplayP3Locked = !PicoDevice.IsFourSeries && (p3LockResult == 0 || nativeCs == XrColorSpaceP3Fb);
+            Debug.Log($"[PicoHdr] openxrCaps=0x{PicoRoomHdrCaps():X} csMask=0x{csMask:X} nativeCs={nativeCs} p3Lock={p3LockResult}");
 #if ABPLAYER_FIELD_DEBUG
             FieldDebug.PicoColourProbe.CheckExtensions();
 #endif
@@ -152,6 +175,7 @@ namespace ABPlayer
             SessionState = 0;
             if (active) PicoRoomSession(0,0);
             active = false;
+            DisplayP3Locked = false;
             appSpace = 0;
             SpaceRevision++;
             TintState = 0;

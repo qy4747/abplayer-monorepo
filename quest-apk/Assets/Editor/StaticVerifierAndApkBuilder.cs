@@ -309,6 +309,7 @@ namespace ABPlayer.Editor
                 }
                 if (envDesc.id == "starsea")
                 {
+                    StarseaShow.CheckSignals();
                     var arena = envPrefab.GetComponent<FixedVenueAdapter>();
                     if (!arena || !arena.panel || !arena.room || envDesc.requiresFilmMirrorTexture ||
                         Vector3.Distance(arena.panel.transform.localPosition, new Vector3(0,7.125f,18.8f)) > .001f ||
@@ -319,9 +320,11 @@ namespace ABPlayer.Editor
                     if (!mesh || mesh.subMeshCount != materials.Length || !mesh.HasVertexAttribute(UnityEngine.Rendering.VertexAttribute.TexCoord1) ||
                         materials.Any(m => !m || !m.shader || m.shader.name != "ABPlayer/Starsea" ||
                             m.renderQueue >= VirtualEnvironmentAdapter.ForbiddenQueueThreshold) ||
-                        !materials.Any(m => m.GetFloat("_Style")==3 && m.mainTexture && m.mainTexture.width==4096) ||
+                        !materials.Any(m => m.GetFloat("_Style")==3 && m.mainTexture && m.mainTexture.width==4096 &&
+                            m.IsKeywordEnabled("STARSEA_BOWL")) ||
                         !materials.Any(m => m.GetFloat("_Style")==6 && m.mainTexture) ||
-                        !materials.Any(m => m.GetFloat("_Style")==4 && m.GetFloat("_Write")==0))
+                        !materials.Any(m => m.GetFloat("_Style")==4 && m.GetFloat("_Write")==0 && m.GetTexture("_StarFlow")) ||
+                        materials.Count(m=>m.IsKeywordEnabled("STARSEA_RIG")) != 2)
                         throw new Exception("Invalid Starsea batches, light masks or seating maps");
                 }
                 if (envDesc == ktv)
@@ -1063,12 +1066,39 @@ namespace ABPlayer.Editor
             File.Copy(Path.Combine(source, "FlatVideo.frag"), Path.Combine(assets, "FlatVideo.frag"), true);
             File.Copy(Path.Combine(source, "media3.gradle"), Path.Combine(library, "abplayer-media3.gradle"), true);
             File.Copy(Path.Combine(source, "proguard-user.txt"), Path.Combine(library, "proguard-abplayer-player.txt"), true);
+#if ABPLAYER_PICO
+            // Keep PICO-only Phase 2 dependencies (Media3 FFmpeg audio extension, SMB, RVM) strictly out of Quest APKs.
+            File.AppendAllText(Path.Combine(library, "abplayer-media3.gradle"),
+                "\ndependencies {\n" +
+                "    implementation \"org.jellyfin.media3:media3-ffmpeg-decoder:1.8.0+1\"\n" +
+                "}\n" +
+                "android.packaging.jniLibs.excludes.addAll(['**/armeabi-v7a/libffmpegJNI.so', '**/x86/libffmpegJNI.so', '**/x86_64/libffmpegJNI.so'])\n" +
+                "android.packaging.jniLibs.keepDebugSymbols.add('**/libffmpegJNI.so')\n");
+            File.AppendAllText(Path.Combine(library, "proguard-abplayer-player.txt"),
+                "\n-keep class com.abplayer.xr.SmbBridge { public static *; }\n" +
+                "-keep,allowoptimization class com.abplayer.xr.SmbDataSource\n" +
+                "-keep class com.abplayer.xr.NativeRvmPipeline { private static native <methods>; }\n" +
+                "-keep,includedescriptorclasses class androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer {\n" +
+                "    public <init>(android.os.Handler, androidx.media3.exoplayer.audio.AudioRendererEventListener, androidx.media3.exoplayer.audio.AudioSink);\n" +
+                "    public <init>(android.os.Handler, androidx.media3.exoplayer.audio.AudioRendererEventListener, androidx.media3.common.audio.AudioProcessor[]);\n" +
+                "}\n" +
+                "-keep class androidx.media3.decoder.ffmpeg.FfmpegLibrary {\n" +
+                "    public static *;\n" +
+                "    private static native <methods>;\n" +
+                "}\n" +
+                "-keep,includedescriptorclasses class androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder {\n" +
+                "    private java.nio.ByteBuffer growOutputBuffer(androidx.media3.decoder.SimpleDecoderOutputBuffer, int);\n" +
+                "    private native <methods>;\n" +
+                "}\n" +
+                "-keep class androidx.media3.decoder.ffmpeg.FfmpegDecoderException { *; }\n");
+#endif
             string debugSource = Path.Combine(library, "src/debug/java/com/abplayer/xr");
             Directory.CreateDirectory(debugSource);
             File.Copy(Path.Combine(source, "OutputProbe.java"), Path.Combine(debugSource, "OutputProbe.java"), true);
             string gradle = Path.Combine(library, "build.gradle");
+            string libGradle = File.ReadAllText(gradle);
             const string apply = "apply from: 'abplayer-media3.gradle'";
-            if (!File.ReadAllText(gradle).Contains(apply)) File.AppendAllText(gradle, "\n" + apply + "\n");
+            if (!libGradle.Contains(apply)) libGradle = libGradle.TrimEnd() + "\n" + apply + "\n";
 
             // Incremental Unity exports can retain the launcher hook from Stage 1.
             string gradleRoot = Directory.GetParent(library).FullName;
@@ -1076,7 +1106,27 @@ namespace ABPlayer.Editor
             // Media3 1.6 needs API 35 at compile time. Leave the Quest target
             // and minimum runtime levels under the existing Unity settings.
             const string compile = "android.compileSdk = Math.max(android.compileSdk, 35)";
-            if (!File.ReadAllText(gradle).Contains(compile)) File.AppendAllText(gradle, compile + "\n");
+            if (!libGradle.Contains(compile)) libGradle = libGradle.TrimEnd() + "\n" + compile + "\n";
+#if ABPLAYER_PICO
+            // PICO builds do not ship Horizon OS telemetry (libossdk.oculus.so). Exclude
+            // libISDKEngineTelemetry.so (C# callers gracefully catch DllNotFoundException) and
+            // replace InteractionSdk.aar with our 16 KB-aligned no-telemetry stub so
+            // NativeMethods.isdk_NativeComponent_Activate returns IsdkSuccess without log spam.
+            string stub = ABPlayerVulkanSurfaceBuild.CompilePicoInteractionStub();
+            string jniArm64 = Path.Combine(library, "src/main/jniLibs/arm64-v8a");
+            Directory.CreateDirectory(jniArm64);
+            File.Copy(stub, Path.Combine(jniArm64, "libInteractionSdk.so"), true);
+            libGradle = System.Text.RegularExpressions.Regex.Replace(
+                libGradle,
+                @"(?m)^[ \t]*implementation\s*\(\s*name:\s*'InteractionSdk'\s*,\s*ext:\s*'aar'\s*\)[ \t]*\r?$",
+                "    // PICO: replaced legacy Meta Interaction AAR with no-telemetry libInteractionSdk.so stub");
+            if (System.Text.RegularExpressions.Regex.IsMatch(libGradle, @"(?m)^[ \t]*implementation\b[^\r\n]*InteractionSdk"))
+                throw new BuildFailedException("Failed to strip InteractionSdk.aar dependency from unityLibrary/build.gradle");
+            const string excludeIsdkTelemetry = "android.packaging.jniLibs.excludes.add('**/libISDKEngineTelemetry.so')";
+            if (!libGradle.Contains(excludeIsdkTelemetry)) libGradle = libGradle.TrimEnd() + "\n" + excludeIsdkTelemetry + "\n";
+#endif
+            File.WriteAllText(gradle, libGradle);
+
             string text = File.ReadAllText(launcher);
             if (!text.Contains(compile)) text = text.TrimEnd() + "\n" + compile + "\n";
             var hook = System.Text.RegularExpressions.Regex.Match(text, @"(?m)^// BEGIN (\w+) Media3 player");
@@ -1092,6 +1142,11 @@ namespace ABPlayer.Editor
             if (!text.Contains(noCompressTflite)) text = text.TrimEnd() + "\n" + noCompressTflite + "\n";
             const string keepPrestrippedDepth = "android.packaging.jniLibs.keepDebugSymbols.addAll(['**/libLiteRt.so', '**/libLiteRtClGlAccelerator.so', '**/libabplayer_depth.so'])";
             if (!text.Contains(keepPrestrippedDepth)) text = text.TrimEnd() + "\n" + keepPrestrippedDepth + "\n";
+#if ABPLAYER_PICO
+            const string keepPrestrippedPico = "android.packaging.jniLibs.keepDebugSymbols.addAll(['**/libonnxruntime.so', '**/libsherpa-onnx-c-api.so', '**/libabplayer_asr.so', '**/libabplayer_rvm.so', '**/libffmpegJNI.so'])";
+            if (!text.Contains(keepPrestrippedPico)) text = text.TrimEnd() + "\n" + keepPrestrippedPico + "\n";
+            if (!text.Contains(excludeIsdkTelemetry)) text = text.TrimEnd() + "\n" + excludeIsdkTelemetry + "\n";
+#endif
             File.WriteAllText(launcher, text);
         }
     }

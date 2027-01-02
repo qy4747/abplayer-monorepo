@@ -5,6 +5,9 @@ Shader "ABPlayer/Screening Room"
         _MainTex ("Fabric", 2D) = "gray" {}
         _VenueLighting ("Room exposure", Vector) = (0,0,0,1)
         _House ("House lights", Float) = 1
+        _HideScreenHousing ("Hide fixed screen housing", Float) = 0
+        _ScreenHousingMin ("Screen housing min", Vector) = (0,0,0,0)
+        _ScreenHousingMax ("Screen housing max", Vector) = (0,0,0,0)
     }
     SubShader
     {
@@ -21,7 +24,8 @@ Shader "ABPlayer/Screening Room"
             #include "../EnvironmentFilmLight.cginc"
             sampler2D _MainTex;
             half4 _VenueLighting;
-            half _House;
+            half _House, _HideScreenHousing;
+            float4 _ScreenHousingMin, _ScreenHousingMax;
             struct Attributes
             {
                 float4 p : POSITION;
@@ -50,6 +54,13 @@ Shader "ABPlayer/Screening Room"
                 UNITY_SETUP_INSTANCE_ID(a);
                 UNITY_INITIALIZE_OUTPUT(Varyings,o);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+                if(_HideScreenHousing > .5h && a.c.a < .5h &&
+                    all(a.p.xyz >= _ScreenHousingMin.xyz) &&
+                    all(a.p.xyz <= _ScreenHousingMax.xyz))
+                {
+                    o.p=float4(0,0,-2,1);
+                    return o;
+                }
                 o.p=UnityObjectToClipPos(a.p);
                 o.world=mul(unity_ObjectToWorld,a.p).xyz;
                 o.n=UnityObjectToWorldNormal(a.n);

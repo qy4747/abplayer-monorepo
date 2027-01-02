@@ -49,6 +49,28 @@ namespace ABPlayer.Editor
             UnityEngine.Debug.Log("[ABPlayerVulkan] Compiled ARM64 bridge from " + source);
         }
 
+#if ABPLAYER_PICO
+        internal static string CompilePicoInteractionStub()
+        {
+            string project = Path.GetDirectoryName(Application.dataPath);
+            string source = Path.Combine(project, "Tools/VulkanSurface");
+            string generated = Path.Combine(project, "Library/ABPlayerVulkanSurface");
+            Directory.CreateDirectory(generated);
+            string output = Path.Combine(generated, "libInteractionSdk.so");
+            string prebuilt = Path.Combine(AndroidExternalToolsSettings.ndkRootPath, "toolchains/llvm/prebuilt");
+            string compiler = Directory.GetDirectories(prebuilt).Select(p => Path.Combine(p, "bin",
+                Application.platform == RuntimePlatform.WindowsEditor ? "clang.exe" : "clang")).Single(File.Exists);
+            Run(compiler, source,
+                "--target=aarch64-linux-android29 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -shared " +
+                "PicoInteractionStub.c -Wl,--no-undefined,--build-id=sha1,-z,max-page-size=16384,-soname,libInteractionSdk.so,-s " +
+                $"-o \"{output}\"");
+            string strip = Path.Combine(Path.GetDirectoryName(compiler), "llvm-strip" + Path.GetExtension(compiler));
+            Run(strip, source, $"--strip-unneeded \"{output}\"");
+            UnityEngine.Debug.Log("[ABPlayerPICO] Compiled no-telemetry ARM64 libInteractionSdk.so stub");
+            return output;
+        }
+#endif
+
         static void Run(string tool, string directory, string arguments)
         {
             using var process = Process.Start(new ProcessStartInfo {

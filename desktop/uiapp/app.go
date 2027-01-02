@@ -1311,7 +1311,7 @@ func (a *App) checkRelease(manual bool) {
 				case a.desktopUpdateAvailableLocked():
 					noticeKind, noticeMsg = "warn", fmt.Sprintf("主应用有新版（%s），请前往 GitHub 下载新 EXE 覆盖安装", rel.DesktopAsset.Version)
 				case dev != nil && dev.IsPico():
-					noticeKind, noticeMsg = "info", "桌面端检查完成，PICO Space Pro 使用本地专用包更新"
+					noticeKind, noticeMsg = "info", "桌面端检查完成，PICO 使用本地专用包更新"
 				case rel != nil && rel.APKAsset != nil && dev != nil && dev.Installed && rel.NewerThan(dev.AppCode):
 					noticeKind, noticeMsg = "info", fmt.Sprintf("已连通 GitHub · 发现头显新版 %s，可点击「GH 更新」安装", rel.TagName)
 				case rel != nil && rel.TagName != "":

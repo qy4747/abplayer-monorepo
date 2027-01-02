@@ -528,7 +528,7 @@ namespace ABPlayer
             bool inPano = IsInPanoMode();
             if (inPano && IsPopupOpen) ClosePopup();
 
-            bool chromeVisible = !uiController || uiController.ChromeVisible;
+            bool chromeVisible = !uiController || uiController.ScreenToolsVisible;
             bool showBubble = !inPano && (chromeVisible || IsPopupOpen);
             float targetAlpha = showBubble ? 1f : 0f;
             float dt = Mathf.Min(Time.unscaledDeltaTime, 1f / 20f);

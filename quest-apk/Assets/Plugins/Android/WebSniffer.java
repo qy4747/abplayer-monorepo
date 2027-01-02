@@ -38,6 +38,8 @@ final class WebSniffer {
     private static final Pattern BV_EXACT = Pattern.compile("^(BV1[A-Za-z0-9]{9})$");
     private static final Pattern PGC_IN_PATH = Pattern.compile("/bangumi/play/(ep\\d+|ss\\d+)(?:$|/|\\?)", Pattern.CASE_INSENSITIVE);
     private static final Pattern AV_IN_PATH = Pattern.compile("/video/(av\\d+)(?:$|/|\\?)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern BILI_DESKTOP_PAGE = Pattern.compile(
+        "/(?:(?:video/(?:BV1[a-z0-9]{9}|av[0-9]+)|bangumi/play/(?:ep|ss)[0-9]+)/?)?", Pattern.CASE_INSENSITIVE);
     private static final Pattern CHROME_VER = Pattern.compile("Chrome/([0-9]+(?:\\.[0-9]+)*)");
     private static final Pattern BILI_TITLE_SUFFIX = Pattern.compile(
         "(?:\\s*[-_—–|]\\s*(?:哔哩哔哩[_\\-\\s]*bilibili|哔哩哔哩|bilibili))+$", Pattern.CASE_INSENSITIVE);
@@ -95,7 +97,14 @@ final class WebSniffer {
                 return HttpUrl.get("https://www.bing.com/search").newBuilder().addQueryParameter("q", s).build().toString();
         }
         HttpUrl u = http(s.contains("://") ? s : "https://" + s);
-        return u == null ? "" : u.toString();
+        return u == null ? "" : desktopPage(u).toString();
+    }
+
+    static HttpUrl desktopPage(HttpUrl u) {
+        // Only these mobile pages have the same path on the desktop site.
+        if (!u.host().equals("m.bilibili.com") || u.port() != HttpUrl.defaultPort(u.scheme()) ||
+                !BILI_DESKTOP_PAGE.matcher(u.encodedPath()).matches()) return u;
+        return u.newBuilder().host("www.bilibili.com").build();
     }
 
     static BiliTarget bilibiliTarget(String rawUrl) {

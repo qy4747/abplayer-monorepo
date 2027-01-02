@@ -258,13 +258,17 @@ namespace ABPlayer
 
         public IEnumerator Detail(LoungeItem item, Action<LoungeDetail, string> done)
         {
-            var result = new LoungeDetail { Title = item.Title };
+            var result = new LoungeDetail { Title = item.Title, ItemId = item.Id, CoverUrl = item.Cover?.Url ?? "" };
+            ComicFavoriteEntry workFavorite = IsLocalDevice && !string.IsNullOrWhiteSpace(item.Id)
+                ? ComicFavoriteRules.CreateLoungeLocalEntry(item.Id, item.Label, item.Cover?.Url ?? "")
+                : null;
             var chapters = new List<LoungeItem>();
             foreach (var file in item.Children)
                 chapters.Add(new LoungeItem
                 {
                     Kind = LoungeKind.Chapter, Source = this, Id = item.Id, Episode = file.Id,
-                    Title = file.Name, File = file, Index = chapters.Count, Route = "files"
+                    Title = file.Name, File = file, Index = chapters.Count, Route = "files",
+                    FavoriteTemplate = workFavorite
                 });
             result.Routes.Add(("files", item.Title, chapters));
             done(result, "");

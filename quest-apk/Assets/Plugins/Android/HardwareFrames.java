@@ -60,6 +60,8 @@ final class HardwareFrames {
     final int width;
     final int height;
     final int maxImages;
+    final int formatCode;
+    final int dataSpace;
     private final ImageReader reader;
     private final PlayerAPI api;
     private final Handler glHandler;
@@ -71,10 +73,10 @@ final class HardwareFrames {
     private static final class Draw {
         VideoOutput.Input source;
         long seq, ptsMs, swapNs, startedNs;
-        int generation, panoramaVersion, sceneLayout;
+        int generation, panoramaVersion, sceneLayout, dv5Mode = -1;
         boolean fullRgb, picoVideo, notifyUnityOnly;
         Runnable onPublished;
-        void clear() { source = null; onPublished = null; }
+        void clear() { source = null; onPublished = null; dv5Mode = -1; }
     }
     private final Draw draw = new Draw();
     private SceneStats sceneStats;
@@ -86,12 +88,19 @@ final class HardwareFrames {
     }
 
     HardwareFrames(PlayerAPI api, Handler handler, int width, int height, int maxImages) {
+        this(api, handler, width, height, maxImages, 0, 0, null);
+    }
+
+    HardwareFrames(PlayerAPI api, Handler handler, int width, int height, int maxImages,
+                   int formatCode, int dataSpace, ImageReader customReader) {
         this.api = api;
         this.glHandler = handler;
         this.width = Math.max(64, width & ~1);
         this.height = Math.max(64, height & ~1);
         this.maxImages = Math.max(3, maxImages);
-        this.reader = ImageReader.newInstance(
+        this.formatCode = formatCode;
+        this.dataSpace = dataSpace;
+        this.reader = customReader != null ? customReader : ImageReader.newInstance(
             this.width, this.height, PixelFormat.RGBA_8888,
             this.maxImages, HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE);
         fenceThread = new HandlerThread("ABPlayer fence publish", android.os.Process.THREAD_PRIORITY_DEFAULT);
@@ -116,6 +125,13 @@ final class HardwareFrames {
     synchronized boolean begin(VideoOutput.Input frame, long frameSeq, long mediaMs, int generation,
                                boolean fullRgb, boolean notifyUnityOnly, boolean picoVideo, int panoramaVersion,
                                long flatSwapNs, int sceneLayout, Runnable onPublished) {
+        return begin(frame, frameSeq, mediaMs, generation, fullRgb, notifyUnityOnly, picoVideo, panoramaVersion,
+            flatSwapNs, sceneLayout, -1, onPublished);
+    }
+
+    synchronized boolean begin(VideoOutput.Input frame, long frameSeq, long mediaMs, int generation,
+                               boolean fullRgb, boolean notifyUnityOnly, boolean picoVideo, int panoramaVersion,
+                               long flatSwapNs, int sceneLayout, int dv5Mode, Runnable onPublished) {
         if (closed) return false;
         if (sceneLayout >= 0 && sceneStats == null) sceneStats = new SceneStats();
         SceneStats scene = sceneLayout >= 0 ? sceneStats : null;
@@ -144,6 +160,7 @@ final class HardwareFrames {
         draw.generation = generation;
         draw.panoramaVersion = panoramaVersion;
         draw.sceneLayout = sceneLayout;
+        draw.dv5Mode = dv5Mode;
         draw.fullRgb = fullRgb;
         draw.picoVideo = picoVideo;
         draw.notifyUnityOnly = notifyUnityOnly;
@@ -173,7 +190,7 @@ final class HardwareFrames {
             if (image == null) return;
             VideoOutput.Input owner;
             long seq, ptsMs, swapNs;
-            int gen, panoramaVersion, sceneLayout;
+            int gen, panoramaVersion, sceneLayout, dv5Mode;
             boolean fullRgb, notifyUnityOnly, picoVideo;
             Runnable publishedCb;
             synchronized (this) {
@@ -181,6 +198,7 @@ final class HardwareFrames {
                 owner = draw.source;
                 panoramaVersion = draw.panoramaVersion;
                 sceneLayout = draw.sceneLayout;
+                dv5Mode = draw.dv5Mode;
                 scene = sceneLayout >= 0 ? sceneStats : null;
                 picoVideo = draw.picoVideo;
                 seq = draw.seq;
@@ -226,9 +244,20 @@ final class HardwareFrames {
             }
             // Fields 4..6 are reserved for panorama generation and the two
             // external-surface timing samples. A scene frame has no such swap.
-            String tag = owner.tag(seq + "," + ptsMs + "," + gen + "," + (fullRgb ? 1 : 0)
-                + (sceneLayout >= 0 ? ",0,-1,-1," + sceneLayout :
-                    panoramaVersion == 0 ? "" : "," + panoramaVersion));
+            String payload;
+            if (sceneLayout >= 0) {
+                payload = seq + "," + ptsMs + "," + gen + "," + (fullRgb ? 1 : 0) + ",0,-1,-1," + sceneLayout;
+            } else if (formatCode != 0 || dv5Mode >= 0) {
+                payload = seq + "," + ptsMs + "," + gen + "," + (fullRgb ? 1 : 0) + "," + panoramaVersion + ",-1,-1,-1";
+            } else if (panoramaVersion != 0) {
+                payload = seq + "," + ptsMs + "," + gen + "," + (fullRgb ? 1 : 0) + "," + panoramaVersion;
+            } else {
+                payload = seq + "," + ptsMs + "," + gen + "," + (fullRgb ? 1 : 0);
+            }
+            if (formatCode != 0 || dv5Mode >= 0) {
+                payload = payload + "," + formatCode + "," + dv5Mode;
+            }
+            String tag = owner.tag(payload);
             HardwareBuffer buffer = image.getHardwareBuffer();
             if (buffer == null) {
                 if (scene != null) scene.rejected.incrementAndGet();
@@ -236,7 +265,7 @@ final class HardwareFrames {
             }
             handedOff = true;
             boolean submitted = api.submitBuffer(tag, reader, image, buffer, maxImages,
-                swapNs == 0 ? null : owner, swapNs, scene);
+                swapNs == 0 ? null : owner, swapNs, scene, formatCode);
             if (scene != null) (submitted ? scene.submitted : scene.rejected).incrementAndGet();
             if (submitted && notifyUnityOnly && publishedCb != null) glHandler.post(publishedCb);
         } catch (IOException e) {

@@ -14,6 +14,10 @@ extern "C" UnityRenderingEventAndData GetUpdateTextureFunction();
 extern "C" int GetSurfaceEventBase();
 extern "C" int TryTakeSurfaceFrame(FrameView*);
 extern "C" jboolean Java_com_abplayer_xr_PlayerAPI_SendHardwareBufferToNative(JNIEnv*, jobject, jobject, jint, jboolean);
+extern "C" jlong Java_com_abplayer_xr_PlayerAPI_BindHardwareBufferToOesTexture(JNIEnv*, jclass, jobject, jint);
+extern "C" void Java_com_abplayer_xr_PlayerAPI_DestroyHardwareBufferEglImage(JNIEnv*, jclass, jlong);
+extern "C" jboolean Java_com_abplayer_xr_PlayerAPI_CreateNoConfigEglContext(JNIEnv*, jclass, jlong, jlong, jint);
+extern "C" void Java_com_abplayer_xr_PlayerAPI_DestroyCurrentEglContext(JNIEnv*, jclass, jlong);
 
 template<typename T> static T handle(uintptr_t value) { return reinterpret_cast<T>(value); }
 static unsigned nextHandle = 100;
@@ -21,12 +25,16 @@ static std::set<VkImage> images;
 static std::map<VkDeviceMemory, AHardwareBuffer*> memories;
 static std::map<VkImage, bool> acquired;
 static std::set<int> returned;
+static std::set<int> importFailedIds;
 static enum { None, Query, Format, Create, Allocate, Bind } failure;
 static int imports, acquires, releases, idleWaits;
 constexpr unsigned family = 4;
 
+static VkFormat mockAhbVkFormat = VK_FORMAT_R8G8B8A8_UNORM;
+static VkFormat expectedCreateFormat = VK_FORMAT_R8G8B8A8_UNORM;
+
 VkResult VKAPI_CALL vkCreateImage(VkDevice, const VkImageCreateInfo* ci, const VkAllocationCallbacks*, VkImage* out) {
-    assert(ci->format == VK_FORMAT_R8G8B8A8_UNORM && ci->usage == VK_IMAGE_USAGE_SAMPLED_BIT);
+    assert(ci->format == expectedCreateFormat && ci->usage == VK_IMAGE_USAGE_SAMPLED_BIT);
     auto* ext = static_cast<const VkExternalMemoryImageCreateInfo*>(ci->pNext);
     assert(ext->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
     if (failure == Create) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -86,7 +94,7 @@ VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue) { ++idleWaits; return VK_SUCCESS; }
 void VKAPI_CALL vkDestroyCommandPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*) {}
 static VkResult VKAPI_CALL properties(VkDevice, const AHardwareBuffer*, VkAndroidHardwareBufferPropertiesANDROID* p) {
     static_cast<VkAndroidHardwareBufferFormatPropertiesANDROID*>(p->pNext)->format =
-        failure == Format ? VK_FORMAT_UNDEFINED : VK_FORMAT_R8G8B8A8_UNORM;
+        failure == Format ? VK_FORMAT_UNDEFINED : mockAhbVkFormat;
     p->memoryTypeBits = 1 << 7;
     p->allocationSize = 65536;
     return failure == Query ? VK_ERROR_INVALID_EXTERNAL_HANDLE : VK_SUCCESS;
@@ -134,13 +142,24 @@ static void setup() {
     vm.functions = &invoke;
     jni.GetObjectClass = [](JNIEnv*, jobject) { return handle<jclass>(1); };
     jni.GetStaticMethodID = [](JNIEnv*, jclass, const char* name, const char* sig) {
-        assert(std::strcmp(name, "releaseSpecificResource") == 0 && std::strcmp(sig, "(I)V") == 0);
-        return handle<jmethodID>(1);
+        assert(std::strcmp(sig, "(I)V") == 0);
+        if (std::strcmp(name, "releaseSpecificResource") == 0) return handle<jmethodID>(1);
+        if (std::strcmp(name, "onNativeImportFailed") == 0) return handle<jmethodID>(2);
+        assert(false);
+        return handle<jmethodID>(0);
     };
     jni.GetJavaVM = [](JNIEnv*, JavaVM** out) { *out = &vm; return JNI_OK; };
     jni.NewGlobalRef = [](JNIEnv*, jobject object) { return object; };
     jni.DeleteLocalRef = [](JNIEnv*, jobject) {};
-    jni.CallStaticVoidMethodV = [](JNIEnv*, jclass, jmethodID, va_list args) { assert(returned.insert(va_arg(args,int)).second); };
+    jni.CallStaticVoidMethodV = [](JNIEnv*, jclass, jmethodID mid, va_list args) {
+        int id = va_arg(args, int);
+        if (mid == handle<jmethodID>(2)) {
+            assert(!returned.count(id)); // import failure notification must run while lease still exists
+            assert(importFailedIds.insert(id).second);
+        } else {
+            assert(returned.insert(id).second);
+        }
+    };
     jni.ExceptionCheck = [](JNIEnv*) -> jboolean { return JNI_FALSE; };
     invoke.GetEnv = [](JavaVM*, void** out, jint) { *out = &env; return JNI_OK; };
     static IUnityGraphics gfx{};
@@ -223,7 +242,7 @@ int main() {
     int id = 605;
     for (auto error : {Query,Format,Create,Allocate,Bind}) {
         failure=error; assert(submit(0,id)); tick(id+5,id+4);
-        assert(!TryTakeSurfaceFrame(&frame) && returned.count(id++) && images.empty() && memories.empty());
+        assert(!TryTakeSurfaceFrame(&frame) && importFailedIds.count(id) && returned.count(id++) && images.empty() && memories.empty());
     }
     failure=None;
     assert(submit(0,id)); tick(620,619); assert(TryTakeSurfaceFrame(&frame));
@@ -265,8 +284,51 @@ int main() {
     assert(returned.count(id-1) && !returned.count(id) && TryTakeSurfaceFrame(&frame) == -1);
     failure=None; tick(911,910);
     assert(TryTakeSurfaceFrame(&frame) == 1 && frame.id == id);
+    // Verify 10-bit RGB10_A2 and RGBA16F AHB import with exact VkFormat assertions,
+    // idle slot eviction on format switch, and Vulkan import failure notification for FP16.
+    const int importsBeforeHdr = imports;
+    mockAhbVkFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    expectedCreateFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    buffers[2].desc.format = AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM;
+    assert(submit(2, ++id, true));
+    tick(912, 911, id - 1);
+    assert(TryTakeSurfaceFrame(&frame) == 1 && frame.id == id && imports == importsBeforeHdr + 1);
+    VkImage rgb10Image = *frame.texture;
+    assert(images.count(rgb10Image));
+    // Switch to RGBA16F and retire the RGB10_A2 frame so the idle RGB10_A2 slot is evicted on next format change.
+    mockAhbVkFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    expectedCreateFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    buffers[3].desc.format = AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT;
+    assert(submit(3, ++id, true));
+    tick(913, 912, id - 1);
+    assert(TryTakeSurfaceFrame(&frame) == 1 && frame.id == id && imports == importsBeforeHdr + 2);
+    VkImage fp16Image = *frame.texture;
+    // Retire FP16 slot (make it safe), then switch back to RGBA8 and verify stale RGB10_A2 & FP16 slots are destroyed.
+    mockAhbVkFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    expectedCreateFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    buffers[0].desc.format = 1;
+    tick(914, 914, id);
+    assert(submit(0, ++id, true));
+    tick(915, 915);
+    assert(TryTakeSurfaceFrame(&frame) == 1 && frame.id == id);
+    assert(!images.count(rgb10Image) && !images.count(fp16Image) && images.size() == 1);
+    // Simulate FP16 Vulkan import failure (Format rejected) and confirm onNativeImportFailed fires.
+    mockAhbVkFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    failure = Format;
+    assert(submit(3, ++id, true));
+    tick(916, 916, id - 1);
+    assert(TryTakeSurfaceFrame(&frame) == 0 && importFailedIds.count(id) && returned.count(id));
+    failure = None;
+    mockAhbVkFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    expectedCreateFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    assert(Java_com_abplayer_xr_PlayerAPI_CreateNoConfigEglContext(&env, nullptr, 1, 2, 3) == JNI_FALSE);
+    Java_com_abplayer_xr_PlayerAPI_DestroyCurrentEglContext(&env, nullptr, 1);
     onDevice(kUnityGfxDeviceEventShutdown);
     UnityPluginUnload();
+    jlong eglImg = Java_com_abplayer_xr_PlayerAPI_BindHardwareBufferToOesTexture(
+        &env, nullptr, reinterpret_cast<jobject>(&buffers[0]), 7);
+    assert(eglImg != 0 && buffers[0].references == 2);
+    Java_com_abplayer_xr_PlayerAPI_DestroyHardwareBufferEglImage(&env, nullptr, eglImg);
     for (auto& b : buffers) assert(b.references == 1);
     assert(acquires == releases && returned.size() == static_cast<size_t>(id));
     std::printf("PASS %zu leases, 600 single and 600 pipelined frames, import errors, drain and device restart\n", returned.size());

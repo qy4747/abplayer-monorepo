@@ -5,4 +5,26 @@
     <type fullname="ABPlayer.OnDeviceDepthController" preserve="all"/>
     <type fullname="ABPlayer.VideoPlayerManager" preserve="all"/>
   </assembly>
+  <!-- Preserve ABPlayerSceneKit whitelisted engine components/assets against stripEngineCode in runtime .abscene AssetBundle loads (e.g. Class ID 198/199 ParticleSystem) -->
+  <assembly fullname="UnityEngine.ParticleSystemModule" preserve="all"/>
+  <assembly fullname="UnityEngine.AnimationModule">
+    <type fullname="UnityEngine.Animator" preserve="all"/>
+    <type fullname="UnityEngine.RuntimeAnimatorController" preserve="all"/>
+    <type fullname="UnityEngine.AnimatorOverrideController" preserve="all"/>
+    <type fullname="UnityEngine.AnimationClip" preserve="all"/>
+    <type fullname="UnityEngine.Avatar" preserve="all"/>
+    <type fullname="UnityEngine.AvatarMask" preserve="all"/>
+  </assembly>
+  <assembly fullname="UnityEngine.CoreModule">
+    <type fullname="UnityEngine.Transform" preserve="all"/>
+    <type fullname="UnityEngine.MeshFilter" preserve="all"/>
+    <type fullname="UnityEngine.MeshRenderer" preserve="all"/>
+    <type fullname="UnityEngine.SkinnedMeshRenderer" preserve="all"/>
+    <type fullname="UnityEngine.LODGroup" preserve="all"/>
+    <type fullname="UnityEngine.LineRenderer" preserve="all"/>
+    <type fullname="UnityEngine.TrailRenderer" preserve="all"/>
+    <type fullname="UnityEngine.BillboardRenderer" preserve="all"/>
+    <type fullname="UnityEngine.BillboardAsset" preserve="all"/>
+    <type fullname="UnityEngine.Light" preserve="all"/>
+  </assembly>
 </linker>

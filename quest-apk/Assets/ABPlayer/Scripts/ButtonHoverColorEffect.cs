@@ -30,6 +30,7 @@ namespace ABPlayer
                 btn.transition == Selectable.Transition.ColorTint && btn.targetGraphic == buttonImage)
             {
                 var colors = btn.colors;
+                colors.fadeDuration = 0f;
                 colors.highlightedColor = colors.normalColor;
                 colors.selectedColor = colors.normalColor;
                 btn.colors = colors;
@@ -73,7 +74,8 @@ namespace ABPlayer
                 scaleTween.Stop(this);
                 return;
             }
-            scaleTween.Play(this, scaleDuration, t => rectTransform.localScale = Vector3.Lerp(from, to, t));
+            float dur = PassthroughFrostedPanel.IsHeadMovingNow() ? 0f : scaleDuration;
+            scaleTween.Play(this, dur, t => rectTransform.localScale = Vector3.Lerp(from, to, t));
         }
 
         void SetHover(bool hovered)
@@ -98,7 +100,8 @@ namespace ABPlayer
                 colorTween.Stop(this);
                 return;
             }
-            colorTween.Play(this, fadeDuration, t => buttonImage.color = Color.Lerp(from, to, t));
+            float dur = PassthroughFrostedPanel.IsHeadMovingNow() ? 0f : fadeDuration;
+            colorTween.Play(this, dur, t => buttonImage.color = Color.Lerp(from, to, t));
         }
 
         public void SetSelected(bool selected)

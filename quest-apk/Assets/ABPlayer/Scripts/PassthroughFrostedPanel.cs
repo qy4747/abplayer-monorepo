@@ -133,8 +133,20 @@ namespace ABPlayer
         public bool IsSamplingPanoBackground => valid && sourceMode == SourcePano;
         internal bool highContrastBacking;
         bool hasCustomBackdrop;
+        bool liveGlassSuppressed;
         Vector4 customFillColor, customFallbackColor;
         public bool IsSamplingEnvironmentBackground => valid && sourceMode == SourceEnvironment;
+
+        internal void SetLiveGlassSuppressed(bool suppressed)
+        {
+            if (liveGlassSuppressed == suppressed) return;
+            liveGlassSuppressed = suppressed;
+            if (suppressed && (valid || sourceMode != SourceNone))
+            {
+                sourceMode = SourceNone;
+                ReleaseBuffers();
+            }
+        }
 
         internal void SetBackdropColors(Vector4 fillColor, Vector4 fallbackColor)
         {
@@ -177,10 +189,20 @@ namespace ABPlayer
             if (background) background.SetMaterialDirty();
         }
 
+        internal static event System.Action HeadMotionStopped;
+
         internal static bool IsHeadMovingNow()
         {
             UpdateHeadMotionState();
             return headMoving;
+        }
+
+        static void SetHeadMoving(bool next)
+        {
+            bool wasMoving = headMoving;
+            headMoving = next;
+            if (wasMoving && !next)
+                HeadMotionStopped?.Invoke();
         }
 
         void OnEnable()
@@ -242,7 +264,7 @@ namespace ABPlayer
             if (resetHeadMotion)
             {
                 hasLastHeadPose = false;
-                headMoving = false;
+                SetHeadMoving(false);
                 headMotionSuppressUntil = 0f;
             }
             if (markFramesStale && sharedEyes != 0) cameraFramesStale = true;
@@ -333,7 +355,7 @@ namespace ABPlayer
             headMotionFrame = -1;
             hasLastHeadPose = false;
             headMotionSuppressUntil = 0f;
-            headMoving = false;
+            SetHeadMoving(false);
             settleUpdatesRemaining = 0;
         }
 
@@ -546,7 +568,7 @@ namespace ABPlayer
                 trackedHeadCamera = Camera.main;
             if (!trackedHeadCamera)
             {
-                headMoving = false;
+                SetHeadMoving(false);
                 return;
             }
 
@@ -560,7 +582,7 @@ namespace ABPlayer
                 lastHeadRot = rot;
                 lastHeadSampleTime = now;
                 hasLastHeadPose = true;
-                headMoving = false;
+                SetHeadMoving(false);
                 return;
             }
 
@@ -572,7 +594,7 @@ namespace ABPlayer
                 lastHeadPos = pos;
                 lastHeadRot = rot;
                 lastHeadSampleTime = now;
-                headMoving = false;
+                SetHeadMoving(false);
                 headMotionSuppressUntil = 0f;
                 return;
             }
@@ -587,7 +609,7 @@ namespace ABPlayer
             if (angSpeed > HeadAngularMotionThresholdDegPerSec || linSpeed > HeadLinearMotionThresholdMetersPerSec)
             {
                 headMotionSuppressUntil = now + HeadMotionCooldownSeconds;
-                headMoving = true;
+                SetHeadMoving(true);
                 settleUpdatesRemaining = 2;
                 if (sharedEyes != 0 && !cameraFramesStale)
                 {
@@ -598,7 +620,7 @@ namespace ABPlayer
             }
             else
             {
-                headMoving = now < headMotionSuppressUntil;
+                SetHeadMoving(now < headMotionSuppressUntil);
                 if (wasMoving && !headMoving)
                     nextSharedBlurAt = Mathf.Min(nextSharedBlurAt, now);
             }
@@ -656,16 +678,25 @@ namespace ABPlayer
             float now = Time.unscaledTime;
             if (!cameraFramesStale && sharedEyes != 0 && now < nextSharedBlurAt) return;
             bool cold = false;
-            int mask = 0;
+            int refreshedMask = 0;
+            int nextMask = 0;
             for (int i = 0; i < sharedFrames.Length; i++)
             {
-                if (!capture.TrySample(i, out var texture, out var pose, out var principal, out var focal)) continue;
-                BlitCameraEye(i, texture, pose, principal, focal, divisor, extension, now, ref cold);
-                mask |= 1 << i;
+                if (capture.TrySample(i, out var texture, out var pose, out var principal, out var focal))
+                {
+                    BlitCameraEye(i, texture, pose, principal, focal, divisor, extension, now, ref cold);
+                    refreshedMask |= 1 << i;
+                    nextMask |= 1 << i;
+                }
+                else if (!cameraFramesStale && sharedFrames[i] && (validEyeMask & (1 << i)) != 0)
+                {
+                    var eye = capture.Eye(i);
+                    if (eye && eye.IsPlaying) nextMask |= 1 << i;
+                }
             }
-            if (mask == 0) return;
+            if (refreshedMask == 0) return;
             pendingRefreshMask = 0;
-            sharedEyes = validEyeMask = mask;
+            sharedEyes = validEyeMask = nextMask;
             cameraFramesStale = false;
             nextSharedBlurAt = now + 1f / 8f;
             sharedBlurVersion++;
@@ -773,6 +804,15 @@ namespace ABPlayer
             if (Application.isPlaying && background.canvasRenderer.GetInheritedAlpha() <= 0.01f) return;
             var rect = background.rectTransform;
             glass.SetVector("_PanelSize", rect.rect.size);
+            if (liveGlassSuppressed)
+            {
+                if (valid || sourceMode != SourceNone)
+                {
+                    sourceMode = SourceNone;
+                    ReleaseBuffers();
+                }
+                return;
+            }
             if (!Application.isPlaying || !gaussianBlurMaterialTemplate || !windowHistoryMaterialTemplate)
             {
                 if (Application.isPlaying && valid) ReleaseBuffers();
@@ -836,6 +876,11 @@ namespace ABPlayer
 #if ABPLAYER_PICO
             capture.WantGlass();
             if (!PrepareHistory(rect)) return;
+            // Keep the last projected glass on the moving/resizing/returning quad BEFORE sampling or
+            // blurring camera frames (matching UpdateEnvironmentGlass) so dragging triggers zero GPU blurs
+            // and zero SharedOVROverlayCanvas 4xMSAA redraws.
+            if (valid && !switchedToCamera && !awaitingFreshCameraFrame && !cameraFramesStale &&
+                Interaction.CommonData.IsTransformingPanel(rect)) return;
 #else
             capture.MarkCameraNeeded();
 #endif
@@ -845,7 +890,12 @@ namespace ABPlayer
             float extension = Mathf.Clamp(profile ? profile.edgeExtensionScale : 3.3f, 1, 10);
             bool needFresh = awaitingFreshCameraFrame || cameraFramesStale;
             if (!headMoving || !valid || switchedToCamera || needFresh || sharedEyes == 0)
+            {
+#if ABPLAYER_PICO
+                capture.WantSample();
+#endif
                 UpdateSharedBlur(capture, divisor, extension);
+            }
             int eyes = sharedEyes;
             if (eyes == 0) { if (valid) ReleaseBuffers(); return; }
             // Do not commit stale pre-switch camera frames before the first fresh post-switch capture lands.
@@ -858,7 +908,7 @@ namespace ABPlayer
                 Vector3.Distance(rect.lossyScale, panelScale) > .001f ||
                 rect.rect.size != panelSize;
             // Suppress periodic camera-glass repaints while the headset is moving and the panel itself is stationary.
-            // Still allow immediate updates on source switch, camera availability change, or active panel dragging.
+            // Allow immediate updates on source switch, camera availability change, or repositioning.
             if (headMoving && valid && !switchedToCamera && !awaitingFreshCameraFrame && !geometryChanged && eyes == availableEyes) return;
             if (!fresh && !switchedToCamera && !awaitingFreshCameraFrame && eyes == availableEyes && !geometryChanged) return;
             bool replacePrevious = !valid || switchedToCamera || awaitingFreshCameraFrame;
@@ -1046,6 +1096,12 @@ namespace ABPlayer
             bool windowsLost = !windows[0] || !windows[0].IsCreated() || !windows[1] || !windows[1].IsCreated();
             bool buffersLost = windowsLost || !sharedEnvFrame || !sharedEnvFrame.IsCreated();
 
+#if ABPLAYER_PICO
+            // Reprojecting for each world-space pose dirties the entire shared UI texture.
+            // Keep live content, first paints, scene changes and buffer recovery independent.
+            if (valid && !switchedSource && !envSwitched && !buffersLost &&
+                Interaction.CommonData.IsTransformingPanel(rect)) return;
+#endif
             bool geometryChanged = !valid ||
                 Vector3.Distance(rect.position, panelPose.position) > .001f ||
                 Quaternion.Angle(rect.rotation, panelPose.rotation) > .1f ||
@@ -1053,7 +1109,7 @@ namespace ABPlayer
                 rect.rect.size != panelSize;
             // Suppress periodic environment-glass blurs and SharedOVROverlayCanvas redraws while the
             // headset is moving on stationary panels; allow immediate repaints on source switch,
-            // environment change, lost GPU buffers, first paint, or panel dragging.
+            // environment change, lost GPU buffers, first paint, or repositioning.
             if (headMoving && valid && !switchedSource && !envSwitched && !geometryChanged && !buffersLost) return;
 
             UpdateSharedEnvBlur(envEquirect, captureVersion);

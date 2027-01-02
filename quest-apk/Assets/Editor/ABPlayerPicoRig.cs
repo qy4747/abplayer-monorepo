@@ -176,6 +176,7 @@ public static class ABPlayerPicoRig
 
     private static void ValidatePolicies()
     {
+        OVRInput.CheckBindings(typeof(ByteDance.PICO.OpenXR.Interactions.PICO4ControllerProfile.PICO4TouchController));
         OVRInput.CheckBindings(typeof(ByteDance.PICO.OpenXR.Interactions.PICO4UltraControllerProfile.PICO4UltraController));
         InputDetector.CheckControllerRecovery();
         PicoGazePinch.CheckSelection();

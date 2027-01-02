@@ -22,6 +22,7 @@ namespace ABPlayer
         const float HeaderBtnGap = 10f;
         const float CloseBtnW = 88f;
         const float RecenterBtnW = 82f;
+        const float RescueScreenBtnW = 90f;
         const float PassthroughBtnW = 108f;
 #if !ABPLAYER_PICO
         const float FreeScreenBtnW = 138f;
@@ -40,6 +41,7 @@ namespace ABPlayer
         RectTransform front;
         RectTransform cardsContainer;
         Button quickPassthroughButton;
+        Button rescueScreenButton;
         Button recenterButton;
         Button closeButton;
         Button filmLinkButton;
@@ -48,7 +50,17 @@ namespace ABPlayer
         bool roaming;
         Button codeRainButton;
         Button venueFreeScreenButton;
+        Button occlusionButton;
+        Button windowPassthroughToggleButton;
+        Button windowPassthroughRedrawButton;
         Button optionalButton;
+#if ABPLAYER_PICO
+        Button sceneryButton;
+        TMP_Text heading;
+        int managementPage;
+        string managementHint;
+        bool refreshing;
+#endif
         Button fireworks;
         RectTransform topDivider, bottomDivider;
         VirtualEnvironmentManager manager;
@@ -81,7 +93,6 @@ namespace ABPlayer
             public Button Button;
             public Image CardBackground;
             public Image SelectedRing;
-            public TMP_Text Title;
             public TMP_Text Subtitle;
             public RectTransform Preview;
             public Image Progress;
@@ -104,6 +115,9 @@ namespace ABPlayer
             manager = VirtualEnvironmentManager.Instance;
             var rowCounts = ComputeLayout(manager?.Entries, out currentPanelSize);
             ComputeLayout(manager?.Catalog.GetOrderedEntries(), out var maxSize);
+#if ABPLAYER_PICO
+            maxSize = Vector2.Max(maxSize, ManagementSize);
+#endif
 
             host = new FloatingOverlayHost(
                 "Environment picker root",
@@ -123,12 +137,16 @@ namespace ABPlayer
             VirtualEnvironmentManager.EnvironmentChanged += OnEnvironmentStateChanged;
             VirtualEnvironmentManager.FilmLinkChanged += OnFilmLinkStateChanged;
             FixedVenueAdapter.SeatChanged += OnSeatStateChanged;
+            WindowPassthroughController.StateChanged += OnWindowPassthroughStateChanged;
             RefreshVisuals();
         }
 
         public void Open(Transform customAnchor = null)
         {
             if (host == null) return;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            using var open = new FieldDebug.PicoFieldTrace.Stage("picker.open", always: true);
+#endif
             var anchor = customAnchor ? customAnchor : defaultAnchor;
             dismissAt = 0f;
             hoveredCard = null;
@@ -161,9 +179,43 @@ namespace ABPlayer
             if (IsOpen) Close();
         }
 
+#if ABPLAYER_PICO
+        int nextLabel;
+        readonly List<TMP_Text> warmLabels = new();
+
+        // Resolve missing TMP glyphs one label at a time instead of during the first popup draw.
+        void WarmNextLabel()
+        {
+            if (nextLabel < 0 || !front || Time.unscaledDeltaTime > .015f || (manager && manager.IsTransitioning)) return;
+            var home = CatalogHomeView.Instance;
+            if (!home || !home.Presentation || home.Presentation.State != CatalogPlaybackTransition.Phase.Library ||
+                !home.Grid || !home.Grid.isActiveAndEnabled || Mathf.Abs(home.Grid.velocity.y) > 1f) return;
+#if ABPLAYER_FIELD_DEBUG
+            using var warm = new FieldDebug.PicoFieldTrace.Stage("picker.label");
+#endif
+            // Include the header and action labels, even while the overlay is inactive.
+            if (nextLabel == 0) front.GetComponentsInChildren(true, warmLabels);
+            if (nextLabel < warmLabels.Count)
+            {
+                var label = warmLabels[nextLabel++];
+                if (label) _ = label.preferredWidth;
+            }
+            if (nextLabel >= warmLabels.Count) nextLabel = -1;
+        }
+#endif
+
         void LateUpdate()
         {
-            if (!IsOpen) return;
+            if (!IsOpen)
+            {
+#if ABPLAYER_PICO
+                WarmNextLabel();
+#endif
+                return;
+            }
+#if ABPLAYER_PICO
+            nextLabel = -1;
+#endif
             if (!player) player = MyVulkanSurfacePlugin.Instance;
             if (player && player.IsPanoMode != null && player.IsPanoMode.Value)
             {
@@ -237,14 +289,30 @@ namespace ABPlayer
             Color ink = style ? style.ink : Color.white;
             Color muted = style ? style.muted : new Color(1f, 1f, 1f, 0.72f);
 
+#if ABPLAYER_PICO
+            sceneryButton = PillButton(front, "只看风景", () =>
+            {
+                Haptics.Click();
+                Close();
+                UIController.GetInstance()?.HidePanels();
+            }, style, false, false, 15.5f);
+            heading = PanelText(front, "EnvHeading", "空间环境", 21f, ink);
+#else
             var heading = PanelText(front, "EnvHeading", "空间环境", 21f, ink);
+#endif
             if (style && style.cardTemplate && style.cardTemplate.Title)
                 heading.font = style.cardTemplate.Title.font;
             heading.fontStyle = FontStyles.Bold;
             Box(heading.rectTransform, PadX, 14f, 140f, 34f);
             optionalButton = PillButton(front, "可导入", () =>
             {
+                if (!manager) return;
                 Haptics.Click();
+#if ABPLAYER_PICO
+                managementHint = null;
+                managementPage = 0;
+                refreshing = false;
+#endif
                 ShowPage(!showingOptional);
             }, style, false, false, 15.5f);
             optionalButton.name = "EnvOptional";
@@ -266,6 +334,9 @@ namespace ABPlayer
 
             quickPassthroughButton = PillButton(front, "返回透视", OnQuickPassthroughClicked, style, false, false, 15.5f);
             quickPassthroughButton.name = "EnvQuickPassthroughButton";
+
+            rescueScreenButton = PillButton(front, "拉回眼前", OnRescueScreenClicked, style, false, false, 15.5f);
+            rescueScreenButton.name = "EnvRescueScreenButton";
 
             recenterButton = PillButton(front, "回正", () =>
             {
@@ -300,7 +371,6 @@ namespace ABPlayer
             Box(bottomDivider, PadX, footerDividerY, w - PadX * 2f, 1.5f);
             Surface(bottomDivider, new Color(1f, 1f, 1f, 0.16f), false, null);
 
-            float footerY = footerDividerY + 12f;
             filmLinkButton = PillButton(front, "电影氛围联动", () =>
             {
                 Haptics.Click();
@@ -308,7 +378,6 @@ namespace ABPlayer
                 if (mgr) mgr.SetFilmLinkEnabled(!mgr.FilmLinkEnabled);
             }, style, true, false, 15.5f);
             filmLinkButton.name = "EnvFilmLinkToggle";
-            Box((RectTransform)filmLinkButton.transform, PadX, footerY, 156f, 36f);
 
             codeRainButton = PillButton(front, "代码雨", () =>
             {
@@ -318,12 +387,50 @@ namespace ABPlayer
                 RefreshVisuals();
             }, style, false, false, 15.5f);
             codeRainButton.name = "EnvCodeRainToggle";
-            Box((RectTransform)codeRainButton.transform, PadX + 166f, footerY, 102f, 36f);
 
             venueFreeScreenButton = PillButton(front, "解锁自由屏", OnToggleVenueFreeScreenClicked, style, false, false, 15.5f);
             venueFreeScreenButton.name = "EnvVenueFreeScreenToggle";
-            Box((RectTransform)venueFreeScreenButton.transform, PadX + 278f, footerY, 134f, 36f);
-            venueFreeScreenButton.gameObject.SetActive(false);
+
+            occlusionButton = PillButton(front, "真实遮挡", () =>
+            {
+                Haptics.Click();
+                string message = EnvironmentScreenHole.ToggleOcclusion();
+                topBar?.ShowFeedback(message);
+                RefreshVisuals();
+            }, style, false, false, 15.5f);
+            occlusionButton.name = "EnvScreenOcclusion";
+
+            windowPassthroughToggleButton = PillButton(front, "透视窗 · 关", () =>
+            {
+                Haptics.Click();
+                var ctrl = WindowPassthroughController.EnsureCreated();
+                if (ctrl != null && ctrl.ToggleWindow(out string message) && !string.IsNullOrEmpty(message))
+                    topBar?.ShowFeedback(message, 2.2f, peekInImmersive: true);
+                RefreshVisuals();
+            }, style, false, false, 15.5f);
+            windowPassthroughToggleButton.name = "EnvWindowPassthroughToggle";
+
+            windowPassthroughRedrawButton = PillButton(front, "重绘窗", () =>
+            {
+                Haptics.Click();
+                var ctrl = WindowPassthroughController.EnsureCreated();
+                if (ctrl == null)
+                {
+                    RefreshVisuals();
+                    return;
+                }
+                if (ctrl.BeginRedraw(out string message))
+                {
+                    Close();
+                    if (!string.IsNullOrEmpty(message))
+                        topBar?.ShowFeedback(message, 2.4f, peekInImmersive: true);
+                    return;
+                }
+                if (!string.IsNullOrEmpty(message))
+                    topBar?.ShowFeedback(message, 2.4f, peekInImmersive: true);
+                RefreshVisuals();
+            }, style, false, false, 15.5f);
+            windowPassthroughRedrawButton.name = "EnvWindowPassthroughRedraw";
 
             roamButton = PillButton(front, "漫游", () => { roaming = true; RefreshVisuals(); }, style, false, false, 16);
             roamButton.name = "EnvRoam";
@@ -344,7 +451,6 @@ namespace ABPlayer
             }
             footerStatus = PanelText(front, "EnvFooterStatus", "", 14.5f, muted);
             footerStatus.alignment = TextAlignmentOptions.MidlineRight;
-            Box(footerStatus.rectTransform, PadX + 280f, footerY, w - PadX * 2f - 280f, 36f);
         }
 
         IReadOnlyList<VirtualEnvironmentDescriptor> VisibleEntries =>
@@ -352,6 +458,20 @@ namespace ABPlayer
 
         void OnCatalogChanged()
         {
+#if ABPLAYER_PICO
+            if (showingOptional)
+            {
+                if (!IsOpen) return;
+                if (refreshing)
+                {
+                    refreshing = false;
+                    managementHint = $"已刷新 · 可用 {manager.Entries.Count} 个环境（含透视），待导入或校验 {manager.OptionalEntries.Count} 个";
+                }
+                BuildSceneManager();
+                RefreshVisuals();
+                return;
+            }
+#endif
             var entries = VisibleEntries;
             if (entries != null && cardSlots.Count == entries.Count)
             {
@@ -371,24 +491,122 @@ namespace ABPlayer
             showingOptional = optional;
             hoveredCard = null;
             var rows = ComputeLayout(VisibleEntries, out currentPanelSize);
+            float gridHeight = rows.Count * (CardHeight + CardGapY) - CardGapY;
+#if ABPLAYER_PICO
+            if (optional)
+            {
+                currentPanelSize = ManagementSize;
+                gridHeight = currentPanelSize.y - HeaderH - FooterH - 44f;
+            }
+#endif
             host.SetSize(currentPanelSize);
             float width = currentPanelSize.x - 2f * PadX;
-            float gridHeight = rows.Count * (CardHeight + CardGapY) - CardGapY;
             float footerY = HeaderH + 14f + gridHeight + 26f;
             Box(topDivider, PadX, HeaderH, width, 1.5f);
             Box(cardsContainer, PadX, HeaderH + 14f, width, gridHeight);
             Box(bottomDivider, PadX, footerY - 12f, width, 1.5f);
-            Box((RectTransform)filmLinkButton.transform, PadX, footerY, 156f, 36f);
-            Box((RectTransform)codeRainButton.transform, PadX + 166f, footerY, 102f, 36f);
-            if (venueFreeScreenButton)
-                Box((RectTransform)venueFreeScreenButton.transform, PadX + 278f, footerY, 134f, 36f);
-            Box(footerStatus.rectTransform, PadX + 280f, footerY, width - 280f, 36f);
-            RebuildCards(cachedStyle, rows);
+#if ABPLAYER_PICO
+            if (optional) BuildSceneManager();
+            else
+#endif
+                RebuildCards(cachedStyle, rows);
             RefreshVisuals();
         }
 
+#if ABPLAYER_PICO
+        static readonly Vector2 ManagementSize = new(960, 600);
+
+        void BuildSceneManager(string confirmId = null)
+        {
+            cardSlots.Clear();
+            Clear(cardsContainer);
+            var scenes = manager.Catalog.GetOrderedEntries();
+            scenes.RemoveAll(s => s.isPassthrough);
+            const int count = 6;
+            int pages = Mathf.Max(1, (scenes.Count + count - 1) / count);
+            managementPage = Mathf.Clamp(managementPage, 0, pages - 1);
+            var packages = manager.Packages;
+            Button ActionAt(string label, float x, float y, float w, Action action)
+            {
+                var button = PillButton(cardsContainer, label, () => { Haptics.Click(); action(); }, cachedStyle, false, false, 16);
+                Box((RectTransform)button.transform, x, y, w, 42);
+                return button;
+            }
+            void TextAt(string value, float x, float y, float w, Color color)
+            {
+                var text = PanelText(cardsContainer, "Scene info", value, 17, color);
+                Box(text.rectTransform, x, y, w, 42);
+            }
+            void Change(VirtualEnvironmentDescriptor scene, Action action, string done)
+            {
+                if (!manager.CanManage(scene)) managementHint = "请先切到其他场景，等切换完成再操作";
+                else
+                {
+                    try { action(); managementHint = done; }
+                    catch (InvalidOperationException e) { managementHint = e.Message; }
+                    catch (Exception e) when (e is System.IO.IOException || e is UnauthorizedAccessException)
+                    {
+                        managementHint = "操作失败，请检查场景目录权限或刷新后重试";
+                    }
+                }
+                BuildSceneManager();
+            }
+            ActionAt("刷新导入", 0, 0, 122, () =>
+            {
+                refreshing = true;
+                managementHint = "正在扫描 ABPlayerScenes 中的 .abscene 场景包…";
+                packages.RequestRefresh();
+                BuildSceneManager();
+            }).interactable = packages != null && !refreshing;
+            TextAt($"共 {scenes.Count} 个场景    {managementPage + 1} / {pages}", 148, 0, 360, cachedStyle.muted);
+            ActionAt("上一页", 670, 0, 112, () => { managementPage--; BuildSceneManager(); }).interactable = managementPage > 0;
+            ActionAt("下一页", 800, 0, 112, () => { managementPage++; BuildSceneManager(); }).interactable = managementPage + 1 < pages;
+            for (int i = 0; i < count && managementPage * count + i < scenes.Count; i++)
+            {
+                var scene = scenes[managementPage * count + i];
+                float y = 69 + 63 * i;
+                var state = manager.Status(scene);
+                bool hidden = state == SceneAvailability.Hidden;
+                string file = packages?.PackageFile(scene.id);
+                bool confirm = scene.id == confirmId && !string.IsNullOrEmpty(file);
+                var line = Rect(cardsContainer, "Divider");
+                Box(line, 0, y - 11, 912, 1);
+                Surface(line, new Color(1, 1, 1, .14f), false);
+                TextAt(scene.displayName, 6, y, 264, cachedStyle.ink);
+                if (confirm)
+                {
+                    TextAt("删除后须重新导入", 285, y, 260, new Color(1f, .7f, .45f));
+                    ActionAt("确认删除", 572, y, 140, () => Change(scene,
+                        () => packages.DeletePackage(scene.id, file), "已删除场景包 · " + scene.displayName));
+                    ActionAt("取消", 730, y, 182, () => BuildSceneManager());
+                    continue;
+                }
+                string info = state switch
+                {
+                    SceneAvailability.Hidden => "已隐藏",
+                    SceneAvailability.Transferring => $"正在导入 · {manager.TransferPercent(scene.id)}%",
+                    SceneAvailability.Invalid => "包不匹配 · 请重新导入",
+                    SceneAvailability.Missing => "未导入",
+                    _ => scene == manager.TargetDescriptor ? "使用中 · 请先切换" : scene.IsExternal ? "外部场景包" : "内置场景"
+                };
+                TextAt(info, 285, y, 272, cachedStyle.muted);
+                if (refreshing || packages == null || scene == manager.TargetDescriptor || (!hidden && state != SceneAvailability.Ready)) continue;
+                ActionAt(hidden ? "恢复" : "隐藏", 572, y, 140, () => Change(scene,
+                    () => packages.SetHidden(scene.id, !hidden), (hidden ? "已恢复 · " : "已隐藏 · ") + scene.displayName));
+                if (scene.IsExternal && !string.IsNullOrEmpty(file))
+                    ActionAt("删除外部包", 730, y, 182, () => BuildSceneManager(scene.id));
+            }
+            footerStatus.text = confirmId != null ? "仅删除当前场景包 · " + packages?.PackageFile(confirmId) :
+                managementHint ?? $"把 .abscene 放进 Android/data/{Application.identifier}/files/ABPlayerScenes 后点「刷新导入」";
+        }
+#endif
+
         void RebuildCards(CatalogAppearance style, List<int> rowCounts)
         {
+#if ABPLAYER_PICO
+            warmLabels.Clear();
+            nextLabel = 0;
+#endif
             cardSlots.Clear();
             Clear(cardsContainer);
 
@@ -508,7 +726,6 @@ namespace ABPlayer
                     Button = btn,
                     CardBackground = bg,
                     SelectedRing = ringImg,
-                    Title = title,
                     Subtitle = sub
                 };
                 if (showingOptional)
@@ -589,6 +806,15 @@ namespace ABPlayer
             RefreshVisuals();
         }
 
+        void OnRescueScreenClicked()
+        {
+            Haptics.Click();
+            if (!PlaceOnStart.RescueFreeScreen()) return;
+            host?.PlaceAtAnchor(player);
+            topBar?.ShowFeedback("屏幕已拉回眼前", 1.8f);
+            RefreshVisuals();
+        }
+
         void LayoutHeaderActions(bool inVirtualEnv, bool inFixedVenue)
         {
             float cursorRight = currentPanelSize.x - PadX;
@@ -604,6 +830,16 @@ namespace ABPlayer
                 {
                     cursorRight -= HeaderBtnGap + RecenterBtnW;
                     Box((RectTransform)recenterButton.transform, cursorRight, HeaderBtnY, RecenterBtnW, HeaderBtnH);
+                }
+            }
+            if (rescueScreenButton)
+            {
+                bool showRescue = !FixedVenueAdapter.IsSeated;
+                rescueScreenButton.gameObject.SetActive(showRescue);
+                if (showRescue)
+                {
+                    cursorRight -= HeaderBtnGap + RescueScreenBtnW;
+                    Box((RectTransform)rescueScreenButton.transform, cursorRight, HeaderBtnY, RescueScreenBtnW, HeaderBtnH);
                 }
             }
             if (quickPassthroughButton)
@@ -633,19 +869,27 @@ namespace ABPlayer
         void OnEnvironmentStateChanged(VirtualEnvironmentDescriptor _)
         {
             roaming = false;
+#if ABPLAYER_PICO
+            if (showingOptional && IsOpen) BuildSceneManager();
+#endif
             RefreshVisuals();
         }
         void OnFilmLinkStateChanged(bool _) => RefreshVisuals();
         void OnSeatStateChanged() => RefreshVisuals();
+        void OnWindowPassthroughStateChanged() => RefreshVisuals();
 
         public void RefreshVisuals()
         {
             var mgr = VirtualEnvironmentManager.Instance;
             if (optionalButton && mgr)
             {
+#if ABPLAYER_PICO
+                optionalButton.GetComponentInChildren<TMP_Text>(true).text = showingOptional ? "返回场景" : "场景管理";
+#else
                 optionalButton.gameObject.SetActive(mgr.OptionalEntries.Count != 0);
                 optionalButton.GetComponentInChildren<TMP_Text>(true).text = showingOptional
                     ? "返回场景" : $"可导入 · {mgr.OptionalEntries.Count}";
+#endif
                 SetPillSelected(optionalButton, showingOptional);
             }
             var current = mgr ? mgr.TargetDescriptor : null;
@@ -687,34 +931,73 @@ namespace ABPlayer
             }
 
             LayoutHeaderActions(inVirtualEnv, inFixedVenue);
+#if ABPLAYER_PICO
+            if (sceneryButton)
+            {
+                bool show = !showingOptional && UIController.GetInstance()?.CanHidePanels == true;
+                bool replaceTitle = show && currentPanelSize.x < 900f;
+                heading.gameObject.SetActive(!replaceTitle);
+                sceneryButton.gameObject.SetActive(show);
+                float x = replaceTitle ? 0f : fireworks.gameObject.activeSelf ? 326f : 236f;
+                Box((RectTransform)sceneryButton.transform, PadX + x, HeaderBtnY, 96f, HeaderBtnH);
+            }
+#endif
             if (codeRainButton) SetPillSelected(codeRainButton, mgr && mgr.CodeRainEnabled);
 
             bool showVenueUnlock = !showingOptional && inFixedVenue && FixedVenueAdapter.IsInFixedVenue;
             bool available = !showingOptional && mgr && mgr.CanRoam;
             if (!available) roaming = false;
-            if (venueFreeScreenButton)
+            if (showVenueUnlock)
             {
-                venueFreeScreenButton.gameObject.SetActive(showVenueUnlock && !roaming);
-                if (showVenueUnlock)
-                {
-                    bool unlocked = FixedVenueAdapter.IsFreeScreenUnlocked;
-                    var lbl = venueFreeScreenButton.GetComponentInChildren<TMP_Text>(true);
-                    if (lbl) lbl.text = unlocked ? "回到银幕" : "解锁自由屏";
-                    SetPillSelected(venueFreeScreenButton, unlocked);
-                }
+                bool unlocked = FixedVenueAdapter.IsFreeScreenUnlocked;
+                var lbl = venueFreeScreenButton.GetComponentInChildren<TMP_Text>(true);
+                if (lbl) lbl.text = unlocked ? "回到银幕" : "解锁自由屏";
+                SetPillSelected(venueFreeScreenButton, unlocked);
             }
             if (footerStatus && filmLinkButton)
             {
-                float footerY = -((RectTransform)filmLinkButton.transform).anchoredPosition.y;
-                float statusX = PadX + (showVenueUnlock ? 422f : 280f);
-                filmLinkButton.gameObject.SetActive(!roaming);
-                codeRainButton.gameObject.SetActive(!roaming);
-                footerStatus.gameObject.SetActive(!roaming);
-                roamButton.gameObject.SetActive(available && !roaming);
-                if (available)
+                float footerY = -bottomDivider.anchoredPosition.y + 12f;
+                float statusX = PadX;
+                void Place(Button button, bool visible, float width)
                 {
-                    Box((RectTransform)roamButton.transform, statusX, footerY, 84f, 36f);
-                    statusX += 94f;
+                    button.gameObject.SetActive(visible);
+                    if (!visible) return;
+                    Box((RectTransform)button.transform, statusX, footerY, width, 36f);
+                    statusX += width + 10f;
+                }
+                var ui = UIController.GetInstance();
+                bool media = ui && ui.InMediaView;
+                bool showFree = !showingOptional && !roaming && !FixedVenueAdapter.IsSeated &&
+                    (!inFixedVenue || FixedVenueAdapter.IsFreeScreenUnlocked) &&
+                    (!media || ui.IsPhotoViewing || (player && player.Projection == MyVulkanSurfacePlugin.VideoProjection.Flat));
+                bool showWindowPassthrough = !showingOptional && !roaming && inVirtualEnv;
+                bool compact = (showFree && showVenueUnlock && currentPanelSize.x < 880f) ||
+                    (showWindowPassthrough && currentPanelSize.x < 940f);
+                bool showEffects = !roaming;
+#if ABPLAYER_PICO
+                showEffects &= !showingOptional;
+#endif
+                Place(filmLinkButton, showEffects, compact ? 122f : 152f);
+                Place(codeRainButton, showEffects, compact ? 76f : 98f);
+                Place(venueFreeScreenButton, showVenueUnlock && !roaming, compact ? 100f : 130f);
+                Place(occlusionButton, showFree, compact ? 104f : 114f);
+                Place(windowPassthroughToggleButton, showWindowPassthrough, compact ? 96f : 108f);
+                Place(windowPassthroughRedrawButton, showWindowPassthrough, compact ? 74f : 84f);
+                Place(roamButton, available && !roaming, compact ? 66f : 82f);
+                if (showFree)
+                {
+                    bool occlude = EnvironmentScreenHole.OcclusionEnabled;
+                    SetPillSelected(occlusionButton, occlude);
+                    occlusionButton.GetComponentInChildren<TMP_Text>(true).text = occlude ? "真实遮挡 · 开" : "真实遮挡 · 关";
+                }
+                if (showWindowPassthrough)
+                {
+                    bool wpEnabled = WindowPassthroughController.IsUserEnabled;
+                    SetPillSelected(windowPassthroughToggleButton, wpEnabled);
+                    if (windowPassthroughToggleButton)
+                        windowPassthroughToggleButton.GetComponentInChildren<TMP_Text>(true).text = wpEnabled ? "透视窗 · 开" : "透视窗 · 关";
+                    if (windowPassthroughRedrawButton)
+                        windowPassthroughRedrawButton.GetComponentInChildren<TMP_Text>(true).text = WindowPassthroughController.IsRedrawing ? "框选中…" : "重绘窗";
                 }
                 float pitch = (currentPanelSize.x - PadX * 2f + 8f) / steps.Length;
                 for (int i = 0; i < steps.Length; i++)
@@ -722,7 +1005,8 @@ namespace ABPlayer
                     steps[i].gameObject.SetActive(roaming);
                     if (roaming) Box((RectTransform)steps[i].transform, PadX + i * pitch, footerY, pitch - 8f, 36f);
                 }
-                float statusW = Mathf.Max(120f, currentPanelSize.x - PadX - statusX);
+                float statusW = currentPanelSize.x - PadX - statusX;
+                footerStatus.gameObject.SetActive(!roaming && statusW >= 160f);
                 Box(footerStatus.rectTransform, statusX, footerY, statusW, 36f);
             }
 
@@ -735,6 +1019,9 @@ namespace ABPlayer
 
             if (footerStatus)
             {
+#if ABPLAYER_PICO
+                if (showingOptional) return;
+#endif
                 if (showingOptional)
                     footerStatus.text = "USB 连接电脑，在「头显 → 场景管理」导入";
                 else if (!inVirtualEnv)
@@ -768,6 +1055,7 @@ namespace ABPlayer
             VirtualEnvironmentManager.EnvironmentChanged -= OnEnvironmentStateChanged;
             VirtualEnvironmentManager.FilmLinkChanged -= OnFilmLinkStateChanged;
             FixedVenueAdapter.SeatChanged -= OnSeatStateChanged;
+            WindowPassthroughController.StateChanged -= OnWindowPassthroughStateChanged;
             host?.Dispose();
             host = null;
         }

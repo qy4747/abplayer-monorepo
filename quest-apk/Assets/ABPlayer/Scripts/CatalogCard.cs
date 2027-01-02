@@ -39,6 +39,10 @@ namespace ABPlayer
         Image highlightBackdropImage;
         CoverBackdropRounder highlightBackdropRounder;
         Vector2 baseButtonPos, baseTitlePos, baseTitleSize, baseVrPos, baseUserDataSize, baseUserNamePos, baseUserNameSize;
+#if ABPLAYER_PICO
+        Vector2 baseCoverInset, baseAvatarSize, baseAvatarPos, baseUserDataPos;
+        bool layoutCompact;
+#endif
         float layoutW = -1f, layoutH = -1f;
         bool layoutCustom, layoutHideAvatar, layoutShowVr, holdingVisual;
         Image rim, hold;
@@ -111,6 +115,12 @@ namespace ABPlayer
             if(projectionIcon) baseVrPos=((RectTransform)projectionIcon.transform).anchoredPosition;
             var userData=(RectTransform)author.transform.parent;
             baseUserDataSize=userData.sizeDelta;
+#if ABPLAYER_PICO
+            baseCoverInset=cover.rectTransform.offsetMin;
+            baseAvatarSize=avatar.rectTransform.sizeDelta;
+            baseAvatarPos=avatar.rectTransform.anchoredPosition;
+            baseUserDataPos=userData.anchoredPosition;
+#endif
             var userName=(RectTransform)author.transform;
             baseUserNamePos=userName.anchoredPosition; baseUserNameSize=userName.sizeDelta;
             defaultCoverMaterial=cover.material;
@@ -197,12 +207,17 @@ namespace ABPlayer
         }
         void ApplyLayout(float w,float h,bool customAspect,bool hideEmptyAvatar,bool showVrIcon)
         {
+#if ABPLAYER_PICO
+            bool compact = home.CompactGrid;
+            if(Mathf.Approximately(w,layoutW) && Mathf.Approximately(h,layoutH) && customAspect==layoutCustom && hideEmptyAvatar==layoutHideAvatar && showVrIcon==layoutShowVr && compact==layoutCompact) return;
+#else
             if(Mathf.Approximately(w,layoutW) && Mathf.Approximately(h,layoutH) && customAspect==layoutCustom && hideEmptyAvatar==layoutHideAvatar && showVrIcon==layoutShowVr) return;
+#endif
             layoutW=w; layoutH=h; layoutCustom=customAspect; layoutHideAvatar=hideEmptyAvatar; layoutShowVr=showVrIcon;
             lastStatsMaxWidth = -1f;
             titleMarquee?.ResetImmediate();
             var root=(RectTransform)transform;
-            root.sizeDelta=new Vector2(w,h+style.captionHeight);
+            root.sizeDelta=new Vector2(w,h+home.ActiveCaptionHeight);
             var buttonRect=(RectTransform)shortPress.transform;
 
             var titleMask=(RectTransform)title.transform.parent;
@@ -255,6 +270,33 @@ namespace ABPlayer
                 userName.sizeDelta=new Vector2(nameW,baseUserNameSize.y);
                 userName.anchoredPosition=new Vector2(left+nameW*.5f,baseUserNamePos.y);
             }
+#if ABPLAYER_PICO
+            // The same pooled card can return as a full-size poster or a regular video.
+            if (compact || layoutCompact)
+            {
+                layoutCompact = compact;
+                cover.rectTransform.offsetMin = compact ? new Vector2(0, home.ActiveCaptionHeight) : baseCoverInset;
+                avatar.rectTransform.sizeDelta = compact ? new Vector2(22f, 22f) : baseAvatarSize;
+                avatar.rectTransform.anchoredPosition = compact ? new Vector2(11f, 0f) : baseAvatarPos;
+                userData.anchoredPosition = compact ? new Vector2(0f, 14f) : baseUserDataPos;
+                title.fontSize = compact ? 18f : style.titleSize;
+                author.fontSize = compact ? 15.5f : style.smallSize;
+                if (duration) duration.fontSize = compact ? 15f : style.smallSize;
+                if (statsLabel) statsLabel.fontSize = compact ? 14.5f : Mathf.Max(14f, style.smallSize - 1f);
+                if (compact)
+                {
+                    buttonRect.anchoredPosition = new Vector2(0f, home.ActiveCaptionHeight * .5f);
+                    // Keep mask height >= 1.75x fontSize so NotoSansSC CJK line metrics never trigger TMP vertical ellipsis truncation.
+                    titleMask.sizeDelta = new Vector2(titleW, 32f);
+                    titleMask.anchoredPosition = new Vector2((titleW - w) * .5f, 39f);
+                    userData.sizeDelta = new Vector2(w, 28f);
+                    float compactNameW = Mathf.Max(120f, w - 30f);
+                    userName.sizeDelta = new Vector2(compactNameW, 28f);
+                    userName.anchoredPosition = new Vector2(28f + compactNameW * .5f, 0f);
+                    if (projectionIcon) ((RectTransform)projectionIcon.transform).anchoredPosition = new Vector2(w * .5f - 29.25f, 39f);
+                }
+            }
+#endif
             if(title.rectTransform.anchoredPosition!=Vector2.zero) title.rectTransform.anchoredPosition=Vector2.zero;
             if(title.overflowMode!=cachedTitleOverflow) title.overflowMode=cachedTitleOverflow;
 
@@ -291,6 +333,35 @@ namespace ABPlayer
             label.OnPreRenderText += SyncFallbackClipping;
         }
 
+#if ABPLAYER_PICO && UNITY_EDITOR
+        internal void VerifyCompactCaptionFit()
+        {
+            ApplyLayout(home.ActiveCellWidth, home.ActiveCoverHeight, false, false, false);
+            foreach (string sample in new[] { "空间视频五乘四布局清晰", "PS5空间视频画质实测" })
+            {
+                title.text = sample;
+                title.ForceMeshUpdate(true, true);
+                int visible = VisibleGlyphCount(title.textInfo);
+                if (visible != sample.Length)
+                    throw new InvalidOperationException($"CatalogCard title CJK truncation on '{sample}' (compact={home.CompactGrid}, visible={visible}/{sample.Length})");
+            }
+            const string authorSample = "测试创作者名字";
+            author.text = authorSample;
+            author.ForceMeshUpdate(true, true);
+            int authorVisible = VisibleGlyphCount(author.textInfo);
+            if (authorVisible != authorSample.Length)
+                throw new InvalidOperationException($"CatalogCard author CJK truncation on '{authorSample}' (compact={home.CompactGrid}, visible={authorVisible}/{authorSample.Length})");
+        }
+
+        static int VisibleGlyphCount(TMP_TextInfo info)
+        {
+            int visible = 0;
+            for (int i = 0; i < info.characterCount; i++)
+                if (info.characterInfo[i].isVisible) visible++;
+            return visible;
+        }
+#endif
+
         // TMP creates fallback meshes after mask evaluation and only copies cull when the parent changes state.
         static void SyncFallbackClipping(TMP_TextInfo info)
         {
@@ -320,6 +391,9 @@ namespace ABPlayer
             if (title.rectTransform.anchoredPosition != Vector2.zero) title.rectTransform.anchoredPosition = Vector2.zero;
             string nextTitle = media.Title ?? "";
             string nextAuthor = media.Author ?? "";
+#if ABPLAYER_PICO
+            if (home.DouyinLayout && !string.IsNullOrEmpty(media.ExternalRawAuthor)) nextAuthor = media.ExternalRawAuthor;
+#endif
             if (title.text != nextTitle) title.text = nextTitle;
             if (author.text != nextAuthor) author.text = nextAuthor;
             if(!same)
@@ -353,6 +427,10 @@ namespace ABPlayer
             string statsText = !group && string.Equals(media.Source, "bilibili", StringComparison.OrdinalIgnoreCase)
                 ? BilibiliStatsRules.FormatCardOverlay(media.BilibiliStats)
                 : "";
+#if ABPLAYER_PICO
+            if (home.DouyinLayout && home.Network.ExternalClient.GetMeta(media) is { DouyinLikes: >= 0 } dy)
+                statsText = BilibiliStatsRules.FormatCount(dy.DouyinLikes) + " 赞";
+#endif
             bool showStats = statsBadgeRect && statsText.Length > 0;
             if (statsBadgeRect)
             {
@@ -438,6 +516,7 @@ namespace ABPlayer
                 media.Source == CatalogHomeView.LoungeSourceId ||
                 media.Source == ExternalSourceRules.SourceId ||
                 media.Source == DeviceFolderRules.SourceId ||
+                media.Source == SmbRules.SourceId ||
                 RemoteMediaRules.IsRemoteMediaSource(media.Source);
             cache = skipCacheLookup ? null : home.Repository.Find(media);
             if (skipCacheLookup && !media.Native)

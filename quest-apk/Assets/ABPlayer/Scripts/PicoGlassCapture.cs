@@ -22,10 +22,10 @@ namespace ABPlayer
 
         static volatile bool denied, pending, granted, resolved;
         bool optedIn, focused, paused, failed, available, opened, resumePending;
-        float lastWanted = -100, openingAt, lastPermissionAt;
+        float lastWanted = -100, lastSampleWanted = -100, openingAt, lastPermissionAt;
         readonly PXR_CamTextureManager[] eyes = new PXR_CamTextureManager[2];
         readonly OpenxrCameraAPI[] previews = new OpenxrCameraAPI[2];
-        int idleEyes, idleAtResume, releasedEyes;
+        int idleEyes, idleAtResume, releasedEyes, dragPausedEyes;
         float nextPreviewChange, idleSince = -1f;
         Task<bool> closing;
         int closingEye;
@@ -33,9 +33,15 @@ namespace ABPlayer
         bool closeSlow;
         // CameraPack reuses the eye texture. Ignore already consumed and stale frames.
         readonly long[] lastTimestamp = new long[2];
+        // Cache static factory camera intrinsics/extrinsics per eye+resolution to avoid 16Hz Binder IPC stalls.
+        readonly bool[] cachedCalibValid = new bool[2];
+        readonly Vector2Int[] cachedCalibRes = new Vector2Int[2];
+        readonly CameraExtrinsics[] cachedExtrinsics = new CameraExtrinsics[2];
+        readonly CameraIntrinsics[] cachedIntrinsics = new CameraIntrinsics[2];
         float lastGood = -100;
         public PXR_CamTextureManager Eye(int i) => (idleEyes & (1 << i)) == 0 ? eyes[i] : null;
         internal void WantGlass() => lastWanted = Time.realtimeSinceStartup;
+        internal void WantSample() => lastSampleWanted = Time.realtimeSinceStartup;
 
         [System.Diagnostics.Conditional("ABPLAYER_FIELD_DEBUG")]
         static void Trace(string message) => Debug.Log("[ABPlayerGlass] " + message);
@@ -104,6 +110,7 @@ namespace ABPlayer
         void OnApplicationPause(bool value)
         {
             paused = value;
+            if (value) dragPausedEyes = 0;
             // The Space Pro runtime pauses and releases its RGB cameras before
             // Unity receives this callback. Disabling CameraPack here calls
             // EndCameraCapture on that released preview (native SIGSEGV).
@@ -257,7 +264,50 @@ namespace ABPlayer
                         ResumePreviews();
                     }
                 }
-                else if (now - Mathf.Max(openingAt, lastGood) > 5) Fail();
+                else
+                {
+                    // Pause CameraPack's WaitForEndOfFrame 13MB LoadRawTextureData+Apply coroutine while
+                    // dragging/resizing panels so passthrough drag matches Aquarium's 90Hz smoothness without
+                    // calling blocking StopPreview/StartPreview IPC.
+                    bool pauseUploads = Interaction.CommonData.IsAnyPanelTransforming;
+                    if (pauseUploads)
+                    {
+                        for (int i = 0; i < eyes.Length; ++i)
+                        {
+                            int bit = 1 << i;
+                            if ((dragPausedEyes & bit) != 0) continue;
+                            var api = previews[i];
+                            if (api && eyes[i] && eyes[i].IsPlaying && api.GetState() == PXRCameraStateCode.STATE_VIDEO_PREVIEWING)
+                            {
+                                api.StopAllCoroutines();
+                                dragPausedEyes |= bit;
+                            }
+                        }
+                        openingAt = now;
+                    }
+                    else if (dragPausedEyes != 0)
+                    {
+                        for (int i = 0; i < eyes.Length; ++i)
+                        {
+                            int bit = 1 << i;
+                            if ((dragPausedEyes & bit) == 0) continue;
+                            var api = previews[i];
+                            if (api && api.GetState() == PXRCameraStateCode.STATE_VIDEO_PREVIEWING)
+                                api.OnCameraCreate();
+                        }
+                        dragPausedEyes = 0;
+                        openingAt = now;
+                    }
+                    else if (now - lastSampleWanted > 0.5f)
+                    {
+                        // Panels intentionally paused sampling (e.g., continuous head motion); keep watchdog anchored.
+                        openingAt = now;
+                    }
+                    else if (now - Mathf.Max(openingAt, lastGood) > 5)
+                    {
+                        Fail();
+                    }
+                }
             }
             catch (Exception e) { Fail(e); }
         }
@@ -305,6 +355,7 @@ namespace ABPlayer
                 float start = Time.realtimeSinceStartup;
                 if (!api.StopPreview()) { Fail(); return; }
                 api.StopAllCoroutines();
+                dragPausedEyes &= ~bit;
                 if (eyes[i].TryGetLatestFrameSnapshot(out var last))
                     lastTimestamp[i] = Math.Max(lastTimestamp[i], last.Timestamp);
                 idleEyes |= bit;
@@ -379,6 +430,7 @@ namespace ABPlayer
                 else { Fail(); return; }
                 idleAtResume &= ~bit;
                 idleEyes &= ~bit;
+                dragPausedEyes &= ~bit;
                 nextPreviewChange = Time.realtimeSinceStartup + 1f / 30f;
                 Trace($"resume eye={i} idle={idleEyes} ms={(Time.realtimeSinceStartup-start)*1000f:F1}");
                 return;
@@ -397,9 +449,20 @@ namespace ABPlayer
                 if (!eye.TryGetLatestFrameSnapshot(out var frame) || frame.Timestamp <= lastTimestamp[index] || !frame.Texture)
                     return false;
                 var main = Camera.main;
-                if (!main || !PicoCameraFeature.Calibrate(eye.GetFramePose(), eye.GetCameraExtrinsics(),
-                        eye.GetCameraIntrinsics(), main.transform.parent, out pose, out principal, out focal))
+                if (!main) return false;
+                bool recalib = !cachedCalibValid[index] || cachedCalibRes[index] != frame.Resolution;
+                var ext = recalib ? eye.GetCameraExtrinsics() : cachedExtrinsics[index];
+                var intr = recalib ? eye.GetCameraIntrinsics() : cachedIntrinsics[index];
+                if (!PicoCameraFeature.Calibrate(eye.GetFramePose(), ext, intr,
+                        main.transform.parent, out pose, out principal, out focal))
                     return false;
+                if (recalib)
+                {
+                    cachedExtrinsics[index] = ext;
+                    cachedIntrinsics[index] = intr;
+                    cachedCalibRes[index] = frame.Resolution;
+                    cachedCalibValid[index] = true;
+                }
                 lastTimestamp[index] = frame.Timestamp;
                 texture = frame.Texture;
                 if (lastGood < openingAt) Trace("Fresh calibrated RGB frame");
@@ -424,13 +487,15 @@ namespace ABPlayer
             closing = null;
             if (opened) Trace("Closing RGB sessions");
             opened = false;
-            idleEyes = idleAtResume = releasedEyes = 0;
+            idleEyes = idleAtResume = releasedEyes = dragPausedEyes = 0;
             idleSince = -1f;
             nextPreviewChange = 0f;
             for (int i = 0; i < eyes.Length; ++i)
             {
                 previews[i] = null;
                 lastTimestamp[i] = 0;
+                cachedCalibValid[i] = false;
+                cachedCalibRes[i] = Vector2Int.zero;
                 if (!eyes[i]) continue;
                 var host = eyes[i].gameObject;
                 eyes[i] = null;

@@ -375,7 +375,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None, *, output_profil
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            if self.path in ("/x/v3/fav/resource/deal", "/x/web-interface/archive/like/triple", "/x/v2/reply/add"):
+            if self.path in ("/x/v3/fav/resource/deal", "/x/web-interface/archive/like/triple", "/x/web-interface/archive/like", "/x/v2/reply/add"):
                 form = parse_qs(body.decode("utf-8"))
                 if form.get("csrf") != ["fixture_csrf"] or "bili_jct=fixture_csrf" not in self.headers.get("Cookie", ""):
                     return self.json({"code": -111})
@@ -387,6 +387,11 @@ def serve(root, counts, replay_id=None, preset=None, role=None, *, output_profil
                     if form.get(field) != ["101"] or len(form) != 4:
                         return self.json({"code": -400})
                     counts[key] = int(field == "add_media_ids")
+                    return self.json({"code": 0})
+                if self.path.endswith("/like"):
+                    if not form.get("aid") or form.get("like") != ["1"] or len(form) != 3:
+                        return self.json({"code": -400})
+                    counts["like:" + form["aid"][0]] += 1
                     return self.json({"code": 0})
                 if self.path.endswith("/triple"):
                     counts["triple"] += 1
@@ -985,6 +990,12 @@ def serve(root, counts, replay_id=None, preset=None, role=None, *, output_profil
                     })
                 return rows
 
+            if parsed.path == "/x/web-interface/archive/related":
+                if not query.get("aid", [""])[0].isdigit():
+                    return self.json({"code": -400})
+                rows = bili_archive_rows()
+                return self.json({"code": 0, "data": [rows[0], {}, rows[0]] + rows[1:]})
+
             if preset == "pico-bili":
                 origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
                 if parsed.path == "/x/passport-login/web/qrcode/generate":
@@ -1277,8 +1288,21 @@ def serve(root, counts, replay_id=None, preset=None, role=None, *, output_profil
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if parsed.path == "/x/player/pagelist":
+                counts["bili_pagelist"] += 1
+                if query.get("bvid") == ["BV1fav000101"]:
+                    return self.json({"code": -404, "message": "视频已失效"})
+                if query.get("bvid") == ["BV1fav000102"]:
+                    return self.json({"code": 0, "data": [
+                        {"page": p, "cid": 4000000000 + p, "part": f"曲目 {p}", "duration": 240}
+                        for p in range(1, 181)]})
+                return self.send_error(503)
             if parsed.path == "/x/web-interface/view":
                 counts["bili_view"] += 1
+                if query.get("bvid") == ["BV1fav000100"]:
+                    counts["bili_fav_retry"] += 1
+                    if counts["bili_fav_retry"] == 1:
+                        return self.send_error(503)
                 bvid = query.get("bvid", ["BV1p1a1n0001"])[0]
                 name = bvid_to_name.get(bvid, "plain")
                 idx = bili_names.index(name) if name in bili_names else 0
@@ -1613,7 +1637,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None, *, output_profil
                         return self.json({"code": 0, "data": {
                             "count": 2,
                             "has_more": True,
-                            "list": [{"id": 952700101, "title": "默认收藏夹", "media_count": 1}],
+                            "list": [{"id": 952700101, "title": "默认收藏夹", "media_count": 201}],
                         }})
                     return self.json({"code": 0, "data": {
                         "count": 2,
@@ -1623,7 +1647,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None, *, output_profil
                 return self.json({"code": 0, "data": {
                     "count": 2,
                     "list": [
-                        {"id": 952700101, "title": "默认收藏夹", "media_count": 1},
+                        {"id": 952700101, "title": "默认收藏夹", "media_count": 201},
                         {"id": 952700102, "title": "VR精选", "media_count": 3},
                     ],
                 }})
@@ -1633,6 +1657,12 @@ def serve(root, counts, replay_id=None, preset=None, role=None, *, output_profil
                 if query.get("order") != ["mtime"] or query.get("platform") != ["web"]:
                     return self.send_error(400, "Missing PiliPlus fav resource params")
                 counts["bili_fav_resources"] += 1
+                if query.get("media_id") == ["952700101"]:
+                    start = (int(query["pn"][0]) - 1) * 20
+                    part_counts = {100: 2, 101: 2, 102: 180}
+                    rows = [{"bvid": f"BV1fav{i:06d}", "title": f"收藏 {i}", "page": part_counts.get(i, 1)}
+                            for i in range(start, min(start + 20, 201))]
+                    return self.json({"code": 0, "data": {"has_more": start + 20 < 201, "medias": rows}})
                 origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
                 if query.get("media_id") == ["952700102"] and query.get("pn") == ["1"]:
                     return self.json({"code": 0, "data": {"has_more": True, "medias": [

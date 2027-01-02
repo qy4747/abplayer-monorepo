@@ -23,14 +23,38 @@ namespace ABPlayer
         private bool thermalThrottled;
         private int lastOsThermalStatus;
         private double nextThermalPollAt;
+        private bool fastRefreshSwitchPending;
 #if ABPLAYER_PICO
         private bool customTargetRefreshRequested;
+        private bool retried72;
 #endif
+
+        public static bool TryMatchAvailableRate(float[] rates, float target, out float matched)
+        {
+            matched = target;
+            if (rates == null || rates.Length == 0 || target <= 0f || !float.IsFinite(target)) return false;
+            float bestDiff = 0.6f;
+            bool found = false;
+            for (int i = 0; i < rates.Length; i++)
+            {
+                float r = rates[i];
+                if (!float.IsFinite(r)) continue;
+                float diff = Mathf.Abs(r - target);
+                if (diff < bestDiff)
+                {
+                    bestDiff = diff;
+                    matched = r;
+                    found = true;
+                }
+            }
+            return found;
+        }
 
         public float TargetRefreshHz => targetRefreshHz;
         public float CurrentRefreshHz => currentRefreshHz > 1f ? currentRefreshHz : targetRefreshHz;
         public float[] AvailableRefreshRates => availableRefreshRates;
         public bool IsThermalThrottled => thermalThrottled;
+        public int OsThermalStatus => lastOsThermalStatus;
         private IDisposable _viewSub;
         private Coroutine displaySetup;
         private Camera eye;
@@ -123,8 +147,12 @@ namespace ABPlayer
             customTargetRefreshRequested = hz > 50f && float.IsFinite(hz) && Mathf.Abs(hz - DefaultTargetRefreshHz) >= 0.25f;
 #endif
             if (Mathf.Abs(next - targetRefreshHz) < 0.25f) return;
+#if ABPLAYER_PICO
+            retried72 = false;
+#endif
             targetRefreshHz = next;
             displayRateConfirmed = false;
+            fastRefreshSwitchPending = true;
             if (Application.platform == RuntimePlatform.Android && isActiveAndEnabled)
             {
                 if (displaySetup != null)
@@ -177,10 +205,25 @@ namespace ABPlayer
 
         private void SetViewQuality(bool panel)
         {
+            bool wasPanel = panelMode;
             panelMode = panel;
             if (eye) eye.nearClipPlane = panel ? Mathf.Min(.025f, playbackNearClip) : playbackNearClip;
             ApplyResolution();
 #if ABPLAYER_PICO
+            if (panel != wasPanel) missedPanelTime = 0;
+            if (panel && !wasPanel && !explicitSceneFoveationActive)
+            {
+                if (adaptiveFoveationFromPlayback) RestoreSceneFoveation();
+                else if (priorSceneFoveation.HasValue)
+                {
+                    adaptiveRelaxEligible = true;
+                    healthyAdaptiveTime = 0f;
+                }
+            }
+            else if (!panel && wasPanel)
+            {
+                healthyAdaptiveTime = 0f;
+            }
             ApplyPicoSceneFoveation();
 #else
             if (Application.platform == RuntimePlatform.Android && OVRManager.display != null) ApplyFoveation();
@@ -221,10 +264,15 @@ namespace ABPlayer
         private float scaleLimit;
         private XRDisplaySubsystem xrDisplay;
         private Foveation.FoveatedRenderingLevel? priorSceneFoveation;
+        private FoveationTier adaptiveFoveationTier;
         private bool explicitSceneFoveationActive;
+        private bool adaptiveFoveationFromPlayback;
+        private bool adaptiveRelaxEligible;
+        private string adaptiveFoveationSceneId;
         private FoveationConfig? lastAppliedPicoFoveation;
         private string lastPicoFoveationSceneId;
         private float missedPanelTime;
+        private float healthyAdaptiveTime;
         private bool sceneFoveationUnavailable;
 #if ABPLAYER_FIELD_DEBUG
         internal static int GlassFaces, FilmCopies, FilmGrids, FilmFilters;
@@ -324,7 +372,12 @@ namespace ABPlayer
                 Foveation.foveatedRenderingLevel = ToPicoFoveationLevel(resolved.Level);
                 Foveation.useDynamicFoveatedRendering = resolved.Dynamic;
                 explicitSceneFoveationActive = true;
+                adaptiveFoveationFromPlayback = false;
+                adaptiveFoveationTier = FoveationTier.Off;
+                adaptiveRelaxEligible = false;
+                adaptiveFoveationSceneId = null;
                 missedPanelTime = 0;
+                healthyAdaptiveTime = 0;
                 lastAppliedPicoFoveation = resolved;
                 lastPicoFoveationSceneId = sceneId;
                 Debug.Log($"[ABPlayerDisplay] PICO Foveation -> {resolved} (scene={sceneId}, declared={sceneFov})");
@@ -337,39 +390,120 @@ namespace ABPlayer
             return true;
         }
 
-        // Expensive scenery shares the frame budget with a moving catalog.
-        // Foveate the stereo projection only, keeping panel and cursor quads
-        // at full resolution. A short loading hitch should not change quality.
+        // Expensive scenery shares the frame budget with catalog UI and independent
+        // compositor-quad video playback. Foveate the stereo eye projection only,
+        // keeping video, panel, and cursor quads at full resolution, and immediately
+        // restore full eye resolution on scene-mesh video, panorama, photo, or explicit Off scenes.
+        private bool CanUseCurrentPicoAdaptiveFoveation()
+        {
+            var env = VirtualEnvironmentManager.Instance;
+            bool hasEnv = TryGetVirtualEnvironmentFoveation(out _, out var sceneFov);
+            bool photoOpen = CatalogHomeView.Instance?.IsPhotoOpen == true ||
+                UIController.GetInstance()?.IsPhotoViewing == true;
+            var player = MyVulkanSurfacePlugin.Instance;
+            bool panoActive = player != null && (player.IsPanoRequested || player.IsPanoMode.Value ||
+                player.Projection != MyVulkanSurfacePlugin.VideoProjection.Flat);
+            return SceneFoveationRules.CanUsePicoAdaptiveSceneFoveation(
+                virtualEnvironmentSelected: hasEnv && VirtualEnvironmentManager.IsVirtualEnvironmentSelected,
+                hiddenForPanorama: env != null && env.IsHiddenForPano,
+                photoOpen: photoOpen,
+                effectiveSceneFoveation: sceneFov,
+                panelMode: panelMode,
+                hasVideoPlayer: player != null,
+                usingMeshVideoOutput: player != null && player.UsingMeshVideoOutput,
+                panoramaActive: panoActive);
+        }
+
         private void UpdatePanelBudget()
         {
             if (ApplyPicoSceneFoveation()) return;
-            if (!panelMode || !VirtualEnvironmentManager.IsVirtualEnvironmentSelected ||
-                CatalogHomeView.Instance?.IsPhotoOpen == true)
+            var env = VirtualEnvironmentManager.Instance;
+            if (!CanUseCurrentPicoAdaptiveFoveation())
             {
                 RestoreSceneFoveation();
                 return;
             }
-            if (priorSceneFoveation.HasValue || sceneFoveationUnavailable || !OVRManager.CanSubmitLayers) return;
+            if (sceneFoveationUnavailable || !OVRManager.CanSubmitLayers) return;
             // Snapshot and reveal frames include a second scene pass. Do not
             // carry that temporary cost into the new room's quality decision.
-            if (VirtualEnvironmentManager.Instance.IsTransitioning)
+            if (env && env.IsTransitioning)
             {
                 missedPanelTime = 0;
+                healthyAdaptiveTime = 0;
                 return;
             }
-            float dt = Time.unscaledDeltaTime;
-            missedPanelTime = dt * refreshRate > 1.2f
-                ? missedPanelTime + Mathf.Min(dt, .04f) : Mathf.Max(0, missedPanelTime - dt);
-            if (missedPanelTime < .5f) return;
-            missedPanelTime = 0;
+
+            // If we preserved adaptive FFR across a switch into a different scene (or exited playback),
+            // cautiously step down Medium -> Low -> Off after sustained clean frames in catalog mode.
+            if (priorSceneFoveation.HasValue && adaptiveFoveationTier > FoveationTier.Off &&
+                SceneFoveationRules.StepPicoAdaptiveFoveationRelax(
+                    ref healthyAdaptiveTime, Time.unscaledDeltaTime, refreshRate, panelMode,
+                    adaptiveRelaxEligible, adaptiveFoveationTier))
+            {
+                var lowered = SceneFoveationRules.PreviousPicoAdaptiveFoveationTier(adaptiveFoveationTier);
+                var baseline = priorSceneFoveation.Value;
+                if ((int)ToPicoFoveationLevel(lowered) <= (int)baseline)
+                {
+                    RestoreSceneFoveation();
+                    Debug.Log("[ABPlayerDisplay] PICO catalog scene relaxed adaptive foveation -> Off.");
+                }
+                else
+                {
+                    try
+                    {
+                        if (!Foveation.isExtensionEnable) { sceneFoveationUnavailable = true; return; }
+                        Foveation.foveatedRenderingLevel = ToPicoFoveationLevel(lowered);
+                        adaptiveFoveationTier = lowered;
+                        missedPanelTime = 0;
+                        Debug.Log($"[ABPlayerDisplay] PICO catalog scene relaxed adaptive foveation -> {lowered}.");
+                    }
+                    catch (EntryPointNotFoundException)
+                    {
+                        sceneFoveationUnavailable = true;
+                        Debug.LogWarning("[ABPlayerDisplay] PICO runtime lacks fixed foveation controls.");
+                    }
+                }
+                return;
+            }
+
+            if (adaptiveFoveationTier >= FoveationTier.Medium) return;
+            if (!SceneFoveationRules.StepPicoAdaptiveFoveationBudget(
+                    ref missedPanelTime, Time.unscaledDeltaTime, refreshRate, panelMode, adaptiveFoveationTier))
+                return;
             try
             {
                 if (!Foveation.isExtensionEnable) { sceneFoveationUnavailable = true; return; }
-                var prior = Foveation.foveatedRenderingLevel;
-                if ((int)prior >= (int)Foveation.FoveatedRenderingLevel.Medium) return;
-                Foveation.foveatedRenderingLevel = Foveation.FoveatedRenderingLevel.Medium;
-                priorSceneFoveation = prior;
-                Debug.Log("[ABPlayerDisplay] PICO catalog scene requested medium fixed foveation.");
+                var currentLevel = priorSceneFoveation.HasValue
+                    ? ToPicoFoveationLevel(adaptiveFoveationTier)
+                    : Foveation.foveatedRenderingLevel;
+                var currentTier = priorSceneFoveation.HasValue
+                    ? adaptiveFoveationTier
+                    : currentLevel switch
+                    {
+                        Foveation.FoveatedRenderingLevel.Low => FoveationTier.Low,
+                        Foveation.FoveatedRenderingLevel.Medium => FoveationTier.Medium,
+                        Foveation.FoveatedRenderingLevel.High => FoveationTier.High,
+                        _ => FoveationTier.Off,
+                    };
+                var nextTier = SceneFoveationRules.NextPicoAdaptiveFoveationTier(currentTier);
+                var nextLevel = ToPicoFoveationLevel(nextTier);
+                if ((int)currentLevel >= (int)nextLevel)
+                {
+                    adaptiveFoveationTier = currentTier;
+                    adaptiveRelaxEligible = false;
+                    return;
+                }
+                if (!priorSceneFoveation.HasValue)
+                    priorSceneFoveation = currentLevel;
+                Foveation.foveatedRenderingLevel = nextLevel;
+                adaptiveFoveationTier = nextTier;
+                adaptiveFoveationFromPlayback = adaptiveFoveationFromPlayback || !panelMode;
+                adaptiveRelaxEligible = false;
+                healthyAdaptiveTime = 0;
+                adaptiveFoveationSceneId = env && env.ActiveDescriptor ? env.ActiveDescriptor.id : null;
+                Debug.Log(panelMode
+                    ? $"[ABPlayerDisplay] PICO catalog scene requested {nextTier} fixed foveation."
+                    : $"[ABPlayerDisplay] PICO playback scene requested {nextTier} fixed foveation.");
             }
             catch (EntryPointNotFoundException)
             {
@@ -381,6 +515,11 @@ namespace ABPlayer
         private void RestoreSceneFoveation()
         {
             missedPanelTime = 0;
+            healthyAdaptiveTime = 0;
+            adaptiveFoveationTier = FoveationTier.Off;
+            adaptiveFoveationFromPlayback = false;
+            adaptiveRelaxEligible = false;
+            adaptiveFoveationSceneId = null;
             bool wasExplicit = explicitSceneFoveationActive;
             explicitSceneFoveationActive = false;
             lastAppliedPicoFoveation = null;
@@ -419,6 +558,34 @@ namespace ABPlayer
         private void OnEnvironmentChanged(VirtualEnvironmentDescriptor _)
         {
             ApplyResolution();
+            var env = VirtualEnvironmentManager.Instance;
+            bool hasEnv = TryGetVirtualEnvironmentFoveation(out var envDesc, out var sceneFov);
+            bool photoOpen = CatalogHomeView.Instance?.IsPhotoOpen == true ||
+                UIController.GetInstance()?.IsPhotoViewing == true;
+            var player = MyVulkanSurfacePlugin.Instance;
+            bool panoActive = player != null && (player.IsPanoRequested || player.IsPanoMode.Value ||
+                player.Projection != MyVulkanSurfacePlugin.VideoProjection.Flat);
+            bool preserveAdaptive = SceneFoveationRules.ShouldPreservePicoAdaptiveFoveationOnEnvironmentChange(
+                hasActiveAdaptiveFoveation: priorSceneFoveation.HasValue && !explicitSceneFoveationActive,
+                virtualEnvironmentSelected: hasEnv && VirtualEnvironmentManager.IsVirtualEnvironmentSelected,
+                hiddenForPanorama: env != null && env.IsHiddenForPano,
+                photoOpen: photoOpen,
+                effectiveSceneFoveation: sceneFov,
+                panelMode: panelMode,
+                hasVideoPlayer: player != null,
+                usingMeshVideoOutput: player != null && player.UsingMeshVideoOutput,
+                panoramaActive: panoActive);
+            if (!explicitSceneFoveationActive && !preserveAdaptive)
+            {
+                RestoreSceneFoveation();
+            }
+            else if (preserveAdaptive && envDesc != null && envDesc.id != adaptiveFoveationSceneId)
+            {
+                adaptiveRelaxEligible = true;
+                healthyAdaptiveTime = 0;
+                missedPanelTime = 0;
+                adaptiveFoveationSceneId = envDesc.id;
+            }
             ApplyPicoSceneFoveation();
         }
         private void ApplyResolution()
@@ -444,50 +611,71 @@ namespace ABPlayer
 
         private IEnumerator ApplyDisplayTiming()
         {
-            var interval = new WaitForSecondsRealtime(.5f);
-            while (!OVRManager.hasVrFocus || XRSettings.eyeTextureWidth <= 0) yield return interval;
-            xrDisplay = UnityEngine.XR.Management.XRGeneralSettings.Instance?.Manager?.activeLoader?.GetLoadedSubsystem<XRDisplaySubsystem>();
-            bool cpu = XrPerformanceSettingsFeature.SetPerformanceLevelHint(PerformanceDomain.Cpu, PerformanceLevelHint.SustainedHigh);
-            bool gpu = XrPerformanceSettingsFeature.SetPerformanceLevelHint(PerformanceDomain.Gpu, PerformanceLevelHint.SustainedHigh);
+            bool fastSwitch = fastRefreshSwitchPending;
+            fastRefreshSwitchPending = false;
+            var bootInterval = new WaitForSecondsRealtime(.5f);
+            var fastInterval = new WaitForSecondsRealtime(.08f);
+            while (!OVRManager.hasVrFocus || XRSettings.eyeTextureWidth <= 0)
+                yield return fastSwitch ? fastInterval : bootInterval;
+            if (xrDisplay == null)
+                xrDisplay = UnityEngine.XR.Management.XRGeneralSettings.Instance?.Manager?.activeLoader?.GetLoadedSubsystem<XRDisplaySubsystem>();
+            bool cpu = true, gpu = true;
+            if (!fastSwitch)
+            {
+                cpu = XrPerformanceSettingsFeature.SetPerformanceLevelHint(PerformanceDomain.Cpu, PerformanceLevelHint.SustainedHigh);
+                gpu = XrPerformanceSettingsFeature.SetPerformanceLevelHint(PerformanceDomain.Gpu, PerformanceLevelHint.SustainedHigh);
+            }
             var display = OVRManager.display;
             float desiredRate = targetRefreshHz;
-            for (int i = 0; i < 5; ++i)
+            int maxChecks = fastSwitch ? 7 : 5;
+            for (int i = 0; i < maxChecks; ++i)
             {
-                yield return interval;
+                if (!fastSwitch || i > 0)
+                    yield return fastSwitch ? fastInterval : bootInterval;
                 if (!OVRManager.hasVrFocus) continue;
                 var rates = display.displayFrequenciesAvailable;
                 if (rates != null && rates.Length > 0) availableRefreshRates = rates;
                 float highest = HighestRate(rates);
-                float target = customTargetRefreshRequested && rates != null && Array.IndexOf(rates, targetRefreshHz) >= 0
-                    ? targetRefreshHz
-                    : (highest > 0f ? highest : targetRefreshHz);
+                bool hasCustomMatch = TryMatchAvailableRate(rates, targetRefreshHz, out float matchedCustom);
+                bool hasDefaultMatch = TryMatchAvailableRate(rates, DefaultTargetRefreshHz, out float matchedDefault);
+                float target = customTargetRefreshRequested && hasCustomMatch
+                    ? matchedCustom
+                    : (hasDefaultMatch ? matchedDefault : (highest > 0f ? highest : targetRefreshHz));
                 desiredRate = target;
                 if (target <= 0f) continue;
-                if (Mathf.Abs(display.displayFrequency - target) < .1f) break;
-                if (i < 4) display.displayFrequency = target;
+                if (Mathf.Abs(display.displayFrequency - target) < .2f) break;
+                // The compositor ramps over multiple seconds. Do not queue duplicate requests every 80 ms.
+                if (i < maxChecks - 1 && (!fastSwitch || i == 0)) display.displayFrequency = target;
             }
-            while (!OVRManager.hasVrFocus) yield return interval;
+            while (!OVRManager.hasVrFocus) yield return fastSwitch ? fastInterval : bootInterval;
             refreshRate = display.displayFrequency;
             if (refreshRate <= 0 && xrDisplay != null) xrDisplay.TryGetDisplayRefreshRate(out refreshRate);
             if (refreshRate > 1f) currentRefreshHz = refreshRate;
             if (Mathf.Abs(currentRefreshHz - desiredRate) < 0.6f) displayRateConfirmed = true;
             var player = MyVulkanSurfacePlugin.Instance;
             lastOsThermalStatus = player ? player.GetNativeThermalStatus() : 0;
-            bool osRefused90 = availableRefreshRates.Length > 0 && Array.IndexOf(availableRefreshRates, desiredRate) >= 0
+            bool osRefused90 = availableRefreshRates.Length > 0 && TryMatchAvailableRate(availableRefreshRates, desiredRate, out _)
                 && desiredRate >= 89f && currentRefreshHz <= 75f && lastOsThermalStatus >= 1;
             thermalThrottled = (lastOsThermalStatus >= 2) || osRefused90;
-            MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming();
+            MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming(CurrentRefreshHz);
             DisplayRateChanged?.Invoke(CurrentRefreshHz, thermalThrottled);
-            allocatedScale = XRSettings.eyeTextureResolutionScale;
-            var baseline = new Vector2Int(Mathf.CeilToInt(XRSettings.eyeTextureWidth / allocatedScale),
-                Mathf.CeilToInt(XRSettings.eyeTextureHeight / allocatedScale));
-            // Query per-view limits rather than treating the GPU's maximum 2D
-            // texture size as a safe stereo swapchain size.
-            bool available = PicoStereoViews.TryGet(out var recommended, out var maximum);
-            scaleLimit = available ? EyeScaleLimit(baseline, maximum, SystemInfo.maxTextureSize) : 1f;
-            if (!available)
-                Debug.LogWarning("[ABPlayerDisplay] Stereo view maximum unavailable, keeping the OpenXR recommended size.");
-            Debug.Log($"[ABPlayerDisplay] PICO {refreshRate:F1} Hz, eye {baseline}, recommended={recommended}, max={maximum}, scale limit={scaleLimit:F2}, sustained CPU={cpu} GPU={gpu}");
+            if (!fastSwitch || scaleLimit <= 0f)
+            {
+                allocatedScale = XRSettings.eyeTextureResolutionScale;
+                var baseline = new Vector2Int(Mathf.CeilToInt(XRSettings.eyeTextureWidth / allocatedScale),
+                    Mathf.CeilToInt(XRSettings.eyeTextureHeight / allocatedScale));
+                // Query per-view limits rather than treating the GPU's maximum 2D
+                // texture size as a safe stereo swapchain size.
+                bool available = PicoStereoViews.TryGet(out var recommended, out var maximum);
+                scaleLimit = available ? EyeScaleLimit(baseline, maximum, SystemInfo.maxTextureSize) : 1f;
+                if (!available)
+                    Debug.LogWarning("[ABPlayerDisplay] Stereo view maximum unavailable, keeping the OpenXR recommended size.");
+                Debug.Log($"[ABPlayerDisplay] PICO {refreshRate:F1} Hz (target={desiredRate:F1}), eye {baseline}, recommended={recommended}, max={maximum}, scale limit={scaleLimit:F2}, sustained CPU={cpu} GPU={gpu}");
+            }
+            else
+            {
+                Debug.Log($"[ABPlayerDisplay] PICO dynamic display rate -> {refreshRate:F1} Hz (target={desiredRate:F1}, throttled={thermalThrottled}, thermal={lastOsThermalStatus})");
+            }
             ApplyResolution();
             displaySetup = null;
         }
@@ -500,7 +688,34 @@ namespace ABPlayer
                 if (now >= nextThermalPollAt)
                 {
                     nextThermalPollAt = now + 2.0;
+                    bool rateShifted = false;
+                    if (OVRManager.hasVrFocus && OVRManager.display != null && displaySetup == null)
+                    {
+                        float liveHz = OVRManager.display.displayFrequency;
+                        if (liveHz > 50f && Mathf.Abs(liveHz - currentRefreshHz) >= 0.4f)
+                        {
+                            currentRefreshHz = liveHz;
+                            refreshRate = liveHz;
+                            if (Mathf.Abs(liveHz - targetRefreshHz) < 0.6f) displayRateConfirmed = true;
+                            MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming(CurrentRefreshHz);
+                            rateShifted = true;
+                        }
+                        // A delayed compositor request can restore 90 Hz after reporting 72 Hz.
+                        // Retry once, downwards only. If refused, playback stays at source cadence.
+                        if (!retried72 && liveHz > 75f && Mathf.Abs(targetRefreshHz - 72f) < 0.6f &&
+                            TryMatchAvailableRate(availableRefreshRates, 72f, out float lowerHz))
+                        {
+                            retried72 = true;
+                            Debug.LogWarning($"[ABPlayerDisplay] PICO retry 72 Hz (actual={liveHz:F1})");
+                            OVRManager.display.displayFrequency = lowerHz;
+                        }
+                    }
+                    bool prevHot = thermalThrottled;
                     PollOsThermalStatus();
+                    if (rateShifted && prevHot == thermalThrottled)
+                    {
+                        DisplayRateChanged?.Invoke(CurrentRefreshHz, thermalThrottled);
+                    }
                 }
             }
             if (!OVRManager.hasVrFocus || refreshRate <= 0) return;
@@ -517,7 +732,8 @@ namespace ABPlayer
             if (xrDisplay != null && xrDisplay.running && xrDisplay.TryGetDisplayRefreshRate(out float actual) && actual > 0)
                 refreshRate = actual;
             double usage = gpuMs * refreshRate / 1000.0;
-            fastFrames = usage < .72 && Time.unscaledDeltaTime * refreshRate < 1.2f ? fastFrames + 1 : 0;
+            fastFrames = usage < .72 && Time.unscaledDeltaTime * refreshRate < 1.2f && (!priorSceneFoveation.HasValue || explicitSceneFoveationActive)
+                ? fastFrames + 1 : 0;
             slowFrames = usage > .94 ? slowFrames + 1 : 0;
             if (fastFrames < refreshRate * 3 && slowFrames < refreshRate * .5f) return;
             float current = allocatedScale * XRSettings.renderViewportScale;
@@ -603,7 +819,7 @@ namespace ABPlayer
             // avoiding false positives during initial startup / wake-up while Horizon OS transitions from 72Hz to 90Hz.
             bool rateDropHot = displayRateConfirmed && targetRefreshHz >= 89f && current > 1f && current <= 75f;
             thermalThrottled = (lastOsThermalStatus >= 2) || rateDropHot;
-            MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming();
+            MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming(CurrentRefreshHz);
             DisplayRateChanged?.Invoke(CurrentRefreshHz, thermalThrottled);
             if (!rateDropHot && Mathf.Abs(current - targetRefreshHz) > .1f) ScheduleDisplayTiming();
         }
@@ -616,21 +832,28 @@ namespace ABPlayer
 
         private IEnumerator ApplyDisplayTiming()
         {
-            var interval = new WaitForSecondsRealtime(.5f);
+            bool fastSwitch = fastRefreshSwitchPending;
+            fastRefreshSwitchPending = false;
+            var interval = new WaitForSecondsRealtime(fastSwitch ? .08f : .5f);
+            int maxRequests = fastSwitch ? 6 : 3;
             int requests = 0;
+            bool skipInitialDelay = fastSwitch && OVRManager.hasVrFocus && OVRManager.display != null;
             // XR focus can arrive before the OpenXR session exposes its refresh rates.
             while (true)
             {
-                yield return interval;
+                if (!skipInitialDelay) yield return interval;
+                skipInitialDelay = false;
                 var display = OVRManager.display;
                 if (!OVRManager.hasVrFocus || display == null) continue;
                 var available = display.displayFrequenciesAvailable;
                 float current = display.displayFrequency;
-                if (available.Length == 0 || current <= 0f) continue;
+                if (available == null || available.Length == 0 || current <= 0f) continue;
                 availableRefreshRates = available;
                 currentRefreshHz = current;
-                if (Mathf.Abs(current - targetRefreshHz) < 0.6f) displayRateConfirmed = true;
-                if (requests == 0)
+                bool hasTargetRate = TryMatchAvailableRate(available, targetRefreshHz, out float matchedTarget);
+                float effectiveTarget = hasTargetRate ? matchedTarget : targetRefreshHz;
+                if (Mathf.Abs(current - effectiveTarget) < 0.6f) displayRateConfirmed = true;
+                if (requests == 0 && !fastSwitch)
                 {
                     ApplyResolution();
                     ApplyFoveation();
@@ -642,22 +865,22 @@ namespace ABPlayer
                     OVRManager.suggestedGpuPerfLevel = OVRManager.ProcessorPerformanceLevel.SustainedHigh;
                 }
                 // A new session can briefly report the previous application's refresh rate.
-                if (Array.IndexOf(available, targetRefreshHz) < 0 || requests >= 3 ||
-                    (requests > 0 && Mathf.Abs(current - targetRefreshHz) < .1f))
+                if (!hasTargetRate || requests >= maxRequests ||
+                    Mathf.Abs(current - effectiveTarget) < .2f)
                 {
                     var player = MyVulkanSurfacePlugin.Instance;
                     lastOsThermalStatus = player ? player.GetNativeThermalStatus() : 0;
                     // Only flag thermal throttle from display rate if OS refused an available >=90Hz rate after retries.
-                    bool osRefused90 = Array.IndexOf(available, targetRefreshHz) >= 0 && requests >= 3
-                        && targetRefreshHz >= 89f && current <= 75f && lastOsThermalStatus >= 1;
+                    bool osRefused90 = hasTargetRate && requests >= maxRequests
+                        && effectiveTarget >= 89f && current <= 75f && lastOsThermalStatus >= 1;
                     thermalThrottled = (lastOsThermalStatus >= 2) || osRefused90;
-                    MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming();
+                    MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming(currentRefreshHz);
                     DisplayRateChanged?.Invoke(currentRefreshHz, thermalThrottled);
-                    Debug.Log($"[ABPlayerDisplay] OpenXR display {current:F0} Hz (target {targetRefreshHz:F0} Hz) after {requests} requests. " +
+                    Debug.Log($"[ABPlayerDisplay] OpenXR display {current:F0} Hz (target {effectiveTarget:F0} Hz, fast={fastSwitch}) after {requests} requests. " +
                         $"thermalStatus={lastOsThermalStatus} throttled={thermalThrottled}");
                     break;
                 }
-                display.displayFrequency = targetRefreshHz;
+                display.displayFrequency = effectiveTarget;
                 requests++;
             }
             displaySetup = null;

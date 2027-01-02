@@ -16,8 +16,11 @@ namespace ABPlayer
     {
         const float RampInDuration = 0.065f;
         const float RampOutDuration = 0.095f;
-        const float MaxHoldDuration = 0.35f;
+        const float DefaultMaxHoldDuration = 0.45f;
+        const float OnDevice3DMaxHoldDuration = 0.95f;
         const int SettleFramesAfterPackingAck = 2;
+        const int SnapshotWidth = 512;
+        const int SnapshotHeight = 288;
 
         enum Phase { Idle, RampIn, Holding, RampOut }
 
@@ -40,11 +43,14 @@ namespace ABPlayer
         MeshRenderer veilRenderer;
         Material veilMaterial;
         Mesh quadMesh;
+        RenderTexture snapshotTexture;
+        bool hasSnapshot;
         float lastMeshW = -1f, lastMeshH = -1f, lastMeshR = -1f;
         Vector3 lastMeshScale;
 
         Phase phase = Phase.Idle;
         int targetPacking;
+        bool waitForOnDevice3DReady;
         Action pendingOnCovered;
         float veilMix;
         float waveProgress;
@@ -85,14 +91,34 @@ namespace ABPlayer
             veilRenderer.lightProbeUsage = LightProbeUsage.Off;
             veilRenderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
             veilRenderer.enabled = false;
+            EnsureSnapshotTexture();
+        }
+
+        void EnsureSnapshotTexture()
+        {
+            if (snapshotTexture) return;
+            bool androidRawGamma = Application.platform == RuntimePlatform.Android &&
+                                   QualitySettings.activeColorSpace == ColorSpace.Linear;
+            snapshotTexture = new RenderTexture(
+                SnapshotWidth, SnapshotHeight, 0,
+                RenderTextureFormat.ARGB32,
+                androidRawGamma ? RenderTextureReadWrite.Linear : RenderTextureReadWrite.Default)
+            {
+                name = "PicoPackingVeilSnapshot",
+                hideFlags = HideFlags.DontSave,
+                filterMode = FilterMode.Bilinear,
+                wrapMode = TextureWrapMode.Clamp
+            };
+            snapshotTexture.Create();
         }
 
         /// <summary>
-        /// Smoothly veils the screen aperture, invokes <paramref name="onCovered"/> once the aperture
-        /// is 100% occluded, waits until PicoVideoLayer acknowledges <paramref name="expectedPacking"/>
-        /// plus settle frames, then sweeps the optical wave out.
+        /// Smoothly veils the screen aperture using a frozen single-eye pre-transition snapshot,
+        /// invokes <paramref name="onCovered"/> once the aperture is 100% occluded, waits until
+        /// PicoVideoLayer acknowledges <paramref name="expectedPacking"/> (and optional on-device 3D
+        /// readiness) plus settle frames, then sweeps the optical wave out.
         /// </summary>
-        public bool BeginTransition(int expectedPacking, Action onCovered)
+        public bool BeginTransition(int expectedPacking, Action onCovered, bool requireOnDevice3DReady = false)
         {
             EnsureVisuals();
             if (!veilRenderer || !veilMaterial || !player)
@@ -101,7 +127,11 @@ namespace ABPlayer
                 return false;
             }
 
+            if (phase == Phase.Idle || !hasSnapshot)
+                CapturePreTransitionSnapshot();
+
             targetPacking = expectedPacking;
+            waitForOnDevice3DReady = requireOnDevice3DReady;
             pendingOnCovered = onCovered;
             ackSettleFramesLeft = -1;
 
@@ -130,9 +160,40 @@ namespace ABPlayer
             return true;
         }
 
+        void CapturePreTransitionSnapshot()
+        {
+            Texture videoTex = player ? player.VideoTexture : null;
+            if (!videoTex || !veilMaterial)
+            {
+                hasSnapshot = false;
+                return;
+            }
+
+            EnsureSnapshotTexture();
+
+            ScreenCurvatureRules.ResolveSnapshotBlitScaleOffset(
+                player.VideoTextureLayout, videoTex.width, videoTex.height,
+                out float scaleX, out float scaleY, out float offsetX, out float offsetY);
+            var prevActive = RenderTexture.active;
+            try
+            {
+                Graphics.Blit(videoTex, snapshotTexture, new Vector2(scaleX, scaleY), new Vector2(offsetX, offsetY));
+                hasSnapshot = true;
+            }
+            catch
+            {
+                hasSnapshot = false;
+            }
+            finally
+            {
+                RenderTexture.active = prevActive;
+            }
+        }
+
         public void ReleaseToFadeOut()
         {
             pendingOnCovered = null;
+            waitForOnDevice3DReady = false;
             ackSettleFramesLeft = -1;
             coverFramesBeforeDispatch = 0;
             if (phase != Phase.Idle)
@@ -148,6 +209,8 @@ namespace ABPlayer
             waveProgress = 0f;
             coverFramesBeforeDispatch = 0;
             ackSettleFramesLeft = -1;
+            waitForOnDevice3DReady = false;
+            hasSnapshot = false;
             if (veilRenderer && veilRenderer.enabled) veilRenderer.enabled = false;
             if (invokePending) cb?.Invoke();
         }
@@ -201,7 +264,7 @@ namespace ABPlayer
 
                 case Phase.Holding:
                     veilMix = 1f;
-                    waveProgress = Mathf.MoveTowards(waveProgress, 0.62f, dt * 1.4f);
+                    waveProgress = Mathf.Lerp(waveProgress, 0.78f, 1f - Mathf.Exp(-dt * 2.2f));
                     if (coverFramesBeforeDispatch > 0)
                     {
                         coverFramesBeforeDispatch--;
@@ -214,14 +277,20 @@ namespace ABPlayer
                         }
                         break;
                     }
-                    int curPacking = player.PicoFlatPacking;
-                    if (curPacking == targetPacking)
+                    bool targetReady = ScreenCurvatureRules.IsPicoPackingVeilTargetReady(
+                        player.PicoFlatPacking,
+                        targetPacking,
+                        waitForOnDevice3DReady,
+                        player.OnDevice3DOverlayActive,
+                        player.IsOnDevice3DRequested);
+                    if (targetReady)
                     {
                         if (ackSettleFramesLeft < 0) ackSettleFramesLeft = SettleFramesAfterPackingAck;
                         else ackSettleFramesLeft--;
                     }
                     double held = Time.realtimeSinceStartupAsDouble - holdStartedAt;
-                    if ((ackSettleFramesLeft == 0) || held >= MaxHoldDuration)
+                    double maxHold = waitForOnDevice3DReady ? OnDevice3DMaxHoldDuration : DefaultMaxHoldDuration;
+                    if ((ackSettleFramesLeft == 0) || held >= maxHold)
                         phase = Phase.RampOut;
                     break;
 
@@ -244,8 +313,9 @@ namespace ABPlayer
             if (!veilRenderer || !veilMaterial || !player) return;
             Transform plane = player.PicoVideoPlane;
             float curveRadius = player.ActiveFlatCurveRadius;
+            Transform screen = Relighted.GetScreenTransform();
             Transform anchor = curveRadius > 0f
-                ? (player.FlatScreenAnchorTransform ?? Relighted.GetScreenTransform() ?? plane)
+                ? (screen ?? player.FlatScreenAnchorTransform ?? plane)
                 : plane;
             if (!anchor)
             {
@@ -270,7 +340,6 @@ namespace ABPlayer
             }
             float aspect = Mathf.Clamp(w / h, 0.2f, 5f);
 
-            var screen = Relighted.GetScreenTransform();
             float localScaleY = screen ? screen.localScale.y : h;
             var sync = Relighted.GetSyncShaderVariable();
             float relightBlend = sync ? Mathf.Clamp01(sync.CurrentRelightBlend) : (Relighted.GetImmersiveRelightMode() ? 1f : 0f);
@@ -288,11 +357,12 @@ namespace ABPlayer
             }
 
             bool envHoleActive = VirtualEnvironmentManager.Instance && VirtualEnvironmentManager.Instance.ScreenHolePunchingActive;
-            Texture videoTex = player.VideoTexture;
+            bool useSnapshot = hasSnapshot && snapshotTexture;
+            Texture videoTex = useSnapshot ? (Texture)snapshotTexture : player.VideoTexture;
             bool hasTex = videoTex != null;
             if (hasTex) veilMaterial.SetTexture(MainTexId, videoTex);
             veilMaterial.SetFloat(HasVideoTexId, hasTex ? 1f : 0f);
-            veilMaterial.SetFloat(StereoLayoutId, player.VideoTextureLayout);
+            veilMaterial.SetFloat(StereoLayoutId, useSnapshot ? 0f : player.VideoTextureLayout);
             veilMaterial.SetFloat(SourceIsGammaId, Application.platform == RuntimePlatform.Android && QualitySettings.activeColorSpace == ColorSpace.Linear ? 1f : 0f);
             veilMaterial.SetVector(ToneGainId, player.ToneGain);
             veilMaterial.SetVector(ToneOffsetId, player.ToneOffset);
@@ -303,7 +373,10 @@ namespace ABPlayer
             veilMaterial.SetFloat(EnvHoleActiveId, envHoleActive ? 1f : 0f);
             veilMaterial.SetFloat(VeilMixId, Mathf.SmoothStep(0f, 1f, veilMix));
             veilMaterial.SetFloat(WaveProgressId, waveProgress);
-            veilMaterial.SetFloat(WaveStrengthId, 1.0f);
+            float waveStrength = phase == Phase.Holding
+                ? 1.0f + 0.14f * Mathf.Sin((float)Math.Max(0.0, Time.realtimeSinceStartupAsDouble - holdStartedAt) * 8.5f)
+                : 1.0f;
+            veilMaterial.SetFloat(WaveStrengthId, waveStrength);
 
             if (!veilRenderer.enabled) veilRenderer.enabled = true;
         }
@@ -322,6 +395,14 @@ namespace ABPlayer
                 else DestroyImmediate(veilMaterial);
                 veilMaterial = null;
             }
+            if (snapshotTexture)
+            {
+                snapshotTexture.Release();
+                if (Application.isPlaying) Destroy(snapshotTexture);
+                else DestroyImmediate(snapshotTexture);
+                snapshotTexture = null;
+            }
+            hasSnapshot = false;
             if (quadMesh)
             {
                 if (Application.isPlaying) Destroy(quadMesh);

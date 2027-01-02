@@ -86,13 +86,17 @@ Shader "Hidden/ABPlayer/PicoPackingVeil"
                 return o;
             }
 
-            float ComputePassthroughMask(float2 uv, float aspect)
+            float ComputeRoundedSdf(float2 uv, float aspect)
             {
                 float halfW = 0.5 * aspect;
                 float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
                 float r = clamp(_CornerRNorm, 0.002, min(halfW, 0.5) * 0.95);
                 float2 q = abs(p) - float2(halfW - r, 0.5 - r);
-                float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+                return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+            }
+
+            float ComputePassthroughMask(float dist)
+            {
                 float dFw = fwidth(dist);
                 if (_FeatherWidth <= 0.0005)
                 {
@@ -134,7 +138,12 @@ Shader "Hidden/ABPlayer/PicoPackingVeil"
             {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float aspect = max(_ScreenAspect, 0.2);
-                float geomMask = _EnvHoleActive > 0.5 ? 1.0 : ComputePassthroughMask(i.uv, aspect);
+                float dist = ComputeRoundedSdf(i.uv, aspect);
+                // Strictly clip outside the rounded screen aperture even in virtual environments
+                // whose sky/atmosphere shaders leave eye-buffer alpha < 1.0.
+                float geomMask = _EnvHoleActive > 0.5
+                    ? (dist >= -0.0025 ? 0.0 : 1.0)
+                    : ComputePassthroughMask(dist);
                 float cov = saturate(geomMask * saturate(_VeilMix));
                 if (cov <= 0.0005) return fixed4(0.0, 0.0, 0.0, 0.0);
 

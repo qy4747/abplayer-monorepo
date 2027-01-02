@@ -27,6 +27,7 @@ namespace ABPlayer
         None = 0,
         ResumePage = 1,
         WebBack = 2,
+        ShowHome = 3,
     }
 
     public enum BrowserForwardAction
@@ -291,11 +292,12 @@ namespace ABPlayer
             }
 
             return new BrowserNavControlState(
-                backAction: webCanGoBack ? BrowserBackAction.WebBack : BrowserBackAction.None,
+                backAction: webCanGoBack ? BrowserBackAction.WebBack :
+                    hasPage ? BrowserBackAction.ShowHome : BrowserBackAction.None,
                 forwardAction: webCanGoForward ? BrowserForwardAction.WebForward : BrowserForwardAction.None,
                 reloadInteractable: hasPage,
-                webInputEnabled: true,
-                showBiliHandoff: true);
+                webInputEnabled: hasPage,
+                showBiliHandoff: hasPage);
         }
     }
 }

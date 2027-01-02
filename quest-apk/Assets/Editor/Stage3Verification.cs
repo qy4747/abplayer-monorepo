@@ -148,6 +148,32 @@ namespace ABPlayer.Editor
             return home.MainRoot.InverseTransformPoint(shell.TransformPoint(new Vector3(shell.rect.center.x,shell.rect.yMin))).y-home.MainRoot.rect.yMax;
         }
 
+        static void CheckHomeStatus(CatalogHomeView home)
+        {
+            var bar = home.Grid.transform.Find("Home status") as RectTransform;
+            Require(bar && bar.gameObject.activeInHierarchy && bar.rect.height <= -home.Grid.viewport.offsetMax.y &&
+                bar.GetComponentsInChildren<Graphic>().All(g => !g.raycastTarget), "home status overlaps cards or intercepts input");
+            var clock = BarLabel(bar, "Clock");
+            var battery = BarLabel(bar, "Battery");
+            var date = BarLabel(bar, "Date");
+            Require(clock.text.Length == 5 && battery.text.Contains("%"), "missing live headset status");
+            var update = typeof(CatalogHomeView).GetMethod("UpdateHomeStatus", BindingFlags.Instance | BindingFlags.NonPublic);
+            void Show(DateTime time, float level, BatteryStatus state) => update.Invoke(home, new object[] { time, level, state });
+            var midnight = new DateTime(2026, 12, 28);
+            Show(midnight.AddMinutes(-1), -1f, BatteryStatus.Unknown);
+            Require(clock.text == "23:59" && battery.text == "--%", "unknown battery reported as empty");
+            Show(midnight, -1f, BatteryStatus.Charging);
+            Require(battery.text == "--%" && battery.color == home.Style.ink, "charging shown without a battery reading");
+            Show(midnight, .2f, BatteryStatus.Discharging);
+            Require(clock.text == "00:00" && date.text == "12月28日  周一" && battery.text == "20%  低电量", "midnight or low battery");
+            Show(midnight, 1f, BatteryStatus.Charging);
+            Require(battery.text == "100%  充电中" && bar.GetComponentsInChildren<TMP_Text>().All(t => t.preferredWidth <= t.rectTransform.rect.width),
+                "charging status clipped or stale");
+            CapturePanel(bar, "HomeStatus", scale: 2);
+            Show(DateTime.Now, SystemInfo.batteryLevel, SystemInfo.batteryStatus);
+            checks["homeStatus"] = true;
+        }
+
         static void CheckToolbarDensity(CatalogHomeView home,string source)
         {
             var group=home.MainRoot.GetComponentInParent<SharedOVROverlayCanvas>();
@@ -454,7 +480,7 @@ namespace ABPlayer.Editor
             Require(new Uri(home.Repository.Bilibili.ResolveApiOrigin()).IsLoopback, "comments fixture requires loopback");
             var drawer = home.Drawer;
             typeof(CatalogDetailDrawer).GetMethod("OpenComments", BindingFlags.Instance | BindingFlags.NonPublic)
-                .Invoke(drawer, new object[] { new CatalogMedia { Source = "bilibili", Title = "测试稿件" }, 123L });
+                .Invoke(drawer, new object[] { new CatalogMedia { Source = "bilibili", Title = "测试稿件" }, 123L, null });
             var panel = drawer.Front;
             var box = panel.parent.GetComponentInChildren<BoxCollider>();
             yield return Until("comment list", () => Named(panel, "1 条回复"));
@@ -463,6 +489,27 @@ namespace ABPlayer.Editor
             var right = panel.position;
             float scale = panel.parent.localScale.x;
             const BindingFlags nonPub = BindingFlags.Instance | BindingFlags.NonPublic;
+            Click(Named(panel, "推荐"));
+            yield return Until("six related Bilibili videos", () => Named(panel, "Related 5"));
+            var firstCard = Named(panel, "Related 0");
+            Require(!Named(panel, "Related 6") && !Named(panel, "上一页") &&
+                BarLabel(firstCard.transform, "Title").text == "Plain calibration" &&
+                BarLabel(Named(panel, "Related 1").transform, "Title").text == "Ready calibration",
+                "related grid has duplicates, extra cards or overlapping comment controls");
+            typeof(CatalogDetailDrawer).GetMethod("FollowRecommendations", nonPub).Invoke(drawer,
+                new object[] { new CatalogMedia { Source = "bilibili", Title = "Plain calibration" }, 1000000L });
+            yield return Until("recommendations follow the current archive", () =>
+                firstCard.gameObject.activeInHierarchy && BarLabel(firstCard.transform, "Title").text == "Ready calibration");
+            Require(firstCard == Named(panel, "Related 0") && panel.position == right && panel.parent.localScale.x == scale,
+                "switching recommendations moved or rebuilt the drawer");
+            Click(Named(panel, "评论"));
+            yield return Until("comments after changing archive", () => Named(panel, "1 条回复"));
+            var presDrawerOpen = typeof(CatalogPlaybackTransition).GetField("drawerOpen", nonPub);
+            var usingToolsProp = typeof(UIController).GetProperty("UsingPlaybackTools", nonPub);
+            var ui = UIController.GetInstance();
+            Require(!drawer.IsModalOpen && !(bool)presDrawerOpen.GetValue(home.Presentation),
+                "opening comments must not modal-lock playback controls");
+            Require(!ui || !(bool)usingToolsProp.GetValue(ui), "parked comments must not block chrome auto-hide");
             Require(panel.GetComponentsInChildren<MonoBehaviour>(true).Count(c => c && c.GetType().Name == "CommentDragHandle") >= 2
                 && Named(panel, "评论位置") == null,
                 "comment drawer did not replace dock toggle with free drag handles");
@@ -476,6 +523,7 @@ namespace ABPlayer.Editor
                 probe.transform.SetPositionAndRotation(Vector3.zero, Quaternion.identity);
                 Require((bool)beginDrag.Invoke(drawer, new object[] { probe.transform }) && ABPlayer.Interaction.CommonData.IsPanelGrabActive,
                     "comment drag did not claim panel grab");
+                Require(!ui || (bool)usingToolsProp.GetValue(ui), "active comment drag must hold playback tools");
                 for (int step = 0; step < 5; step++)
                 {
                     probe.transform.position += -panel.right * 0.04f + Vector3.up * 0.015f;
@@ -495,6 +543,37 @@ namespace ABPlayer.Editor
             Click(Named(panel, "评论复位"));
             Require(Vector3.Distance(panel.position, right) < 0.01f && Mathf.Approximately(panel.parent.localScale.x, scale),
                 "reset did not restore default comment dock pose and scale");
+            var commentScroll = (ScrollRect)typeof(CatalogDetailDrawer).GetField("commentScroll", nonPub).GetValue(drawer);
+            var pointedOverride = typeof(CatalogDetailDrawer).GetField("testCommentsPointedOverride", nonPub);
+            var sticks = Find<ABPlayer.Interaction.InputDetector>();
+            var waitStickField = typeof(ABPlayer.Interaction.InputDetector).GetField("waitForStickRelease", nonPub);
+            var prevContentSize = commentScroll.content.sizeDelta;
+            try
+            {
+                sticks.SampleThumbsticks(Vector2.zero, Vector2.zero, true);
+                commentScroll.content.sizeDelta = new Vector2(prevContentSize.x, Mathf.Max(prevContentSize.y, commentScroll.viewport.rect.height + 600f));
+                commentScroll.content.anchoredPosition = Vector2.zero;
+                pointedOverride.SetValue(drawer, false);
+                sticks.SampleThumbsticks(Vector2.down, Vector2.zero, true);
+                sticks.SampleThumbsticks(Vector2.zero, Vector2.zero, true);
+                Require(commentScroll.content.anchoredPosition.y == 0f, "thumbstick scrolled comments while pointer was away");
+                pointedOverride.SetValue(drawer, true);
+                sticks.SampleThumbsticks(Vector2.down * .25f, Vector2.zero, true);
+                float fineScroll = commentScroll.content.anchoredPosition.y;
+                sticks.SampleThumbsticks(Vector2.down, Vector2.zero, true);
+                Require(fineScroll > 0f && commentScroll.content.anchoredPosition.y > fineScroll,
+                    "thumbstick did not scroll pointed comments");
+                pointedOverride.SetValue(drawer, false);
+                Require((bool)waitStickField.GetValue(sticks),
+                    "moving pointer off comments while holding stick must require stick release");
+                sticks.SampleThumbsticks(Vector2.zero, Vector2.zero, true);
+            }
+            finally
+            {
+                pointedOverride.SetValue(drawer, null);
+                commentScroll.content.sizeDelta = prevContentSize;
+                commentScroll.content.anchoredPosition = Vector2.zero;
+            }
             Click(Named(panel, "1 条回复"));
             yield return Until("comment thread", () => Named(panel, "Reply 81102"));
             Click(Named(panel, "Reply 81102"));
@@ -511,6 +590,203 @@ namespace ABPlayer.Editor
             Click(Named(panel, "关闭"));
             Require(panel.sizeDelta == home.Style.drawerSize && panel.parent.localScale == Vector3.one &&
                 Mathf.Approximately(box.size.x, panel.rect.width * .001f), "comment layout leaked into library details");
+        }
+
+        static IEnumerator CheckBrowser(CatalogHomeView home)
+        {
+            home.Navigate("browser");
+            var root = home.MainRoot;
+            var popup = root.Find("网页浏览器");
+            var viewport = (RectTransform)popup.Find("WebViewport");
+            var hit = (RectTransform)viewport.Find("WebHitPlate");
+            Button Control(string name) => Named(popup, name);
+            void Press(string name) => Click(Control(name));
+            Require(home.BrowserOpen && Control("打开") && Control("后退") && Control("常用书签") &&
+                Control("Bookmark_B站") && Control("Bookmark_YouTube") && Control("BrowserBookmarkToggle") &&
+                popup.GetComponentsInChildren<TMP_InputField>().Any(f => f.name == "BrowserAddress") &&
+                !hit.gameObject.activeInHierarchy && !Control("网页全屏").interactable, "browser startup controls");
+            yield return new WaitForSecondsRealtime(.25f);
+            CapturePanel(root, "BrowserHome");
+            Press("Bookmark_B站");
+            var state = Newtonsoft.Json.Linq.JObject.Parse(
+                "{url:'https://www.bilibili.com/video/BV1GJ411x7h7',title:'示例视频',progress:40,loading:true,back:true}");
+            string longUrl = (string)state["url"] + "?p=2&from=" + new string('a', 160);
+            state["url"] = longUrl;
+            home.BrowserPreviewState(state);
+            home.Navigate("browser");
+            Require(popup == root.Find("网页浏览器") && hit.gameObject.activeInHierarchy, "reselecting browser lost the page");
+            float normalWidth = viewport.rect.width;
+            var canvas = hit.GetComponentInParent<Canvas>();
+            var collider = canvas.transform.parent.GetComponentInChildren<BoxCollider>(true);
+            var raycaster = canvas.GetComponent<GraphicRaycaster>();
+            var map = typeof(CatalogHomeView).GetMethod("TryMapBrowserNorm", BindingFlags.Static | BindingFlags.NonPublic);
+            void CheckWebHits()
+            {
+                Canvas.ForceUpdateCanvases();
+                Physics.SyncTransforms();
+                var savedCamera = canvas.worldCamera;
+                canvas.worldCamera = Camera.main;
+                try
+                {
+                    foreach (var uv in new[] { new Vector2(.05f,.05f), new Vector2(.5f,.5f), new Vector2(.95f,.95f) })
+                    {
+                        var point = hit.TransformPoint(hit.rect.min + Vector2.Scale(uv, hit.rect.size));
+                        var ray = new Ray(point - canvas.transform.forward * .05f, canvas.transform.forward);
+                        Require(collider.Raycast(ray, out _, .1f), "browser collider miss " + uv);
+                        var e = new PointerEventData(EventSystem.current) { position = raycaster.eventCamera.WorldToScreenPoint(point) };
+                        var hits = new List<RaycastResult>();
+                        raycaster.Raycast(e, hits);
+                        var graphic = hit.GetComponent<Graphic>();
+                        Require(hits.Count > 0 && hits[0].gameObject == hit.gameObject,
+                            $"browser pointer miss {uv} depth={graphic.depth} cull={graphic.canvasRenderer.cull} " +
+                            $"screen={e.position} camera={raycaster.eventCamera.pixelRect} " +
+                            $"valid={graphic.Raycast(e.position, raycaster.eventCamera)} hits={string.Join(",",hits.Select(h => h.gameObject.name))}");
+                        e.pointerCurrentRaycast = hits[0];
+                        object[] args = { viewport, e, 0f, 0f };
+                        Require((bool)map.Invoke(null, args) && Mathf.Abs((float)args[2] - uv.x) < .001f &&
+                            Mathf.Abs((float)args[3] - (1 - uv.y)) < .001f, "browser Android coordinate mismatch " + uv);
+                    }
+                }
+                finally { canvas.worldCamera = savedCamera; }
+            }
+            yield return null;
+            CheckWebHits();
+            var bookmarkTab = Control("常用书签").transform;
+            Vector3 anchor = bookmarkTab.position;
+            Press("常用书签");
+            var first = Control("SideBookmark_B站");
+            Require(first && viewport.rect.width < normalWidth, "bookmark drawer did not open");
+            state["progress"] = 60;
+            home.BrowserPreviewState(state);
+            state["videos"] = Newtonsoft.Json.Linq.JArray.Parse("[{id:1,type:'HLS',host:'media.example.org',name:'watch.m3u8'}]");
+            state["bilibili"] = Newtonsoft.Json.Linq.JObject.Parse(
+                "{id:'BV1GJ411x7h7',url:'https://www.bilibili.com/video/BV1GJ411x7h7',title:'示例视频',page:2}");
+            state["loading"] = false;
+            home.BrowserPreviewState(state);
+            Require(first == Control("SideBookmark_B站") && !Control("WebVideo1") && Control("BiliBigScreenPlay") &&
+                bookmarkTab.position == anchor, "progress or discovery rebuilt/moved the active bookmark list");
+            yield return new WaitForSecondsRealtime(.18f);
+            CheckWebHits();
+            CapturePanel(root, "BrowserBookmarks");
+            Press("网页视频");
+            Require(Control("WebVideo1") && !Control("SideBookmark_B站"), "manual video tab");
+            Require(home.CloseTopOverlay() && !Control("WebVideo1") && viewport.rect.width == normalWidth, "back from videos");
+            yield return new WaitForSecondsRealtime(.18f);
+            CheckToolbarHit(Control("网页全屏"), collider);
+            CapturePanel(root, "BrowserPage");
+            var address = popup.GetComponentsInChildren<TMP_InputField>().Single(f => f.name == "BrowserAddress");
+            Require(address.text == longUrl && address.textComponent.preferredWidth > address.textViewport.rect.width &&
+                address.textComponent.canvasRenderer.hasRectClipping, "long URL must be clipped without truncating navigation");
+            CheckToolbarHit(Control("打开"), collider);
+            var panel = Find<PositionController>().UIParent;
+            Vector3 scale = panel.localScale;
+            float startWidth = hit.TransformVector(Vector3.right * normalWidth).magnitude;
+            Press("网页全屏");
+            Require(Control("退出全屏") && !Control("关闭") && !Control("BiliBigScreenPlay") &&
+                viewport.rect.width > normalWidth && hit.rect.size == viewport.rect.size &&
+                Mathf.Abs(hit.rect.width * 9 - hit.rect.height * 16) < 1 &&
+                Mathf.Abs(root.InverseTransformPoint(hit.TransformPoint(hit.rect.center)).x - root.rect.center.x) < 1,
+                "fullscreen viewport or pointer target");
+            yield return null;
+            CheckWebHits();
+            CheckToolbarHit(Control("退出全屏"), collider);
+            float fullWidth = hit.TransformVector(Vector3.right * hit.rect.width).magnitude;
+            Require(fullWidth > startWidth, "fullscreen did not enlarge the physical surface");
+            checks["browser"] = new { normalWidth, startWidth, fullWidth };
+            CapturePanel(root, "BrowserFullscreen");
+            state["fullscreen"] = true;
+            home.BrowserPreviewState(state);
+            Require(home.CloseTopOverlay() && home.BrowserOpen, "back from nested website fullscreen");
+            state["fullscreen"] = false;
+            home.BrowserPreviewState(state);
+            Require(Control("退出全屏"), "site exited the user's fullscreen mode");
+            state["fullscreen"] = true;
+            home.BrowserPreviewState(state);
+            Press("退出全屏");
+            state["fullscreen"] = false;
+            home.BrowserPreviewState(state);
+            Require(viewport.rect.width == normalWidth && panel.localScale == scale, "fullscreen size not restored");
+            state["fullscreen"] = true;
+            home.BrowserPreviewState(state);
+            Require(Control("退出全屏") && !Control("关闭"), "site fullscreen should expand the web view");
+            state["fullscreen"] = false;
+            state["back"] = false;
+            home.BrowserPreviewState(state);
+            Require(home.CloseTopOverlay() && Control("继续浏览") && !hit.gameObject.activeInHierarchy &&
+                !Control("BiliBigScreenPlay") && !Control("网页视频").interactable, "back from first page must hide web input");
+            Require(!Control("后退").interactable, "back must not cycle between home and the first page");
+            Press("继续浏览");
+            Require(hit.gameObject.activeInHierarchy && Control("BiliBigScreenPlay"), "failed to resume web view");
+            Press("主页");
+            Require(home.CloseTopOverlay() && hit.gameObject.activeInHierarchy, "back from explicit home should resume the page");
+            Press("网页全屏");
+            Require(home.CloseTopOverlay() && home.BrowserOpen && !Control("退出全屏"), "back from fullscreen");
+            home.BrowserPreviewState(Newtonsoft.Json.Linq.JObject.Parse("{url:'',message:'网页进程已退出，请重新打开浏览器'}"));
+            Require(!hit.gameObject.activeInHierarchy && Control("Bookmark_B站") &&
+                !Control("网页全屏").interactable, "renderer failure left an unusable page");
+            home.ClosePopup();
+            Require(!home.BrowserOpen && !Named(root, "后退") && panel.localScale == scale, "browser stayed open after closing");
+        }
+
+        static IEnumerator CheckLivePlaybackComments(CatalogHomeView home, MyVulkanSurfacePlugin player, TopBarPanelView top, RectTransform playBar)
+        {
+            const BindingFlags nonPub = BindingFlags.Instance | BindingFlags.NonPublic;
+            var commentsOpenProp = typeof(CatalogDetailDrawer).GetProperty("CommentsOpen", nonPub);
+            bool CommentsOpen(CatalogDetailDrawer d) => (bool)commentsOpenProp.GetValue(d);
+            yield return Until("comments button visible in playback", () => Named(playBar, "评论") != null, 12);
+            var commentsBtn = Named(playBar, "评论");
+            var drawer = home.Drawer;
+            Click(commentsBtn);
+            yield return Until("live playback comments open", () => CommentsOpen(drawer));
+            var playerInk = playBar.GetComponent<CanvasGroup>();
+            var progressInk = (CanvasGroup)typeof(CatalogPlaybackTransition).GetField("progressInk", nonPub).GetValue(home.Presentation);
+            Require(playerInk && playerInk.interactable && playerInk.blocksRaycasts &&
+                progressInk && progressInk.interactable && progressInk.blocksRaycasts,
+                "opening comments during playback disabled TopBar or progress slider");
+            var ui = UIController.GetInstance();
+            var sticks = Find<ABPlayer.Interaction.InputDetector>();
+            Require(ui && !ui.isImmersiveUIMode && ui.ChromeVisible, "expected visible playback chrome before immersive toggle");
+            sticks.OnControllerAButtonPressed.Invoke();
+            Require(ui.isImmersiveUIMode && !ui.ChromeVisible && CommentsOpen(drawer),
+                "A button did not hide playback chrome while keeping comments open");
+            sticks.OnControllerAButtonPressed.Invoke();
+            Require(!ui.isImmersiveUIMode && ui.ChromeVisible && CommentsOpen(drawer),
+                "A button did not restore playback chrome while comments remained open");
+            var commentScroll = (ScrollRect)typeof(CatalogDetailDrawer).GetField("commentScroll", nonPub).GetValue(drawer);
+            var pointedOverride = typeof(CatalogDetailDrawer).GetField("testCommentsPointedOverride", nonPub);
+            var prevContentSize = commentScroll.content.sizeDelta;
+            float savedVol = player.PlaybackVolume;
+            try
+            {
+                commentScroll.content.sizeDelta = new Vector2(prevContentSize.x, Mathf.Max(prevContentSize.y, commentScroll.viewport.rect.height + 600f));
+                commentScroll.content.anchoredPosition = Vector2.zero;
+                player.SetPlaybackVolume(0.75f);
+                sticks.SampleThumbsticks(Vector2.zero, Vector2.zero, true);
+                pointedOverride.SetValue(drawer, false);
+                sticks.SampleThumbsticks(Vector2.down, Vector2.zero, true);
+                sticks.SampleThumbsticks(Vector2.zero, Vector2.zero, true);
+                Require(player.PlaybackVolume < 0.74f && commentScroll.content.anchoredPosition.y == 0f,
+                    "thumbstick away from comments must adjust playback volume instead of scrolling comments");
+                float volWhenPointed = player.PlaybackVolume;
+                pointedOverride.SetValue(drawer, true);
+                sticks.SampleThumbsticks(Vector2.down * .25f, Vector2.zero, true);
+                float fine = commentScroll.content.anchoredPosition.y;
+                sticks.SampleThumbsticks(Vector2.down, Vector2.zero, true);
+                Require(fine > 0f && commentScroll.content.anchoredPosition.y > fine &&
+                    Mathf.Approximately(player.PlaybackVolume, volWhenPointed),
+                    "thumbstick on comments must scroll comments without altering playback volume");
+                sticks.SampleThumbsticks(Vector2.zero, Vector2.zero, true);
+            }
+            finally
+            {
+                pointedOverride.SetValue(drawer, null);
+                commentScroll.content.sizeDelta = prevContentSize;
+                commentScroll.content.anchoredPosition = Vector2.zero;
+                player.SetPlaybackVolume(savedVol);
+                sticks.SampleThumbsticks(Vector2.zero, Vector2.zero, true);
+            }
+            Click(commentsBtn);
+            Require(!CommentsOpen(drawer) && !drawer.IsOpen, "clicking comments button again must toggle comments closed");
         }
 
         static Button Named(Transform root, string name) =>
@@ -1382,11 +1658,26 @@ namespace ABPlayer.Editor
             CheckPlaybackDensity(home,"ordinary");
             var endMode = Named(root, "播放结束后");
             CheckToolbarHit(endMode, brightness.topbarBoxCollider);
-            var seekCorners = new Vector3[4];
-            ((RectTransform)controls.videoProgressSlider.transform).GetWorldCorners(seekCorners);
-            var endRect = (RectTransform)endMode.transform;
-            Require(endRect.InverseTransformPoint(seekCorners[2]).x < endRect.rect.xMin - 4f,
-                "end mode button overlaps the seek slider");
+            var partMode = Named(root, "切集模式");
+            CheckToolbarHit(partMode, brightness.topbarBoxCollider);
+            var seekTrack = controls.BackgroundImage.rectTransform;
+            var hit = controls.videoProgressSliderBoxCollider;
+            float RightEdge() => root.InverseTransformPoint(seekTrack.TransformPoint(seekTrack.rect.max)).x;
+            float originalEdge = RightEdge();
+            // Late feed binding after a direct launch must not depend on a later bar resize.
+            home.Presentation.SendMessage("SetTimelineEndInset", 0f);
+            float fullEdge = RightEdge();
+            home.Presentation.SendMessage("SetTimelineEndInset", 174f);
+            Require(fullEdge - RightEdge() > 170f && Mathf.Abs(originalEdge - RightEdge()) < 1f,
+                "seek rail did not reflow on a late end-mode change");
+            foreach (var control in new[] { partMode, endMode })
+            {
+                var rect = (RectTransform)control.transform;
+                var hitMax = hit.transform.TransformPoint(hit.center + Vector3.right * hit.size.x * .5f);
+                Require(rect.InverseTransformPoint(seekTrack.TransformPoint(seekTrack.rect.max)).x < rect.rect.xMin - 4f &&
+                        rect.InverseTransformPoint(hitMax).x < rect.rect.xMin - 4f,
+                    control.name + " overlaps the seek rail or its collider");
+            }
             Require(Named(root,"转 3D") != null && Named(root,"格式") != null,
                 "ordinary playback must expose both 3D and spatial format controls");
             foreach(var button in new[]{top.TopBarBackButton,controls.playButton,Named(root,"转 3D"),Named(root,"弹幕"),Named(root,"字幕"),Named(root,"色调"),brightness.brightnessButton,Named(root,"收藏")})
@@ -1440,6 +1731,14 @@ namespace ABPlayer.Editor
                 Require(preset=="暖色" ? sampled.r-sampled.b>.18f : preset=="冷色" ? sampled.b-sampled.r>.15f :
                     ((Vector4)(sampled-original)).sqrMagnitude<.0001f,"white balance pixel "+preset+" "+sampled);
             }
+            var sharpPlus=Named(tonePopup.Front,"锐化+");
+            CheckToolbarHit(sharpPlus,tonePopup.HitCollider);
+            Click(sharpPlus);
+            var sharpSlider=tonePopup.Front.Find("锐化滑块").GetComponent<UnityEngine.UI.Slider>();
+            Require(sharpSlider.minValue==0 && sharpSlider.maxValue==100 && sharpSlider.value==5,"sharpen slider range/step");
+            sharpSlider.value=87;
+            Click(Named(tonePopup.Front,"原色"));
+            Require(player.GetPictureValue(PictureToneRules.SharpenChannel)==87 && !player.IsPictureNeutral,"preset changed sharpen");
             var brightPlus=Named(tonePopup.Front,"亮度+");
             CheckToolbarHit(brightPlus,tonePopup.HitCollider);
             Click(brightPlus); Click(brightPlus);
@@ -1447,7 +1746,7 @@ namespace ABPlayer.Editor
             var resetTone=Named(tonePopup.Front,"恢复默认");
             CheckToolbarHit(resetTone,tonePopup.HitCollider);
             Click(resetTone);
-            Require(player.IsPictureNeutral && ((Vector4)(ReadPictureWhite()-original)).sqrMagnitude<.0001f,"tone reset failed");
+            Require(player.IsPictureNeutral && sharpSlider.value==0 && ((Vector4)(ReadPictureWhite()-original)).sqrMagnitude<.0001f,"tone reset failed");
             Click(Named(tonePopup.Front,"关闭"));
             Require(!tonePopup.IsOpen,"tone popup close failed");
             Click(brightness.brightnessButton);
@@ -1706,10 +2005,13 @@ namespace ABPlayer.Editor
                     if (child.gameObject.activeSelf && child.GetComponentInChildren<Button>(true)) navVisible++;
             }
             float expectedNavH = navVisible > 5 ? Mathf.Max(240f, 56f + (navVisible - 1) * 46f) : 240f;
+            var divider = nav ? nav.Find("SectionDivider") : null;
+            if (divider && divider.gameObject.activeSelf) expectedNavH += CatalogRailRules.DividerExtraGap;
             Require(nav && Mathf.Approximately(nav.rect.size.x, 68f) && Mathf.Approximately(nav.rect.size.y, expectedNavH) && Mathf.Abs(nav.localScale.x-.0016f)<.00001f,
                 $"authored navigation rail geometry (visible={navVisible}, size={nav?.rect.size})");
             checks["originalDiscoveryStyle"]=new { cell=stockRect.rect.size.ToString(), nativeCard=true, nativeToolbar=true, sharedPanel=true };
             CheckToolbarDensity(home,"online");
+            CheckHomeStatus(home);
             foreach (var entry in new[]{"推荐","热门","短视频","动态","分区","我的"})
                 Require(Named(home.ToolbarRoot,entry), "missing home entry "+entry);
             foreach (var entry in new[]{"分区","我的"})
@@ -1758,6 +2060,7 @@ namespace ABPlayer.Editor
             }
             if(suite=="appearance") yield break;
             checks["catalogStartup"]=new { columns=3, count=home.State.Items.Count, coldSessions=sessions.Count };
+            yield return CheckBrowser(home);
             void Back() { vm.NavigateBack(); }
             IEnumerator Closed()
             {
@@ -1830,6 +2133,36 @@ namespace ABPlayer.Editor
                 Click(Named(home.Presentation.PlayControls, "格式"));
                 yield return null;
                 Require(formatPopup.IsOpen && formatPopup.Front.GetComponent<PlayerOverlayCanvas>()?.Depth==-5,"format popup opened on underlay -5");
+                Require(Named(formatPopup.Front, "等比推远") == null, "removed 96m push-far shortcut must not appear in format popup");
+                var mover = Find<PositionController>();
+                Vector3 savedPosition = panel.position, savedScale = panel.localScale;
+                try
+                {
+                    var eyePos = mover.CenterEye.position;
+                    var axis = (panel.position - eyePos).normalized;
+                    panel.position = eyePos + axis * 2f;
+                    panel.localScale = Vector3.one * 1.17f;
+                    mover.SetTargetDistanceWithTransition(0.5f, 0f);
+                    float nearDist = Vector3.Distance(panel.position, eyePos);
+                    float nearAngular = panel.localScale.x / nearDist;
+                    mover.SetTargetDistanceWithTransition(30f, 0f);
+                    float farDist = Vector3.Distance(panel.position, eyePos);
+                    float farAngular = panel.localScale.x / farDist;
+                    mover.SetTargetDistanceWithTransition(120f, 0f);
+                    float horizonDist = Vector3.Distance(panel.position, eyePos);
+                    float horizonAngular = panel.localScale.x / horizonDist;
+                    Require(Mathf.Abs(nearDist - 0.5f) < .001f && Mathf.Abs(farDist - 30f) < .001f &&
+                        Mathf.Abs(horizonDist - 96f) < .001f &&
+                        nearAngular > farAngular * 2f && farAngular > horizonAngular * 1.3f,
+                        $"free screen must push freely beyond 5m up to 96m with intuitive damped perspective (near={nearDist:F2}m/{nearAngular:F2}, far={farDist:F2}m/{farAngular:F2}, horizon={horizonDist:F2}m/{horizonAngular:F2})");
+                }
+                finally
+                {
+                    panel.position = savedPosition;
+                    panel.localScale = savedScale;
+                    player.HandleScreenTransformUpdated();
+                }
+                yield return null;
                 foreach(var label in new[]{"VR 180°","VR 360°","平面窗口","平面","左右 3D","上下 3D","2D"})
                 {
                     var choice=Named(formatPopup.Front,label);
@@ -1850,6 +2183,25 @@ namespace ABPlayer.Editor
                 }
                 Click(Named(formatPopup.Front,"关闭"));
                 Require(!formatPopup.IsOpen,"format popup close failed");
+
+                var envPicker = EnvironmentDockButton.Instance.Popup;
+                envPicker.Open();
+                yield return Until("environment screen controls", () => envPicker.Front.GetComponent<CanvasGroup>().alpha > .95f);
+                Require(Named(envPicker.Front, "EnvPushFreeScreenFar") == null,
+                    "removed 96m push-far button must not appear in environment picker");
+                var occlusion = Named(envPicker.Front, "EnvScreenOcclusion");
+                CheckToolbarHit(occlusion, envPicker.HitCollider);
+                bool previousOcclusion = EnvironmentScreenHole.OcclusionEnabled;
+                try
+                {
+                    Click(occlusion);
+                    Require(EnvironmentScreenHole.OcclusionEnabled != previousOcclusion, "screen occlusion did not toggle");
+                }
+                finally
+                {
+                    if (EnvironmentScreenHole.OcclusionEnabled != previousOcclusion) occlusion.onClick.Invoke();
+                }
+                envPicker.Close();
 
                 // Open 画质与色调 ("色调") on TopBar to verify dynamic Quality & Speed
                 Click(Named(home.Presentation.PlayControls,"色调"));
@@ -2148,6 +2500,7 @@ namespace ABPlayer.Editor
             Require(manager.CurrentPlayingFeed.catalogMedia.CanonicalKey == plain.CanonicalKey &&
                 manager.CurrentLiveCache?.Id == repo.Find(plain)?.Id, "wrong P1 identity after returning from P2");
             yield return VerifyScrub(top.videoProgressController, "scrubBiliP1", true);
+            yield return CheckLivePlaybackComments(home, player, top, playBar);
             Require(VideoPlayerManager.Covered(100,10,95,1.3) && VideoPlayerManager.Covered(600,0,8,1.3) &&
                 !VideoPlayerManager.Covered(600,0,8,1.10) && !VideoPlayerManager.Covered(100,80,81,.6) &&
                 !VideoPlayerManager.Covered(100,80,79,6),"partial coverage formula");
@@ -5351,17 +5704,73 @@ namespace ABPlayer.Editor
             System.IO.File.WriteAllBytes(PathFor("空文件.abscene"), Array.Empty<byte>());
             SceneKit.ScenePackage.Write(PathFor("夜间长廊.abscene"), PathFor("放映厅.abscene"), spec);
             var catalog = CreatorScenes.Discover(root, original, index);
+            Require(!catalog.FindById(spec.id).usesRoomWindows, "Normal creator scene requested passthrough");
             var packages = new EnvironmentPackages(root, index);
+            Require(!packages.TryPreparePriorityStartup(spec.id), "Cold creator pack skipped verification");
+            yield return Until("Saved creator pack verified first", () => packages.Tick(Time.realtimeSinceStartup, true, ref catalog) &&
+                packages.Status(spec.id) == SceneAvailability.Ready, 4);
+            Require(!packages.Scanned && packages.Status("official") == SceneAvailability.Missing,
+                "Priority scan incorrectly advertised a complete library");
+            var warm = new EnvironmentPackages(root, index);
+            Require(warm.TryPreparePriorityStartup(spec.id) && warm.Status(spec.id) == SceneAvailability.Ready &&
+                !warm.Scanned, "Verified pack did not restore before the full scan");
+#if ABPLAYER_PICO
+            var packageFile = typeof(EnvironmentPackages).GetMethod("PackageFile", BindingFlags.Instance | BindingFlags.NonPublic);
+            Require(packageFile.Invoke(warm, new object[] { spec.id }) == null, "Delete offered before shared-file checks");
+#endif
             packages.Apply(packages.Scan());
             Require(catalog != original && index.scenes.Length == 2 && packages.Status("official") == SceneAvailability.Ready &&
                 packages.Status(spec.id) == SceneAvailability.Ready && catalog.FindById(spec.id).Creator.bundleFile == "夜间长廊.abscene",
                 "Direct Chinese scene copies missing or empty package accepted");
             System.IO.Directory.CreateDirectory(PathFor("Creators"));
-            System.IO.File.Move(PathFor("夜间长廊.abscene"), PathFor("Creators/夜间长廊.abscene"));
+            System.IO.File.Move(PathFor("夜间长廊.abscene"), PathFor("old.bak"));
+            spec.roomRelight = true;
+            SceneKit.ScenePackage.Write(PathFor("Creators/夜间长廊.abscene"), PathFor("放映厅.abscene"), spec);
             yield return Until("Relocated creator pack detected", () => packages.Tick(Time.realtimeSinceStartup, true, ref catalog) &&
                 catalog.FindById(spec.id)?.Creator?.bundleFile == System.IO.Path.Combine("Creators", "夜间长廊.abscene") &&
                 packages.Status(spec.id) == SceneAvailability.Ready, 4);
+            Require(catalog.FindById(spec.id).usesRoomWindows, "MR opt-in lost on creator package replacement");
+            // Also verify nested subfolders and English filenames for both official and creator packages.
+            System.IO.Directory.CreateDirectory(PathFor("Creators/3期"));
+            System.IO.File.Move(PathFor("放映厅.abscene"), PathFor("Creators/3期/放映厅.abscene"));
+            System.IO.File.Move(PathFor("Creators/夜间长廊.abscene"), PathFor("Creators/3期/MyNightHall (1).abscene"));
+            yield return Until("Nested subfolder and English creator filename detected", () => packages.Tick(Time.realtimeSinceStartup, true, ref catalog) &&
+                catalog.FindById(spec.id)?.Creator?.bundleFile == System.IO.Path.Combine("Creators", "3期", "MyNightHall (1).abscene") &&
+                packages.Status(spec.id) == SceneAvailability.Ready &&
+                packages.Status("official") == SceneAvailability.Ready, 4);
+#if ABPLAYER_PICO
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var visibility = typeof(EnvironmentPackages).GetMethod("SetHidden", flags);
+            var delete = typeof(EnvironmentPackages).GetMethod("DeletePackage", flags);
+            string file = catalog.FindById(spec.id).Creator.bundleFile;
+            visibility.Invoke(packages, new object[] { spec.id, true });
+            yield return Until("Hide copied scene", () => packages.Tick(Time.realtimeSinceStartup, true, ref catalog) &&
+                packages.Status(spec.id) == SceneAvailability.Hidden, 4);
+            Require(System.IO.File.Exists(PathFor(file)) && !packages.TryPreparePriorityStartup(spec.id),
+                "Hidden scene was removed or restored at startup");
+            visibility.Invoke(packages, new object[] { spec.id, false });
+            yield return Until("Restore copied scene", () => packages.Tick(Time.realtimeSinceStartup, true, ref catalog) &&
+                packages.Status(spec.id) == SceneAvailability.Ready, 4);
+            string other = System.IO.Path.Combine("Creators", "3期", "放映厅.abscene");
+            bool refused = false;
+            try { delete.Invoke(packages, new object[] { spec.id, other }); }
+            catch (TargetInvocationException e) when (e.InnerException is InvalidOperationException) { refused = true; }
+            Require(refused, "Delete must match the confirmed file");
+            var oldTime = System.IO.File.GetLastWriteTimeUtc(PathFor(file));
+            System.IO.File.SetLastWriteTimeUtc(PathFor(file), oldTime.AddMinutes(1));
+            Require(!new EnvironmentPackages(root, index).TryPreparePriorityStartup(spec.id),
+                "Modified creator pack reused an outdated verification result");
+            refused = false;
+            try { delete.Invoke(packages, new object[] { spec.id, file }); }
+            catch (TargetInvocationException e) when (e.InnerException is InvalidOperationException) { refused = true; }
+            Require(refused && System.IO.File.Exists(PathFor(file)), "Delete ignored a replaced file");
+            System.IO.File.SetLastWriteTimeUtc(PathFor(file), oldTime);
+            delete.Invoke(packages, new object[] { spec.id, file });
+            yield return Until("Remove only the confirmed scene", () => packages.Tick(Time.realtimeSinceStartup, true, ref catalog) &&
+                !catalog.FindById(spec.id) && !System.IO.File.Exists(PathFor(file)) && System.IO.File.Exists(PathFor(other)), 4);
+#else
             UnityEngine.Object.Destroy(catalog.FindById(spec.id));
+#endif
             UnityEngine.Object.Destroy(catalog);
             checks["directSceneCopies"] = true;
         }
@@ -5475,8 +5884,7 @@ namespace ABPlayer.Editor
             SaveCatalogCapture(glassEquirect, "Wave4_CrystalGrotto_EnvEquirect");
             CapturePanel(dock.Popup.Front, "Wave4_EnvPickerPopup_WithGlass");
 
-            // 3b. Verify top-bar brightness slider & Immersive Relight toggle dynamically drive the virtual environment
-            // without falsely activating passthrough MRUK room mesh inside a virtual environment.
+            // 3b. Browsing must ignore playback brightness and immersive relighting, while honoring browsing light.
             var grottoGlow = envInst.GetComponentInChildren<CrystalGrotto.GrottoGlow>(true);
             Require(grottoGlow != null, "Wave 4 GrottoGlow missing on CrystalGrotto instance");
             bool savedRelight = Relighted.GetImmersiveRelightMode();
@@ -5486,17 +5894,29 @@ namespace ABPlayer.Editor
             yield return null;
             yield return null;
             float brightGlow = grottoGlow.EffectiveGlowBrightness;
-            Relighted.SetExternalIntensity(0.15f);
             Relighted.SetImmersiveRelightMode(true, persist: false);
+            Relighted.SetExternalIntensity(0.15f);
             yield return Until("Wave 4 immersive relight blend settled in virtual environment", () =>
             {
                 var s = Relighted.GetSyncShaderVariable();
                 return s == null || s.CurrentRelightBlend > 0.9f;
             }, 4);
             yield return null;
+            Require(Mathf.Approximately(Relighted.GetExternalIntensity(), .15f), "Crystal brightness probe was overwritten");
             float dimRelightGlow = grottoGlow.EffectiveGlowBrightness;
-            Require(dimRelightGlow < brightGlow * 0.75f,
-                $"Wave 4 virtual environment did not respond to brightness/relight controls (bright={brightGlow:F3}, dimRelight={dimRelightGlow:F3})");
+            Require(brightGlow > 0f && Mathf.Approximately(dimRelightGlow, brightGlow),
+                $"Wave 4 playback controls changed catalog glow ({brightGlow:F3} to {dimRelightGlow:F3})");
+            float savedBrowsing = Relighted.GetBrowsingEnvironmentLight();
+            try
+            {
+                Relighted.SetBrowsingEnvironmentLight(0.45f, persist: false);
+                yield return null;
+                float dimmedBrowsingGlow = grottoGlow.EffectiveGlowBrightness;
+                Require(dimmedBrowsingGlow < brightGlow * 0.75f,
+                    $"Wave 4 browsing light failed to dim catalog glow (native={brightGlow:F3}, dimmed={dimmedBrowsingGlow:F3})");
+            }
+            finally { Relighted.SetBrowsingEnvironmentLight(savedBrowsing, persist: false); }
+            yield return null;
             Require(!Relighted.HasActiveRoomRelightMesh, "Wave 4 MRUK room mesh must stay inactive inside virtual environments");
             if (mgr.HasScreenHole)
             {
@@ -5623,18 +6043,19 @@ namespace ABPlayer.Editor
                     Require(mgr.GetComponents<AudioSource>().Length == 1, "Overlapping ambience sources");
                 }
 
-                // Quick brightness/relight linkage probe per environment controller.
+                // The stored playback slider may change while the catalog exposure stays fixed.
                 Relighted.SetImmersiveRelightMode(false, persist: false);
                 Relighted.SetExternalIntensity(0.90f);
                 yield return null;
                 float brightMetric = ReadEnvAtmosphereMetric(envId, inst);
-                Relighted.SetExternalIntensity(0.15f);
                 Relighted.SetImmersiveRelightMode(true, persist: false);
+                Relighted.SetExternalIntensity(0.15f);
                 yield return null;
                 yield return null;
+                Require(Mathf.Approximately(Relighted.GetExternalIntensity(), .15f), "Brightness probe was overwritten in " + envId);
                 float dimMetric = ReadEnvAtmosphereMetric(envId, inst);
-                Require(dimMetric < brightMetric * 0.80f,
-                    $"Wave 4 {envId} failed brightness/relight response (bright={brightMetric:F3}, dim={dimMetric:F3})");
+                Require(brightMetric > 0f && Mathf.Approximately(dimMetric, brightMetric),
+                    $"Wave 4 {envId} catalog exposure changed ({brightMetric:F3} to {dimMetric:F3})");
                 Require(!Relighted.HasActiveRoomRelightMesh, $"Wave 4 {envId} must keep MRUK room mesh inactive");
 
                 verifiedIds.Add(envId);

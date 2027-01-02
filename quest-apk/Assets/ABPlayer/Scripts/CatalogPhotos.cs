@@ -13,6 +13,8 @@ namespace ABPlayer
         PhotoCells photoCells;
         PhotoView photo;
         PhotoToolbar photoToolbar;
+        readonly Dictionary<string, CatalogFavorites> photoFavorites = new();
+        List<CatalogMedia> favoriteAlbum;
         internal const string PhotoDeviceKey = "abp.photo.on_device";
 
         static readonly CatalogMedia NextPagePhotoPlaceholder = new() { Title = "下一页图片" };
@@ -223,9 +225,89 @@ namespace ABPlayer
             photoToolbar = new PhotoToolbar(this, Presentation.PhotoControls, barView);
         }
 
+        // PC photo IDs are library-local. Device IDs are transient, so bookmark the original URI.
+        CatalogFavorites PhotoFavorites(string libraryId)
+        {
+            string key = "ABPlayer.PhotoFavorites." + (string.IsNullOrEmpty(libraryId) ? "device" : "pc." + libraryId);
+            if (!photoFavorites.TryGetValue(key, out var store))
+                photoFavorites[key] = store = new CatalogFavorites(!Network || Network.Connections?.IsPreview == true, key);
+            return store;
+        }
+
+        internal bool CurrentPhotoSaved => photo?.Item != null && PhotoFavorites(photo.Item.LibraryId).Contains(photo.Item);
+
+        internal void TogglePhotoFavorite()
+        {
+            var item = photo?.Item;
+            if (item == null) return;
+            var store = PhotoFavorites(item.LibraryId);
+            bool save = !store.Contains(item);
+            store.Set(new CatalogMedia { Source = item.Source, Uri = item.Uri, Title = item.Title,
+                LibraryId = item.LibraryId, Value = item.DeviceContentUri }, save);
+            bool saved = store.Contains(item);
+            photoToolbar?.SetFavorite(saved);
+            ShowPhotoFeedback(saved != save ? "无法更新图片收藏" : saved ? "已收藏图片" : "已取消收藏", 1.3f);
+        }
+
+        static List<CatalogMedia> FavoritePhotos(CatalogFavorites store, string libraryId)
+        {
+            var items = new List<CatalogMedia>();
+            foreach (var entry in store.Entries)
+            {
+                var item = entry.Media.Clone();
+                if (string.IsNullOrEmpty(libraryId))
+                {
+                    if (item.Source != DeviceFolderRules.SourceId || !DeviceFolderRules.IsLocalDeviceUri(item.Uri)) continue;
+                    item.DeviceKind = DeviceMediaKind.Photo;
+                    item.DeviceFilePath = DeviceFolderRules.ExtractLocalFilePath(item.Uri);
+                    item.DeviceContentUri = DeviceFolderRules.IsContentUri(item.Uri) ? item.Uri :
+                        DeviceFolderRules.IsContentUri(item.Value) ? item.Value : "";
+                    item.PhotoId = items.Count + 1;
+                }
+                else if (item.Source != AvmFolderBrowser.Photos || item.LibraryId != libraryId ||
+                    !item.Uri.StartsWith("photo:", System.StringComparison.Ordinal) ||
+                    !int.TryParse(item.Uri.Substring(6), out item.PhotoId) || item.PhotoId <= 0) continue;
+                items.Add(item);
+            }
+            return items;
+        }
+
+        void OpenPhotoFavorites(string libraryId)
+        {
+            var items = FavoritePhotos(PhotoFavorites(libraryId), libraryId);
+            if (items.Count == 0) { Feedback("还没有收藏图片"); return; }
+            favoriteAlbum = items;
+            OpenPhoto(items[0]);
+            if (photo == null) favoriteAlbum = null;
+        }
+
+#if ABPLAYER_PICO && UNITY_EDITOR
+        static void CheckPhotoFavorites()
+        {
+            var pc = new CatalogMedia { Source = AvmFolderBrowser.Photos, Uri = "photo:17", LibraryId = "a" };
+            var device = new CatalogMedia { Source = DeviceFolderRules.SourceId, Uri = "content://media/images/17" };
+            var store = new CatalogFavorites(temporary: true);
+            store.Set(pc, true);
+            store.Set(device, true);
+            var album = FavoritePhotos(store, null);
+            var desktop = FavoritePhotos(store, "a");
+            if (FavoritePhotos(store, "b").Count != 0 || desktop.Count != 1 || desktop[0].PhotoId != 17 ||
+                album.Count != 1 || album[0].DeviceContentUri != device.Uri || album[0].PhotoId <= 0)
+                throw new System.InvalidOperationException("Photo bookmark scope or playback identity mismatch");
+            store.Set(album[0], false);
+            if (store.Contains(device) || !store.Contains(pc))
+                throw new System.InvalidOperationException("Photo bookmark removal leaked between sources");
+        }
+#endif
+
         void RefreshPhotoPageIndex(CatalogMedia activeItem)
         {
-            if (activeItem != null && activeItem.Source == DeviceFolderRules.SourceId)
+            if (favoriteAlbum != null)
+            {
+                cachedPhotoItems = favoriteAlbum;
+                cachedPhotoFolders = null;
+            }
+            else if (activeItem != null && activeItem.Source == DeviceFolderRules.SourceId)
             {
                 cachedPhotoItems = deviceBrowser.GetAllCurrentFolderMediaByKind(DeviceMediaKind.Photo);
                 if (cachedPhotoItems.Count == 0) cachedPhotoItems = new List<CatalogMedia> { activeItem };
@@ -1202,7 +1284,7 @@ namespace ABPlayer
             if (photo != view || view.Generation != version) yield break;
 #if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
             var player = MyVulkanSurfacePlugin.Instance;
-            if (player && player.IsPicoMono2StereoAvailable)
+            if (player && player.IsPicoMono2StereoPreferredAndAvailable)
             {
                 ResolvePhotoDepthSettings(out float strength, out _);
                 if (TryExtractPhotoRgbaForMono2Stereo(view.Mono, out sbyte[] rgba, out int inW, out int inH))
@@ -1433,6 +1515,7 @@ namespace ABPlayer
             var old = photo;
             photo = null;
             photoFloatingSuppressed = false;
+            favoriteAlbum = null;
             cachedPhotoItems = null;
             cachedPhotoFolders = null;
             cachedPhotoIds.Clear();

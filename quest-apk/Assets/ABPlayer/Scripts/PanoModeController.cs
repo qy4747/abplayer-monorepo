@@ -84,8 +84,10 @@ namespace ABPlayer
         Image grabBarPillImage;
         TMP_Text grabBarCaption;
         RayInteractor grabBarInteractor;
-        bool grabBarHovered, grabBarDragging;
+        bool grabBarHovered, grabBarDragging, grabBarGazeMode;
         Vector3 lastGrabRay;
+        Vector3 grabBarBaseDir;
+        Vector3 lastGrabOrigin;
 
         // Empty-space Grip drag (left or right HandTrigger).
         int activeGripHand; // 0 = none, 1 = left, 2 = right
@@ -94,6 +96,8 @@ namespace ABPlayer
         const float ChromeDistance = 1.70f;
         const float ChromeDrop = 0.56f;
         const float GrabBarDropBelowPanel = 0.222f;
+        const float GazeGrabOrbitRadius = 0.85f;
+        const float GazeGrabMaxStepRad = 1.2f;
         const float LoadingDistance = 1.75f;
         const float LoadingDrop = 0.16f;
 
@@ -482,8 +486,25 @@ namespace ABPlayer
             UpdateGrabBarVisual();
         }
 
+        void ResetGrabBarDrag()
+        {
+            grabBarDragging = false;
+            grabBarGazeMode = false;
+            grabBarInteractor = null;
+            lastGrabRay = Vector3.zero;
+            grabBarBaseDir = Vector3.zero;
+            lastGrabOrigin = Vector3.zero;
+        }
+
         void OnGrabBarStateChanged(InteractableStateChangeArgs args)
         {
+            if (PlaybackControlsController.IsViewingInputLocked)
+            {
+                grabBarHovered = false;
+                ResetGrabBarDrag();
+                UpdateGrabBarVisual();
+                return;
+            }
             grabBarHovered = args.NewState == InteractableState.Hover || args.NewState == InteractableState.Select;
             if (args.NewState == InteractableState.Select && inPano)
             {
@@ -498,12 +519,18 @@ namespace ABPlayer
                 }
                 grabBarDragging = grabBarInteractor != null;
                 lastGrabRay = GetInteractorDirection(grabBarInteractor);
+#if ABPLAYER_PICO
+                grabBarGazeMode = grabBarDragging && PicoGazePinch.IsGazeRay(grabBarInteractor);
+#else
+                grabBarGazeMode = false;
+#endif
+                grabBarBaseDir = lastGrabRay;
+                lastGrabOrigin = grabBarDragging ? GetInteractorOrigin(grabBarInteractor) : Vector3.zero;
                 if (grabBarDragging) ABPlayer.Haptics.Tick();
             }
             else if (grabBarDragging)
             {
-                grabBarDragging = false;
-                grabBarInteractor = null;
+                ResetGrabBarDrag();
             }
             UpdateGrabBarVisual();
         }
@@ -529,12 +556,22 @@ namespace ABPlayer
         void UpdateGrabBarDrag()
         {
             if (!grabBarDragging) return;
-            if (!inPano || !_vulkanPlugin || !grabBarInteractable || grabBarInteractor == null ||
+            if (PlaybackControlsController.IsViewingInputLocked || !inPano || !_vulkanPlugin || !grabBarInteractable || grabBarInteractor == null ||
                 !grabBarInteractable.HasSelectingInteractor(grabBarInteractor))
             {
-                grabBarDragging = false;
-                grabBarInteractor = null;
+                ResetGrabBarDrag();
                 UpdateGrabBarVisual();
+                return;
+            }
+            if (grabBarGazeMode)
+            {
+                if (grabBarBaseDir.sqrMagnitude <= 1e-6f)
+                    grabBarBaseDir = GetInteractorDirection(grabBarInteractor);
+                Vector3 currentOrigin = GetInteractorOrigin(grabBarInteractor);
+                Vector3 originDelta = currentOrigin - lastGrabOrigin;
+                if (TryComputeGazeGrabRotationRays(grabBarBaseDir, originDelta, GazeGrabOrbitRadius, out Vector3 prevRay, out Vector3 curRay))
+                    _vulkanPlugin.RotatePanorama(prevRay, curRay);
+                lastGrabOrigin = currentOrigin;
                 return;
             }
             Vector3 current = GetInteractorDirection(grabBarInteractor);
@@ -544,6 +581,36 @@ namespace ABPlayer
                     _vulkanPlugin.RotatePanorama(lastGrabRay, current);
                 lastGrabRay = current;
             }
+        }
+
+        internal static bool TryComputeGazeGrabRotationRays(
+            Vector3 baseDirection, Vector3 originDelta, float orbitRadius,
+            out Vector3 previousRay, out Vector3 currentRay)
+        {
+            previousRay = Vector3.zero;
+            currentRay = Vector3.zero;
+            if (baseDirection.sqrMagnitude <= 1e-6f || !(orbitRadius > 1e-4f) || !float.IsFinite(orbitRadius))
+                return false;
+            Vector3 fwd = baseDirection.normalized;
+            Vector3 tangent = Vector3.ProjectOnPlane(originDelta, fwd);
+            float magSq = tangent.sqrMagnitude;
+            if (magSq <= 1e-10f || !float.IsFinite(magSq))
+                return false;
+            float mag = Mathf.Sqrt(magSq);
+            float angleRad = Mathf.Clamp(mag / orbitRadius, 0f, GazeGrabMaxStepRad);
+            if (angleRad <= 1e-6f)
+                return false;
+            previousRay = fwd;
+            currentRay = (fwd * Mathf.Cos(angleRad) + (tangent / mag) * Mathf.Sin(angleRad)).normalized;
+            return true;
+        }
+
+        static Vector3 GetInteractorOrigin(RayInteractor interactor)
+        {
+            if (!interactor) return Vector3.zero;
+            if (interactor.isActiveAndEnabled && interactor.Ray.direction.sqrMagnitude > 1e-6f)
+                return interactor.Ray.origin;
+            return interactor.transform.position;
         }
 
         static Vector3 GetInteractorDirection(RayInteractor interactor)
@@ -615,7 +682,7 @@ namespace ABPlayer
 
         void UpdateGripDrag()
         {
-            if (!inPano || !_vulkanPlugin || grabBarDragging || isDraggingSlider)
+            if (PlaybackControlsController.IsViewingInputLocked || !inPano || !_vulkanPlugin || grabBarDragging || isDraggingSlider)
             {
                 activeGripHand = 0;
                 return;
@@ -925,6 +992,7 @@ namespace ABPlayer
         {
             if (inPano || !centerEyeAnchor || !flatModeParentUI || !_vulkanPlugin) return;
             ResolveTopBar()?.CloseFlatOnlyAdjustments();
+            PlaybackControlsDockButton.Instance?.ClosePopup();
             preserveFreePose = FixedVenueAdapter.IsSeated;
             if (preserveFreePose) FixedVenueAdapter.Current.OnEnvironmentPausedForPano(true);
             var flat = flatModeParentUI.transform;
@@ -936,8 +1004,7 @@ namespace ABPlayer
             var ovrMgr = OVRManager.instance ? OVRManager.instance : FindFirstObjectByType<OVRManager>();
             if (ovrMgr) ovrMgr.shouldBoundaryVisibilityBeSuppressed = false;
             activeGripHand = 0;
-            grabBarDragging = false;
-            grabBarInteractor = null;
+            ResetGrabBarDrag();
             var mgr = _playerManager ? _playerManager : ABPlayer.PlayerApp.GetVideoPlayerManager();
             if (mgr) mgr.PreferFlatPreviewForCurrentFeed = false;
             flatModeParentUI.SetActive(false);
@@ -955,9 +1022,10 @@ namespace ABPlayer
             var top = ResolveTopBar();
             top?.SubtitleController?.ResetPanoAnchor();
             top?.DanmakuController?.ResetPanoAnchor();
-            shown = true;
+            bool startVisible = !PlaybackControlsController.IsViewingInputLocked;
+            shown = startVisible;
             ApplyChromeTransform();
-            SetPanelVisible(true, .5f, keepCurrentChromeAnchor: true);
+            SetPanelVisible(startVisible, startVisible ? .5f : 0f, keepCurrentChromeAnchor: true);
             StartCoroutine(AlignOnEntry());
         }
 
@@ -1036,7 +1104,9 @@ namespace ABPlayer
                     (top.TonePopup && (top.TonePopup.IsOpen || top.TonePopup.IsHovered)) ||
                     (top.SubtitlePopup && (top.SubtitlePopup.IsOpen || top.SubtitlePopup.IsHovered)) ||
                     (top.DanmakuPopup && (top.DanmakuPopup.IsOpen || top.DanmakuPopup.IsHovered)) ||
-                    (top.PartsPopup && (top.PartsPopup.IsOpen || top.PartsPopup.IsHovered)));
+                    (top.PartsPopup && (top.PartsPopup.IsOpen || top.PartsPopup.IsHovered))) ||
+                    PlaybackControlsDockButton.Instance?.IsPopupOpen == true ||
+                    PlaybackControlsDockButton.Instance?.IsHovered == true;
             }
         }
         bool PointingAtPanel
@@ -1046,6 +1116,7 @@ namespace ABPlayer
                 var top = ResolveTopBar();
                 return (surface && (surface.State == InteractableState.Hover || surface.State == InteractableState.Select))
                     || grabBarHovered || grabBarDragging
+                    || PlaybackControlsDockButton.Instance?.IsHovered == true
                     || (top && ((top.FormatPopup && top.FormatPopup.IsHovered) ||
                                 (top.TonePopup && top.TonePopup.IsHovered) ||
                                 (top.SubtitlePopup && top.SubtitlePopup.IsHovered) ||
@@ -1068,16 +1139,35 @@ namespace ABPlayer
 
         void OnClickOutside()
         {
+            if (PlaybackControlsController.IsViewingInputLocked)
+            {
+                PlaybackControlsController.Instance?.NotifyLockedInputBlocked();
+                return;
+            }
             if (!inPano || pressedOnUI || GestureOverUI()) return;
             TogglePanoControls();
         }
 
         void TogglePanoControls()
         {
+            if (PlaybackControlsController.IsViewingInputLocked) return;
             if (!inPano || isDraggingSlider || grabBarDragging || (detector && detector.IsSelectingUI)) return;
             var top = ResolveTopBar();
             if (top && top.CloseAdjustment()) return;
             SetPanelVisible(!shown, .3f);
+        }
+
+        internal void OnHandLockChanged(bool locked)
+        {
+            if (!inPano) return;
+            if (locked)
+            {
+                activeGripHand = 0;
+                ResetGrabBarDrag();
+                grabBarHovered = false;
+                UpdateGrabBarVisual();
+                SetPanelVisible(false, 0.15f);
+            }
         }
 
         void SyncPlayButtonIcon()
@@ -1089,14 +1179,14 @@ namespace ABPlayer
 
         internal void SetPanelVisible(bool visible, float duration, bool keepCurrentChromeAnchor = false)
         {
+            if (PlaybackControlsController.IsViewingInputLocked) visible = false;
             bool wasShown = shown;
             shown = visible;
             if (!visible)
             {
                 CancelSliderInteraction();
                 ResolveTopBar()?.CloseAllAdjustments();
-                grabBarDragging = false;
-                grabBarInteractor = null;
+                ResetGrabBarDrag();
                 grabBarHovered = false;
                 UpdateGrabBarVisual();
             }
@@ -1162,8 +1252,7 @@ namespace ABPlayer
             inPano = false;
             chromeAnchorPosition = Vector3.zero;
             activeGripHand = 0;
-            grabBarDragging = false;
-            grabBarInteractor = null;
+            ResetGrabBarDrag();
             grabBarHovered = false;
             UpdateGrabBarVisual();
             CancelSliderInteraction();
@@ -1182,9 +1271,9 @@ namespace ABPlayer
             if (flatModeParentUI && centerEyeAnchor && !preserveFreePose)
             {
                 var flat = flatModeParentUI.transform;
-                float dist = flatDistance >= ABPlayer.Interaction.ScreenSpatialLimits.MinDistance &&
-                             flatDistance <= ABPlayer.Interaction.ScreenSpatialLimits.MaxDistance
-                    ? flatDistance
+                // Head motion can put a valid maximum-distance screen just beyond the limit.
+                float dist = flatDistance >= ABPlayer.Interaction.ScreenSpatialLimits.MinDistance
+                    ? ABPlayer.Interaction.ScreenSpatialLimits.ClampDistance(flatDistance, FixedVenueAdapter.EffectiveFreeScreenMaxDistance)
                     : ABPlayer.Interaction.ScreenSpatialLimits.DefaultDistance;
                 var pos = ABPlayer.Interaction.ScreenSpatialLimits.ComputePlacementPosition(centerEyeAnchor, dist);
                 flat.SetPositionAndRotation(pos, PlaceOnStart.FacingRotation(centerEyeAnchor, pos));

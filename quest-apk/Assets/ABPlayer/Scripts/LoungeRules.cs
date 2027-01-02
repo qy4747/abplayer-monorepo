@@ -328,6 +328,194 @@ namespace ABPlayer
         internal static string PluginLogoutPath(string pluginId) =>
             "/api/v1/idj/plugins/" + Uri.EscapeDataString(pluginId ?? "") + "/auth/logout";
 
+        internal const string BiliSourceOptionId = "__bili__";
+        internal const string BiliSourceOptionLabel = "B站收藏夹";
+        internal const string LocalSourceOptionId = "__local__";
+        internal const string LocalSourceOptionLabel = "本机目录";
+
+        internal static List<(string id, string label)> BuildFlatSourceTabs(
+            bool musicMode,
+            IReadOnlyList<(string id, string label)> onlineChannels)
+        {
+            var tabs = new List<(string id, string label)>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            if (musicMode && seen.Add(BiliSourceOptionId))
+                tabs.Add((BiliSourceOptionId, BiliSourceOptionLabel));
+
+            if (onlineChannels != null)
+            {
+                for (int i = 0; i < onlineChannels.Count; i++)
+                {
+                    string id = (onlineChannels[i].id ?? "").Trim();
+                    string label = (onlineChannels[i].label ?? "").Trim();
+                    if (id.Length == 0 ||
+                        id == BiliSourceOptionId ||
+                        id == LocalSourceOptionId ||
+                        id == ComicFavoriteRules.SourceOptionId ||
+                        id == "__online__")
+                        continue;
+                    if (seen.Add(id))
+                        tabs.Add((id, label.Length > 0 ? label : id));
+                }
+            }
+
+            if (seen.Add(LocalSourceOptionId))
+                tabs.Add((LocalSourceOptionId, LocalSourceOptionLabel));
+            return tabs;
+        }
+
+        internal static string ResolveActiveFlatSourceId(
+            bool musicMode,
+            bool comicFavMode,
+            bool biliMode,
+            bool localMode,
+            string activeOnlineChannelId,
+            int onlineChannelCount)
+        {
+            if (!musicMode && comicFavMode) return "";
+            if (musicMode && biliMode) return BiliSourceOptionId;
+            if (localMode) return LocalSourceOptionId;
+            if (onlineChannelCount > 0 && !string.IsNullOrWhiteSpace(activeOnlineChannelId))
+                return activeOnlineChannelId;
+            return "";
+        }
+
+        internal static bool ShouldExpandRow3(
+            bool playlistActive,
+            bool comicFavMode,
+            bool biliMode,
+            bool localMode,
+            int localDepth,
+            string searchQuery,
+            bool hasNonEmptyOnlineFilters)
+        {
+            if (playlistActive || comicFavMode || biliMode || !string.IsNullOrWhiteSpace(searchQuery))
+                return false;
+            if (localMode)
+                return localDepth > 0;
+            return hasNonEmptyOnlineFilters;
+        }
+
+        internal static bool IsOnlineMetadataPending(
+            bool hasEndpoint,
+            bool modesLoaded,
+            bool activeModeReady,
+            bool channelsLoaded,
+            bool metadataFailed)
+        {
+            if (!hasEndpoint || metadataFailed) return false;
+            if (!modesLoaded) return true;
+            return activeModeReady && !channelsLoaded;
+        }
+
+        internal static string ResolveOnlineStatusHint(
+            bool hasEndpoint,
+            bool musicMode,
+            bool metadataPending,
+            bool metadataFailed = false)
+        {
+            if (!hasEndpoint) return "";
+            if (metadataPending)
+                return musicMode ? "正在连接插件读取音乐源…" : "正在连接插件读取漫画源…";
+            if (metadataFailed)
+                return musicMode
+                    ? "读取音乐源失败，可点右侧「刷新」重试"
+                    : "读取漫画源失败，可点右侧「刷新」重试";
+            return musicMode
+                ? "尚未启用在线音乐源，可点右侧「订阅管理」导入"
+                : "尚未启用在线漫画源，可点右侧「订阅管理」导入";
+        }
+
+        internal readonly struct FlatSourceRowPlan
+        {
+            internal int ShownCount { get; }
+            internal bool HasActionButton { get; }
+            internal bool IsOverflow { get; }
+            internal bool SelectedHidden { get; }
+            internal string ActionLabel { get; }
+            internal float ActionWidth { get; }
+
+            internal FlatSourceRowPlan(
+                int shownCount,
+                bool hasActionButton,
+                bool isOverflow,
+                bool selectedHidden,
+                string actionLabel,
+                float actionWidth)
+            {
+                ShownCount = shownCount;
+                HasActionButton = hasActionButton;
+                IsOverflow = isOverflow;
+                SelectedHidden = selectedHidden;
+                ActionLabel = actionLabel;
+                ActionWidth = actionWidth;
+            }
+        }
+
+        internal static float MeasureFlatSourceTabWidth(string label, float labelSize) =>
+            Math.Max(86f, Math.Min(184f, (label ?? "").Length * labelSize + 30f));
+
+        internal static float MeasureOverflowActionWidth(string label, float labelSize) =>
+            Math.Max(102f, Math.Min(176f, (label ?? "").Length * labelSize + 44f));
+
+        internal static FlatSourceRowPlan PlanFlatSourceRow(
+            IReadOnlyList<(string id, string label)> sources,
+            string activeId,
+            float availableWidth,
+            float labelSize,
+            float gap)
+        {
+            if (sources == null || sources.Count == 0 || availableWidth <= 0f)
+                return default;
+
+            int count = sources.Count;
+            var prefixWidths = new float[count + 1];
+            for (int i = 0; i < count; i++)
+            {
+                float w = MeasureFlatSourceTabWidth(sources[i].label, labelSize);
+                prefixWidths[i + 1] = prefixWidths[i] + w + (i > 0 ? gap : 0f);
+            }
+
+            if (count == 1)
+            {
+                int shown = prefixWidths[1] <= availableWidth + 4f ? 1 : 0;
+                return new FlatSourceRowPlan(shown, false, false, false, "", 0f);
+            }
+
+            const float sortWidth = 86f;
+            if (prefixWidths[count] + gap + sortWidth <= availableWidth + 4f)
+                return new FlatSourceRowPlan(count, true, false, false, "排序", sortWidth);
+
+            int activeIdx = -1;
+            if (!string.IsNullOrEmpty(activeId))
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (string.Equals(sources[i].id, activeId, StringComparison.Ordinal))
+                    {
+                        activeIdx = i;
+                        break;
+                    }
+                }
+            }
+
+            for (int shown = count - 1; shown >= 0; shown--)
+            {
+                bool selectedHidden = activeIdx >= shown;
+                string actionLbl = selectedHidden ? sources[activeIdx].label : "更多";
+                float actionW = MeasureOverflowActionWidth(actionLbl, labelSize);
+                float usedBeforeAction = shown > 0 ? prefixWidths[shown] + gap : 0f;
+                if (usedBeforeAction + actionW <= availableWidth + 4f)
+                    return new FlatSourceRowPlan(shown, true, true, selectedHidden, actionLbl, actionW);
+            }
+
+            bool fallbackHidden = activeIdx >= 0;
+            string fallbackLbl = fallbackHidden ? sources[activeIdx].label : "更多";
+            float clampedW = Math.Min(MeasureOverflowActionWidth(fallbackLbl, labelSize), availableWidth);
+            bool canShowFallback = clampedW >= 72f;
+            return new FlatSourceRowPlan(0, canShowFallback, true, fallbackHidden, fallbackLbl, canShowFallback ? clampedW : 0f);
+        }
+
         internal static string FormatPluginAccountBadge(string nickname, string subtitle)
         {
             string nick = (nickname ?? "").Trim();

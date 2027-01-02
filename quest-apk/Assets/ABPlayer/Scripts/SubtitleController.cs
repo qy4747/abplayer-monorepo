@@ -1,11 +1,13 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using Newtonsoft.Json.Linq;
 using ABPlayer.Models;
 using TMPro;
 using UnityEngine;
+using UnityEngine.Networking;
 using UnityEngine.UI;
 using static ABPlayer.CatalogWidgets;
 
@@ -13,21 +15,23 @@ namespace ABPlayer
 {
     /// <summary>
     /// Owns subtitle track resolution, optional ASR transcription polling, bilingual translation,
-    /// clock-synchronized cue evaluation, and Quest-safe 3D stereo subtitle rendering (Underlay -3,
+    /// clock-synchronized cue evaluation, and Quest/PICO-safe 3D stereo subtitle rendering (Underlay -3,
     /// captureLayer 14) for both Flat 2D/3D and VR180/360 panoramic playback.
     /// </summary>
-    [DefaultExecutionOrder(100)] // Follow environment (85) and flat video (95) visibility this frame.
+    [DefaultExecutionOrder(106)] // Follow environment (85), flat video (95), and screen aperture (105); precede SharedOVROverlayCanvas (110).
     public sealed class SubtitleController : MonoBehaviour
     {
         const string EnabledPrefsKey = "ABPlayer.Subtitle.Enabled";
         const string PlacementPrefsKey = "ABPlayer.Subtitle.Placement";
         const string SizeTierPrefsKey = "ABPlayer.Subtitle.SizeTier";
         const string PlateOpacityPrefsKey = "ABPlayer.Subtitle.PlateOpacity";
+        const string VerticalOffsetPrefsKey = "ABPlayer.Subtitle.VerticalOffsetPct";
 
         static readonly string[] DefaultPreferredLanguages = { "zh", "ja", "en" };
         static readonly float[] SizePx = { 30f, 36f, 44f };
         static readonly float[] PlateAlphas = { 0.44f, 0.68f, 0.86f };
-        static readonly Vector2 CanvasSize = new(1440f, 260f);
+        const float SingleTrackCanvasHeight = 260f;
+        static readonly Vector2 CanvasSize = new(1440f, 320f);
         static readonly List<SubtitleDepthFrame> EmptyDepthFrames = new();
 
         CatalogHomeView home;
@@ -40,6 +44,7 @@ namespace ABPlayer
         SubtitlePlacementMode placementMode = SubtitlePlacementMode.Auto;
         int sizeTier = 1;
         int plateOpacityTier = 1;
+        int verticalOffsetPct;
 
         Feed boundFeed;
         string currentSourceUri = "";
@@ -48,11 +53,31 @@ namespace ABPlayer
         long boundBiliAid;
         long boundBiliCid;
         readonly List<PlaybackSubtitleOption> availableBilibiliTracks = new();
+        readonly List<string> bilibiliTrackKeys = new();
         int activeBilibiliTrackIndex = -1;
+        readonly List<SubtitleTrackOption> availableTrackOptions = new();
+        readonly Dictionary<string, SubtitleTrack> loadedTracksByKey = new(StringComparer.OrdinalIgnoreCase);
+        string primaryTrackKey = "";
+        string preferredPrimaryTrackKey = "";
+        string loadedPrimaryTrackKey = "";
+        string defaultSidecarPrimaryKey = "";
+        string resolvingSidecarPrimaryKey = "";
+        bool userPickedCustomSidecarPrimary;
+        bool activeTrackIsSidecarOverride;
+        string secondaryTrackKey = "";
+        string pendingSecondaryTrackKey = "";
+        int primaryOffsetMs;
+        int secondaryOffsetMs;
+        SubtitleTrack secondaryTrack;
+        readonly List<SubtitleCue> secondaryCues = new();
+        bool resolvingSecondary;
         string nativeLiveCueText = "";
         bool hasNativeSubtitle;
         readonly SubtitleCue nativeCueScratch = new();
+        readonly SubtitleCue depthPlanCueScratch = new();
         int sessionGeneration;
+        uint primaryRequestGen;
+        uint secondaryRequestGen;
         bool resolving;
         bool translating;
         string activeJobId = "";
@@ -62,12 +87,30 @@ namespace ABPlayer
         readonly List<SubtitleCue> activeCues = new();
         SubtitleCuePlan? currentCuePlan;
         SubtitleCuePlan? previousCuePlan;
-        string lastCueSignature = "";
+        bool hasCachedCueState;
+        SubtitleTrack lastPrimaryTrackRef;
+        int lastPrimaryTrackRev;
+        SubtitleTrack lastSecondaryTrackRef;
+        int lastSecondaryTrackRev;
+        bool lastHasSecondaryMode;
+        string lastNativeCueRef = "";
+        int lastRenderedSizeTier = -1;
+        readonly List<int> lastPrimaryOrdinals = new();
+        readonly List<int> lastSecondaryOrdinals = new();
+        bool currentCueHasText;
+        bool currentFrameIsDualRendered;
+        bool currentFrameHasSecondaryTrackText;
         long lastPtsMs = -1;
         bool lastStereoState;
+        bool lastSeatedState;
+        bool lastInPictureState;
         SubtitlePlacementMode lastPlanMode = SubtitlePlacementMode.Auto;
+        float smoothedBelowYNorm;
+        bool hasSmoothedBelowYNorm;
+        Transform lastScreenAnchor;
 
         Coroutine resolveRoutine;
+        Coroutine secondaryResolveRoutine;
         Coroutine pollRoutine;
         Coroutine translateRoutine;
 
@@ -83,6 +126,21 @@ namespace ABPlayer
         bool panoYawInitialized;
         bool submittingTranscription;
         float lastPlannedScreenDist = -1f;
+#if ABPLAYER_PICO
+        OfflineAsrController offlineAsr;
+        bool activeTrackIsOfflineAsr;
+        SubtitleTrack preAsrActiveTrack;
+        string preAsrPrimaryTrackKey = "";
+        string preAsrPreferredPrimaryTrackKey = "";
+        string preAsrLoadedPrimaryTrackKey = "";
+        int preAsrBilibiliTrackIndex = -1;
+        bool preAsrActiveTrackIsSidecarOverride;
+        bool preAsrUserPickedCustomSidecarPrimary;
+        string preAsrStatusMessage = "";
+        bool hasSavedPreAsrPrimary;
+        public OfflineAsrController OfflineAsr => offlineAsr;
+        public bool IsOfflineAsrActive => offlineAsr != null && offlineAsr.IsEnabled;
+#endif
 
         public event Action Changed;
 
@@ -90,13 +148,25 @@ namespace ABPlayer
         public SubtitlePlacementMode PlacementMode => placementMode;
         public int SizeTier => sizeTier;
         public int PlateOpacityTier => plateOpacityTier;
+        public int VerticalOffsetPct => verticalOffsetPct;
         public bool IsResolving => resolving;
+        public bool IsResolvingSecondary => resolvingSecondary;
         public bool IsTranscribing => submittingTranscription || !string.IsNullOrEmpty(activeJobId);
         public bool IsTranslating => translating;
-        public bool HasTrack => (activeTrack != null && activeTrack.Cues.Count > 0) || hasNativeSubtitle;
+        public bool HasTrack => (activeTrack != null && activeTrack.Cues.Count > 0) ||
+            (secondaryTrack != null && secondaryTrack.Cues.Count > 0) || hasNativeSubtitle;
+        public bool HasPrimaryTextTrack => (activeTrack != null && activeTrack.Cues.Count > 0) ||
+            !string.IsNullOrEmpty(defaultSidecarPrimaryKey);
+        public bool HasSecondaryTrack => secondaryTrack != null && secondaryTrack.Cues.Count > 0;
         public bool HasNativeTrack => hasNativeSubtitle;
         public SubtitleTrack ActiveTrack => activeTrack;
+        public SubtitleTrack SecondaryTrack => secondaryTrack;
+        public string PrimaryTrackKey => primaryTrackKey;
+        public string SecondaryTrackKey => !string.IsNullOrEmpty(secondaryTrackKey) ? secondaryTrackKey : pendingSecondaryTrackKey;
+        public int PrimaryOffsetMs => primaryOffsetMs;
+        public int SecondaryOffsetMs => secondaryOffsetMs;
         public IReadOnlyList<PlaybackSubtitleOption> AvailableBilibiliTracks => availableBilibiliTracks;
+        public IReadOnlyList<SubtitleTrackOption> AvailableTrackOptions => availableTrackOptions;
         public int ActiveBilibiliTrackIndex => activeBilibiliTrackIndex;
         public bool HasBilibiliIdentity => boundBiliCid > 0 && (!string.IsNullOrEmpty(boundBiliBvid) || boundBiliAid > 0);
         public bool CanResolveSubtitles => CanUseRemoteSubtitles || HasBilibiliIdentity;
@@ -104,6 +174,9 @@ namespace ABPlayer
         {
             get
             {
+#if ABPLAYER_PICO
+                if (activeTrackIsOfflineAsr) return "离线字幕请使用离线实时翻译";
+#endif
                 var caps = PlaybackSourceResolverRegistry.Current?.Capabilities;
                 if (caps == null || !caps.IsSpatialConfigured) return "双语翻译需连接电脑";
                 if (!caps.IsSpatialOnline) return "电脑离线，双语翻译暂停";
@@ -130,8 +203,9 @@ namespace ABPlayer
             }
         }
         public string StatusMessage => statusMessage;
-        public string ActiveText => IsShowingCue && primaryText ? primaryText.text : "";
+        public string ActiveText => IsShowingCue && primaryText && primaryText.gameObject.activeSelf ? primaryText.text : "";
         public string ActiveTranslation => IsShowingCue && translationText && translationText.gameObject.activeSelf ? translationText.text : "";
+        public string ActiveSecondaryText => HasSecondaryTrack && currentFrameHasSecondaryTrackText ? ActiveTranslation : "";
         public SubtitleCuePlan? CurrentCuePlan => currentCuePlan;
         public bool IsShowingCue => displayRoot && displayRoot.gameObject.activeSelf && plateRect && plateRect.gameObject.activeSelf;
 
@@ -150,7 +224,152 @@ namespace ABPlayer
             }
             LoadPreferences();
             BuildDisplayLayer();
+#if ABPLAYER_PICO
+            offlineAsr = new OfflineAsrController(this, videoPlayer, playerManager, onFeedback);
+            offlineAsr.StateChanged += OnOfflineAsrStateChanged;
+#endif
         }
+
+#if ABPLAYER_PICO
+        void OnOfflineAsrStateChanged() => Changed?.Invoke();
+
+        void ClearSavedPreAsrPrimary()
+        {
+            preAsrActiveTrack = null;
+            preAsrPrimaryTrackKey = "";
+            preAsrPreferredPrimaryTrackKey = "";
+            preAsrLoadedPrimaryTrackKey = "";
+            preAsrBilibiliTrackIndex = -1;
+            preAsrActiveTrackIsSidecarOverride = false;
+            preAsrUserPickedCustomSidecarPrimary = false;
+            preAsrStatusMessage = "";
+            hasSavedPreAsrPrimary = false;
+        }
+
+        /// <summary>
+        /// Immediately cancels any in-flight automatic primary subtitle lookup so it cannot later
+        /// race in and cancel a user-initiated offline ASR session, while keeping any already-loaded
+        /// primary track intact for rollback if ASR is disabled.
+        /// </summary>
+        internal void ClaimPrimaryForOfflineAsr()
+        {
+            BeginPrimaryRequest();
+        }
+
+        internal void ApplyOfflineAsrTrack(SubtitleTrack track, string summary, bool silent)
+        {
+            if (track == null || track.Cues.Count == 0) return;
+            if (!activeTrackIsOfflineAsr)
+            {
+                preAsrActiveTrack = activeTrack;
+                preAsrPrimaryTrackKey = primaryTrackKey;
+                preAsrPreferredPrimaryTrackKey = preferredPrimaryTrackKey;
+                preAsrLoadedPrimaryTrackKey = loadedPrimaryTrackKey;
+                preAsrBilibiliTrackIndex = activeBilibiliTrackIndex;
+                preAsrActiveTrackIsSidecarOverride = activeTrackIsSidecarOverride;
+                preAsrUserPickedCustomSidecarPrimary = userPickedCustomSidecarPrimary;
+                preAsrStatusMessage = statusMessage;
+                hasSavedPreAsrPrimary = true;
+
+                BeginPrimaryRequest();
+                activeTrackIsOfflineAsr = true;
+                activeTrackIsSidecarOverride = false;
+                loadedTracksByKey["asr:offline"] = track;
+                ApplyPrimaryTrackLoaded(track, "asr:offline", summary, silent);
+                return;
+            }
+
+            // In-place incremental update without bumping primaryRequestGen or restarting sidecar/secondary pipelines (P2-10).
+            activeTrack = track;
+            loadedTracksByKey["asr:offline"] = track;
+            statusMessage = summary ?? "";
+            InvalidateCueCache();
+            Changed?.Invoke();
+        }
+
+        internal void RefreshOfflineAsrTrackVisuals(string summary = null)
+        {
+            if (!activeTrackIsOfflineAsr) return;
+            if (!string.IsNullOrEmpty(summary)) statusMessage = summary;
+            InvalidateCueCache();
+            Changed?.Invoke();
+        }
+
+        internal void ClearOfflineAsrTrack()
+        {
+            if (!activeTrackIsOfflineAsr)
+            {
+                ClearSavedPreAsrPrimary();
+                return;
+            }
+
+            activeTrackIsOfflineAsr = false;
+            loadedTracksByKey.Remove("asr:offline");
+
+            bool restoreSaved = hasSavedPreAsrPrimary;
+            SubtitleTrack savedTrack = preAsrActiveTrack;
+            string savedPrimaryKey = preAsrPrimaryTrackKey;
+            string savedPreferredKey = preAsrPreferredPrimaryTrackKey;
+            string savedLoadedKey = preAsrLoadedPrimaryTrackKey;
+            int savedBiliIndex = preAsrBilibiliTrackIndex;
+            bool savedIsSidecar = preAsrActiveTrackIsSidecarOverride;
+            bool savedUserPickedSidecar = preAsrUserPickedCustomSidecarPrimary;
+            string savedStatus = preAsrStatusMessage;
+            ClearSavedPreAsrPrimary();
+
+            activeCues.Clear();
+            currentCuePlan = null;
+            previousCuePlan = null;
+            InvalidateCueCache();
+
+            if (restoreSaved && savedTrack != null && savedTrack.Cues.Count > 0)
+            {
+                var decision = DualSubtitleRules.SelectPrimary(primaryTrackKey, secondaryTrackKey, savedPrimaryKey);
+                activeTrack = savedTrack;
+                primaryTrackKey = decision.PrimaryTrackKey;
+                preferredPrimaryTrackKey = !string.IsNullOrEmpty(savedPreferredKey) ? savedPreferredKey : decision.PrimaryTrackKey;
+                loadedPrimaryTrackKey = savedLoadedKey;
+                activeBilibiliTrackIndex = savedBiliIndex;
+                activeTrackIsSidecarOverride = savedIsSidecar;
+                userPickedCustomSidecarPrimary = savedUserPickedSidecar;
+                if (decision.SecondaryClearedDueToConflict)
+                    ClearSecondaryTrack();
+                statusMessage = !string.IsNullOrEmpty(savedStatus) ? savedStatus : "已恢复原字幕轨";
+                if (hasNativeSubtitle && savedIsSidecar)
+                    SyncSidecarPrimaryMode();
+                Changed?.Invoke();
+                return;
+            }
+
+            string restoredKey = !string.IsNullOrEmpty(savedPrimaryKey) ? savedPrimaryKey : defaultSidecarPrimaryKey;
+            var fallbackDecision = DualSubtitleRules.SelectPrimary(primaryTrackKey, secondaryTrackKey, restoredKey);
+            activeTrack = null;
+            loadedPrimaryTrackKey = "";
+            activeBilibiliTrackIndex = -1;
+            activeTrackIsSidecarOverride = false;
+            userPickedCustomSidecarPrimary = restoreSaved && savedUserPickedSidecar;
+            primaryTrackKey = fallbackDecision.PrimaryTrackKey;
+            preferredPrimaryTrackKey = !string.IsNullOrEmpty(savedPreferredKey) ? savedPreferredKey : fallbackDecision.PrimaryTrackKey;
+            if (fallbackDecision.SecondaryClearedDueToConflict)
+                ClearSecondaryTrack();
+
+            if (hasNativeSubtitle)
+            {
+                nativeLiveCueText = player ? (player.CurrentNativeSubtitleText ?? "") : "";
+                int sidecarCount = boundFeed?.sourceDescriptor?.ExternalSubtitles?.Count ?? 0;
+                statusMessage = !string.IsNullOrEmpty(savedStatus)
+                    ? savedStatus
+                    : (sidecarCount > 0 ? $"已加载外挂字幕 ({sidecarCount} 轨)" : "已加载外挂/内嵌字幕");
+                SyncSidecarPrimaryMode();
+            }
+            else
+            {
+                HideDisplay();
+                statusMessage = "离线语音字幕已关闭";
+            }
+            Changed?.Invoke();
+        }
+#endif
 
         void OnNativeSubtitleCues(string cueText)
         {
@@ -163,8 +382,8 @@ namespace ABPlayer
             }
             if (string.IsNullOrEmpty(nativeLiveCueText) && activeTrack == null)
             {
-                lastCueSignature = "";
-                HideDisplay();
+                InvalidateCueCache();
+                if (secondaryTrack == null) HideDisplay();
             }
         }
 
@@ -197,6 +416,8 @@ namespace ABPlayer
                 ? (SubtitlePlacementMode)savedMode : SubtitlePlacementMode.Auto;
             sizeTier = Mathf.Clamp(PlayerPrefs.GetInt(SizeTierPrefsKey, 1), 0, SizePx.Length - 1);
             plateOpacityTier = Mathf.Clamp(PlayerPrefs.GetInt(PlateOpacityPrefsKey, 1), 0, PlateAlphas.Length - 1);
+            verticalOffsetPct = ScreenCurvatureRules.ClampSubtitleVerticalOffsetPct(
+                PlayerPrefs.GetInt(VerticalOffsetPrefsKey, 0));
         }
 
         void SavePreferences()
@@ -206,6 +427,7 @@ namespace ABPlayer
             PlayerPrefs.SetInt(PlacementPrefsKey, (int)placementMode);
             PlayerPrefs.SetInt(SizeTierPrefsKey, sizeTier);
             PlayerPrefs.SetInt(PlateOpacityPrefsKey, plateOpacityTier);
+            PlayerPrefs.SetInt(VerticalOffsetPrefsKey, verticalOffsetPct);
             PlayerPrefs.Save();
         }
 
@@ -288,10 +510,21 @@ namespace ABPlayer
                 HideDisplay();
                 if (!HasTrack && !IsTranscribing) statusMessage = "字幕已关闭";
             }
-            else if (!HasTrack && !resolving && !IsTranscribing && CanResolveSubtitles)
+            else
             {
-                ResolveNow(silent: true);
+                bool offlineAsrBusy = false;
+#if ABPLAYER_PICO
+                offlineAsrBusy = IsOfflineAsrActive || (offlineAsr != null && offlineAsr.IsActiveOrPending);
+#endif
+                if (!HasTrack && !resolving && !IsTranscribing && !offlineAsrBusy && CanResolveSubtitles)
+                {
+                    ResolveNow(silent: true);
+                }
             }
+#if ABPLAYER_PICO
+            offlineAsr?.OnGlobalSubtitlesEnabledChanged(enabledPref);
+#endif
+            SyncSidecarPrimaryMode();
             Changed?.Invoke();
         }
 
@@ -302,7 +535,7 @@ namespace ABPlayer
             SavePreferences();
             currentCuePlan = null;
             previousCuePlan = null;
-            lastCueSignature = "";
+            InvalidateCueCache();
             Changed?.Invoke();
         }
 
@@ -313,7 +546,7 @@ namespace ABPlayer
             sizeTier = tier;
             SavePreferences();
             ApplyTextStyling();
-            lastCueSignature = "";
+            InvalidateCueCache();
             Changed?.Invoke();
         }
 
@@ -324,6 +557,381 @@ namespace ABPlayer
             plateOpacityTier = tier;
             SavePreferences();
             if (plateImage) plateImage.color = new Color(0.05f, 0.06f, 0.09f, PlateAlphas[plateOpacityTier]);
+            Changed?.Invoke();
+        }
+
+        public void SetVerticalOffsetPct(int pct)
+        {
+            int clamped = ScreenCurvatureRules.ClampSubtitleVerticalOffsetPct(pct);
+            if (verticalOffsetPct == clamped) return;
+            verticalOffsetPct = clamped;
+            SavePreferences();
+            panoPitchSettling = true;
+            Changed?.Invoke();
+        }
+
+        uint BeginPrimaryRequest()
+        {
+            if (resolveRoutine != null)
+            {
+                StopCoroutine(resolveRoutine);
+                resolveRoutine = null;
+            }
+            resolving = false;
+            resolvingSidecarPrimaryKey = "";
+            return ++primaryRequestGen;
+        }
+
+        uint BeginSecondaryRequest()
+        {
+            if (secondaryResolveRoutine != null)
+            {
+                StopCoroutine(secondaryResolveRoutine);
+                secondaryResolveRoutine = null;
+            }
+            resolvingSecondary = false;
+            return ++secondaryRequestGen;
+        }
+
+        void InvalidateCueCache()
+        {
+            hasCachedCueState = false;
+            lastPrimaryTrackRef = null;
+            lastPrimaryTrackRev = 0;
+            lastSecondaryTrackRef = null;
+            lastSecondaryTrackRev = 0;
+            lastNativeCueRef = "";
+            lastPrimaryOrdinals.Clear();
+            lastSecondaryOrdinals.Clear();
+            currentCueHasText = false;
+        }
+
+        bool ShouldUseSidecarPrimaryCSharpTrack()
+        {
+            if (!enabledPref || string.IsNullOrEmpty(defaultSidecarPrimaryKey)) return false;
+            return primaryOffsetMs != 0
+                || userPickedCustomSidecarPrimary
+                || HasSecondaryTrack
+                || !string.IsNullOrEmpty(SecondaryTrackKey);
+        }
+
+        void SyncSidecarPrimaryMode()
+        {
+            // While subtitles are disabled, keep user's target primary/secondary tracks intact
+            // without downloading or resetting back to default.
+            if (!enabledPref) return;
+            if (!hasNativeSubtitle || string.IsNullOrEmpty(defaultSidecarPrimaryKey)) return;
+
+            if (ShouldUseSidecarPrimaryCSharpTrack())
+            {
+                string targetKey = !string.IsNullOrEmpty(preferredPrimaryTrackKey)
+                    ? preferredPrimaryTrackKey
+                    : (!string.IsNullOrEmpty(primaryTrackKey) ? primaryTrackKey : defaultSidecarPrimaryKey);
+                if (activeTrack != null && activeTrack.Cues.Count > 0 &&
+                    string.Equals(loadedPrimaryTrackKey, targetKey, StringComparison.OrdinalIgnoreCase))
+                    return;
+                if (resolving && string.Equals(resolvingSidecarPrimaryKey, targetKey, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                var opt = FindTrackOption(targetKey);
+                if (opt == null || opt.SourceKind != "sidecar") return;
+                if (loadedTracksByKey.TryGetValue(opt.Key, out var cached) && cached != null && cached.Cues.Count > 0)
+                {
+                    BeginPrimaryRequest();
+                    activeTrackIsSidecarOverride = true;
+                    ApplyPrimaryTrackLoaded(cached, opt.Key, FormatSidecarSummary(opt, cached), silent: true);
+                    return;
+                }
+                uint reqGen = BeginPrimaryRequest();
+                resolvingSidecarPrimaryKey = opt.Key;
+                resolveRoutine = StartCoroutine(LoadSidecarTrackRoutine(opt, forSecondary: false, sessionGeneration, reqGen, silent: true));
+            }
+            else if (activeTrackIsSidecarOverride || !string.IsNullOrEmpty(resolvingSidecarPrimaryKey))
+            {
+                // Restore original main Media3 native single-track path cleanly.
+                BeginPrimaryRequest();
+                activeBilibiliTrackIndex = -1;
+                activeTrack = null;
+                loadedPrimaryTrackKey = "";
+                activeTrackIsSidecarOverride = false;
+                activeCues.Clear();
+                primaryTrackKey = defaultSidecarPrimaryKey;
+                preferredPrimaryTrackKey = defaultSidecarPrimaryKey;
+                nativeLiveCueText = player ? (player.CurrentNativeSubtitleText ?? "") : "";
+                int sidecarCount = boundFeed?.sourceDescriptor?.ExternalSubtitles?.Count ?? 0;
+                statusMessage = sidecarCount > 0 ? $"已加载外挂字幕 ({sidecarCount} 轨)" : "已加载外挂/内嵌字幕";
+                currentCuePlan = null;
+                previousCuePlan = null;
+                InvalidateCueCache();
+            }
+        }
+
+        public void SetPrimaryOffsetMs(int offsetMs)
+        {
+            int clamped = DualSubtitleRules.ClampOffsetMs(offsetMs);
+            if (primaryOffsetMs == clamped) return;
+            primaryOffsetMs = clamped;
+            currentCuePlan = null;
+            previousCuePlan = null;
+            InvalidateCueCache();
+            SyncSidecarPrimaryMode();
+            Changed?.Invoke();
+        }
+
+        public void AdjustPrimaryOffsetMs(int deltaMs) =>
+            SetPrimaryOffsetMs(DualSubtitleRules.StepOffsetMs(primaryOffsetMs, deltaMs));
+
+        public void ResetPrimaryOffset() => SetPrimaryOffsetMs(0);
+
+        public void SetSecondaryOffsetMs(int offsetMs)
+        {
+            int clamped = DualSubtitleRules.ClampOffsetMs(offsetMs);
+            if (secondaryOffsetMs == clamped) return;
+            secondaryOffsetMs = clamped;
+            InvalidateCueCache();
+            Changed?.Invoke();
+        }
+
+        public void AdjustSecondaryOffsetMs(int deltaMs) =>
+            SetSecondaryOffsetMs(DualSubtitleRules.StepOffsetMs(secondaryOffsetMs, deltaMs));
+
+        public void ResetSecondaryOffset() => SetSecondaryOffsetMs(0);
+
+        /// <summary>
+        /// Wave 1B persistence hook: restores per-video primary/secondary timing offsets
+        /// and optional secondary track key cleanly for the currently bound video.
+        /// </summary>
+        public void ApplyPerVideoSubtitleSettings(int primaryOffset, int secondaryOffset, string secondaryKey)
+        {
+            int nextPrimary = DualSubtitleRules.ClampOffsetMs(primaryOffset);
+            int nextSecondary = DualSubtitleRules.ClampOffsetMs(secondaryOffset);
+            bool offsetChanged = nextPrimary != primaryOffsetMs || nextSecondary != secondaryOffsetMs;
+            primaryOffsetMs = nextPrimary;
+            secondaryOffsetMs = nextSecondary;
+            if (offsetChanged)
+            {
+                currentCuePlan = null;
+                previousCuePlan = null;
+                InvalidateCueCache();
+            }
+            string normalizedSecondary = DualSubtitleRules.NormalizeTrackKey(secondaryKey);
+            bool trackChanged = !string.Equals(SecondaryTrackKey, normalizedSecondary, StringComparison.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(normalizedSecondary))
+            {
+                ClearSecondaryTrack();
+            }
+            else
+            {
+                SelectSecondaryTrack(normalizedSecondary, silent: true);
+            }
+            SyncSidecarPrimaryMode();
+            if (offsetChanged && !trackChanged) Changed?.Invoke();
+        }
+
+        public void ClearSecondaryTrack()
+        {
+            bool hadState = resolvingSecondary || secondaryTrack != null ||
+                !string.IsNullOrEmpty(secondaryTrackKey) || !string.IsNullOrEmpty(pendingSecondaryTrackKey);
+            BeginSecondaryRequest();
+            secondaryTrack = null;
+            secondaryCues.Clear();
+            secondaryTrackKey = "";
+            pendingSecondaryTrackKey = "";
+            currentFrameHasSecondaryTrackText = false;
+            InvalidateCueCache();
+            SyncSidecarPrimaryMode();
+            if (hadState) Changed?.Invoke();
+        }
+
+        public void SelectPrimaryTrack(string trackKey)
+        {
+            string normalized = DualSubtitleRules.NormalizeTrackKey(trackKey);
+            if (string.IsNullOrEmpty(normalized)) return;
+            var opt = FindTrackOption(normalized);
+            if (opt == null) return;
+
+            if (opt.SourceKind == "bilibili")
+            {
+                SelectBilibiliTrack(opt.SourceIndex);
+                return;
+            }
+
+            if (opt.SourceKind == "sidecar")
+            {
+                if (!enabledPref)
+                {
+                    enabledPref = true;
+                    SavePreferences();
+#if ABPLAYER_PICO
+                    offlineAsr?.OnGlobalSubtitlesEnabledChanged(true);
+#endif
+                }
+                bool pickingCustom = !string.IsNullOrEmpty(defaultSidecarPrimaryKey) &&
+                    !string.Equals(opt.Key, defaultSidecarPrimaryKey, StringComparison.OrdinalIgnoreCase);
+                userPickedCustomSidecarPrimary = pickingCustom;
+
+                var decision = DualSubtitleRules.SelectPrimary(primaryTrackKey, secondaryTrackKey, opt.Key);
+                preferredPrimaryTrackKey = decision.PrimaryTrackKey;
+
+                if (!userPickedCustomSidecarPrimary && !ShouldUseSidecarPrimaryCSharpTrack())
+                {
+#if ABPLAYER_PICO
+                    bool wasOfflineAsr = activeTrackIsOfflineAsr || IsOfflineAsrActive;
+                    activeTrackIsOfflineAsr = false;
+                    ClearSavedPreAsrPrimary();
+                    offlineAsr?.OnExternalPrimaryTrackSelected();
+#endif
+                    primaryTrackKey = decision.PrimaryTrackKey;
+                    if (decision.SecondaryClearedDueToConflict)
+                        ClearSecondaryTrack();
+#if ABPLAYER_PICO
+                    if (wasOfflineAsr)
+                    {
+                        BeginPrimaryRequest();
+                        activeBilibiliTrackIndex = -1;
+                        activeTrack = null;
+                        loadedPrimaryTrackKey = "";
+                        activeTrackIsSidecarOverride = false;
+                        activeCues.Clear();
+                        nativeLiveCueText = player ? (player.CurrentNativeSubtitleText ?? "") : "";
+                        int sidecarCount = boundFeed?.sourceDescriptor?.ExternalSubtitles?.Count ?? 0;
+                        statusMessage = sidecarCount > 0 ? $"已加载外挂字幕 ({sidecarCount} 轨)" : "已加载外挂/内嵌字幕";
+                        currentCuePlan = null;
+                        previousCuePlan = null;
+                        InvalidateCueCache();
+                    }
+#endif
+                    SyncSidecarPrimaryMode();
+                    Changed?.Invoke();
+                    return;
+                }
+
+                if (loadedTracksByKey.TryGetValue(opt.Key, out var cached) && cached != null && cached.Cues.Count > 0)
+                {
+                    BeginPrimaryRequest();
+                    activeTrackIsSidecarOverride = true;
+                    ApplyPrimaryTrackLoaded(cached, opt.Key, FormatSidecarSummary(opt, cached), silent: false);
+                    return;
+                }
+#if ABPLAYER_PICO
+                // Stop ASR BEFORE launching async sidecar load so a late first ASR cue cannot cancel resolveRoutine,
+                // and restore the pre-ASR track cleanly so async failure never leaves zombie ASR cues (P1-B).
+                if (activeTrackIsOfflineAsr)
+                {
+                    offlineAsr?.DisableOfflineAsr(restoreFallback: true);
+                    userPickedCustomSidecarPrimary = pickingCustom;
+                    preferredPrimaryTrackKey = decision.PrimaryTrackKey;
+                }
+                else if (IsOfflineAsrActive)
+                {
+                    offlineAsr?.OnExternalPrimaryTrackSelected();
+                }
+#endif
+                uint reqGen = BeginPrimaryRequest();
+                resolvingSidecarPrimaryKey = opt.Key;
+                resolveRoutine = StartCoroutine(LoadSidecarTrackRoutine(opt, forSecondary: false, sessionGeneration, reqGen, silent: false));
+            }
+        }
+
+        public void SelectSecondaryTrack(string trackKey, bool silent = false)
+        {
+            string normalized = DualSubtitleRules.NormalizeTrackKey(trackKey);
+            if (string.IsNullOrEmpty(normalized))
+            {
+                ClearSecondaryTrack();
+                return;
+            }
+
+            var decision = DualSubtitleRules.SelectSecondary(primaryTrackKey, secondaryTrackKey, normalized);
+            if (decision.RejectedDuplicate)
+            {
+                if (!silent) feedbackSink?.Invoke("副字幕不能与主字幕相同");
+                Changed?.Invoke();
+                return;
+            }
+
+            var opt = FindTrackOption(normalized);
+            if (opt == null)
+            {
+                // Defer application until track options finish resolving (e.g., PerVideoSettingsStore restore right after BindFeed).
+                BeginSecondaryRequest();
+                pendingSecondaryTrackKey = normalized;
+                Changed?.Invoke();
+                return;
+            }
+
+            if (string.Equals(secondaryTrackKey, opt.Key, StringComparison.OrdinalIgnoreCase) &&
+                secondaryTrack != null && secondaryTrack.Cues.Count > 0)
+            {
+                BeginSecondaryRequest();
+                pendingSecondaryTrackKey = "";
+                if (!enabledPref && !silent) SetEnabled(true);
+                SyncSidecarPrimaryMode();
+                Changed?.Invoke();
+                return;
+            }
+
+            pendingSecondaryTrackKey = "";
+            if (!enabledPref && !silent)
+            {
+                enabledPref = true;
+                SavePreferences();
+#if ABPLAYER_PICO
+                offlineAsr?.OnGlobalSubtitlesEnabledChanged(true);
+#endif
+            }
+
+            if (loadedTracksByKey.TryGetValue(opt.Key, out var cached) && cached != null && cached.Cues.Count > 0)
+            {
+                BeginSecondaryRequest();
+                ApplySecondaryTrackLoaded(cached, opt.Key, opt.Label, silent);
+                SyncSidecarPrimaryMode();
+                return;
+            }
+
+            uint reqGen = BeginSecondaryRequest();
+            int gen = sessionGeneration;
+            if (opt.SourceKind == "bilibili")
+            {
+                var bili = PlayerApp.GetNetworkManager()?.Catalog?.Bilibili;
+                if (bili == null)
+                {
+                    if (!silent) feedbackSink?.Invoke("B站字幕客户端不可用");
+                    Changed?.Invoke();
+                    return;
+                }
+                secondaryResolveRoutine = StartCoroutine(DownloadBilibiliSecondaryTrackRoutine(bili, opt, gen, reqGen, silent));
+            }
+            else if (opt.SourceKind == "sidecar")
+            {
+                secondaryResolveRoutine = StartCoroutine(LoadSidecarTrackRoutine(opt, forSecondary: true, gen, reqGen, silent));
+            }
+        }
+
+        /// <summary>Loads an in-memory secondary subtitle track directly (useful for verification and offline previews).</summary>
+        public void LoadSecondaryTrackForTesting(SubtitleTrack track, string trackKey = "test:secondary")
+        {
+            BeginSecondaryRequest();
+            pendingSecondaryTrackKey = "";
+            if (track == null || track.Cues.Count == 0)
+            {
+                secondaryTrack = null;
+                secondaryTrackKey = "";
+                secondaryCues.Clear();
+                currentFrameHasSecondaryTrackText = false;
+            }
+            else
+            {
+                string key = DualSubtitleRules.NormalizeTrackKey(trackKey);
+                if (string.IsNullOrEmpty(key)) key = "test:secondary";
+                var decision = DualSubtitleRules.SelectSecondary(primaryTrackKey, secondaryTrackKey, key);
+                if (decision.RejectedDuplicate) return;
+                secondaryTrack = track;
+                secondaryTrackKey = decision.SecondaryTrackKey;
+                loadedTracksByKey[secondaryTrackKey] = track;
+            }
+            InvalidateCueCache();
+            SyncSidecarPrimaryMode();
             Changed?.Invoke();
         }
 
@@ -399,6 +1007,8 @@ namespace ABPlayer
             return cid > 0 && (!string.IsNullOrEmpty(bvid) || aid > 0);
         }
 
+        public bool IsBindingFeed { get; private set; }
+
         public void BindFeed(Feed feed)
         {
             string nextUri = ComputeSourceUri(feed);
@@ -407,6 +1017,22 @@ namespace ABPlayer
                 return;
             if (feed != null && string.Equals(nextKey, currentBindingKey, StringComparison.Ordinal))
                 return;
+
+            IsBindingFeed = true;
+            try
+            {
+                BindFeedCore(feed, nextUri, nextKey);
+            }
+            finally
+            {
+                IsBindingFeed = false;
+            }
+            if (feed != null)
+                PlaybackControlsController.Instance?.RestoreSubtitleSettingsForBoundFeed(this);
+        }
+
+        void BindFeedCore(Feed feed, string nextUri, string nextKey)
+        {
 
             CancelActiveRoutines();
             sessionGeneration++;
@@ -417,14 +1043,36 @@ namespace ABPlayer
             boundBiliAid = 0L;
             boundBiliCid = 0L;
             availableBilibiliTracks.Clear();
+            bilibiliTrackKeys.Clear();
             activeBilibiliTrackIndex = -1;
+            availableTrackOptions.Clear();
+            loadedTracksByKey.Clear();
+            primaryTrackKey = "";
+            preferredPrimaryTrackKey = "";
+            loadedPrimaryTrackKey = "";
+            defaultSidecarPrimaryKey = "";
+            resolvingSidecarPrimaryKey = "";
+            userPickedCustomSidecarPrimary = false;
+            activeTrackIsSidecarOverride = false;
+#if ABPLAYER_PICO
+            activeTrackIsOfflineAsr = false;
+            ClearSavedPreAsrPrimary();
+#endif
+            secondaryTrackKey = "";
+            pendingSecondaryTrackKey = "";
+            primaryOffsetMs = 0;
+            secondaryOffsetMs = 0;
             activeTrack = null;
+            secondaryTrack = null;
             activeCues.Clear();
+            secondaryCues.Clear();
             nativeLiveCueText = "";
             hasNativeSubtitle = false;
             currentCuePlan = null;
             previousCuePlan = null;
-            lastCueSignature = "";
+            InvalidateCueCache();
+            currentFrameIsDualRendered = false;
+            currentFrameHasSecondaryTrackText = false;
             lastPtsMs = -1;
             ResetPanoAnchor();
             activeJobId = "";
@@ -433,10 +1081,15 @@ namespace ABPlayer
 
             if (feed == null)
             {
+#if ABPLAYER_PICO
+                offlineAsr?.BindMedia(null, "");
+#endif
                 statusMessage = "等待播放视频";
                 Changed?.Invoke();
                 return;
             }
+
+            RebuildAvailableTrackOptions(applyPending: false);
 
             int sidecarCount = feed.sourceDescriptor?.ExternalSubtitles?.Count ?? 0;
             if (sidecarCount > 0 || (player && player.HasNativeSubtitleTrack))
@@ -444,6 +1097,17 @@ namespace ABPlayer
                 hasNativeSubtitle = true;
                 nativeLiveCueText = player ? (player.CurrentNativeSubtitleText ?? "") : "";
                 statusMessage = sidecarCount > 0 ? $"已加载外挂字幕 ({sidecarCount} 轨)" : "已加载外挂/内嵌字幕";
+                // Preserve exact main Media3 native single-track path by default; only materialize C# sidecar
+                // when user enables a secondary track, non-zero offset, or switches to another sidecar track.
+                if (availableTrackOptions.Count > 0 && availableTrackOptions[0].SourceKind == "sidecar")
+                {
+                    defaultSidecarPrimaryKey = availableTrackOptions[0].Key;
+                    primaryTrackKey = defaultSidecarPrimaryKey;
+                    preferredPrimaryTrackKey = defaultSidecarPrimaryKey;
+                }
+#if ABPLAYER_PICO
+                offlineAsr?.BindMedia(feed, nextUri);
+#endif
                 Changed?.Invoke();
                 return;
             }
@@ -455,6 +1119,9 @@ namespace ABPlayer
                 statusMessage = feed.avmMovieId > 0
                     ? "正在解析片源…"
                     : (feed.isExternalLaunch ? "当前外播未附带外挂字幕" : "当前片源不支持远程字幕检索");
+#if ABPLAYER_PICO
+                offlineAsr?.BindMedia(feed, nextUri);
+#endif
                 Changed?.Invoke();
                 return;
             }
@@ -462,10 +1129,21 @@ namespace ABPlayer
             if (!HasBilibiliIdentity && !CanUseRemoteSubtitles)
             {
                 statusMessage = "未连接PC 3D 转换（仅支持外挂/内嵌字幕）";
+#if ABPLAYER_PICO
+                offlineAsr?.BindMedia(feed, nextUri);
+#endif
                 Changed?.Invoke();
                 return;
             }
 
+#if ABPLAYER_PICO
+            offlineAsr?.BindMedia(feed, nextUri);
+            if (offlineAsr != null && offlineAsr.IsActiveOrPending)
+            {
+                Changed?.Invoke();
+                return;
+            }
+#endif
             if (enabledPref)
             {
                 ResolveNow(silent: true);
@@ -482,11 +1160,25 @@ namespace ABPlayer
         {
             CancelActiveRoutines();
             sessionGeneration++;
+            activeBilibiliTrackIndex = -1;
             activeTrack = track;
+            activeTrackIsSidecarOverride = false;
+            primaryTrackKey = track != null ? (!string.IsNullOrEmpty(track.Id) ? "test:" + track.Id : "test:primary") : "";
+            preferredPrimaryTrackKey = primaryTrackKey;
+            loadedPrimaryTrackKey = primaryTrackKey;
+            var resolved = DualSubtitleRules.ResolveSelection(primaryTrackKey, secondaryTrackKey);
+            if (resolved.SecondaryClearedDueToConflict)
+            {
+                BeginSecondaryRequest();
+                secondaryTrack = null;
+                secondaryTrackKey = "";
+                secondaryCues.Clear();
+                currentFrameHasSecondaryTrackText = false;
+            }
             activeCues.Clear();
             currentCuePlan = null;
             previousCuePlan = null;
-            lastCueSignature = "";
+            InvalidateCueCache();
             lastPtsMs = -1;
             statusMessage = label ?? "";
             Changed?.Invoke();
@@ -499,9 +1191,9 @@ namespace ABPlayer
                 var bili = PlayerApp.GetNetworkManager()?.Catalog?.Bilibili;
                 if (bili != null)
                 {
-                    if (resolveRoutine != null) StopCoroutine(resolveRoutine);
+                    uint reqGen = BeginPrimaryRequest();
                     int biliGen = sessionGeneration;
-                    resolveRoutine = StartCoroutine(ResolveBilibiliThenFallbackRoutine(bili, biliGen, silent));
+                    resolveRoutine = StartCoroutine(ResolveBilibiliThenFallbackRoutine(bili, biliGen, reqGen, silent));
                     return;
                 }
             }
@@ -527,29 +1219,61 @@ namespace ABPlayer
                 Changed?.Invoke();
                 return;
             }
-            if (resolveRoutine != null) StopCoroutine(resolveRoutine);
+            uint spatialReqGen = BeginPrimaryRequest();
             int gen = sessionGeneration;
-            resolveRoutine = StartCoroutine(ResolveRoutine(spatial, currentSourceUri, gen, silent));
+            resolveRoutine = StartCoroutine(ResolveRoutine(spatial, currentSourceUri, gen, spatialReqGen, silent));
         }
 
         public void SelectBilibiliTrack(int index)
         {
             if (index < 0 || index >= availableBilibiliTracks.Count) return;
+            var option = availableBilibiliTracks[index];
+            string key = GetBilibiliTrackKey(index);
             if (index == activeBilibiliTrackIndex && activeTrack != null && activeTrack.Cues.Count > 0)
             {
+#if ABPLAYER_PICO
+                if (activeTrackIsOfflineAsr || IsOfflineAsrActive)
+                {
+                    activeTrackIsOfflineAsr = false;
+                    ClearSavedPreAsrPrimary();
+                    offlineAsr?.OnExternalPrimaryTrackSelected();
+                }
+#endif
+                BeginPrimaryRequest();
                 if (!enabledPref) SetEnabled(true);
                 return;
             }
-            var bili = PlayerApp.GetNetworkManager()?.Catalog?.Bilibili;
-            if (bili == null) return;
             if (!enabledPref)
             {
                 enabledPref = true;
                 SavePreferences();
+#if ABPLAYER_PICO
+                offlineAsr?.OnGlobalSubtitlesEnabledChanged(true);
+#endif
             }
-            if (resolveRoutine != null) StopCoroutine(resolveRoutine);
+            if (loadedTracksByKey.TryGetValue(key, out var cached) && cached != null && cached.Cues.Count > 0)
+            {
+                BeginPrimaryRequest();
+                activeBilibiliTrackIndex = index;
+                activeTrackIsSidecarOverride = false;
+                string optLabel = !string.IsNullOrWhiteSpace(option.Label) ? option.Label.Trim() : LanguageLabel(option.Language);
+                string kind = option.IsAi ? "B站 AI 字幕" : "B站官方字幕";
+                ApplyPrimaryTrackLoaded(cached, key, $"已加载 · {optLabel}（{kind} · {cached.Cues.Count} 句）", silent: false, "已加载字幕：" + optLabel, isBilibiliPrimary: true);
+                return;
+            }
+            var bili = PlayerApp.GetNetworkManager()?.Catalog?.Bilibili;
+            if (bili == null) return;
+#if ABPLAYER_PICO
+            // Stop ASR BEFORE launching async Bilibili download so a late first ASR cue cannot cancel resolveRoutine,
+            // and restore pre-ASR primary track cleanly so download failure never leaves zombie ASR cues (P1-B).
+            if (activeTrackIsOfflineAsr)
+                offlineAsr?.DisableOfflineAsr(restoreFallback: true);
+            else if (IsOfflineAsrActive)
+                offlineAsr?.OnExternalPrimaryTrackSelected();
+#endif
+            uint reqGen = BeginPrimaryRequest();
             int gen = sessionGeneration;
-            resolveRoutine = StartCoroutine(DownloadBilibiliTrackRoutine(bili, index, gen, silent: false));
+            resolveRoutine = StartCoroutine(DownloadBilibiliTrackRoutine(bili, index, gen, reqGen, silent: false));
         }
 
         static int BilibiliLanguagePriority(PlaybackSubtitleOption opt)
@@ -586,7 +1310,7 @@ namespace ABPlayer
             return bestIdx;
         }
 
-        IEnumerator ResolveBilibiliThenFallbackRoutine(BilibiliClient bili, int gen, bool silent)
+        IEnumerator ResolveBilibiliThenFallbackRoutine(BilibiliClient bili, int gen, uint reqGen, bool silent)
         {
             resolving = true;
             statusMessage = "正在获取 B站字幕…";
@@ -601,10 +1325,22 @@ namespace ABPlayer
             else
             {
                 yield return bili.FetchPlayerSubtitles(boundBiliBvid, boundBiliAid, boundBiliCid, list => tracks = list);
-                if (gen != sessionGeneration) yield break;
+                if (gen != sessionGeneration || reqGen != primaryRequestGen) yield break;
             }
 
+            // Invalidate any in-flight Bilibili secondary download and positional bili:* cache keys before rebuilding list.
+            BeginSecondaryRequest();
+            var staleBiliKeys = new List<string>();
+            foreach (var kv in loadedTracksByKey)
+            {
+                if (kv.Key != null && kv.Key.StartsWith("bili:", StringComparison.OrdinalIgnoreCase))
+                    staleBiliKeys.Add(kv.Key);
+            }
+            for (int i = 0; i < staleBiliKeys.Count; i++)
+                loadedTracksByKey.Remove(staleBiliKeys[i]);
+
             availableBilibiliTracks.Clear();
+            bilibiliTrackKeys.Clear();
             activeBilibiliTrackIndex = -1;
             if (tracks != null && tracks.Count > 0)
             {
@@ -620,14 +1356,15 @@ namespace ABPlayer
                     boundFeed.sourceDescriptor.PlatformSubtitles.AddRange(availableBilibiliTracks);
                 }
             }
+            RebuildAvailableTrackOptions(applyPending: availableBilibiliTracks.Count == 0);
 
             if (availableBilibiliTracks.Count > 0)
             {
                 int bestIdx = PickPreferredBilibiliSubtitleIndex(availableBilibiliTracks);
                 if (bestIdx >= 0)
                 {
-                    yield return DownloadBilibiliTrackRoutine(bili, bestIdx, gen, silent);
-                    if (gen != sessionGeneration) yield break;
+                    yield return DownloadBilibiliTrackRoutine(bili, bestIdx, gen, reqGen, silent);
+                    if (gen != sessionGeneration || reqGen != primaryRequestGen) yield break;
                     if (activeTrack != null && activeTrack.Cues.Count > 0)
                         yield break;
                 }
@@ -639,7 +1376,7 @@ namespace ABPlayer
                 var spatial = PlayerApp.GetNetworkManager()?.Catalog?.Spatial;
                 if (spatial != null)
                 {
-                    yield return ResolveRoutine(spatial, currentSourceUri, gen, silent);
+                    yield return ResolveRoutine(spatial, currentSourceUri, gen, reqGen, silent);
                     yield break;
                 }
             }
@@ -652,16 +1389,20 @@ namespace ABPlayer
             Changed?.Invoke();
         }
 
-        IEnumerator DownloadBilibiliTrackRoutine(BilibiliClient bili, int index, int gen, bool silent)
+        IEnumerator DownloadBilibiliTrackRoutine(BilibiliClient bili, int index, int gen, uint reqGen, bool silent)
         {
             if (index < 0 || index >= availableBilibiliTracks.Count)
             {
-                resolving = false;
-                Changed?.Invoke();
+                if (gen == sessionGeneration && reqGen == primaryRequestGen)
+                {
+                    resolving = false;
+                    Changed?.Invoke();
+                }
                 yield break;
             }
 
             var option = availableBilibiliTracks[index];
+            string capturedKey = GetBilibiliTrackKey(index);
             resolving = true;
             statusMessage = "正在加载 B站字幕…";
             Changed?.Invoke();
@@ -669,7 +1410,7 @@ namespace ABPlayer
             SubtitleTrack track = null;
             string error = null;
             yield return bili.DownloadBilibiliSubtitleTrack(option, (t, e) => { track = t; error = e; });
-            if (gen != sessionGeneration) yield break;
+            if (gen != sessionGeneration || reqGen != primaryRequestGen) yield break;
 
             resolving = false;
             if (track == null || track.Cues.Count == 0)
@@ -681,18 +1422,384 @@ namespace ABPlayer
             }
 
             activeBilibiliTrackIndex = index;
-            activeTrack = track;
-            currentCuePlan = null;
-            previousCuePlan = null;
-            lastCueSignature = "";
+            activeTrackIsSidecarOverride = false;
+            loadedTracksByKey[capturedKey] = track;
             string optLabel = !string.IsNullOrWhiteSpace(option.Label) ? option.Label.Trim() : LanguageLabel(option.Language);
             string kind = option.IsAi ? "B站 AI 字幕" : "B站官方字幕";
-            statusMessage = $"已加载 · {optLabel}（{kind} · {track.Cues.Count} 句）";
-            if (!silent) feedbackSink?.Invoke("已加载字幕：" + optLabel);
+            ApplyPrimaryTrackLoaded(track, capturedKey, $"已加载 · {optLabel}（{kind} · {track.Cues.Count} 句）", silent, "已加载字幕：" + optLabel, isBilibiliPrimary: true);
+        }
+
+        string GetBilibiliTrackKey(int index)
+        {
+            if (index >= 0 && index < bilibiliTrackKeys.Count && !string.IsNullOrEmpty(bilibiliTrackKeys[index]))
+                return bilibiliTrackKeys[index];
+            if (index >= 0 && index < availableBilibiliTracks.Count)
+            {
+                var opt = availableBilibiliTracks[index];
+                return DualSubtitleRules.BuildBilibiliTrackKey(opt?.Id, opt?.Language, index);
+            }
+            return "";
+        }
+
+        void ApplyPrimaryTrackLoaded(SubtitleTrack track, string trackKey, string summary, bool silent, string toast = null, bool isBilibiliPrimary = false)
+        {
+#if ABPLAYER_PICO
+            if (!string.Equals(trackKey, "asr:offline", StringComparison.OrdinalIgnoreCase) &&
+                (activeTrackIsOfflineAsr || IsOfflineAsrActive))
+            {
+                activeTrackIsOfflineAsr = false;
+                ClearSavedPreAsrPrimary();
+                offlineAsr?.OnExternalPrimaryTrackSelected();
+            }
+#endif
+            if (!isBilibiliPrimary) activeBilibiliTrackIndex = -1;
+            activeTrack = track;
+            var decision = DualSubtitleRules.SelectPrimary(primaryTrackKey, secondaryTrackKey, trackKey);
+            primaryTrackKey = decision.PrimaryTrackKey;
+            preferredPrimaryTrackKey = decision.PrimaryTrackKey;
+            loadedPrimaryTrackKey = decision.PrimaryTrackKey;
+            if (decision.SecondaryClearedDueToConflict)
+            {
+                BeginSecondaryRequest();
+                secondaryTrack = null;
+                secondaryTrackKey = "";
+                secondaryCues.Clear();
+                currentFrameHasSecondaryTrackText = false;
+            }
+            currentCuePlan = null;
+            previousCuePlan = null;
+            InvalidateCueCache();
+            statusMessage = summary ?? "";
+            if (!silent && !string.IsNullOrEmpty(toast)) feedbackSink?.Invoke(toast);
+            TryApplyPendingSecondaryTrack();
             Changed?.Invoke();
         }
 
-        IEnumerator ResolveRoutine(SpatialClient spatial, string uri, int gen, bool silent)
+        void ApplySecondaryTrackLoaded(SubtitleTrack track, string trackKey, string label, bool silent)
+        {
+            var decision = DualSubtitleRules.SelectSecondary(primaryTrackKey, secondaryTrackKey, trackKey);
+            if (decision.RejectedDuplicate)
+            {
+                if (!silent) feedbackSink?.Invoke("副字幕不能与主字幕相同");
+                Changed?.Invoke();
+                return;
+            }
+            secondaryTrack = track;
+            secondaryTrackKey = decision.SecondaryTrackKey;
+            pendingSecondaryTrackKey = "";
+            InvalidateCueCache();
+            if (!silent)
+            {
+                string display = string.IsNullOrWhiteSpace(label) ? LanguageLabel(track.Language) : label.Trim();
+                feedbackSink?.Invoke("已开启副字幕：" + display);
+            }
+            Changed?.Invoke();
+        }
+
+        void RebuildAvailableTrackOptions(bool applyPending = true)
+        {
+            availableTrackOptions.Clear();
+            bilibiliTrackKeys.Clear();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < availableBilibiliTracks.Count; i++)
+            {
+                var opt = availableBilibiliTracks[i];
+                if (opt == null || string.IsNullOrWhiteSpace(opt.Url))
+                {
+                    bilibiliTrackKeys.Add("");
+                    continue;
+                }
+                string key = DualSubtitleRules.BuildBilibiliTrackKey(opt.Id, opt.Language, i);
+                if (!seen.Add(key)) key = key + "#" + i;
+                bilibiliTrackKeys.Add(key);
+                string label = !string.IsNullOrWhiteSpace(opt.Label) ? opt.Label.Trim() : LanguageLabel(opt.Language);
+                availableTrackOptions.Add(new SubtitleTrackOption
+                {
+                    Key = key,
+                    Label = label,
+                    Language = opt.Language ?? "",
+                    SourceKind = "bilibili",
+                    SourceIndex = i
+                });
+            }
+
+            var externals = boundFeed?.sourceDescriptor?.ExternalSubtitles;
+            if (externals != null)
+            {
+                for (int i = 0; i < externals.Count; i++)
+                {
+                    var spec = externals[i];
+                    if (spec == null || string.IsNullOrWhiteSpace(spec.Uri)) continue;
+                    if (DeviceFolderRules.IsContentUri(spec.Uri)) continue;
+                    if (!DualSubtitleRules.IsSupportedTextSubtitle(spec.Uri, spec.MimeType)) continue;
+                    string key = DualSubtitleRules.BuildExternalTrackKey(spec.Uri, spec.Label, spec.Language, i);
+                    if (!seen.Add(key)) key = key + "#" + i;
+                    string label = FormatExternalTrackLabel(spec, i);
+                    availableTrackOptions.Add(new SubtitleTrackOption
+                    {
+                        Key = key,
+                        Label = label,
+                        Language = spec.Language ?? "",
+                        SourceKind = "sidecar",
+                        SourceIndex = i
+                    });
+                }
+            }
+
+            if (applyPending) TryApplyPendingSecondaryTrack();
+        }
+
+        void TryApplyPendingSecondaryTrack()
+        {
+            if (string.IsNullOrEmpty(pendingSecondaryTrackKey)) return;
+            var opt = FindTrackOption(pendingSecondaryTrackKey);
+            if (opt == null) return;
+            string pending = pendingSecondaryTrackKey;
+            pendingSecondaryTrackKey = "";
+            SelectSecondaryTrack(pending, silent: true);
+        }
+
+        SubtitleTrackOption FindTrackOption(string trackKey)
+        {
+            if (string.IsNullOrEmpty(trackKey)) return null;
+            for (int i = 0; i < availableTrackOptions.Count; i++)
+            {
+                if (string.Equals(availableTrackOptions[i].Key, trackKey, StringComparison.OrdinalIgnoreCase))
+                    return availableTrackOptions[i];
+            }
+            return null;
+        }
+
+        static string FormatExternalTrackLabel(ExternalSubtitleSpec spec, int index)
+        {
+            if (!string.IsNullOrWhiteSpace(spec.Label)) return spec.Label.Trim();
+            if (!string.IsNullOrWhiteSpace(spec.Language)) return LanguageLabel(spec.Language);
+            string local = DeviceFolderRules.ExtractLocalFilePath(spec.Uri);
+            if (!string.IsNullOrEmpty(local))
+            {
+                string stem = Path.GetFileNameWithoutExtension(local);
+                if (!string.IsNullOrWhiteSpace(stem)) return stem;
+            }
+            return "外挂字幕 " + (index + 1);
+        }
+
+        static string FormatSidecarSummary(SubtitleTrackOption opt, SubtitleTrack track)
+        {
+            string label = opt != null && !string.IsNullOrWhiteSpace(opt.Label) ? opt.Label.Trim() : "外挂字幕";
+            return $"已加载 · {label}（外挂字幕 · {track.Cues.Count} 句）";
+        }
+
+        string ResolveAuthorizedHeaderOrigin()
+        {
+            var desc = boundFeed?.sourceDescriptor;
+            string scopeOrigin = desc?.VideoTrack?.HeaderScopeOrigin ?? "";
+            if (string.IsNullOrWhiteSpace(scopeOrigin) && desc?.DurlSegments != null && desc.DurlSegments.Count > 0)
+                scopeOrigin = desc.DurlSegments[0]?.HeaderScopeOrigin ?? "";
+
+            string primaryVideoUrl = "";
+            if (desc?.VideoTrack?.Urls != null)
+            {
+                for (int i = 0; i < desc.VideoTrack.Urls.Count; i++)
+                {
+                    string u = desc.VideoTrack.Urls[i];
+                    if (!string.IsNullOrWhiteSpace(u) &&
+                        (u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                         u.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        primaryVideoUrl = u;
+                        break;
+                    }
+                }
+            }
+            if (string.IsNullOrEmpty(primaryVideoUrl) && desc?.DurlSegments != null &&
+                desc.DurlSegments.Count > 0 && desc.DurlSegments[0]?.Urls != null)
+            {
+                for (int i = 0; i < desc.DurlSegments[0].Urls.Count; i++)
+                {
+                    string u = desc.DurlSegments[0].Urls[i];
+                    if (!string.IsNullOrWhiteSpace(u) &&
+                        (u.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                         u.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        primaryVideoUrl = u;
+                        break;
+                    }
+                }
+            }
+            return DualSubtitleRules.ResolveAuthorizedHeaderOrigin(scopeOrigin, primaryVideoUrl, boundFeed?.catalogMedia?.Uri ?? "");
+        }
+
+        IEnumerator DownloadBilibiliSecondaryTrackRoutine(BilibiliClient bili, SubtitleTrackOption option, int gen, uint reqGen, bool silent)
+        {
+            if (option == null || option.SourceIndex < 0 || option.SourceIndex >= availableBilibiliTracks.Count)
+                yield break;
+
+            string capturedKey = option.Key;
+            string capturedLabel = option.Label;
+            var capturedTrack = availableBilibiliTracks[option.SourceIndex];
+            if (capturedTrack == null) yield break;
+
+            resolvingSecondary = true;
+            Changed?.Invoke();
+
+            SubtitleTrack track = null;
+            string error = null;
+            yield return bili.DownloadBilibiliSubtitleTrack(capturedTrack, (t, e) => { track = t; error = e; });
+            if (gen != sessionGeneration || reqGen != secondaryRequestGen) yield break;
+
+            resolvingSecondary = false;
+            if (track == null || track.Cues.Count == 0)
+            {
+                if (!silent) feedbackSink?.Invoke(string.IsNullOrEmpty(error) ? "副字幕下载失败" : error);
+                Changed?.Invoke();
+                yield break;
+            }
+
+            // Never re-index into the rebuilt Bilibili list by stale SourceIndex after a refresh;
+            // verify the captured key still exists in current options or discard gracefully.
+            var currentOpt = FindTrackOption(capturedKey);
+            if (currentOpt == null)
+            {
+                Changed?.Invoke();
+                yield break;
+            }
+
+            loadedTracksByKey[capturedKey] = track;
+            ApplySecondaryTrackLoaded(track, capturedKey, !string.IsNullOrWhiteSpace(currentOpt.Label) ? currentOpt.Label : capturedLabel, silent);
+            SyncSidecarPrimaryMode();
+        }
+
+        IEnumerator LoadSidecarTrackRoutine(SubtitleTrackOption option, bool forSecondary, int gen, uint reqGen, bool silent)
+        {
+            var externals = boundFeed?.sourceDescriptor?.ExternalSubtitles;
+            if (option == null || externals == null || option.SourceIndex < 0 || option.SourceIndex >= externals.Count)
+                yield break;
+
+            var spec = externals[option.SourceIndex];
+            if (spec == null || string.IsNullOrWhiteSpace(spec.Uri)) yield break;
+
+            if (forSecondary) resolvingSecondary = true;
+            else resolving = true;
+            Changed?.Invoke();
+
+            string rawText = null;
+            string localPath = DeviceFolderRules.ExtractLocalFilePath(spec.Uri);
+            if (!string.IsNullOrEmpty(localPath))
+            {
+                try
+                {
+                    if (File.Exists(localPath))
+                    {
+                        var info = new FileInfo(localPath);
+                        if (info.Length > 0 && info.Length <= DualSubtitleRules.MaxSubtitleBytes)
+                            rawText = DecodeSubtitleBytes(File.ReadAllBytes(localPath));
+                    }
+                }
+                catch { }
+            }
+            else if (spec.Uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                     spec.Uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                using var req = UnityWebRequest.Get(spec.Uri);
+                req.timeout = 10;
+                string authorizedOrigin = ResolveAuthorizedHeaderOrigin();
+                bool hasAuth = false;
+                if (spec.Headers != null)
+                {
+                    foreach (var kv in spec.Headers)
+                    {
+                        if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value == null) continue;
+                        string headerKey = kv.Key.Trim();
+                        if (PlaybackSourceDescriptor.IsForbiddenHeader(headerKey)) continue;
+                        if (DualSubtitleRules.IsSensitiveSubtitleAuthHeader(headerKey)) hasAuth = true;
+                        if (!DualSubtitleRules.ShouldAttachSubtitleHeader(spec.Uri, authorizedOrigin, headerKey)) continue;
+                        req.SetRequestHeader(headerKey, kv.Value);
+                    }
+                }
+                if (hasAuth) req.redirectLimit = 0;
+
+                var op = req.SendWebRequest();
+                bool exceeded = false;
+                while (!op.isDone)
+                {
+                    if (req.downloadedBytes > (ulong)DualSubtitleRules.MaxSubtitleBytes)
+                    {
+                        exceeded = true;
+                        req.Abort();
+                        break;
+                    }
+                    yield return null;
+                }
+                bool staleAfterNet = gen != sessionGeneration || (forSecondary ? reqGen != secondaryRequestGen : reqGen != primaryRequestGen);
+                if (staleAfterNet) yield break;
+
+                if (!exceeded && req.downloadedBytes > (ulong)DualSubtitleRules.MaxSubtitleBytes)
+                    exceeded = true;
+
+                if (!exceeded && req.result == UnityWebRequest.Result.Success)
+                {
+                    byte[] data = req.downloadHandler?.data;
+                    if (data != null && data.Length > 0 && data.Length <= DualSubtitleRules.MaxSubtitleBytes)
+                        rawText = DecodeSubtitleBytes(data);
+                }
+            }
+
+            bool stale = gen != sessionGeneration || (forSecondary ? reqGen != secondaryRequestGen : reqGen != primaryRequestGen);
+            if (stale) yield break;
+
+            if (forSecondary) resolvingSecondary = false;
+            else
+            {
+                resolving = false;
+                resolvingSidecarPrimaryKey = "";
+            }
+
+            string hint = !string.IsNullOrWhiteSpace(spec.MimeType) ? spec.MimeType : spec.Uri;
+            var track = !string.IsNullOrEmpty(rawText)
+                ? SubtitleTrack.FromText(rawText, hint, id: "", sourceId: option.Key, kind: "sidecar", language: spec.Language, label: option.Label)
+                : null;
+
+            if (track == null || track.Cues.Count == 0)
+            {
+                if (!forSecondary)
+                {
+                    preferredPrimaryTrackKey = primaryTrackKey;
+                    userPickedCustomSidecarPrimary = !string.IsNullOrEmpty(defaultSidecarPrimaryKey) &&
+                        !string.IsNullOrEmpty(primaryTrackKey) &&
+                        !string.Equals(primaryTrackKey, defaultSidecarPrimaryKey, StringComparison.OrdinalIgnoreCase);
+                }
+                if (!silent) feedbackSink?.Invoke(forSecondary ? "副字幕加载失败" : "外挂字幕解析失败");
+                Changed?.Invoke();
+                yield break;
+            }
+
+            loadedTracksByKey[option.Key] = track;
+            if (forSecondary)
+            {
+                ApplySecondaryTrackLoaded(track, option.Key, option.Label, silent);
+                SyncSidecarPrimaryMode();
+            }
+            else
+            {
+                activeTrackIsSidecarOverride = true;
+                ApplyPrimaryTrackLoaded(track, option.Key, FormatSidecarSummary(option, track), silent, "已加载字幕：" + option.Label);
+            }
+        }
+
+        static string DecodeSubtitleBytes(byte[] data)
+        {
+            if (data == null || data.Length == 0) return "";
+            if (data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
+                return Encoding.UTF8.GetString(data, 3, data.Length - 3);
+            if (data.Length >= 2 && data[0] == 0xFF && data[1] == 0xFE)
+                return Encoding.Unicode.GetString(data, 2, data.Length - 2);
+            if (data.Length >= 2 && data[0] == 0xFE && data[1] == 0xFF)
+                return Encoding.BigEndianUnicode.GetString(data, 2, data.Length - 2);
+            return Encoding.UTF8.GetString(data);
+        }
+
+        IEnumerator ResolveRoutine(SpatialClient spatial, string uri, int gen, uint reqGen, bool silent)
         {
             resolving = true;
             statusMessage = "正在获取字幕…";
@@ -701,7 +1808,7 @@ namespace ABPlayer
             JObject resp = null;
             long code = 0;
             yield return spatial.ResolveSubtitles(uri, DefaultPreferredLanguages, (json, status) => { resp = json; code = status; });
-            if (gen != sessionGeneration) yield break;
+            if (gen != sessionGeneration || reqGen != primaryRequestGen) yield break;
 
             if (resp == null)
             {
@@ -717,7 +1824,8 @@ namespace ABPlayer
             string jsonUrl = (string)trackDesc?["json_url"] ?? "";
             if (st == "ready" && !string.IsNullOrEmpty(jsonUrl))
             {
-                yield return DownloadTrack(spatial, jsonUrl, (string)trackDesc?["vtt_url"] ?? "", gen, silent);
+                yield return DownloadTrack(spatial, jsonUrl, (string)trackDesc?["vtt_url"] ?? "", gen, reqGen, silent);
+                if (gen != sessionGeneration || reqGen != primaryRequestGen) yield break;
                 resolving = false;
                 Changed?.Invoke();
                 yield break;
@@ -734,12 +1842,12 @@ namespace ABPlayer
             Changed?.Invoke();
         }
 
-        IEnumerator DownloadTrack(SpatialClient spatial, string jsonUrl, string vttUrl, int gen, bool silent)
+        IEnumerator DownloadTrack(SpatialClient spatial, string jsonUrl, string vttUrl, int gen, uint reqGen, bool silent)
         {
             JObject trackJson = null;
             long code = 0;
             yield return spatial.GetSubtitleTrack(jsonUrl, (json, status) => { trackJson = json; code = status; });
-            if (gen != sessionGeneration) yield break;
+            if (gen != sessionGeneration || reqGen != primaryRequestGen) yield break;
             if (trackJson == null)
             {
                 statusMessage = "字幕时间轴下载失败 (" + code + ")";
@@ -756,12 +1864,10 @@ namespace ABPlayer
                 yield break;
             }
 
-            activeTrack = parsed;
-            currentCuePlan = null;
-            previousCuePlan = null;
-            lastCueSignature = "";
-            statusMessage = FormatTrackSummary(parsed);
-            if (!silent) feedbackSink?.Invoke("已加载字幕：" + LanguageLabel(parsed.Language));
+            activeTrackIsSidecarOverride = false;
+            string spatialKey = "spatial:" + (!string.IsNullOrEmpty(parsed.Id) ? parsed.Id : parsed.Language);
+            loadedTracksByKey[spatialKey] = parsed;
+            ApplyPrimaryTrackLoaded(parsed, spatialKey, FormatTrackSummary(parsed), silent, "已加载字幕：" + LanguageLabel(parsed.Language));
         }
 
         public void StartTranscription(string language = null)
@@ -792,10 +1898,11 @@ namespace ABPlayer
             }
             if (pollRoutine != null) StopCoroutine(pollRoutine);
             int gen = sessionGeneration;
-            pollRoutine = StartCoroutine(TranscribeRoutine(spatial, currentSourceUri, language, gen));
+            uint submitPrimaryGen = primaryRequestGen;
+            pollRoutine = StartCoroutine(TranscribeRoutine(spatial, currentSourceUri, language, gen, submitPrimaryGen));
         }
 
-        IEnumerator TranscribeRoutine(SpatialClient spatial, string uri, string language, int gen)
+        IEnumerator TranscribeRoutine(SpatialClient spatial, string uri, string language, int gen, uint submitPrimaryGen)
         {
             submittingTranscription = true;
             statusMessage = "正在提交 AI 语音转写…";
@@ -829,7 +1936,13 @@ namespace ABPlayer
                 {
                     activeJobId = "";
                     activeJobStatus = "";
-                    yield return DownloadTrack(spatial, (string)readyTrack["json_url"], (string)readyTrack["vtt_url"] ?? "", gen, silent: false);
+                    if (primaryRequestGen != submitPrimaryGen)
+                    {
+                        // User manually selected another primary track while transcription was running; do not overwrite it.
+                        Changed?.Invoke();
+                        yield break;
+                    }
+                    yield return DownloadTrack(spatial, (string)readyTrack["json_url"], (string)readyTrack["vtt_url"] ?? "", gen, submitPrimaryGen, silent: false);
                     Changed?.Invoke();
                     yield break;
                 }
@@ -901,10 +2014,11 @@ namespace ABPlayer
             if (spatial == null) return;
             if (translateRoutine != null) StopCoroutine(translateRoutine);
             int gen = sessionGeneration;
-            translateRoutine = StartCoroutine(TranslateRoutine(spatial, activeTrack.Id, targetLanguage, gen));
+            uint reqGen = primaryRequestGen;
+            translateRoutine = StartCoroutine(TranslateRoutine(spatial, activeTrack.Id, targetLanguage, gen, reqGen));
         }
 
-        IEnumerator TranslateRoutine(SpatialClient spatial, string trackId, string targetLanguage, int gen)
+        IEnumerator TranslateRoutine(SpatialClient spatial, string trackId, string targetLanguage, int gen, uint reqGen)
         {
             translating = true;
             statusMessage = "正在生成双语字幕…";
@@ -913,7 +2027,11 @@ namespace ABPlayer
             JObject resp = null;
             long code = 0;
             yield return spatial.TranslateSubtitleTrack(trackId, targetLanguage, (json, status) => { resp = json; code = status; });
-            if (gen != sessionGeneration) yield break;
+            if (gen != sessionGeneration || reqGen != primaryRequestGen)
+            {
+                if (gen == sessionGeneration) translating = false;
+                yield break;
+            }
 
             if (resp == null || string.IsNullOrEmpty((string)resp["json_url"]))
             {
@@ -924,23 +2042,24 @@ namespace ABPlayer
                 yield break;
             }
 
-            yield return DownloadTrack(spatial, (string)resp["json_url"], (string)resp["vtt_url"] ?? "", gen, silent: false);
+            yield return DownloadTrack(spatial, (string)resp["json_url"], (string)resp["vtt_url"] ?? "", gen, reqGen, silent: false);
             translating = false;
             Changed?.Invoke();
         }
 
         void CancelActiveRoutines()
         {
-            if (resolveRoutine != null) { StopCoroutine(resolveRoutine); resolveRoutine = null; }
+            BeginPrimaryRequest();
+            BeginSecondaryRequest();
             if (pollRoutine != null) { StopCoroutine(pollRoutine); pollRoutine = null; }
             if (translateRoutine != null) { StopCoroutine(translateRoutine); translateRoutine = null; }
-            resolving = false;
             translating = false;
             submittingTranscription = false;
         }
 
         void HideDisplay()
         {
+            hasSmoothedBelowYNorm = false;
             if (plateRect && plateRect.gameObject.activeSelf)
                 plateRect.gameObject.SetActive(false);
             if (displayRoot && displayRoot.gameObject.activeSelf)
@@ -958,14 +2077,35 @@ namespace ABPlayer
 
         void LateUpdate()
         {
+#if ABPLAYER_PICO
+            if (offlineAsr != null)
+            {
+                long clockMs = player ? Math.Max(0L, player.EffectivePositionMs) : 0L;
+                bool playing = player && player.IsPlaying.Value;
+                offlineAsr.Tick(Time.realtimeSinceStartupAsDouble, clockMs, playing);
+            }
+#endif
             if (!displayRoot) return;
             bool videoVisible = player && player.HasFrame && !VirtualEnvironmentManager.ScreenHiddenForTransition &&
                 !Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying();
             bool hasTrackCues = activeTrack != null && activeTrack.Cues.Count > 0;
+            bool hasSecondaryTrackCues = secondaryTrack != null && secondaryTrack.Cues.Count > 0;
             bool hasNativeCue = !hasTrackCues && !string.IsNullOrEmpty(nativeLiveCueText);
-            if (!enabledPref || !videoVisible || (!hasTrackCues && !hasNativeCue))
+            if (!enabledPref || !videoVisible || (!hasTrackCues && !hasSecondaryTrackCues && !hasNativeCue))
             {
                 HideDisplay();
+                return;
+            }
+
+            var uiCtrl = PlayerApp.GetUIController();
+            if (ScreenCurvatureRules.ShouldHideSubtitlesForModalOverlay(
+                    CatalogHomeView.Instance?.Drawer?.IsOpen == true,
+                    EnvironmentDockButton.Instance?.IsPopupOpen == true,
+                    LoungeMusicDockButton.Instance?.IsPopupOpen == true,
+                    uiCtrl && (uiCtrl.IsPhotoViewing || uiCtrl.IsComicViewing)))
+            {
+                hasSmoothedBelowYNorm = false;
+                HideCueVisuals();
                 return;
             }
 
@@ -976,24 +2116,39 @@ namespace ABPlayer
             {
                 previousCuePlan = null;
                 currentCuePlan = null;
-                lastCueSignature = "";
+                InvalidateCueCache();
             }
 
             if (hasTrackCues)
             {
-                activeTrack.GetActiveCues(ptsMs, activeCues);
+                activeTrack.GetActiveCuesWithOffset(ptsMs, primaryOffsetMs, activeCues);
             }
-            else
+            else if (hasNativeCue)
             {
                 activeCues.Clear();
-                nativeCueScratch.Id = "native:" + nativeLiveCueText.GetHashCode();
+                nativeCueScratch.Ordinal = -1;
+                nativeCueScratch.Id = "native";
                 nativeCueScratch.StartMs = ptsMs;
                 nativeCueScratch.EndMs = ptsMs + 1000L;
                 nativeCueScratch.Text = nativeLiveCueText;
                 nativeCueScratch.Translation = "";
                 activeCues.Add(nativeCueScratch);
             }
-            if (activeCues.Count == 0)
+            else
+            {
+                activeCues.Clear();
+            }
+
+            if (hasSecondaryTrackCues)
+            {
+                secondaryTrack.GetActiveCuesWithOffset(ptsMs, secondaryOffsetMs, secondaryCues);
+            }
+            else
+            {
+                secondaryCues.Clear();
+            }
+
+            if (activeCues.Count == 0 && secondaryCues.Count == 0)
             {
                 HideCueVisuals();
                 return;
@@ -1001,13 +2156,16 @@ namespace ABPlayer
 
             bool inPano = player && player.IsPanoMode.Value;
             bool isStereo = manager && manager.DisplaysStereo;
-            if (isStereo != lastStereoState || placementMode != lastPlanMode || inPano != lastInPano)
+            bool isSeated = FixedVenueAdapter.IsSeated;
+            if (isStereo != lastStereoState || placementMode != lastPlanMode || inPano != lastInPano || isSeated != lastSeatedState)
             {
                 lastStereoState = isStereo;
                 lastPlanMode = placementMode;
                 lastInPano = inPano;
+                lastSeatedState = isSeated;
+                hasSmoothedBelowYNorm = false;
                 currentCuePlan = null;
-                lastCueSignature = "";
+                InvalidateCueCache();
             }
 
             var head = ResolveHead(out float ipd);
@@ -1018,27 +2176,51 @@ namespace ABPlayer
                 if (flatScreen)
                 {
                     float d = Vector3.Distance(head.position, flatScreen.position);
-                    distShifted = lastPlannedScreenDist > 0f && Mathf.Abs(d - lastPlannedScreenDist) > 0.08f;
+                    float shiftThreshold = Mathf.Max(0.08f, lastPlannedScreenDist * 0.025f);
+                    distShifted = lastPlannedScreenDist > 0f && Mathf.Abs(d - lastPlannedScreenDist) > shiftThreshold;
                 }
             }
 
-            string signature = BuildCueSignature(activeCues);
-            if (!string.Equals(signature, lastCueSignature, StringComparison.Ordinal) || distShifted || (!inPano && !currentCuePlan.HasValue))
+            bool cueChanged = !MatchesCachedCueState(hasTrackCues, hasSecondaryTrackCues, hasNativeCue);
+            if (cueChanged || distShifted || (!inPano && !currentCuePlan.HasValue))
             {
-                bool cueChanged = !string.Equals(signature, lastCueSignature, StringComparison.Ordinal);
-                lastCueSignature = signature;
-                if (cueChanged) ApplyCueTextAndLayout(activeCues);
+                if (cueChanged)
+                {
+                    CaptureCachedCueState(hasTrackCues, hasSecondaryTrackCues, hasNativeCue);
+                    var composed = ComposeActiveCues(activeCues, secondaryCues, hasSecondaryTrackCues);
+                    currentCueHasText = composed.HasAnyText;
+                    currentFrameIsDualRendered = composed.IsDualTrackMode && composed.IsDualLine;
+                    currentFrameHasSecondaryTrackText = composed.IsDualTrackMode && composed.HasSecondary && !composed.SecondaryFromPrimaryFallback;
+                    if (!currentCueHasText)
+                    {
+                        HideCueVisuals();
+                        return;
+                    }
+                    ApplyCueTextAndLayout(composed);
+                }
+                else if (!currentCueHasText)
+                {
+                    HideCueVisuals();
+                    return;
+                }
                 if (!inPano)
                 {
                     var geom = BuildGeometry(head, ipd);
                     lastPlannedScreenDist = geom.ScreenM;
-                    var primaryCue = activeCues[0];
+                    SubtitleCue planCue = BuildDepthPlanCue(activeCues, secondaryCues, hasTrackCues);
                     var depthFrames = activeTrack != null ? activeTrack.DepthFrames : EmptyDepthFrames;
-                    var plan = SubtitlePlanner.PlanCue(primaryCue, depthFrames,
-                        new Vector4(0.18f, 0.78f, 0.82f, 0.96f), geom, isStereo, previousCuePlan, seekReset);
+                    var roi = ComputeStereoDepthRoi(currentFrameIsDualRendered);
+                    var plan = SubtitlePlanner.PlanCue(planCue, depthFrames,
+                        roi, geom, isStereo, previousCuePlan, seekReset);
                     currentCuePlan = plan;
                     previousCuePlan = plan;
                 }
+            }
+
+            if (!currentCueHasText)
+            {
+                HideCueVisuals();
+                return;
             }
 
             UpdateWorldPlacement();
@@ -1049,77 +2231,276 @@ namespace ABPlayer
                 displayRoot.gameObject.SetActive(true);
         }
 
-        static string BuildCueSignature(List<SubtitleCue> cues)
+        bool MatchesCachedCueState(bool hasTrackCues, bool hasSecondaryTrackCues, bool hasNativeCue)
         {
-            if (cues.Count == 1) return cues[0].Id;
-            var sb = new StringBuilder();
-            for (int i = 0; i < cues.Count; i++)
+            if (!hasCachedCueState) return false;
+            if (lastHasSecondaryMode != hasSecondaryTrackCues) return false;
+            if (lastRenderedSizeTier != sizeTier) return false;
+
+            var pTrack = hasTrackCues ? activeTrack : null;
+            int pRev = pTrack != null ? pTrack.Revision : 0;
+            if (!ReferenceEquals(lastPrimaryTrackRef, pTrack) || lastPrimaryTrackRev != pRev) return false;
+
+            var sTrack = hasSecondaryTrackCues ? secondaryTrack : null;
+            int sRev = sTrack != null ? sTrack.Revision : 0;
+            if (!ReferenceEquals(lastSecondaryTrackRef, sTrack) || lastSecondaryTrackRev != sRev) return false;
+
+            string curNative = hasNativeCue ? nativeLiveCueText : "";
+            if (!string.Equals(lastNativeCueRef, curNative, StringComparison.Ordinal)) return false;
+
+            if (lastPrimaryOrdinals.Count != activeCues.Count) return false;
+            for (int i = 0; i < activeCues.Count; i++)
             {
-                if (i > 0) sb.Append('|');
-                sb.Append(cues[i].Id);
+                if (lastPrimaryOrdinals[i] != activeCues[i].Ordinal) return false;
             }
-            return sb.ToString();
+
+            int secCount = hasSecondaryTrackCues ? secondaryCues.Count : 0;
+            if (lastSecondaryOrdinals.Count != secCount) return false;
+            for (int i = 0; i < secCount; i++)
+            {
+                if (lastSecondaryOrdinals[i] != secondaryCues[i].Ordinal) return false;
+            }
+            return true;
         }
 
-        void ApplyCueTextAndLayout(List<SubtitleCue> cues)
+        void CaptureCachedCueState(bool hasTrackCues, bool hasSecondaryTrackCues, bool hasNativeCue)
+        {
+            hasCachedCueState = true;
+            lastHasSecondaryMode = hasSecondaryTrackCues;
+            lastRenderedSizeTier = sizeTier;
+            lastPrimaryTrackRef = hasTrackCues ? activeTrack : null;
+            lastPrimaryTrackRev = lastPrimaryTrackRef != null ? lastPrimaryTrackRef.Revision : 0;
+            lastSecondaryTrackRef = hasSecondaryTrackCues ? secondaryTrack : null;
+            lastSecondaryTrackRev = lastSecondaryTrackRef != null ? lastSecondaryTrackRef.Revision : 0;
+            lastNativeCueRef = hasNativeCue ? nativeLiveCueText : "";
+
+            lastPrimaryOrdinals.Clear();
+            for (int i = 0; i < activeCues.Count; i++)
+                lastPrimaryOrdinals.Add(activeCues[i].Ordinal);
+
+            lastSecondaryOrdinals.Clear();
+            if (hasSecondaryTrackCues)
+            {
+                for (int i = 0; i < secondaryCues.Count; i++)
+                    lastSecondaryOrdinals.Add(secondaryCues[i].Ordinal);
+            }
+        }
+
+        Vector4 ComputeStereoDepthRoi(bool dualRendered)
+        {
+            if (!dualRendered)
+                return new Vector4(0.18f, 0.78f, 0.82f, 0.96f);
+
+            var screen = ResolveFlatScreen();
+            if (!screen)
+                return new Vector4(0.18f, 0.74f, 0.82f, 0.97f);
+
+            float screenH = Mathf.Max(0.25f, Mathf.Abs(screen.lossyScale.y));
+            float venueScale = FixedVenueAdapter.ActiveScreenScale;
+            float anchoredScale = Mathf.Clamp(screenH * 0.00105f, 0.00045f * venueScale, 0.0022f * venueScale);
+            float plateWorldHalfH = (plateRect ? plateRect.sizeDelta.y : 120f) * 0.5f * anchoredScale;
+            float yOffset = Mathf.Max(-screenH * 0.37f, -screenH * 0.475f + plateWorldHalfH);
+            float vCenter = 0.5f - (yOffset / screenH);
+            float vHalf = Mathf.Max(0.09f, (plateWorldHalfH / screenH) + 0.01f);
+            float v0 = Mathf.Clamp(vCenter - vHalf, 0.50f, 0.92f);
+            float v1 = Mathf.Clamp(vCenter + vHalf, v0 + 0.05f, 0.99f);
+            return new Vector4(0.18f, v0, 0.82f, v1);
+        }
+
+        SubtitleCue BuildDepthPlanCue(List<SubtitleCue> primary, List<SubtitleCue> secondary, bool primaryUsesOffset)
+        {
+            SubtitleCue src = primary.Count > 0 ? primary[0] : secondary[0];
+            int shift = primary.Count > 0 ? (primaryUsesOffset ? primaryOffsetMs : 0) : secondaryOffsetMs;
+            if (shift == 0) return src;
+            long start = Math.Max(0L, src.StartMs + shift);
+            long end = Math.Max(start + 1L, src.EndMs + shift);
+            depthPlanCueScratch.Ordinal = src.Ordinal;
+            depthPlanCueScratch.Id = src.Id;
+            depthPlanCueScratch.StartMs = start;
+            depthPlanCueScratch.EndMs = end;
+            depthPlanCueScratch.Text = src.Text;
+            depthPlanCueScratch.Translation = src.Translation;
+            return depthPlanCueScratch;
+        }
+
+        static DualSubtitleComposedFrame ComposeActiveCues(
+            List<SubtitleCue> primaryCues,
+            List<SubtitleCue> secondaryTrackCues,
+            bool hasSecondaryTrack)
         {
             var primarySb = new StringBuilder();
             var transSb = new StringBuilder();
-            for (int i = 0; i < cues.Count; i++)
+            for (int i = 0; i < primaryCues.Count; i++)
             {
-                if (!string.IsNullOrEmpty(cues[i].Text))
+                if (!string.IsNullOrEmpty(primaryCues[i].Text))
                 {
                     if (primarySb.Length > 0) primarySb.Append('\n');
-                    primarySb.Append(cues[i].Text);
+                    primarySb.Append(primaryCues[i].Text);
                 }
-                if (!string.IsNullOrEmpty(cues[i].Translation))
+                if (!string.IsNullOrEmpty(primaryCues[i].Translation))
                 {
                     if (transSb.Length > 0) transSb.Append('\n');
-                    transSb.Append(cues[i].Translation);
+                    transSb.Append(primaryCues[i].Translation);
                 }
             }
 
-            string primary = primarySb.ToString();
-            string translation = transSb.ToString();
+            string secondaryRaw = "";
+            if (hasSecondaryTrack && secondaryTrackCues.Count > 0)
+            {
+                var secSb = new StringBuilder();
+                for (int i = 0; i < secondaryTrackCues.Count; i++)
+                {
+                    string piece = !string.IsNullOrEmpty(secondaryTrackCues[i].Text)
+                        ? secondaryTrackCues[i].Text
+                        : secondaryTrackCues[i].Translation;
+                    if (string.IsNullOrEmpty(piece)) continue;
+                    if (secSb.Length > 0) secSb.Append('\n');
+                    secSb.Append(piece);
+                }
+                secondaryRaw = secSb.ToString();
+            }
+
+            return DualSubtitleRules.Compose(primarySb.ToString(), transSb.ToString(), secondaryRaw, hasSecondaryTrack);
+        }
+
+        void ApplyCueTextAndLayout(DualSubtitleComposedFrame composed)
+        {
             const float maxTextWidth = 1280f;
             const float padX = 32f, padY = 14f, lineGap = 6f;
 
             ApplyTextStyling();
-            primaryText.text = primary;
-            Vector2 pSize = primaryText.GetPreferredValues(primary, maxTextWidth, 0f);
-            float pW = Mathf.Clamp(pSize.x, 40f, maxTextWidth);
-            float pH = Mathf.Max(SizePx[sizeTier] * 1.25f, pSize.y);
 
-            bool hasTrans = !string.IsNullOrEmpty(translation);
-            translationText.gameObject.SetActive(hasTrans);
-            float tW = 0f, tH = 0f;
-            if (hasTrans)
+            if (!composed.IsDualTrackMode)
             {
-                translationText.text = translation;
-                Vector2 tSize = translationText.GetPreferredValues(translation, maxTextWidth, 0f);
-                tW = Mathf.Clamp(tSize.x, 40f, maxTextWidth);
-                tH = Mathf.Max(SizePx[sizeTier] * 1.05f, tSize.y);
+                // Preserve original single-track layout and metrics bit-for-bit with main.
+                string primary = composed.PrimaryLine ?? "";
+                string translation = composed.SecondaryLine ?? "";
+
+                primaryText.gameObject.SetActive(true);
+                primaryText.overflowMode = TextOverflowModes.Overflow;
+                primaryText.maxVisibleLines = int.MaxValue;
+                primaryText.text = primary;
+                Vector2 pSize = primaryText.GetPreferredValues(primary, maxTextWidth, 0f);
+                float pW = Mathf.Clamp(pSize.x, 40f, maxTextWidth);
+                float pH = Mathf.Max(SizePx[sizeTier] * 1.25f, pSize.y);
+
+                bool hasTrans = !string.IsNullOrEmpty(translation);
+                translationText.gameObject.SetActive(hasTrans);
+                translationText.overflowMode = TextOverflowModes.Overflow;
+                translationText.maxVisibleLines = int.MaxValue;
+                float tW = 0f, tH = 0f;
+                if (hasTrans)
+                {
+                    translationText.text = translation;
+                    Vector2 tSize = translationText.GetPreferredValues(translation, maxTextWidth, 0f);
+                    tW = Mathf.Clamp(tSize.x, 40f, maxTextWidth);
+                    tH = Mathf.Max(SizePx[sizeTier] * 1.05f, tSize.y);
+                }
+                else
+                {
+                    translationText.text = "";
+                }
+
+                float contentW = Mathf.Max(pW, tW);
+                float contentH = hasTrans ? (pH + lineGap + tH) : pH;
+                float plateW = Mathf.Clamp(contentW + padX * 2f, 140f, CanvasSize.x - 16f);
+                float plateH = Mathf.Clamp(contentH + padY * 2f, 54f, SingleTrackCanvasHeight - 12f);
+
+                plateRect.sizeDelta = new Vector2(plateW, plateH);
+                if (hasTrans)
+                {
+                    float topY = contentH * 0.5f - pH * 0.5f;
+                    float botY = -contentH * 0.5f + tH * 0.5f;
+                    primaryText.rectTransform.sizeDelta = new Vector2(contentW + 8f, pH + 4f);
+                    primaryText.rectTransform.anchoredPosition = new Vector2(0f, topY);
+                    translationText.rectTransform.sizeDelta = new Vector2(contentW + 8f, tH + 4f);
+                    translationText.rectTransform.anchoredPosition = new Vector2(0f, botY);
+                }
+                else
+                {
+                    primaryText.rectTransform.sizeDelta = new Vector2(contentW + 8f, pH + 4f);
+                    primaryText.rectTransform.anchoredPosition = Vector2.zero;
+                }
+                return;
             }
 
-            float contentW = Mathf.Max(pW, tW);
-            float contentH = hasTrans ? (pH + lineGap + tH) : pH;
-            float plateW = Mathf.Clamp(contentW + padX * 2f, 140f, CanvasSize.x - 16f);
-            float plateH = Mathf.Clamp(contentH + padY * 2f, 54f, CanvasSize.y - 12f);
+            // Dual-track mode: enforce strict vertical budget inside CanvasSize so multi-line/overlapping cues
+            // never overflow past plateH.
+            string dualPrimary = composed.PrimaryLine ?? "";
+            string dualSecondary = composed.SecondaryLine ?? "";
+            bool showPrimary = composed.HasPrimary;
+            bool showSecondary = composed.HasSecondary;
+            float maxPlateH = CanvasSize.y - 12f;
+            float maxContentH = maxPlateH - padY * 2f;
 
-            plateRect.sizeDelta = new Vector2(plateW, plateH);
-            if (hasTrans)
+            float dpW = 0f, dpH = 0f;
+            primaryText.gameObject.SetActive(showPrimary);
+            primaryText.overflowMode = TextOverflowModes.Ellipsis;
+            primaryText.maxVisibleLines = (showPrimary && showSecondary) ? 2 : 3;
+            if (showPrimary)
             {
-                float topY = contentH * 0.5f - pH * 0.5f;
-                float botY = -contentH * 0.5f + tH * 0.5f;
-                primaryText.rectTransform.sizeDelta = new Vector2(contentW + 8f, pH + 4f);
-                primaryText.rectTransform.anchoredPosition = new Vector2(0f, topY);
-                translationText.rectTransform.sizeDelta = new Vector2(contentW + 8f, tH + 4f);
-                translationText.rectTransform.anchoredPosition = new Vector2(0f, botY);
+                primaryText.text = dualPrimary;
+                Vector2 pSize = primaryText.GetPreferredValues(dualPrimary, maxTextWidth, 0f);
+                dpW = Mathf.Clamp(pSize.x, 40f, maxTextWidth);
+                dpH = Mathf.Max(SizePx[sizeTier] * 1.25f, pSize.y);
             }
             else
             {
-                primaryText.rectTransform.sizeDelta = new Vector2(contentW + 8f, pH + 4f);
+                primaryText.text = "";
+            }
+
+            float dtW = 0f, dtH = 0f;
+            translationText.gameObject.SetActive(showSecondary);
+            translationText.overflowMode = TextOverflowModes.Ellipsis;
+            translationText.maxVisibleLines = (showPrimary && showSecondary) ? 2 : 3;
+            if (showSecondary)
+            {
+                translationText.text = dualSecondary;
+                Vector2 tSize = translationText.GetPreferredValues(dualSecondary, maxTextWidth, 0f);
+                dtW = Mathf.Clamp(tSize.x, 40f, maxTextWidth);
+                dtH = Mathf.Max(SizePx[sizeTier] * 1.05f, tSize.y);
+            }
+            else
+            {
+                translationText.text = "";
+            }
+
+            float dualContentW = Mathf.Max(dpW, dtW);
+            float dualPlateW = Mathf.Clamp(dualContentW + padX * 2f, 140f, CanvasSize.x - 16f);
+
+            if (showPrimary && showSecondary)
+            {
+                DualSubtitleRules.ComputeDualVerticalBudget(dpH, dtH, maxContentH, lineGap, out float pBoxH, out float tBoxH);
+                float dualContentH = pBoxH + lineGap + tBoxH;
+                float dualPlateH = Mathf.Clamp(dualContentH + padY * 2f, 54f, maxPlateH);
+                plateRect.sizeDelta = new Vector2(dualPlateW, dualPlateH);
+
+                float topY = dualContentH * 0.5f - pBoxH * 0.5f;
+                float botY = -dualContentH * 0.5f + tBoxH * 0.5f;
+                primaryText.rectTransform.sizeDelta = new Vector2(dualContentW + 8f, pBoxH);
+                primaryText.rectTransform.anchoredPosition = new Vector2(0f, topY);
+                translationText.rectTransform.sizeDelta = new Vector2(dualContentW + 8f, tBoxH);
+                translationText.rectTransform.anchoredPosition = new Vector2(0f, botY);
+            }
+            else if (showPrimary)
+            {
+                float singleMaxPlateH = SingleTrackCanvasHeight - 12f;
+                float singleMaxContentH = singleMaxPlateH - padY * 2f;
+                float pBoxH = Mathf.Min(dpH, singleMaxContentH);
+                float dualPlateH = Mathf.Clamp(pBoxH + padY * 2f, 54f, singleMaxPlateH);
+                plateRect.sizeDelta = new Vector2(dualPlateW, dualPlateH);
+                primaryText.rectTransform.sizeDelta = new Vector2(dualContentW + 8f, pBoxH);
                 primaryText.rectTransform.anchoredPosition = Vector2.zero;
+            }
+            else if (showSecondary)
+            {
+                float singleMaxPlateH = SingleTrackCanvasHeight - 12f;
+                float singleMaxContentH = singleMaxPlateH - padY * 2f;
+                float tBoxH = Mathf.Min(dtH, singleMaxContentH);
+                float dualPlateH = Mathf.Clamp(tBoxH + padY * 2f, 54f, singleMaxPlateH);
+                plateRect.sizeDelta = new Vector2(dualPlateW, dualPlateH);
+                translationText.rectTransform.sizeDelta = new Vector2(dualContentW + 8f, tBoxH);
+                translationText.rectTransform.anchoredPosition = Vector2.zero;
             }
         }
 
@@ -1141,6 +2522,10 @@ namespace ABPlayer
 
         Transform ResolveFlatScreen()
         {
+#if ABPLAYER_PICO
+            var screen = Relighted.GetScreenTransform();
+            if (screen) return screen;
+#endif
             if (player && player.FlatOverlayVisible && player.FlatScreenAnchorTransform)
                 return player.FlatScreenAnchorTransform;
             return Relighted.GetScreenTransform();
@@ -1151,13 +2536,14 @@ namespace ABPlayer
             var g = StereoSubtitleGeometry.Defaults;
             g.IpdM = ipdM;
             g.Mode = placementMode;
+            g.SeatedScreenFrame = FixedVenueAdapter.IsSeated;
             var screen = ResolveFlatScreen();
             if (head && screen)
             {
                 float dist = Vector3.Distance(head.position, screen.position);
-                if (dist > 0.35f && dist < 12f) g.ScreenM = dist;
+                if (dist > 0.35f && dist < 150f) g.ScreenM = dist;
                 float w = Mathf.Abs(screen.lossyScale.x);
-                if (w > 0.2f && w < 20f) g.WidthM = w;
+                if (w > 0.2f && w < 240f) g.WidthM = w;
             }
             return g;
         }
@@ -1176,32 +2562,50 @@ namespace ABPlayer
             var screen = ResolveFlatScreen();
             if (!screen) return;
 
+            if (screen != lastScreenAnchor)
+            {
+                lastScreenAnchor = screen;
+                hasSmoothedBelowYNorm = false;
+            }
+
             float screenH = Mathf.Max(0.25f, Mathf.Abs(screen.lossyScale.y));
-            float screenDist = Mathf.Max(0.6f, Vector3.Distance(head.position, screen.position));
+            float screenDist = Mathf.Max(0.45f, Vector3.Distance(head.position, screen.position));
             var plan = currentCuePlan ?? new SubtitleCuePlan { InPicture = placementMode != SubtitlePlacementMode.Fixed, ZM = screenDist };
             bool inPicture = plan.InPicture;
+            if (inPicture != lastInPictureState)
+            {
+                lastInPictureState = inPicture;
+                hasSmoothedBelowYNorm = false;
+            }
 
             // Anchor scale and world position directly to the screen plane so 2D/3D flat subtitles
-            // stay rock-solid in world space and never swim or resize when the viewer moves their head.
+            // stay rock-solid in world space and maintain proportional angular size out to 96 m.
             float venueScale = FixedVenueAdapter.ActiveScreenScale;
-            float anchoredScale = Mathf.Clamp(screenH * 0.00105f, 0.00045f * venueScale, 0.0022f * venueScale);
+            float anchoredScale = ScreenCurvatureRules.ComputeSubtitleWorldScale(screenH, venueScale);
             float plateWorldHalfH = (plateRect ? plateRect.sizeDelta.y : 72f) * 0.5f * anchoredScale;
+            float minPull = Mathf.Clamp(screenDist * 0.008f, 0.014f, 0.12f);
+            float maxPull = Mathf.Max(0.35f, screenDist * 0.18f);
             float depthPull = (lastStereoState && inPicture && lastPlannedScreenDist > 0.25f)
-                ? Mathf.Clamp(lastPlannedScreenDist - plan.ZM, 0.014f, 0.35f)
-                : 0.014f;
+                ? Mathf.Clamp(lastPlannedScreenDist - plan.ZM, minPull, maxPull)
+                : minPull;
             float yOffset;
             if (inPicture)
             {
-                yOffset = -screenH * 0.37f;
+                // Preserve exact main -0.37*screenH for single-track rendering; gently lift taller dual-line plates so they stay inside the bottom frame.
+                yOffset = currentFrameIsDualRendered
+                    ? Mathf.Max(-screenH * 0.37f, -screenH * 0.475f + plateWorldHalfH)
+                    : -screenH * 0.37f;
             }
             else
             {
                 var uiCtrl = PlayerApp.GetUIController();
                 bool hasBar = TryProjectBottomChromeOntoSubtitlePlane(
-                    head, screen, depthPull, uiCtrl, out float barTopY, out float barBottomY);
-                yOffset = ScreenCurvatureRules.ResolveBelowScreenSubtitleY(
-                    screenH, plateWorldHalfH, hasBar, barTopY, barBottomY);
+                    head, screen, depthPull, uiCtrl, out float barTopY, out float barBottomY, out float barAlpha);
+                yOffset = ScreenCurvatureRules.ResolveSmoothedBelowScreenSubtitleY(
+                    screenH, plateWorldHalfH, hasBar, barTopY, barBottomY, barAlpha,
+                    ref smoothedBelowYNorm, ref hasSmoothedBelowYNorm, Time.unscaledDeltaTime);
             }
+            yOffset = ScreenCurvatureRules.ApplyFlatSubtitleVerticalOffset(yOffset, screenH, verticalOffsetPct);
 
             Vector3 anchorOnScreen = screen.position + screen.up * yOffset;
             Vector3 worldPos = anchorOnScreen - screen.forward * depthPull;
@@ -1233,11 +2637,12 @@ namespace ABPlayer
 
         static bool TryProjectBottomChromeOntoSubtitlePlane(
             Transform head, Transform screen, float depthPull, UIController uiCtrl,
-            out float barTopY, out float barBottomY)
+            out float barTopY, out float barBottomY, out float barVisualAlpha)
         {
             barTopY = 0f;
             barBottomY = 0f;
-            if (!head || !screen || !uiCtrl || !uiCtrl.ChromeVisible || uiCtrl.ChromeAlpha <= 0.05f)
+            barVisualAlpha = 0f;
+            if (!head || !screen || !uiCtrl)
                 return false;
 
             Transform barTr;
@@ -1255,6 +2660,10 @@ namespace ABPlayer
             if (!barTr || !barTr.gameObject.activeInHierarchy)
                 return false;
 
+            barVisualAlpha = ResolveBottomBarVisualAlpha(uiCtrl, barTr);
+            if (barVisualAlpha <= 0.005f)
+                return false;
+
             Vector3 planeOrigin = screen.position - screen.forward * depthPull;
             Vector3 planeNormal = screen.forward;
             Vector3 screenUp = screen.up;
@@ -1264,6 +2673,17 @@ namespace ABPlayer
 
             return TryProjectPointOntoPlaneY(head.position, barCenter + barUp * worldHalfH, planeOrigin, planeNormal, screenUp, out barTopY) &&
                    TryProjectPointOntoPlaneY(head.position, barCenter - barUp * worldHalfH, planeOrigin, planeNormal, screenUp, out barBottomY);
+        }
+
+        static float ResolveBottomBarVisualAlpha(UIController uiCtrl, Transform barTr)
+        {
+            if (barTr)
+            {
+                var cg = barTr.GetComponent<CanvasGroup>();
+                if (!cg) cg = barTr.GetComponentInParent<CanvasGroup>();
+                if (cg) return Mathf.Clamp01(cg.alpha);
+            }
+            return uiCtrl ? Mathf.Clamp01(uiCtrl.ChromeAlpha) : 0f;
         }
 
         static bool TryProjectPointOntoPlaneY(
@@ -1276,7 +2696,7 @@ namespace ABPlayer
             float numer = Vector3.Dot(planeOrigin - headPos, planeNormal);
             if (denom <= 0.05f || numer <= 0.05f) return false;
             float t = numer / denom;
-            if (!float.IsFinite(t) || t <= 0.05f || t > 20f) return false;
+            if (!float.IsFinite(t) || t <= 0.05f || t > 120f) return false;
             Vector3 hit = headPos + dir * t;
             projectedY = Vector3.Dot(hit - planeOrigin, screenUp);
             return float.IsFinite(projectedY);
@@ -1297,7 +2717,7 @@ namespace ABPlayer
             int panoAvoidMode = avoidPanoPopup ? 2 : (avoidPanoBar ? 1 : 0);
             float pitchOffset = avoidPanoPopup ? -14f : (avoidPanoBar ? 4f : 14f);
             // Place subtitles comfortably below gaze, lifting clear of PanoModeUI or open Pano popups.
-            float desiredPitch = Mathf.Clamp(headDownPitch + pitchOffset, -55f, 45f);
+            float desiredPitch = ScreenCurvatureRules.ApplyPanoSubtitlePitchOffset(headDownPitch + pitchOffset, verticalOffsetPct);
             if (!panoYawInitialized)
             {
                 panoSubtitleYaw = headYaw;
@@ -1345,6 +2765,7 @@ namespace ABPlayer
                 "platform" => "官方字幕",
                 "platform_asr" => "平台语音字幕",
                 "asr" => "AI 转写字幕",
+                "offline_asr" => "离线语音字幕",
                 "bilingual" => "双语字幕",
                 _ => "字幕"
             };
@@ -1398,6 +2819,14 @@ namespace ABPlayer
                 player.NativeSubtitleAvailabilityChanged -= OnNativeSubtitleAvailable;
             }
             CancelActiveRoutines();
+#if ABPLAYER_PICO
+            if (offlineAsr != null)
+            {
+                offlineAsr.StateChanged -= OnOfflineAsrStateChanged;
+                offlineAsr.Shutdown();
+                offlineAsr = null;
+            }
+#endif
             if (displayRoot) Destroy(displayRoot.gameObject);
         }
     }

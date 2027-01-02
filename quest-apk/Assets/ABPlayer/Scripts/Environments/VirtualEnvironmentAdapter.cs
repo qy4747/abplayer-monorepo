@@ -28,16 +28,39 @@ namespace ABPlayer
         internal bool UsePlaybackLighting;
         internal float PlaybackBlend;
 
-        // Derive both levels from the same slider without writing back to it.
-        // At zero the catalog stays navigable. At full power there is still
-        // headroom between the house lights and the light from the screen.
-        internal void ApplyPlaybackLighting(float progress)
+        internal static float CatalogEnvironmentBrightness(VirtualEnvironmentDescriptor scene, float browsingLight)
+        {
+            float browsing = Mathf.Clamp(browsingLight, Relighted.MIN_BROWSING_LIGHT, 1f);
+            string id = scene ? scene.id : null;
+            if (scene == null || scene.Creator != null || id == "ktv")
+            {
+                float native = id switch
+                {
+                    "user-baiyujing" or "user-meridian" or "user-spring-reel-v3" => .64f,
+                    "user-trillium-dawn" or "user-trillium-night" => BrightnessController.DEFAULT_BRIGHTNESS,
+                    _ => 1f
+                };
+                return native * browsing;
+            }
+            return id switch
+            {
+                "cloud-sea" => Mathf.InverseLerp(.18f, 1.15f, browsing),
+                "mist-meadow" or "mist-meadow-wheat" => Mathf.InverseLerp(.18f, 1.08f, browsing),
+                "obsidian-lake" => Mathf.InverseLerp(.26f, 1.40f, browsing),
+                "crystal-grotto" => Mathf.InverseLerp(.27f, 1.40f, browsing),
+                _ => BrightnessController.DEFAULT_BRIGHTNESS * browsing
+            };
+        }
+
+        // Browsing uses its own environment light setting (defaulting to 100% native scene colors),
+        // fully decoupled from the video playback brightness slider.
+        internal void ApplyPlaybackLighting(float progress, VirtualEnvironmentDescriptor scene = null, float browsingLight = -1f)
         {
             UsePlaybackLighting = true;
             PlaybackBlend = Mathf.Clamp01(progress);
-            float slider = Mathf.Clamp01(EnvironmentBrightness);
-            float idle = Mathf.Lerp(BrightnessController.DEFAULT_BRIGHTNESS, 1f, slider);
-            EnvironmentBrightness = Mathf.Lerp(idle, .76f * slider, PlaybackBlend);
+            float browsing = browsingLight >= 0f ? browsingLight : Relighted.GetBrowsingEnvironmentLight();
+            float catalogBrightness = CatalogEnvironmentBrightness(scene, browsing);
+            EnvironmentBrightness = Mathf.Lerp(catalogBrightness, .76f * Mathf.Clamp01(EnvironmentBrightness), PlaybackBlend);
             ImmersiveRelightBlend *= PlaybackBlend;
             ImmersiveRelightEnabled &= PlaybackBlend > 0f;
         }

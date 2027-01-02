@@ -35,11 +35,12 @@ namespace ABPlayer
         CatalogMedia current, pending;
         JObject detail, similar, previews;
         int version, picture;
-        bool changingFavorite;
+        bool changingFavorite, gridBlocked;
         string[] shots = Array.Empty<string>();
         string lastLiveSignature = "", lastStructSignature = "";
 
         public bool IsOpen => current != null;
+        public bool IsModalOpen => IsOpen && !CommentsOpen;
         public RectTransform Front => front;
 
         public static bool HasRichDetail(JObject json)
@@ -67,6 +68,7 @@ namespace ABPlayer
         {
             home = owner;
             main = canvas;
+            LoadCommentPreferences();
 
             shade = Rect(home.MainRoot, "Detail backdrop");
             Stretch(shade);
@@ -143,7 +145,7 @@ namespace ABPlayer
             sheet = Rect(front, "Details body");
             Stretch(sheet);
 
-            persistentClose = PillButton(front, "× 关闭", Close, Style, false, false, 18f);
+            persistentClose = PillButton(front, "× 关闭", CloseByUser, Style, false, false, 18f);
             persistentClose.name = "关闭";
             SetDrawerSize(Style.drawerSize);
             retryConnection = PillButton(front,"AVM 片匣已离线 · 重试", home.RetryOfflineService, Style, true, false, 18f);
@@ -188,6 +190,7 @@ namespace ABPlayer
 
         public void Open(CatalogMedia media)
         {
+            if (PlaybackControlsController.IsViewingInputLocked) return;
             if (media == null || media.MovieId <= 0) return;
             if (CommentsOpen) Close();
             StopLoadCoroutines();
@@ -203,7 +206,23 @@ namespace ABPlayer
             bool wasActive = drawerRoot.gameObject.activeSelf;
             shade.gameObject.SetActive(!CommentsOpen);
             shade.SetAsLastSibling();
-            home.BlockGrid(true);
+            if (!CommentsOpen)
+            {
+                if (!sheet.gameObject.activeSelf)
+                {
+                    sheet.gameObject.SetActive(true);
+                    SetDrawerSize(Style.drawerSize);
+                    drawerGlass.SetLiveGlassSuppressed(false);
+                    drawerGlass.ClearBackdropColors();
+#if ABPLAYER_PICO
+                    var overlay = front.GetComponent<PlayerOverlayCanvas>();
+                    overlay.releaseOnDisable = true;
+                    overlay.maxTextureSize = 2048;
+#endif
+                }
+                home.BlockGrid(true);
+                gridBlocked = true;
+            }
             drawerRoot.position = main.transform.position - main.transform.forward * Style.drawerDepthMetres;
             drawerRoot.rotation = main.transform.rotation;
             front.localPosition = Vector3.zero;
@@ -402,7 +421,7 @@ namespace ABPlayer
             }
             if (IsOpen || pending != null)
             {
-                Close();
+                CloseByUser();
                 return true;
             }
             return false;
@@ -427,8 +446,13 @@ namespace ABPlayer
             if (frontAlpha) frontAlpha.alpha = 1f;
             ReleasePictures();
             drawerRoot.gameObject.SetActive(false);
+            if (!sheet.gameObject.activeSelf) SetDrawerSize(Style.drawerSize);
             shade.gameObject.SetActive(false);
-            home.BlockGrid(false);
+            if (gridBlocked)
+            {
+                gridBlocked = false;
+                home.BlockGrid(false);
+            }
         }
 
         void UpdateShots()

@@ -39,6 +39,13 @@ namespace ABPlayer
         bool skipReveal;
         public event Action CatalogChanged;
         public IReadOnlyList<VirtualEnvironmentDescriptor> OptionalEntries => optionalEntries;
+#if ABPLAYER_PICO
+        internal EnvironmentPackages Packages => packages;
+
+        internal bool CanManage(VirtualEnvironmentDescriptor scene) => packages != null && scene &&
+            !scene.isPassthrough && scene != activeDescriptor && scene != targetDescriptor &&
+            scene != restoreAfterScan && !IsTransitioning && catalog.FindById(scene.id) == scene;
+#endif
         public AudioClip ActiveAmbience => activeAdapter && activeAdapter.bundledAmbience
             ? activeAdapter.bundledAmbience : activeDescriptor?.ambienceLoop;
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
@@ -88,6 +95,8 @@ namespace ABPlayer
         VirtualEnvironmentAdapter activeAdapter;
         VenueTuning activeTuning;
         CreatorScenes.Motion creatorMotion;
+        internal bool UsesSceneMood => creatorMotion?.UsesMood == true;
+        SceneKit.SceneAudio sceneAudio;
         EnvironmentFilmSampler filmSampler;
 #if ABPLAYER_PICO
         readonly EnvironmentFilmLight filmLight = new();
@@ -139,14 +148,23 @@ namespace ABPlayer
         internal static bool RoomWindowsRequested => IsVirtualEnvironmentEffectivelyVisible &&
             instance.activeDescriptor.usesRoomWindows;
         internal static bool RoomWindowsVisible => RoomWindowsRequested &&
-            (instance.activeAdapter is not PelagicAdapter sea || sea.WindowsVisible);
+            (instance.activeAdapter is not PelagicAdapter sea || sea.WindowsVisible) &&
+            (instance.activeAdapter is not GenericVirtualEnvironmentAdapter room || room.Dome == null || room.Dome.InRoom);
+        internal static bool CreatorRoomLightActive => RoomWindowsVisible &&
+            (instance.activeAdapter is not GenericVirtualEnvironmentAdapter ga || ga.CanDrawCreatorLight);
         // Free panels can cross floors or furniture just like fixed venue controls.
         // A room without a scan still shows the full dome until its windows open.
         public static bool ProtectUIFromScenery => IsVirtualEnvironmentEffectivelyVisible && !RoomWindowsVisible;
-        internal static bool KeepPassthroughVisible => instance && !instance.hiddenForPano &&
-            (RoomWindowsVisible || (instance.transition && instance.transition.NeedsPassthrough) ||
-             (instance.targetDescriptor && (instance.targetDescriptor.isPassthrough ||
-                (instance.targetDescriptor != instance.activeDescriptor && instance.targetDescriptor.usesRoomWindows))));
+        internal static bool KeepPassthroughVisible => instance &&
+            ((!instance.hiddenForPano &&
+              (RoomWindowsVisible ||
+               WindowPassthroughController.IsWindowVisible ||
+               WindowPassthroughController.IsRedrawing ||
+               (instance.player && instance.player.IsPortraitPassthroughActive) ||
+               (instance.transition && instance.transition.NeedsPassthrough) ||
+               (instance.targetDescriptor && (instance.targetDescriptor.isPassthrough ||
+                   (instance.targetDescriptor != instance.activeDescriptor && instance.targetDescriptor.usesRoomWindows))))) ||
+             (instance.hiddenForPano && instance.player && instance.player.IsPortraitPassthroughActive));
         public bool FilmLinkEnabled => filmLinkEnabled;
         public bool IsHiddenForPano => hiddenForPano;
         public GameObject ActiveEnvironmentInstance => activeEnvironmentInstance;
@@ -277,6 +295,7 @@ namespace ABPlayer
             glassCapture.Initialize(EnvironmentRenderLayer);
 
             AttachEnvironmentLayerToMainCamera();
+            WindowPassthroughController.EnsureCreated(transform);
 
             bool isPreview = IsPreviewSession();
             CodeRainEnabled = !isPreview && PlayerPrefs.GetInt(CodeRainKey, 0) == 1;
@@ -287,7 +306,18 @@ namespace ABPlayer
                 string savedId = PlayerPrefs.GetString(ActiveEnvPrefsKey, VirtualEnvironmentDescriptor.PassthroughId);
                 var saved = catalog.FindById(savedId);
                 if (!saved && savedId == "on-air") saved = catalog.FindById("ktv");
-                if (saved && saved.IsExternal && packages != null) restoreAfterScan = saved;
+                if (saved && saved.IsExternal && packages != null)
+                {
+                    if (packages.TryPreparePriorityStartup(saved.id))
+                    {
+                        RefreshEntries();
+                        SelectEnvironment(saved.id, immediate: true, persist: saved.id != savedId);
+                    }
+                    else
+                    {
+                        restoreAfterScan = saved;
+                    }
+                }
                 else if (saved && saved != activeDescriptor && Available(saved))
                     SelectEnvironment(saved.id, immediate: true, persist: saved.id != savedId);
                 else if (!saved || !Available(saved))
@@ -336,6 +366,9 @@ namespace ABPlayer
                     ReturnToPassthrough(immediate: true, persist: false);
                 foreach (var id in replacedPackages)
                 {
+#if ABPLAYER_PICO
+                    transition?.ClearDrawn(id);
+#endif
                     if (content.TryGetValue(id, out var cached))
                     {
                         cached.Release();
@@ -412,7 +445,7 @@ namespace ABPlayer
             if (!next || next.isPassthrough) return;
             if (!content.TryGetValue(next.id, out prefabLoad))
                 content[next.id] = prefabLoad = new EnvironmentContent(next);
-            prefabLoad.Begin(packages?.Root, immediate);
+            prefabLoad.Begin(packages?.Root, immediate, packages?.ResolveBundlePath(next));
         }
 
         public bool SelectEnvironment(string id, bool immediate = false, bool persist = true)
@@ -477,6 +510,7 @@ namespace ABPlayer
         void FinishSelection()
         {
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            using var finish = new FieldDebug.PicoFieldTrace.Stage("environment.arrival");
             if (measuring)
             {
                 measuring = false;
@@ -646,6 +680,7 @@ namespace ABPlayer
             }
             if (!enabled)
             {
+                creatorMotion?.StopMood();
                 filmSampler?.ReleaseMirror();
 #if ABPLAYER_PICO
                 filmLight.Stop();
@@ -706,6 +741,12 @@ namespace ABPlayer
         {
             if (!activeEnvironmentInstance) return;
             PositionEnvironmentUnderViewer(activeEnvironmentInstance.transform, useViewerForward: true);
+            if (activeAdapter is GenericVirtualEnvironmentAdapter adapter)
+            {
+                var eye = ResolveEyePosition();
+                adapter.Windows?.Recenter(eye, activeEnvironmentInstance.transform.forward);
+                adapter.Dome?.Recenter(eye);
+            }
             if (glassCapture && IsVirtualEnvironmentEffectivelyVisible && !RoomWindowsVisible && activeDescriptor)
                 glassCapture.BeginRefresh(ResolveEyePosition());
         }
@@ -778,6 +819,7 @@ namespace ABPlayer
             {
                 activeAdapter.bundledAmbience = activeContent?.CreatorLoop;
                 creatorMotion = new CreatorScenes.Motion(activeEnvironmentInstance, bundled, sidecar);
+                sceneAudio = activeContent?.AttachAudio(activeEnvironmentInstance);
             }
 
             activeAdapter.NormalizeRenderQueuesAndLayers(EnvironmentRenderLayer);
@@ -789,13 +831,19 @@ namespace ABPlayer
             activeAdapter.OnFilmLinkChanged(filmLinkEnabled);
 #if ABPLAYER_PICO
             // The sea can start as a dome before its window scan arrives. Keep
-            // those first draws under the cover too. Never defer the movie panel
-            // in a fixed venue. Crystal Grotto owns its own arrival wave.
+            // those first draws under the cover too. External creator bundles bring
+            // custom shaders absent from the built-in pipeline cache, so stage their
+            // cold draws as well while never deferring the movie panel in a fixed
+            // venue. Crystal Grotto owns its own arrival wave.
             if (transition && transition.Destination == next &&
-                (activeAdapter is MistMeadowAdapter || activeAdapter is MistMeadowWheatAdapter ||
+                (next.IsExternal ||
+                 activeAdapter is MistMeadowAdapter || activeAdapter is MistMeadowWheatAdapter ||
                  activeAdapter is CloudSeaAdapter || activeAdapter is ObsidianLakeAdapter ||
                  activeAdapter is PelagicAdapter))
-                transition.StageMaterials(activeEnvironmentInstance);
+            {
+                Renderer excludedPanel = activeAdapter is FixedVenueAdapter fixedVenue ? fixedVenue.panel : null;
+                transition.StageMaterials(activeEnvironmentInstance, excludedPanel);
+            }
 #endif
 #if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
             firstDrawFrame = Time.frameCount;
@@ -852,8 +900,10 @@ namespace ABPlayer
                 else DestroyImmediate(activeEnvironmentInstance);
                 activeEnvironmentInstance = null;
             }
+            creatorMotion?.StopMood();
             if (creatorMotion != null) CreatorScenes.ClearMirror();
             creatorMotion = null;
+            sceneAudio = null;
             if (activeDescriptor && activeDescriptor.IsExternal) ambience.Stop();
             activeContent?.Release();
             activeContent = null;
@@ -897,22 +947,35 @@ namespace ABPlayer
                 }
             }
 
-            var loop = IsVirtualEnvironmentEffectivelyVisible && SpatialAudioBridge.AmbienceEnabled && !LoungeHost.IsPlayingAudio
-                ? ActiveAmbience : null;
-            if (!loop && !ambience.HasClip) return;
+            bool audible = IsVirtualEnvironmentEffectivelyVisible && SpatialAudioBridge.AmbienceEnabled && !LoungeHost.IsPlayingAudio;
+            var loop = audible ? ActiveAmbience : null;
+            if (!loop && !ambience.HasClip && sceneAudio == null) return;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            using var audioTick = new FieldDebug.PicoFieldTrace.Stage("environment.audio");
+#endif
             var playback = PlayerApp.GetVideoPlayerManager();
             float volume = player ? player.PlaybackVolume : 1f;
             if ((playback && playback.IsSuspended) || volume <= 0f)
             {
-                ambience.Stop();
+                sceneAudio?.Tick(0, false);
+                ambience.Suspend(loop);
                 return;
             }
             bool duck = (playback && playback.HasPlaybackIntent) || (player && player.IsPlaying.Value);
+            sceneAudio?.Tick(audible && !IsTransitioning ? volume * SpatialAudioBridge.AmbienceGain : 0f, duck);
+            if (duck && loop && sceneAudio is { ambienceDuringVideo: > 0 })
+            {
+                volume *= sceneAudio.ambienceDuringVideo;
+                duck = false;
+            }
             ambience.Tick(gameObject, loop, duck, volume, Time.unscaledDeltaTime, SpatialAudioBridge.AmbienceGain);
         }
 
 #if ABPLAYER_PICO
         PlaybackLighting playbackLighting;
+        float playbackBlend;
+        float lastBrowsingLight = -1f;
+        internal static float PlaybackLightBlend => instance ? instance.playbackBlend : 0f;
 
         internal static void ConfigureLighting(ref EnvironmentFilmFrame frame, VirtualEnvironmentDescriptor scene,
             float playback, bool inViewer)
@@ -920,7 +983,14 @@ namespace ABPlayer
             // Ocean windows change the stencil, not the virtual sea's lighting.
             // A late scan can open or close them without changing the descriptor.
             if (!scene.isPassthrough && scene.id != ScreeningRoom.Id && scene.id != "skyline")
-                frame.ApplyPlaybackLighting(playback);
+                frame.ApplyPlaybackLighting(playback, scene);
+            else if (!scene.isPassthrough)
+            {
+                float catalog = BrightnessController.DEFAULT_BRIGHTNESS * Relighted.GetBrowsingEnvironmentLight();
+                frame.EnvironmentBrightness = Mathf.Lerp(catalog, frame.EnvironmentBrightness, playback);
+                frame.ImmersiveRelightBlend *= playback;
+                frame.ImmersiveRelightEnabled &= playback > 0f;
+            }
             else if (!inViewer && !frame.HasVideo && !frame.PhotoSource)
             {
                 frame.EnvironmentBrightness = BrightnessController.DEFAULT_BRIGHTNESS;
@@ -943,6 +1013,8 @@ namespace ABPlayer
                 return Mathf.SmoothStep(0f, 1f, progress);
             }
         }
+#else
+        internal static float PlaybackLightBlend => 1f;
 #endif
 
         void LateUpdate()
@@ -972,10 +1044,13 @@ namespace ABPlayer
                     ? SpatialAudioBridge.AmbienceGain * (player ? player.PlaybackVolume : 1f) : 0f;
                 lake.Tick(activeEnvironmentInstance.transform, LakeFireworks, idle, gain, Time.unscaledDeltaTime, activeContent);
             }
+            bool restoreCatalogGlass = false;
 #if ABPLAYER_PICO
             // Keep the envelope current even if the viewer switches to a
             // virtual room from passthrough halfway through a movie.
-            float playback = playbackLighting.Step(inViewer, hasVideo || photoSource, Time.unscaledDeltaTime);
+            bool wasLitForPlayback = playbackBlend > 0f;
+            playbackBlend = playbackLighting.Step(inViewer, hasVideo || photoSource, Time.unscaledDeltaTime);
+            restoreCatalogGlass = wasLitForPlayback && playbackBlend == 0f;
 #endif
             if (!IsVirtualEnvironmentEffectivelyVisible || !activeDescriptor)
             {
@@ -1055,7 +1130,7 @@ namespace ABPlayer
             };
 
 #if ABPLAYER_PICO
-            ConfigureLighting(ref frame, activeDescriptor, playback, inViewer);
+            ConfigureLighting(ref frame, activeDescriptor, playbackBlend, inViewer);
             filmLight.Tick(player, in frame, activeDescriptor.id == "emberlake");
             frame.UnfilteredVideo = filmLight.UnfilteredVideo;
 #if ABPLAYER_FIELD_DEBUG
@@ -1075,11 +1150,22 @@ namespace ABPlayer
 
             // A delayed room scan can swap the dome and passthrough without an environment change.
             bool showingWindows = RoomWindowsVisible;
-            if (glassCapture && showingWindows != glassSuppressedForWindows)
+            bool browsingLightChanged = false;
+#if ABPLAYER_PICO
+            float browsingLight = Relighted.GetBrowsingEnvironmentLight();
+            browsingLightChanged = lastBrowsingLight >= 0f && !Mathf.Approximately(lastBrowsingLight, browsingLight);
+            lastBrowsingLight = browsingLight;
+#endif
+            // Replace all six faces and discard the panel's dim history once the lights settle.
+            if (glassCapture && (showingWindows != glassSuppressedForWindows || (restoreCatalogGlass && !showingWindows)))
             {
                 glassSuppressedForWindows = showingWindows;
                 if (showingWindows) glassCapture.ReleaseRenderTextures();
                 else glassCapture.BeginEnvironmentCapture(ResolveEyePosition());
+            }
+            else if (browsingLightChanged && PlaybackLightBlend == 0f && glassCapture && !showingWindows)
+            {
+                glassCapture.BeginRefresh(ResolveEyePosition());
             }
             if (glassCapture && !captureBusy && !showingWindows)
             {
@@ -1091,13 +1177,15 @@ namespace ABPlayer
                 // first capture exists. Avoid six extra draws when no glass
                 // panel is present, especially on first entry into a scene.
                 if (!hasConsumer || (transition && transition.IsTransitioning && transition.NormalizedProgress < .2f)) return;
-                // Allow one new set if a panel stays open, but no continuous
-                // six-face refresh competing with the full-screen sweep.
-                bool allowSteady = !IsTransitioning;
+                // Keep first and explicit captures. Refresh exposure once the house lights settle.
+                bool allowSteady = !IsTransitioning && !(fixedRoom && frame.PlaybackBlend is > 0f and < 1f);
 #else
                 bool allowSteady = hasConsumer && !PassthroughFrostedPanel.IsHeadMovingNow();
 #endif
                 bool dynamicLight = hasVideo && filmLinkEnabled && activeDescriptor.supportsFilmLink;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                using var glassTick = new FieldDebug.PicoFieldTrace.Stage("environment.glass");
+#endif
                 glassCapture.Tick(ResolveEyePosition(), activeDescriptor.glassExposure, allowSteady, dynamicLight,
                     fixedRoom ? fixedRoom.SteadyExposure : -1f);
             }
@@ -1172,6 +1260,7 @@ namespace ABPlayer
 
         void OnDisable()
         {
+            sceneAudio?.Tick(0, false);
             activeContent?.Lake?.Stop();
             ambience.Stop();
 #if ABPLAYER_PICO
@@ -1207,6 +1296,32 @@ namespace ABPlayer
         /// <summary>
         /// Fallback adapter for purely static virtual environments without film linkage scripts.
         /// </summary>
-        sealed class GenericVirtualEnvironmentAdapter : VirtualEnvironmentAdapter { }
+        sealed class GenericVirtualEnvironmentAdapter : VirtualEnvironmentAdapter
+        {
+            internal CreatorWallWindows Windows { get; private set; }
+            internal OceanWindows Dome { get; private set; }
+            internal bool CanDrawCreatorLight => Dome != null ? Dome.Openings > 0 : Windows == null || Windows.AnyOpen;
+            public override void OnEnvironmentEnter(in EnvironmentEnterContext context)
+            {
+                if (context.Descriptor.Creator?.roomRelight == true)
+                {
+                    var eye = context.Manager.ResolveEyePosition();
+                    Dome = OceanWindows.BindDome(transform, eye);
+                    if (Dome == null) Windows = CreatorWallWindows.Bind(transform, eye);
+                }
+            }
+            public override void OnEnvironmentFrame(in EnvironmentFilmFrame frame)
+            {
+                Windows?.Tick();
+                Dome?.Tick();
+            }
+            public override void OnEnvironmentExit()
+            {
+                Dome?.Dispose();
+                Dome = null;
+                Windows?.Dispose();
+                Windows = null;
+            }
+        }
     }
 }

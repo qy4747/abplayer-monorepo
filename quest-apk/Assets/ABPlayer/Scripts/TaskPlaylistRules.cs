@@ -30,6 +30,75 @@ namespace ABPlayer
         public const string SingleItemBoundaryHint = "当前列表仅有一个视频";
         public const string FirstItemBoundaryHint = "已是列表第一个视频";
         public const string LastItemBoundaryHint = "已是列表最后一个视频";
+        public const string FirstPartBoundaryHint = "已是第一集";
+        public const string LastPartBoundaryHint = "已是最后一集";
+        public const string GlobalPartSwitchScope = "global";
+
+        static string SanitizeScopeToken(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string trimmed = raw.Trim().ToLowerInvariant();
+            char[] buf = new char[trimmed.Length];
+            int len = 0;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char c = trimmed[i];
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')
+                    buf[len++] = c;
+                else
+                    buf[len++] = '_';
+            }
+            return new string(buf, 0, len).Trim('_');
+        }
+
+        public static string ResolvePartSwitchScope(string source, string externalModeId = null)
+        {
+            string s = (source ?? "").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(s)) return GlobalPartSwitchScope;
+            if (s == "ext_source")
+            {
+                string mode = SanitizeScopeToken(externalModeId);
+                return string.IsNullOrEmpty(mode) ? "ext_source" : "ext_source:" + mode;
+            }
+            return s switch
+            {
+                "bilibili" => "bilibili",
+                "local" => "local",
+                "emby" => "emby",
+                "cloud_drive" => "cloud_drive",
+                "device_local" => "device_local",
+                _ => SanitizeScopeToken(s) is { Length: > 0 } tok ? tok : GlobalPartSwitchScope
+            };
+        }
+
+        public static string ResolvePartSwitchScopeLabel(string scope, string externalDisplayName = null)
+        {
+            if (string.IsNullOrEmpty(scope) || scope == GlobalPartSwitchScope) return "默认";
+            if (scope.StartsWith("ext_source:", StringComparison.Ordinal))
+            {
+                if (!string.IsNullOrWhiteSpace(externalDisplayName)) return externalDisplayName.Trim();
+                string m = scope.Substring("ext_source:".Length);
+                return m switch
+                {
+                    "douyin" => "抖音",
+                    "hongguo" => "红果短剧",
+                    "tvbox" => "影视",
+                    "idj_shortdrama" => "i短剧",
+                    "idj_video" => "i短剧影视",
+                    _ => m.StartsWith("idj_", StringComparison.Ordinal) ? "i短剧" : "第三方源"
+                };
+            }
+            return scope switch
+            {
+                "bilibili" => "B站",
+                "local" => "AVM",
+                "emby" => "Emby",
+                "cloud_drive" => "网盘",
+                "device_local" => "本地",
+                "ext_source" => "第三方源",
+                _ => "当前分区"
+            };
+        }
 
         public static bool MatchesStatus(in TaskFilterProjection item, string statusFilter) => statusFilter switch
         {
@@ -129,6 +198,28 @@ namespace ABPlayer
             if (candidate >= count)
             {
                 boundaryHint = LastItemBoundaryHint;
+                return false;
+            }
+            nextIndex = candidate;
+            return true;
+        }
+
+        public static bool TryStepPartIndex(
+            int count,
+            int currentIndex,
+            int direction,
+            Func<int, int, bool> sameSection,
+            out int nextIndex,
+            out string boundaryHint)
+        {
+            nextIndex = -1;
+            boundaryHint = null;
+            if (direction == 0 || count <= 1 || currentIndex < 0 || currentIndex >= count) return false;
+            int step = direction > 0 ? 1 : -1;
+            int candidate = currentIndex + step;
+            if (candidate < 0 || candidate >= count || (sameSection != null && !sameSection(currentIndex, candidate)))
+            {
+                boundaryHint = step > 0 ? LastPartBoundaryHint : FirstPartBoundaryHint;
                 return false;
             }
             nextIndex = candidate;

@@ -28,12 +28,44 @@ namespace ABPlayer
         static readonly int GlowReachId = Shader.PropertyToID("_GlowReach");
         static readonly int PortalMaskId = Shader.PropertyToID("_PortalMask");
         static readonly int PortalCompId = Shader.PropertyToID("_PortalComp");
+        static readonly int ScreenZTestId = Shader.PropertyToID("_ScreenZTest");
+        const string OcclusionKey = "abplayer.freeScreen.occlusion";
+        static bool? occlusionEnabled;
+        public static bool OcclusionEnabled => occlusionEnabled ??= PlayerPrefs.GetInt(OcclusionKey, 0) != 0;
+        internal static bool OccludeRoom => OcclusionEnabled && !FixedVenueAdapter.IsSeated &&
+            !VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible && !VirtualEnvironmentManager.RequiresUnderlayHolePunch &&
+            !(MyVulkanSurfacePlugin.Instance && (MyVulkanSurfacePlugin.Instance.IsPortraitPassthroughActive || MyVulkanSurfacePlugin.Instance.IsRvmMattingBusyOrActive));
+        internal static MrukRoomRelight RoomForeground
+        {
+            get
+            {
+                if (!OccludeRoom || !Relighted.Instance || !VirtualEnvironmentManager.Instance ||
+                    !VirtualEnvironmentManager.Instance.ScreenHole || !VirtualEnvironmentManager.Instance.ScreenHole.screenDepth) return null;
+                var room = Relighted.Instance.RoomProvider;
+                return room && room.HasForeground ? room : null;
+            }
+        }
+
+        internal static string ToggleOcclusion()
+        {
+            occlusionEnabled = !OcclusionEnabled;
+            PlayerPrefs.SetInt(OcclusionKey, OcclusionEnabled ? 1 : 0);
+            if (!OcclusionEnabled) return "已关闭真实遮挡";
+            if (MyVulkanSurfacePlugin.Instance && MyVulkanSurfacePlugin.Instance.IsRvmMattingBusyOrActive)
+                MyVulkanSurfacePlugin.Instance.ForceAbortRvmMatting("room_occlusion");
+            if (!OccludeRoom) return "近处景物可以遮挡自由屏";
+            var room = Relighted.Instance ? Relighted.Instance.RoomProvider : null;
+            if (room) room.RequestOcclusionRoom();
+            return room && room.HasForeground ? "已启用房间遮挡" : "透视遮挡需要空间权限和已扫描的房间";
+        }
 
         Mesh holeMesh;
         Mesh depthMesh;
-        float lastHoleScreenW = -1f, lastHoleW = -1f, lastHoleH = -1f, lastHoleR = -1f;
+        float lastHoleScreenW = -1f, lastHoleW = -1f, lastHoleH = -1f, lastHoleR = 0f;
+        float lastHoleNormW = 1f, lastHoleNormH = 1f;
         Vector3 lastHoleScale = Vector3.zero;
-        float lastDepthW = -1f, lastDepthH = -1f, lastDepthR = -1f;
+        float lastDepthW = -1f, lastDepthH = -1f, lastDepthR = 0f;
+        float lastDepthNormW = 1f, lastDepthNormH = 1f;
         Vector3 lastDepthScale = Vector3.zero;
         Material holeMaterial, hardMaterial;
 #if ABPLAYER_PICO
@@ -47,7 +79,14 @@ namespace ABPlayer
         Material screenDepth;
         Shader videoShader;
         MaterialPropertyBlock depthMask;
+        bool chromaMeshBlendApplied;
+        float savedVideoScreenZTest = (float)CompareFunction.LessEqual;
         static readonly int VideoAlphaId = Shader.PropertyToID("_ResolutionPaywallAlpha");
+        static readonly int SrcBlendId = Shader.PropertyToID("_SrcBlend");
+        static readonly int DstBlendId = Shader.PropertyToID("_DstBlend");
+        static readonly int SrcBlendAlphaId = Shader.PropertyToID("_SrcBlendAlpha");
+        static readonly int DstBlendAlphaId = Shader.PropertyToID("_DstBlendAlpha");
+        static readonly int PremultiplyAlphaId = Shader.PropertyToID("_PremultiplyAlpha");
 
         public bool IsPunchingActive => holeRenderer && holeRenderer.enabled &&
             (holeRenderer.sharedMaterial == holeMaterial || holeRenderer.sharedMaterial == hardMaterial);
@@ -188,15 +227,10 @@ namespace ABPlayer
         void DrawScreenDepth(Transform screen, bool underlay)
         {
             var env = VirtualEnvironmentManager.Instance;
-            if (!screenDepth || !env || env.IsTransitioning || !env.ActiveDescriptor ||
+            if (!screenDepth || !env || env.IsTransitioning || !VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible ||
                 VirtualEnvironmentManager.RoomWindowsVisible || VirtualEnvironmentManager.ScreenHiddenForTransition ||
-                Relighted.GetCurrentFlatVideoVisualAlpha() < 1f) return;
-            // The indoor venues already have opaque backings at the screen plane.
-            switch (env.ActiveDescriptor.id)
-            {
-                case "cloud-sea": case "obsidian-lake": case "crystal-grotto": case "emberlake": break;
-                default: return;
-            }
+                (player && player.IsPortraitPassthroughActive) ||
+                UIController.GetInstance()?.IsPhotoViewing == true || Relighted.GetCurrentFlatVideoVisualAlpha() < 1f) return;
 
             var eye = Camera.main;
             if (!eye || !eye.isActiveAndEnabled || eye.orthographic) return;
@@ -212,12 +246,14 @@ namespace ABPlayer
             Matrix4x4 matrix;
             if (underlay)
             {
+                if (!IsPunchingActive || holeRenderer.forceRenderingOff || !holeRenderer.sharedMaterial.shader.isSupported) return;
                 // Match the unpadded hole, never the enlarged halo quad.
                 matrix = Matrix4x4.TRS(screen.position, screen.rotation, size);
                 if (!FixedVenueAdapter.IsSeated)
-                    ComputeHoleFeatherMetrics(screen.localScale.y, aspect, 1f, 0f,
-                        Relighted.IsVideoFeatherEnabled(), Relighted.GetOutwardFeatherMode(),
-                        out corner, out feather, out _);
+                {
+                    corner = holeMaterial.GetFloat(CornerId);
+                    feather = holeMaterial.GetFloat(FeatherId);
+                }
             }
             else
             {
@@ -229,6 +265,8 @@ namespace ABPlayer
                 var video = renderer.sharedMaterial;
                 if (!video || !videoShader || video.shader != videoShader || !video.mainTexture ||
                     video != Relighted.GetSpaitalVideoMaterial() || video.GetFloat(VideoAlphaId) < 1f) return;
+                // Destination-alpha compositing needs the original background even at full video opacity.
+                if (video.GetFloat(DstBlendId) != (float)BlendMode.OneMinusSrcAlpha) return;
 #if ABPLAYER_PICO
                 if (video.IsKeywordEnabled("ABP_PICO_ROOM_MESH")) return;
 #endif
@@ -252,7 +290,7 @@ namespace ABPlayer
             }
             Vector2 scale = ComputeOpaqueInterior(aspect, corner, feather);
             if (scale == Vector2.zero) return;
-            float radius = player ? player.ResolveDisplayedFlatCurveRadius(screen, eye.transform) : ScreenCurvature.ResolveEffectiveRadius(screen, eye.transform);
+            float radius = underlay ? lastHoleR : ScreenCurvature.ResolveEffectiveRadius(screen);
             float interiorW = Mathf.Abs(size.x) * scale.x;
             float interiorH = Mathf.Abs(size.y) * scale.y;
             SyncDepthMesh(interiorW, interiorH, radius, size);
@@ -275,6 +313,31 @@ namespace ABPlayer
         void SyncHoleMesh(float screenArcW, float arcW, float height, float radius, Vector3 lossyScale)
         {
             if (!holeMesh) return;
+            if (radius <= 0f)
+            {
+                float normW = Mathf.Abs(lossyScale.x) > 1e-4f && arcW > 1e-4f ? arcW / Mathf.Abs(lossyScale.x) : 1f;
+                float normH = Mathf.Abs(lossyScale.y) > 1e-4f && height > 1e-4f ? height / Mathf.Abs(lossyScale.y) : 1f;
+                if (lastHoleR <= 0f &&
+                    Mathf.Abs(normW - lastHoleNormW) <= 1e-4f &&
+                    Mathf.Abs(normH - lastHoleNormH) <= 1e-4f)
+                {
+                    lastHoleScreenW = screenArcW;
+                    lastHoleW = arcW;
+                    lastHoleH = height;
+                    lastHoleR = 0f;
+                    lastHoleScale = lossyScale;
+                    return;
+                }
+                lastHoleNormW = normW;
+                lastHoleNormH = normH;
+                lastHoleScreenW = screenArcW;
+                lastHoleW = arcW;
+                lastHoleH = height;
+                lastHoleR = 0f;
+                lastHoleScale = lossyScale;
+                ScreenCurvatureMesh.BuildCurvedHoleQuad(holeMesh, screenArcW, arcW, height, 0f, lossyScale);
+                return;
+            }
             const float eps = 0.001f;
             if (Mathf.Abs(screenArcW - lastHoleScreenW) <= eps &&
                 Mathf.Abs(arcW - lastHoleW) <= eps &&
@@ -293,6 +356,29 @@ namespace ABPlayer
         void SyncDepthMesh(float arcW, float height, float radius, Vector3 lossyScale)
         {
             if (!depthMesh) return;
+            if (radius <= 0f)
+            {
+                float normW = Mathf.Abs(lossyScale.x) > 1e-4f && arcW > 1e-4f ? arcW / Mathf.Abs(lossyScale.x) : 1f;
+                float normH = Mathf.Abs(lossyScale.y) > 1e-4f && height > 1e-4f ? height / Mathf.Abs(lossyScale.y) : 1f;
+                if (lastDepthR <= 0f &&
+                    Mathf.Abs(normW - lastDepthNormW) <= 1e-4f &&
+                    Mathf.Abs(normH - lastDepthNormH) <= 1e-4f)
+                {
+                    lastDepthW = arcW;
+                    lastDepthH = height;
+                    lastDepthR = 0f;
+                    lastDepthScale = lossyScale;
+                    return;
+                }
+                lastDepthNormW = normW;
+                lastDepthNormH = normH;
+                lastDepthW = arcW;
+                lastDepthH = height;
+                lastDepthR = 0f;
+                lastDepthScale = lossyScale;
+                ScreenCurvatureMesh.BuildCurvedQuad(depthMesh, arcW, height, 0f, lossyScale, 32);
+                return;
+            }
             const float eps = 0.001f;
             if (Mathf.Abs(arcW - lastDepthW) <= eps &&
                 Mathf.Abs(height - lastDepthH) <= eps &&
@@ -339,17 +425,94 @@ namespace ABPlayer
             bool flat = player && player.HasFrame && !player.IsPanoMode.Value &&
                 !Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying();
             bool flatOverlayShown = flat && player.FlatOverlayVisible && !player.UsingMeshVideoOutput;
-            if (envBlocksUnderlay && flat && screen) DrawScreenDepth(screen, flatOverlayShown);
+            if (OccludeRoom && ((flat && player.UsingMeshVideoOutput) || UIController.GetInstance()?.IsPhotoViewing == true))
+            {
+                var room = RoomForeground;
+                if (room && Camera.main)
+                    room.DrawForeground(new RenderParams(screenDepth) { camera = Camera.main, layer = gameObject.layer,
+                        shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false,
+                        lightProbeUsage = LightProbeUsage.Off, reflectionProbeUsage = ReflectionProbeUsage.Off });
+            }
+            bool active = envBlocksUnderlay && flat && screen && !VirtualEnvironmentManager.ScreenHiddenForTransition;
+            bool chromaMeshPassthrough = active && player.IsPortraitPassthroughActive && player.UsingMeshVideoOutput &&
+                !player.FlatOverlayVisible && player.VideoTexture && CanCompositeChromaHoleToPassthrough();
+            SyncChromaMeshPassthroughBlend(chromaMeshPassthrough);
+            SyncAperture(screen, active, flatOverlayShown, chromaMeshPassthrough);
+            // The depth shader biases away from each eye. Nearer scenery still passes when occlusion is enabled.
+            if (active) DrawScreenDepth(screen, flatOverlayShown);
+        }
+
+        static bool CanCompositeChromaHoleToPassthrough()
+        {
+#if ABPLAYER_PICO
+            return Application.isEditor ||
+                   (ByteDance.PICO.OpenXR.PassthroughFeature.isExtensionEnable && !PicoRoomFeature.IsVideoAlphaRejected);
+#else
+            return true;
+#endif
+        }
+
+        void SyncChromaMeshPassthroughBlend(bool active)
+        {
+            var video = Relighted.GetSpaitalVideoMaterial();
+            if (!video)
+            {
+                if (!active) chromaMeshBlendApplied = false;
+                return;
+            }
+            if (active)
+            {
+                if (!chromaMeshBlendApplied)
+                {
+                    savedVideoScreenZTest = video.HasProperty(ScreenZTestId)
+                        ? video.GetFloat(ScreenZTestId)
+                        : (float)CompareFunction.LessEqual;
+                    chromaMeshBlendApplied = true;
+                }
+                // Match holeMaterial / hardMaterial ZTest so foreground scenery either occludes BOTH hole and actor
+                // (OcclusionEnabled / FixedVenue) or neither (Always), preventing transparent punches through actors.
+                float targetZTest = FixedVenueAdapter.IsSeated
+                    ? (float)CompareFunction.LessEqual
+                    : (float)(OcclusionEnabled ? CompareFunction.LessEqual : CompareFunction.Always);
+                if (video.HasProperty(ScreenZTestId))
+                    video.SetFloat(ScreenZTestId, targetZTest);
+                video.SetFloat(SrcBlendId, (float)BlendMode.One);
+                video.SetFloat(DstBlendId, (float)BlendMode.One);
+                video.SetFloat(SrcBlendAlphaId, (float)BlendMode.One);
+                video.SetFloat(DstBlendAlphaId, (float)BlendMode.One);
+                video.SetFloat(PremultiplyAlphaId, 1f);
+            }
+            else if (chromaMeshBlendApplied)
+            {
+                chromaMeshBlendApplied = false;
+                if (video.HasProperty(ScreenZTestId))
+                    video.SetFloat(ScreenZTestId, savedVideoScreenZTest);
+                video.SetFloat(SrcBlendId, (float)BlendMode.SrcAlpha);
+                video.SetFloat(DstBlendId, (float)BlendMode.OneMinusSrcAlpha);
+                video.SetFloat(SrcBlendAlphaId, (float)BlendMode.One);
+                video.SetFloat(DstBlendAlphaId, (float)BlendMode.OneMinusSrcAlpha);
+                video.SetFloat(PremultiplyAlphaId, 0f);
+            }
+        }
+
+        void OnDisable()
+        {
+            SyncChromaMeshPassthroughBlend(false);
+        }
+
+        void SyncAperture(Transform screen, bool active, bool flatOverlayShown, bool chromaMeshPassthrough = false)
+        {
+            bool punchHole = flatOverlayShown || chromaMeshPassthrough;
             bool drawSkirt = false;
             Transform video = null;
 #if ABPLAYER_PICO
             if (flatOverlayShown) video = player.PicoVideoPlane;
-            drawSkirt = envBlocksUnderlay && flat && player.UsingMeshVideoOutput && !player.FlatOverlayVisible &&
-                player.VideoTexture && Relighted.IsVideoFeatherEnabled() &&
+            drawSkirt = active && !chromaMeshPassthrough && !player.IsPortraitPassthroughActive && player.UsingMeshVideoOutput &&
+                !player.FlatOverlayVisible && player.VideoTexture && Relighted.IsVideoFeatherEnabled() &&
                 (Relighted.GetOutwardFeatherMode() || VirtualEnvironmentManager.Instance.FilmLinkEnabled);
 #endif
 
-            if (!envBlocksUnderlay || (!flatOverlayShown && !drawSkirt) || !screen || VirtualEnvironmentManager.ScreenHiddenForTransition)
+            if (!active || (!punchHole && !drawSkirt))
             {
                 if (holeRenderer.enabled) holeRenderer.enabled = false;
                 return;
@@ -368,6 +531,7 @@ namespace ABPlayer
                 holeRenderer.enabled = true;
                 return;
             }
+            holeMaterial.SetFloat(ScreenZTestId, (float)(OcclusionEnabled ? CompareFunction.LessEqual : CompareFunction.Always));
             var material = holeMaterial;
 #if ABPLAYER_PICO
             // Mesh video carries its own alpha. Only draw the RGB skirt behind it, never erase the environment.
@@ -395,18 +559,19 @@ namespace ABPlayer
             // never inflates normalized corner/feather ratios.
             ComputeHoleFeatherMetrics(
                 screen.localScale.y, aspect, relightBlend, intensity,
-                featherEnabled, Relighted.GetOutwardFeatherMode(),
+                featherEnabled, !chromaMeshPassthrough && Relighted.GetOutwardFeatherMode(),
                 out float cornerNorm, out float effectiveFeatherNorm, out bool outwardMode);
 
             var envMgr = VirtualEnvironmentManager.Instance;
-            bool allowHalo = featherEnabled && envMgr != null && envMgr.FilmLinkEnabled && VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible;
+            bool allowHalo = !chromaMeshPassthrough && featherEnabled && envMgr != null &&
+                envMgr.FilmLinkEnabled && VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible;
             var filteredTex = Relighted.GetFilteredSmooth32Texture();
             float glowStrength = allowHalo && filteredTex
                 ? Mathf.Lerp(0.06f, 0.16f, relightBlend) * Mathf.Lerp(0.75f, 1.10f, dim)
                 : 0f;
             float glowReach = Mathf.Lerp(0.34f, 0.54f, relightBlend);
-            bool enableOutwardPass = outwardMode && visualAlpha > 0.001f;
-            bool enableHaloPass = glowStrength > 0.001f && visualAlpha > 0.001f;
+            bool enableOutwardPass = !chromaMeshPassthrough && outwardMode && visualAlpha > 0.001f;
+            bool enableHaloPass = !chromaMeshPassthrough && glowStrength > 0.001f && visualAlpha > 0.001f;
 
             // Tighten the quad pad to the active shader reach (0 when neither skirt nor halo runs)
             // and skip unused passes so Adreno avoids full-quad transparent overdraw on Pass 1/2/3.
@@ -440,6 +605,7 @@ namespace ABPlayer
 
         void OnDestroy()
         {
+            SyncChromaMeshPassthroughBlend(false);
             if (screenDepth)
             {
                 if (Application.isPlaying) Destroy(screenDepth);

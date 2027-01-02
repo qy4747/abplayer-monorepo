@@ -52,6 +52,7 @@ namespace ABPlayer
             scene.displayName = spec.title;
             scene.subtitle = string.IsNullOrWhiteSpace(spec.subtitle) ? "创作者场景" : spec.subtitle;
             scene.Creator = spec;
+            scene.usesRoomWindows = spec.roomRelight;
             scene.accentColor = new Color(spec.accent.r, spec.accent.g, spec.accent.b);
             scene.sortOrder = spec.fixedScreen ? fixedOrder + 1 : freeOrder;
             scene.SetContent(SceneManifest.Address, EnvironmentContentSource.AssetBundle);
@@ -77,42 +78,29 @@ namespace ABPlayer
             return (freeOrder, fixedOrder);
         }
 
-        // Existing installs win over a second copy dropped beside catalog.json.
-        // Only localized single-file packages can be in the root. Legacy JSON
-        // and all canonical creator IDs still belong in Creators.
+        // Existing installs in Creators/ win over copies in subfolders or root.
+        // Any non-empty .abscene under ABPlayerScenes/ (Chinese, English, or mixed,
+        // in any subfolder) is inspected in deterministic priority order.
         internal static IEnumerable<string> PackageFiles(string root, ScenePackCatalog index)
         {
-            int inspected = 0;
-            foreach (string folder in new[] { SceneManifest.Folder, "" })
-            {
-                var dir = Path.Combine(root, folder);
-                if (!Directory.Exists(dir)) continue;
-                foreach (var path in Directory.EnumerateFiles(dir, "*.abscene"))
-                {
-                    string stem = Path.GetFileNameWithoutExtension(path);
-                    if (folder.Length == 0)
-                    {
-                        if (!ScenePackage.HasChineseTitle(stem) ||
-                            Array.Exists(index.scenes, s => !s.creator && s.external && s.title == stem)) continue;
-                    }
-                    else if (!SceneManifest.IsValidDynamicId(stem) && !ScenePackage.HasChineseTitle(stem)) continue;
-                    if (new FileInfo(path).Length == 0) continue;
-                    yield return Path.Combine(folder, Path.GetFileName(path));
-                    if (++inspected >= 32) yield break;
-                }
-            }
+            foreach (var file in ScenePackageDiscovery.OrderForCreatorDiscovery(
+                ScenePackageDiscovery.EnumeratePackages(root)))
+                yield return file.RelativePath;
         }
 
         static SceneManifest ReadSpec(string root, string file)
         {
             string path = Path.Combine(root, file);
-            string stem = Path.GetFileNameWithoutExtension(path);
-            bool canonical = SceneManifest.IsValidDynamicId(stem);
-            var spec = ScenePackage.ReadHeader(path, canonical ? stem : null);
+            // Single-file ABPSC001 packages carry their own verified manifest ID,
+            // so renaming them to Chinese, English, or anything else still works.
+            var spec = ScenePackage.ReadHeader(path, null);
             if (spec == null)
             {
                 // Only a raw UnityFS file can fall back to a sibling JSON.
-                if (!canonical) return null;
+                string stem = Path.GetFileNameWithoutExtension(path);
+                if (!SceneManifest.IsValidDynamicId(stem) ||
+                    string.Equals(stem, "catalog", StringComparison.OrdinalIgnoreCase))
+                    return null;
                 var json = new FileInfo(Path.ChangeExtension(path, ".json"));
                 if (!json.Exists || json.Length > ScenePackage.MaxManifestBytes) return null;
                 spec = JsonUtility.FromJson<SceneManifest>(StripTrailingCommas(File.ReadAllText(json.FullName)));
@@ -138,8 +126,10 @@ namespace ABPlayer
             var (freeOrder, fixedOrder) = ComputeOrderBounds(catalog);
             try
             {
+                int creatorCount = 0;
                 foreach (var file in PackageFiles(root, index))
                 {
+                    if (creatorCount >= ScenePackageDiscovery.MaxCreatorScenes) break;
                     try
                     {
                         var spec = ReadSpec(root, file);
@@ -154,6 +144,7 @@ namespace ABPlayer
                         ApplySpec(scene, spec, freeOrder, fixedOrder);
                         result.environments.Add(scene);
                         entries.Add(Entry(spec));
+                        creatorCount++;
                     }
                     catch (Exception e) { Debug.LogWarning("[Scene Kit] Ignored manifest: " + e.Message); }
                 }
@@ -185,6 +176,7 @@ namespace ABPlayer
             {
                 foreach (var file in PackageFiles(root, index))
                 {
+                    if (liveSpecs.Count >= ScenePackageDiscovery.MaxCreatorScenes) break;
                     try
                     {
                         var spec = ReadSpec(root, file);
@@ -266,6 +258,7 @@ namespace ABPlayer
             adapter.panel = instance.transform.Find(SceneManifest.Screen).GetComponent<MeshRenderer>();
             adapter.panel.enabled = false;
             adapter.room = SceneManifest.FindRoom(instance,adapter.panel);
+            adapter.DiscoverScreenHousingNodes();
             return adapter;
         }
 
@@ -280,6 +273,10 @@ namespace ABPlayer
             static readonly int Reaction = Animator.StringToHash("ABPReaction");
             static readonly int Comments = Animator.StringToHash("ABPComments");
             static readonly int Chat = Shader.PropertyToID("_ABPSceneChat");
+            static readonly int Mood = Shader.PropertyToID("_ABPSceneMood");
+            static readonly int UseMood = Shader.PropertyToID("_ABPUseSceneMood");
+            readonly SceneMood mood;
+            internal bool UsesMood => mood != null;
             readonly List<(Animator target, int name)> links = new();
 
 
@@ -359,8 +356,21 @@ namespace ABPlayer
                 }
             }
 
+            readonly MeshRenderer roomLight;
+
             public Motion(GameObject root, string bundled = null, string sidecar = null)
             {
+                roomLight = root.transform.Find(SceneManifest.RoomRelight)?.GetComponent<MeshRenderer>();
+#if ABPLAYER_PICO
+                if (roomLight) roomLight.enabled = false;
+#endif
+                foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
+                {
+                    var material = renderer.sharedMaterial;
+                    if (!material || !material.HasProperty(UseMood) || material.GetFloat(UseMood) <= .5f) continue;
+                    mood = new SceneMood();
+                    break;
+                }
                 director = SceneDirector.Attach(root, StripTrailingCommas(sidecar), fallback: StripTrailingCommas(bundled));
                 foreach (var a in root.GetComponentsInChildren<Animator>(true))
                 {
@@ -412,8 +422,30 @@ namespace ABPlayer
                 director.Sense(eye.position, forward, left, right, playing);
             }
 
+            internal void StopMood()
+            {
+                if (mood == null) return;
+                mood.Reset();
+                Shader.SetGlobalVector(Mood, new Vector4(-1, 0, 0, 0));
+            }
+
             public void Tick(in EnvironmentFilmFrame frame, bool playing, float seconds)
             {
+                if (mood != null)
+                {
+                    var player = MyVulkanSurfacePlugin.Instance;
+                    if (frame.PhotoSource || !SceneMood.Playing(player, in frame)) StopMood();
+                    else
+                    {
+                        float delta = Mathf.Min(.1f, Time.unscaledDeltaTime);
+                        mood.Poll(player, delta);
+                        Shader.SetGlobalVector(Mood, mood.Wash(delta, DanmakuController.ActiveCrowdPulse));
+                    }
+                }
+#if !ABPLAYER_PICO
+                if (roomLight && roomLight.enabled && roomLight.gameObject.activeInHierarchy && VirtualEnvironmentManager.CreatorRoomLightActive && Relighted.Instance)
+                    Relighted.Instance.RoomProvider?.DrawCreatorLight(roomLight);
+#endif
                 if (director) Direct(playing);
                 if (links.Count==0) return;
                 float now=Time.unscaledTime;

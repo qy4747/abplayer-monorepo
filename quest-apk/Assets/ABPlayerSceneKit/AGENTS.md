@@ -28,7 +28,7 @@
 
 - **坐标系与裁剪面**：单位为米，`+Y` 向上，`+Z` 正前方，原点 `(0, 0, 0)` 为观众脚下地面（FloorLevel）。主相机 `near = 0.1m`、`far = 1000m`（360° 毛玻璃捕获相机 `far = 900m`），远景/天穹半径控制在 `<= 850m`。根对象必须启用、局部旋转归零、局部缩放 `(1, 1, 1)`。
 - **浮屏环境**（根下无 `FixedScreen` 直接子节点）：按真实地面定位，默认眼高约 `1.45–1.65m`，近身半径 `1.8–3.5m`、高度 `0–3.0m` 留净空，允许用户自由拖拽、倾斜和缩放银幕。
-- **固定屏场地**（根下有 `FixedScreen` 直接子节点）：按眼点 `(0, 1.25, 0)` 布置。`FixedScreen` 须为启用状态的 Unity Quad，移除 Collider、关闭 `MeshRenderer.enabled`，保留 `MeshFilter` 与 `MeshRenderer`；局部位置 `(0, y, z)` 满足 `|x| < 0.001`、`|y| < 100`、`z ∈ [1, 100]`，局部旋转归零，局部缩放 `(宽, 宽 × 9/16, 1)` 且 `宽 ∈ [0.54, 108]`；场景内须另含至少一个带网格的房间 `MeshRenderer`。播放器按媒体宽高比适配，禁止用动画驱动根节点或 `FixedScreen`。
+- **固定屏场地**（根下有 `FixedScreen` 直接子节点）：按眼点 `(0, 1.25, 0)` 布置。`FixedScreen` 须为启用状态的 Unity Quad，移除 Collider、关闭 `MeshRenderer.enabled`，保留 `MeshFilter` 与 `MeshRenderer`；局部位置 `(0, y, z)` 满足 `|x| < 0.001`、`|y| < 100`、`z ∈ [1, 100]`，局部旋转归零，局部缩放 `(宽, 宽 × 9/16, 1)` 且 `宽 ∈ [0.54, 108]`；场景内须另含至少一个带网格的房间 `MeshRenderer`。播放器按媒体宽高比适配，禁止用动画驱动根节点或 `FixedScreen`。银幕黑色背板、外框或遮幅装饰建议统一归入 `ScreenHousing` 子节点（也支持 `ScreenBacking` / `ScreenFrame` 或紧贴 `FixedScreen` 的独立静态底板），并保持后方背景墙面/天空闭合完整：用户点击“自由屏”解锁拖拽时，宿主会自动隐藏 `ScreenHousing` 节点并向房间 `MaterialPropertyBlock` 注入 `_HideScreenHousing`（解锁为 `1`，落座为 `0`）与 `_ScreenHousingMin` / `_ScreenHousingMax`（场馆局部空间包围盒；自定义 Shader 可在 `#include "Assets/ABPlayerSceneKit/ABPScene.cginc"` 前定义 `ABP_USE_SCREEN_HOUSING` 并调用 `ABPShouldHideScreenHousing(v.vertex.xyz)` 折叠一体化银幕壳体顶点），切回固定屏落座时自动恢复。
 - **允许的组件白名单**：仅允许 `Transform`、`MeshFilter`、`MeshRenderer`、`SkinnedMeshRenderer`、`LODGroup`、`Animator`、`ParticleSystem`、`ParticleSystemRenderer`、`LineRenderer`、`TrailRenderer`、`BillboardRenderer`、`Light`。移除所有默认 Collider；禁止任何脚本、DLL、Camera、AudioListener、AudioSource、动画事件、`StateMachineBehaviour`、物理组件或其他 AssetBundle 标签。
 - **参考文件**：`scene-reference.json` 仅用于只读核对现有场地的银幕位姿、弹幕模式、混响与联动配置，`adapter` 字段仅作说明，勿把宿主内部组件复制到包内。
 
@@ -89,8 +89,16 @@
 
 ### 5.3 环境音与声学混响
 
-- **环境音**：通过导出器 `ambience` 槽位传入单个 `AudioClip`（不要在 Prefab 中放 `AudioSource`）。宿主作为 2D 循环立体声底噪播放（不进场景混响），参考母带响度约 **-22 LUFS**（默认听感增益约 -10 dB），`1.8s` 淡入，视频起播或存在播放意图时 `0.36s` 自动压低暂停。
+- **环境音**：通过导出器 `ambience` 槽位传入单个 `AudioClip`（不要在 Prefab 中放 `AudioSource`）。宿主作为 2D 循环立体声底噪播放（不进场景混响），参考母带响度约 **-22 LUFS**（默认听感增益约 -10 dB），`1.8s` 淡入，视频起播或存在播放意图时 `0.36s` 自动压低暂停。**导入规格红线（导出器强制校验）**：Android 平台必须设为 **`Load Type = CompressedInMemory`**、`Preload Audio Data = false`、`Load In Background = true`（Vorbis），严禁使用 `DecompressOnLoad` + 同步加载（否则切场与退播会在主线程同步软解整段音频卡死 260–450 ms 并多占 11–13 MB PCM 内存）。
 - **混响**：`reverbSeconds` 范围 `0` 至 `3` 秒（`0` 关闭，有效最小衰减 `0.1s`，房声 `-24 dB`），仅在非全景且场景可见时生效。
+
+可在包内 `tuning.json` 添加可选的 `sceneAudio`。下例让视频播放时保留 12% 的环境声和 60% 的道具音。旧播放器忽略扩展，继续按原规则处理环境声。
+
+```json
+{"sceneAudio":{"ambienceDuringVideo":0.12,"cues":[{"path":"Chair/Joint","clip":"creak","gain":0.8,"duringVideo":0.6}]}}
+```
+
+每个 path 是 Prefab 内唯一的空叶节点，默认关闭。用 Animator 打开约 0.2 秒再关闭，每次从关到开时从节点位置播放一次，尾音跟随节点。片段从 Prefab 同级 `Sounds/<clip>.wav` 自动导出到 `sfx/<clip>`，名称与场景 ID 同样限定为小写字母、数字、短横线。最多 12 个节点，单声道 ≤48 kHz，单段 ≤12 秒，去重后共 ≤48 秒。gain、duringVideo、ambienceDuringVideo 均在 0～1，省略按 0 处理。宿主控制总音量、环境声开关和暂停。请勿在 Prefab 上挂 AudioSource。只认包内音频配置。
 
 ### 5.4 弹幕布局与 `tuning.json` 调优接口（固定屏）
 

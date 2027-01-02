@@ -71,7 +71,10 @@ namespace ABPlayer
         public void SetManualProjection(MyVulkanSurfacePlugin.VideoProjection projection, bool enterSphereIfPanorama = true)
         {
             if (!plugin) return;
-            manualProjectionOverride = true;
+            bool? nextPreferFlat = projection == MyVulkanSurfacePlugin.VideoProjection.Flat
+                ? (bool?)true
+                : (enterSphereIfPanorama ? (bool?)false : null);
+            stereoOverrideState.SetSessionProjection((int)projection, nextPreferFlat);
             if (projection != MyVulkanSurfacePlugin.VideoProjection.Flat)
             {
                 ClearLocalConversion();
@@ -96,11 +99,13 @@ namespace ABPlayer
                 pano?.TryExitPanoMode();
             else if (enterSphereIfPanorama && pano && !plugin.IsPanoMode.Value)
                 pano.EnterPanoMode();
+            PersistCurrentManualStereoOverride();
         }
         public void SetPanoramicView(bool sphere)
         {
             if (!plugin) return;
             PreferFlatPreviewForCurrentFeed = !sphere;
+            stereoOverrideState.SetSessionPreferFlat(!sphere);
             var pano = PlayerApp.GetPanoModeController();
             if (sphere)
             {
@@ -122,7 +127,7 @@ namespace ABPlayer
                 layout == 2 ? PlaybackEvent.FormatOu : PlaybackEvent.FormatSbs;
             var result = PlaybackDecision.Decide(Input(stereoFromConvertedTrack), action, ReadPreference);
             manualFormat = result.State.Manual;
-            manualStereoOverride = true;
+            stereoOverrideState.SetSessionLayout(layout, result.State.Manual, eyesSwapped: false);
             ClearLocalConversion();
             if (IsOnDevice3DActive) plugin.ForceAbortOnDevice3D();
             depthPending = false;
@@ -141,7 +146,18 @@ namespace ABPlayer
             stereo = CurrentPlayingFeed.startStereo = layout != 0;
             CurrentPlayingFeed.stereo_mode = layout == 1 ? "sbs" : layout == 2 ? "tb" : "mono";
             plugin.SetNativeEyeFlatten(0f);
+            plugin.SetStereoEyeSwap(false);
             plugin.SetStereoLayout(layout);
+            PersistCurrentManualStereoOverride();
+            plugin.NotifyFormatChanged();
+        }
+
+        public void SetManualStereoEyeSwap(bool swapped)
+        {
+            if (!plugin || !inFeed || plugin.StereoLayout == 0 || IsOnDevice3DActive) return;
+            stereoOverrideState.SetSessionEyesSwapped(swapped);
+            plugin.SetStereoEyeSwap(swapped);
+            PersistCurrentManualStereoOverride();
             plugin.NotifyFormatChanged();
         }
 
@@ -175,9 +191,12 @@ namespace ABPlayer
             }
         }
         public bool IsOnDevice3DBlockedByResolution => plugin && plugin.IsOnDevice3DResolutionUnsupported;
+        internal bool IsOnDevice3DBlockedByDv5 => plugin && plugin.IsDv5Active;
         public bool CanUseOnDevice3DForCurrentFeed =>
             OrdinaryFlat && HasCurrentFrame && !resolving && !switching &&
-            !stereoFromConvertedTrack && plugin.StereoLayout == 0 && !IsOnDevice3DBlockedByResolution;
+            !stereoFromConvertedTrack && plugin.StereoLayout == 0 && !IsOnDevice3DBlockedByResolution &&
+            !plugin.IsOnDevice3DExiting && !plugin.IsDv5Active &&
+            RvmMattingRules.CanEnableOnDevice3D(plugin.CurrentChromaKeyMode, plugin.IsRvmMattingBusyOrActive);
         public bool IsNativeStereoMedia => IsCurrentMediaNative && manualFormat != ManualFormat.Mono;
         public bool IsCalibrationDemoActive => inFeed && CurrentPlayingFeed != null && CurrentPlayingFeed.isCalibrationDemo;
         Coroutine calibrationAutoEnable;
@@ -186,6 +205,9 @@ namespace ABPlayer
             if (!OrdinaryFlat || (enabled ? !CanUseOnDevice3DForCurrentFeed || IsOnDevice3DActive : !IsOnDevice3DActive))
                 return false;
             ButtonDecision(Input(false));
+#if ABPLAYER_PICO
+            if (enabled) plugin.EnsureLoadingHudAttached().FirstEnable(PlaybackLoadingHud.Badge.Stereo);
+#endif
             return RequestDevice(enabled);
         }
 
@@ -225,6 +247,9 @@ namespace ABPlayer
         {
             if (!CanUsePcRtx3DForCurrentFeed || !HasCurrentFrame || resolving || switching || stereo)
                 return false;
+#if ABPLAYER_PICO
+            plugin.EnsureLoadingHudAttached().FirstEnable(PlaybackLoadingHud.Badge.Stereo);
+#endif
             var item = LiveCache();
             if (!IsOnDevice3DActive) ButtonDecision(Input(UsableFull(item)));
             if (UsableFull(item) || HasCoverage(item, plugin.EffectivePositionMs))
@@ -264,6 +289,12 @@ namespace ABPlayer
                 return "正在开启端侧 3D · 点击取消";
             if (IsOnDevice3DBlockedByResolution)
                 return "8K 视频开销过大，暂不支持端侧实时 3D（请切至 4K 及以下）";
+            if (IsOnDevice3DBlockedByDv5)
+                return "杜比视界 Profile 5 暂不支持端侧 3D";
+            if (plugin && plugin.IsRvmMattingBusyOrActive)
+                return "AI 人像抠像开启时暂不支持端侧 3D";
+            if (plugin && !ChromaKeyRules.CanEnableOnDevice3D(plugin.CurrentChromaKeyMode))
+                return "抠像透视开启时暂不支持端侧 3D";
             if (converting)
                 return "电脑实时 3D 正在准备中，就绪后可点击切换";
             if (plugin && (plugin.Projection != MyVulkanSurfacePlugin.VideoProjection.Flat || plugin.IsPanoMode.Value))
@@ -272,7 +303,7 @@ namespace ABPlayer
         }
         public bool CanChangeDepth => OrdinaryFlat && !switching && !resolving &&
             (HasCurrentFrame || (stereoFromConvertedTrack && HasOriginal2DSource && plugin.PlaybackError != null)) &&
-            (IsOnDevice3DActive || stereo || !IsOnDevice3DBlockedByResolution);
+            (IsOnDevice3DActive || stereo || (!IsOnDevice3DBlockedByResolution && !IsOnDevice3DBlockedByDv5));
         public bool CanUpgradePcDepth => OrdinaryFlat && CanUsePcRtx3DForCurrentFeed && HasCurrentFrame &&
             !switching && !resolving && !stereo;
         internal CatalogMedia ResolvePartScopedMedia(CatalogMedia media, PlaybackPartInfo targetEpisode = null)
@@ -357,30 +388,34 @@ namespace ABPlayer
         // Keep this local to the refresh: a late decoder callback can change state in the same frame.
         internal readonly struct DepthToolbarState
         {
-            public readonly bool Stereo, CanChange, CanUpgradePc, CanUsePc, Converting, Switching, Warming, CloseGuard;
-            public readonly bool ShowUpgradePc, PcReady, PcBusy;
+            public readonly bool Stereo, CanChange, CanUsePc, Converting, Switching, Warming, CloseGuard;
+            public readonly string Label, Message;
+#if !ABPLAYER_PICO
+            public readonly bool ShowUpgradePc, CanUpgradePc, PcReady;
+            public readonly string UpgradePcLabel;
+#endif
             public readonly SpatialCacheItem Live;
-            public readonly string Label, UpgradePcLabel, Message;
             internal DepthToolbarState(VideoPlayerManager owner)
             {
                 Stereo = owner.DisplaysStereo;
                 CanChange = owner.CanChangeDepth;
-                CanUpgradePc = owner.CanUpgradePcDepth;
                 CanUsePc = owner.CanUsePcRtx3DForCurrentFeed;
                 Converting = owner.converting;
                 Switching = owner.switching;
                 Warming = owner.IsOnDevice3DWarming;
                 CloseGuard = owner.InCloseGuard;
-                ShowUpgradePc = owner.ShouldShowUpgradePcButton;
                 Live = (Converting || CanUsePc || owner.IsOnDevice3DActive || CloseGuard) ? owner.LiveCache() : null;
                 bool secondaryValid = owner.plugin && owner.plugin.SecondaryReady &&
                     (Live == null || (owner.PreparedFor(Live) && HasCoverage(Live, owner.plugin.EffectivePositionMs)));
+#if !ABPLAYER_PICO
+                ShowUpgradePc = owner.ShouldShowUpgradePcButton;
+                CanUpgradePc = owner.CanUpgradePcDepth;
                 bool hasPcReady = ShowUpgradePc && owner.plugin &&
                     (secondaryValid || owner.UsableFull(Live) || HasCoverage(Live, owner.plugin.EffectivePositionMs));
                 PcReady = hasPcReady && !Switching;
-                PcBusy = ShowUpgradePc && (Converting || Switching);
-                Label = owner.DepthLabel(Stereo, CanUsePc, Warming, CloseGuard, Live);
                 UpgradePcLabel = owner.FormatUpgradePcLabel(Live, secondaryValid);
+#endif
+                Label = owner.DepthLabel(Stereo, CanUsePc, Warming, CloseGuard, Live);
                 Message = owner.DepthMessage(Stereo, Warming, CloseGuard, Live, secondaryValid);
             }
         }
@@ -392,7 +427,9 @@ namespace ABPlayer
             warming ? "取消开启" :
             displaysStereo ? "切回 2D" :
             IsOnDevice3DBlockedByResolution ? "8K 暂不支持 3D" :
+            IsOnDevice3DBlockedByDv5 ? "P5 暂不支持 3D" :
             "端侧 3D";
+#if !ABPLAYER_PICO
         string FormatUpgradePcLabel(SpatialCacheItem live, bool secondaryValid)
         {
             if (switching) return "切换中…";
@@ -411,6 +448,7 @@ namespace ABPlayer
             }
             return "升级 PC 3D";
         }
+#endif
         public string ConversionMessage
         {
             get
@@ -437,9 +475,15 @@ namespace ABPlayer
             }
             if (!string.IsNullOrEmpty(conversionMessage)) return conversionMessage;
             if (switching) return "";
+#if ABPLAYER_PICO
+            if (IsOnDevice3DActive && secondaryValid)
+                return live?.Full == true ? "缓存 3D 已就绪 · 在「格式 → 立体与 3D」切换" : "电脑实时 3D 已就绪 · 在「格式 → 立体与 3D」切换";
+            if (canJumpToStereoFromStart && !stereo) return "电脑实时 3D 前段已就绪 · 在「格式 → 立体与 3D」从头播放";
+#else
             if (IsOnDevice3DActive && secondaryValid)
                 return live?.Full == true ? "缓存 3D 已就绪 · 点击「切换 PC 3D」切换" : "电脑实时 3D 已就绪 · 点击「切换 PC 3D」切换";
             if (canJumpToStereoFromStart && !stereo) return "电脑实时 3D 前段已就绪 · 点击「从头 PC 3D」从头切 3D";
+#endif
             if (converting)
             {
                 if (live != null && !live.DownloadDone)
@@ -489,7 +533,39 @@ namespace ABPlayer
         public bool HasPreloadedAdjacentDescriptor => preloadedDescriptor != null && string.IsNullOrEmpty(preloadedDescriptor.Error) && preloadedDescriptor.HasVideo;
         bool IsPanoramicPlayback => plugin && (plugin.IsPanoMode.Value || plugin.Projection != MyVulkanSurfacePlugin.VideoProjection.Flat);
         public bool CanSwitchAdjacentMedia => inFeed && !IsPanoramicPlayback &&
-            ((activePlaylist.Count > 1 && (randomStreamActive || activePlaylistIndex >= 0)) || CanLoadNextPage);
+            (TryPeekAdjacentPart(1, out _, out _, out _) ||
+             TryPeekAdjacentPart(-1, out _, out _, out _) ||
+             (activePlaylist.Count > 1 && (randomStreamActive || activePlaylistIndex >= 0)) ||
+             CanLoadNextPage);
+
+        bool TryPeekAdjacentPart(int direction, out int targetPartIndex, out string targetLabel, out string boundaryHint)
+        {
+            targetPartIndex = -1;
+            targetLabel = null;
+            boundaryHint = null;
+            if (!PreferPartSwitchForCurrentFeed || !inFeed || direction == 0 || IsPanoramicPlayback || randomStreamActive)
+                return false;
+            if (HasAvmParts && ticket.Parts.Count > 1)
+            {
+                int cur = pendingPartIndex >= 0 && pendingPartIndex < ticket.Parts.Count ? pendingPartIndex : ticket.Index;
+                if (!TaskPlaylistRules.TryStepPartIndex(ticket.Parts.Count, cur, direction, null, out targetPartIndex, out boundaryHint))
+                    return false;
+                targetLabel = FormatPartLabel(targetPartIndex);
+                return true;
+            }
+            if (!HasAvmParts && onlineParts.Count > 1)
+            {
+                int cur = pendingPartIndex >= 0 && pendingPartIndex < onlineParts.Count ? pendingPartIndex : onlinePartIndex;
+                if (!TaskPlaylistRules.TryStepPartIndex(
+                        onlineParts.Count, cur, direction,
+                        (a, b) => onlineParts[a].PgcSection == onlineParts[b].PgcSection,
+                        out targetPartIndex, out boundaryHint))
+                    return false;
+                targetLabel = FormatOnlinePartLabel(onlineParts[targetPartIndex], targetPartIndex);
+                return true;
+            }
+            return false;
+        }
 
         bool HasSequentialSource => sequentialSource != null && sequentialSource.Generation == sequentialGeneration &&
             inFeed && !randomStreamActive && activePlaylistIndex >= 0 &&
@@ -634,6 +710,19 @@ namespace ABPlayer
                 return;
             }
             if (preloadReason == PreloadReason.End) ClearAdjacentPreload();
+#if ABPLAYER_PICO
+            if (originalDescriptor?.Douyin is { } dy && CatalogHomeView.Instance?.DouyinLayout == true)
+            {
+                if (dy.PreloadAt == 0) dy.PreloadAt = now + .65f;
+                if (dy.PreloadAt > 0 && now >= dy.PreloadAt && !preloadInFlight &&
+                    TryPeekAdjacentTarget(1, out var adjacent, out _))
+                {
+                    PreloadOnlineTarget(adjacent, 0, adjacent.Key, PreloadReason.Short);
+                    dy.PreloadAt = -1;
+                }
+                return;
+            }
+#endif
             if (!randomStreamActive || shortPreloadAt < 0f || now < shortPreloadAt) return;
             shortPreloadAt = -1f;
             if (pendingRandomPrevMedia == null && !preloadInFlight && TryPeekAdjacentTarget(1, out var random, out _))
@@ -695,8 +784,44 @@ namespace ABPlayer
             return target != null;
         }
 
+        public bool TryPeekAdjacentNavigation(
+            int direction,
+            out bool isPartStep,
+            out string partLabel,
+            out CatalogMedia target,
+            out string boundaryHint)
+        {
+            isPartStep = false;
+            partLabel = null;
+            target = null;
+            boundaryHint = null;
+            if (TryPeekAdjacentPart(direction, out _, out partLabel, out string partBoundaryHint))
+            {
+                isPartStep = true;
+                return true;
+            }
+            if (TryPeekAdjacentTarget(direction, out target, out boundaryHint))
+                return true;
+            if (!string.IsNullOrEmpty(partBoundaryHint))
+                boundaryHint = partBoundaryHint;
+            return false;
+        }
+
         public void PreloadAdjacentMedia(int direction)
         {
+            if (TryPeekAdjacentPart(direction, out int nextPartIdx, out _, out _))
+            {
+                var feed = CurrentPlayingFeed;
+                if (!HasAvmParts && feed?.catalogMedia?.Source == "bilibili" &&
+                    nextPartIdx >= 0 && nextPartIdx < onlineParts.Count)
+                {
+                    var part = onlineParts[nextPartIdx];
+                    var partTarget = part.EpisodeId > 0 ? ResolvePartScopedMedia(feed.catalogMedia, part) : feed.catalogMedia;
+                    int page = part.EpisodeId > 0 ? 0 : (part.Page > 0 ? part.Page : nextPartIdx + 1);
+                    PreloadOnlineTarget(partTarget, page, feed.uuid, PreloadReason.Swipe, nextPart: direction > 0);
+                }
+                return;
+            }
             if (!TryPeekAdjacentTarget(direction, out var target, out _)) return;
             PreloadOnlineTarget(target, 0, target.Key, PreloadReason.Swipe);
         }
@@ -709,8 +834,15 @@ namespace ABPlayer
 
         void PreloadOnlineTarget(CatalogMedia target, int page, string content, PreloadReason reason, bool nextPart = false)
         {
-            // Never open a provider play session or request a rate-limited cloud link on speculation.
-            if (target.MovieId > 0 || target.Source == ExternalSourceRules.SourceId || RemoteMediaRules.IsRemoteMediaSource(target.Source) ||
+            bool external = target.Source == ExternalSourceRules.SourceId;
+            bool prepare = false;
+#if ABPLAYER_PICO
+            var dy = originalDescriptor?.Douyin;
+            prepare = external && dy != null && !resolving && !switching && HasCurrentFrame &&
+                CatalogHomeView.Instance?.DouyinLayout == true &&
+                PlayerApp.GetNetworkManager()?.ExternalClient?.CanPrepareDouyin(target, dy) == true;
+#endif
+            if (target.MovieId > 0 || (external && !prepare) || RemoteMediaRules.IsRemoteMediaSource(target.Source) ||
                 (target.Source == "bilibili" && BilibiliClient.LiveRoomId(target.Uri) > 0) ||
                 PlaybackSourceResolverRegistry.Current is not IPlaybackSourceResolver resolver)
             {
@@ -727,6 +859,14 @@ namespace ABPlayer
             }
 
             ClearAdjacentPreload();
+#if ABPLAYER_PICO
+            // MyDouyin retains a bounded number of sessions. Repeated aborted swipes must not evict the current stream.
+            if (prepare)
+            {
+                if (dy.PreloadAt < 0) return;
+                dy.PreloadAt = -1;
+            }
+#endif
             preloadMediaKey = key;
             preloadQualityKey = qKey;
             preloadPartPage = page;
@@ -741,11 +881,19 @@ namespace ABPlayer
         {
             string expectedKey = MediaIdentityKey(target);
             PlaybackSourceDescriptor desc = null;
-            yield return resolver.ResolveOnlineSource(target, reqPage, qKey, d => desc = d, forceRefresh: false);
+#if ABPLAYER_PICO
+            if (target.Source == ExternalSourceRules.SourceId)
+                yield return PlayerApp.GetNetworkManager().ExternalClient.ResolveOnlineSource(target, reqPage, qKey, d => desc = d, preparing: true);
+            else
+#endif
+                yield return resolver.ResolveOnlineSource(target, reqPage, qKey, d => desc = d, forceRefresh: false);
             if (!MatchesPreload(expectedKey, reqPage, qKey))
                 yield break;
             preloadInFlight = false;
             preloadCoroutine = null;
+#if ABPLAYER_PICO
+            if (target.Source == ExternalSourceRules.SourceId && desc?.Douyin == null) desc = null;
+#endif
             if (desc != null && string.IsNullOrEmpty(desc.Error) && desc.HasVideo && IsDescriptorFreshForCurrentAuth(desc))
             {
                 preloadedDescriptor = desc;
@@ -781,6 +929,9 @@ namespace ABPlayer
                 Time.unscaledTime < deadline) yield return null;
             if (version != selection || !MatchesPreload(key, reqPage, desiredQuality)) yield break;
             var hit = FreshPreload ? preloadedDescriptor : null;
+#if ABPLAYER_PICO
+            if (hit?.Douyin != null) PlayerApp.GetNetworkManager().ExternalClient.RememberQualities(hit);
+#endif
             ClearAdjacentPreload(consumed: hit != null);
             done?.Invoke(hit);
         }
@@ -888,13 +1039,24 @@ namespace ABPlayer
                 }
                 if (state.Next == cursor) break;
             }
-            ReturnAfterEnd();
+            PlayerApp.GetViewModel()?.ExitPlayback();
         }
 
         public bool SwitchAdjacentMedia(int direction)
         {
             if (!inFeed || direction == 0 || IsPanoramicPlayback) return false;
             pendingNext = false;
+            if (TryPeekAdjacentPart(direction, out int nextPartIdx, out string partLabel, out string partBoundaryHint))
+            {
+                if (SwitchPartCore(nextPartIdx, fromPartEnded: false))
+                {
+                    Haptics.Confirm();
+                    string prefix = direction > 0 ? "下一集" : "上一集";
+                    topBar?.ShowFeedback(string.IsNullOrWhiteSpace(partLabel) ? prefix : $"{prefix}：{partLabel}", 2.2f);
+                    return true;
+                }
+                return false;
+            }
             if (direction > 0 && CanLoadNextPage)
             {
                 // Multiple forward swipes join the same request and advance exactly once.
@@ -907,10 +1069,11 @@ namespace ABPlayer
             int step = direction > 0 ? 1 : -1;
             if (!TryPeekAdjacentTarget(step, out var nextMedia, out string boundaryHint) || nextMedia == null)
             {
-                if (!string.IsNullOrEmpty(boundaryHint))
+                string hint = !string.IsNullOrEmpty(partBoundaryHint) ? partBoundaryHint : boundaryHint;
+                if (!string.IsNullOrEmpty(hint))
                 {
                     Haptics.Tick();
-                    topBar?.ShowFeedback(boundaryHint, 1.8f);
+                    topBar?.ShowFeedback(hint, 1.8f);
                 }
                 return false;
             }
@@ -1549,7 +1712,11 @@ namespace ABPlayer
             }
             if (SetOnDevice3DEnabled(true)) return;
             if (depthFailed && CanUsePcRtx3DForCurrentFeed)
+#if ABPLAYER_PICO
+                topBar?.ShowFeedback("端侧 3D 不可用，可在「格式 → 立体与 3D」开启电脑实时 3D", 2.8f);
+#else
                 topBar?.ShowFeedback("端侧 3D 不可用，可点击「升级 PC 3D」使用电脑 3D", 2.8f);
+#endif
         }
 
         bool MatchesSource(SpatialCacheItem item) => OrdinaryFlat && HasCurrentFrame && MatchesIdentity(item);
@@ -1819,8 +1986,28 @@ namespace ABPlayer
 
         void OnTrackCommitted(string content, string session, string track)
         {
-            if (!switching || !IsFlatPlayback || CurrentPlayingFeed?.catalogMedia == null ||
+            if (!IsFlatPlayback || CurrentPlayingFeed?.catalogMedia == null ||
                 session != decoderSession || track != plugin.CurrentTrackId || content != CurrentPlayingFeed.uuid) return;
+            if (!switching)
+            {
+                // A real track switch commit won a race against ClearLocalConversion()/CancelSecondaryTrack():
+                // synchronize decoderTrack / stereo / feed state with the authoritative committed track, and if
+                // cache invalidation cleared spatialCache while landing on a converted stereo track, cleanly return to 2D.
+                stereo = plugin.StereoLayout != 0;
+                stereoFromConvertedTrack = stereo && !IsCurrentMediaNative;
+                converting = false;
+                conversionMessage = "";
+                ClearJumpStartHint();
+                DecoderOpened(content, session);
+                CurrentPlayingFeed.startStereo = stereo;
+                CurrentPlayingFeed.stereo_mode = stereo ? (plugin.StereoLayout == 2 ? "tb" : "sbs") : "mono";
+                if (stereoFromConvertedTrack && CurrentPlayingFeed.spatialCache == null && HasOriginal2DSource && !resolving)
+                    PcFailed();
+                else
+                    RefreshPlaybackState();
+                topBar?.RefreshToolbar();
+                return;
+            }
             stereo = plugin.StereoLayout != 0;
             stereoFromConvertedTrack = stereo && !IsCurrentMediaNative;
             switching = converting = false;

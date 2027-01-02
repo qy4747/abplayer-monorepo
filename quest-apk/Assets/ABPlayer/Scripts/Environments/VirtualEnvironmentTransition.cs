@@ -37,7 +37,7 @@ namespace ABPlayer
         bool loadingCapture;
         float firstFaceAt;
         readonly HashSet<string> drawn = new();
-        readonly List<MeshRenderer> deferred = new();
+        readonly List<Renderer> deferred = new();
         string staging;
 
         // The headset uses two different render targets for the eyes and the
@@ -123,19 +123,26 @@ namespace ABPlayer
 #endif
         }
 
+        internal void ClearDrawn(string id)
+        {
+            if (!string.IsNullOrEmpty(id)) drawn.Remove(id);
+        }
+
         // PICO creates graphics pipelines on their first actual draw. Spread
         // different materials across frames in the eye target under the opaque
-        // source. All wheat sectors share one material and can draw together.
-        internal void StageMaterials(GameObject root)
+        // source. External creator AssetBundles carry shaders absent from the
+        // built-in pipeline cache, so stage their cold draws even after built-in
+        // warmup completes (while skipping any caller-excluded screen renderer).
+        internal void StageMaterials(GameObject root, Renderer excluded = null)
         {
             if (!Destination || staging != null || drawn.Contains(Destination.id) ||
-                (pipelinesReady && !Destination.usesRoomWindows)) return;
+                (pipelinesReady && !Destination.usesRoomWindows && !Destination.IsExternal)) return;
             staging = Destination.id;
             root.GetComponentsInChildren(false, deferred);
             for (int i = deferred.Count - 1; i >= 0; --i)
             {
                 var r = deferred[i];
-                if (!r.enabled || r.forceRenderingOff) deferred.RemoveAt(i);
+                if (!r || r == excluded || !r.enabled || r.forceRenderingOff) deferred.RemoveAt(i);
                 else r.forceRenderingOff = true;
             }
             DrawNextMaterial();
@@ -371,7 +378,9 @@ namespace ABPlayer
             var eye = ResolveEyeTransform();
             transform.SetPositionAndRotation(eye ? eye.position : Vector3.zero, Quaternion.identity);
             domeMaterial.SetFloat(ProgressId, NormalizedProgress);
-            domeMaterial.SetFloat(RadianceId, Mathf.Lerp(.24f, 1f, Mathf.Clamp01(Relighted.GetExternalIntensity())));
+            float catalogRadiance = Relighted.GetBrowsingEnvironmentLight();
+            float playbackRadiance = Mathf.Lerp(.24f, 1f, Mathf.Clamp01(Relighted.GetExternalIntensity()));
+            domeMaterial.SetFloat(RadianceId, Mathf.Lerp(catalogRadiance, playbackRadiance, VirtualEnvironmentManager.PlaybackLightBlend));
         }
 
         public void Stop()

@@ -8,6 +8,7 @@ namespace ABPlayer
     {
         const string AvmKey = "avm_origin", SpatialKey = "spatial_origin", AvmEnabledKey = "avm_enabled";
         const string CloudDriveEnabledKey = "cloud_drive_enabled", EmbyEnabledKey = "emby_enabled";
+        const string RailOrderKey = "rail_order_v1", RailDisabledKey = "rail_disabled_v1";
         const string LegacyTokenKey = "avm_token", LegacyOriginKey = "avm_token_origin";
         const string PreviewCredential = "fixture.avm.credential";
         string tokenOrigin = "", tokenValue = "";
@@ -45,6 +46,116 @@ namespace ABPlayer
                 Flush();
             }
         }
+
+        internal string[] GetRailOrder()
+        {
+            string raw = Get(RailOrderKey);
+            if (string.IsNullOrWhiteSpace(raw)) return Array.Empty<string>();
+            var list = new List<string>();
+            foreach (var part in raw.Split('\n'))
+            {
+                string r = CatalogRailRules.NormalizeRoute(part);
+                if (r.Length > 0 && CatalogRailRules.IsKnownRoute(r) && !list.Contains(r))
+                    list.Add(r);
+            }
+            return list.ToArray();
+        }
+
+        internal void SetRailOrder(IReadOnlyList<string> orderedRoutes)
+        {
+            if (orderedRoutes == null || orderedRoutes.Count == 0)
+            {
+                Delete(RailOrderKey);
+                Flush();
+                return;
+            }
+            var clean = new List<string>(orderedRoutes.Count);
+            for (int i = 0; i < orderedRoutes.Count; i++)
+            {
+                string r = CatalogRailRules.NormalizeRoute(orderedRoutes[i]);
+                if (r.Length > 0 && CatalogRailRules.IsKnownRoute(r) && !clean.Contains(r))
+                    clean.Add(r);
+            }
+            Set(RailOrderKey, string.Join("\n", clean));
+            Flush();
+        }
+
+        internal HashSet<string> GetDisabledRailRoutes()
+        {
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            if (!AvmEnabled) set.Add("local");
+            if (!CloudDriveEnabled) set.Add("cloud_drive");
+            if (!EmbyEnabled) set.Add("emby");
+            string raw = Get(RailDisabledKey);
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                foreach (var part in raw.Split('\n'))
+                {
+                    string r = CatalogRailRules.NormalizeRoute(part);
+                    if (r.Length > 0 && CatalogRailRules.CanHideRoute(r) &&
+                        r is not ("local" or "cloud_drive" or "emby"))
+                        set.Add(r);
+                }
+            }
+            return set;
+        }
+
+        internal bool IsRailRouteEnabled(string route)
+        {
+            string r = CatalogRailRules.NormalizeRoute(route);
+            if (string.IsNullOrEmpty(r) || !CatalogRailRules.CanHideRoute(r)) return true;
+            if (r == "local") return AvmEnabled;
+            if (r == "cloud_drive") return CloudDriveEnabled;
+            if (r == "emby") return EmbyEnabled;
+            return !GetDisabledRailRoutes().Contains(r);
+        }
+
+        internal bool SetRailRouteEnabled(string route, bool enabled)
+        {
+            string normRoute = CatalogRailRules.NormalizeRoute(route);
+            if (string.IsNullOrEmpty(normRoute) || !CatalogRailRules.CanHideRoute(normRoute)) return false;
+            if (normRoute == "local") { if (AvmEnabled == enabled) return false; AvmEnabled = enabled; return true; }
+            if (normRoute == "cloud_drive") { if (CloudDriveEnabled == enabled) return false; CloudDriveEnabled = enabled; return true; }
+            if (normRoute == "emby") { if (EmbyEnabled == enabled) return false; EmbyEnabled = enabled; return true; }
+
+            var extraDisabled = new List<string>();
+            string raw = Get(RailDisabledKey);
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                foreach (var part in raw.Split('\n'))
+                {
+                    string r = CatalogRailRules.NormalizeRoute(part);
+                    if (r.Length > 0 && CatalogRailRules.CanHideRoute(r) &&
+                        r is not ("local" or "cloud_drive" or "emby") && !extraDisabled.Contains(r))
+                        extraDisabled.Add(r);
+                }
+            }
+            bool currentlyDisabled = extraDisabled.Contains(normRoute);
+            if (currentlyDisabled == !enabled) return false;
+            if (enabled) extraDisabled.Remove(normRoute);
+            else extraDisabled.Add(normRoute);
+
+            if (extraDisabled.Count == 0) Delete(RailDisabledKey);
+            else Set(RailDisabledKey, string.Join("\n", extraDisabled));
+            Flush();
+            return true;
+        }
+
+        internal bool HasCustomRailConfig =>
+            !AvmEnabled || !CloudDriveEnabled || !EmbyEnabled || Has(RailOrderKey) || Has(RailDisabledKey);
+
+        internal void ResetRailConfig()
+        {
+            Set(AvmEnabledKey, "1");
+            Set(CloudDriveEnabledKey, "1");
+            Set(EmbyEnabledKey, "1");
+            Delete(RailOrderKey);
+            Delete(RailDisabledKey);
+            Flush();
+        }
+
+        internal string RailSignature =>
+            $"{(AvmEnabled ? 1 : 0)}:{(CloudDriveEnabled ? 1 : 0)}:{(EmbyEnabled ? 1 : 0)}:{Get(RailOrderKey)}:{Get(RailDisabledKey)}";
 
         internal ConnectionSettingsStore(string avm, string spatial, Dictionary<string, string> preview = null)
         {
@@ -275,6 +386,24 @@ namespace ABPlayer
         {
             if (Connections.EmbyEnabled == enabled) return;
             Connections.EmbyEnabled = enabled;
+            Catalog.NotifyAvmEnabledChanged();
+            ConnectionsChanged?.Invoke();
+        }
+        public void SetRailRouteEnabled(string route, bool enabled)
+        {
+            if (!Connections.SetRailRouteEnabled(route, enabled)) return;
+            Catalog.NotifyAvmEnabledChanged();
+            ConnectionsChanged?.Invoke();
+        }
+        public void SetRailOrder(IReadOnlyList<string> orderedRoutes)
+        {
+            Connections.SetRailOrder(orderedRoutes);
+            Catalog.NotifyAvmEnabledChanged();
+            ConnectionsChanged?.Invoke();
+        }
+        public void ResetRailCustomization()
+        {
+            Connections.ResetRailConfig();
             Catalog.NotifyAvmEnabledChanged();
             ConnectionsChanged?.Invoke();
         }

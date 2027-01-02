@@ -41,6 +41,92 @@ PICO_MONO2STEREO_JNI_EXPORTS = {
     "Java_com_ss_android_spatial_videoplayer_mono2stereo_Mono2StereoJNI_setupSurface",
     "Java_com_ss_android_spatial_videoplayer_mono2stereo_Mono2StereoJNI_threadSafeResetQueue",
 }
+PICO_FFMPEG_LIB = "libffmpegJNI.so"
+PICO_FFMPEG_JNI_EXPORTS = {
+    "JNI_OnLoad",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegLibrary_ffmpegGetVersion",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegLibrary_ffmpegGetInputBufferPaddingSize",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegLibrary_ffmpegHasDecoder",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegInitialize",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegDecode",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetChannelCount",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetSampleRate",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegReset",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegRelease",
+}
+PICO_FFMPEG_CLASSES = {
+    "androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer",
+    "androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder",
+    "androidx.media3.decoder.ffmpeg.FfmpegLibrary",
+}
+PICO_FFMPEG_METHODS = {
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioRenderer;", "<init>",
+     "(Landroid/os/Handler;Landroidx/media3/exoplayer/audio/AudioRendererEventListener;Landroidx/media3/exoplayer/audio/AudioSink;)V"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegLibrary;", "isAvailable", "()Z"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegLibrary;", "supportsFormat", "(Ljava/lang/String;)Z"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegLibrary;", "ffmpegGetVersion", "()Ljava/lang/String;"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegLibrary;", "ffmpegGetInputBufferPaddingSize", "()I"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegLibrary;", "ffmpegHasDecoder", "(Ljava/lang/String;)Z"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "growOutputBuffer",
+     "(Landroidx/media3/decoder/SimpleDecoderOutputBuffer;I)Ljava/nio/ByteBuffer;"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegInitialize", "(Ljava/lang/String;[BZII)J"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegDecode",
+     "(JLjava/nio/ByteBuffer;ILandroidx/media3/decoder/SimpleDecoderOutputBuffer;Ljava/nio/ByteBuffer;I)I"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegGetChannelCount", "(J)I"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegGetSampleRate", "(J)I"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegReset", "(J[B)J"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegRelease", "(J)V"),
+}
+PICO_RVM_LIBS = ("libabplayer_rvm.so",)
+PICO_ASR_LIBS = ("libabplayer_asr.so", "libsherpa-onnx-c-api.so", "libonnxruntime.so")
+PICO_ASR_JNI_EXPORTS = {
+    "Java_com_abplayer_xr_NativeAsrJni_nativeCreateEngine",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeDestroyEngine",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeCancelGeneration",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeSegmentPcm16",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeRecognizeUtterance",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeGetBackendStatus",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeIsRuntimeAvailable",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeIsEngineReady",
+}
+PICO_PHASE2_METHODS = {
+    ("Lcom/abplayer/xr/PlayerAPI;", "SetPicoMono2StereoEnabled", "(Z)V"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "SetPicoMono2StereoExtreme", "(Z)V"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "BindPicoSurface", "(Landroid/view/Surface;ZIIIIII)V"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "GetPicoHdrHardwareCaps", "()I"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "SetPicoNativeHdrDecoderAllowed", "(Z)V"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "SetPicoDv5StaticRestoreAllowed", "(Z)V"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "SetPicoSdrColorCalibration", "(Z)V"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "SetRvmMattingConfig", "(ZZFFFZLjava/lang/String;Ljava/lang/String;I)V"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "SetRvmMattingParams", "(FFFZ)V"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "GetRvmMattingStatus", "()Ljava/lang/String;"),
+    ("Lcom/abplayer/xr/SmbBridge;", "startListDirectory", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)J"),
+    ("Lcom/abplayer/xr/SmbBridge;", "pollJsonResult", "(J)Ljava/lang/String;"),
+    ("Lcom/abplayer/xr/NativeAsrPipeline;", "startSessionScoped",
+     "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZILjava/lang/String;Ljava/lang/String;JJII)I"),
+    ("Lcom/abplayer/xr/NativeAsrPipeline;", "pollSnapshotJson", "(I)Ljava/lang/String;"),
+}
+PICO_ONLY_RELEASE_DEX_CLASSES = {
+    JAVA_NAMESPACE + ".NativeAsrPipeline",
+    JAVA_NAMESPACE + ".NativeAsrJni",
+    JAVA_NAMESPACE + ".SmbBridge",
+}
+PICO_RVM_MODELS = ("rvm_mobilenetv3_fp16.tflite",)
+PICO_RVM_JNI_EXPORTS = {
+    "abp_rvm_create_async",
+    "abp_rvm_destroy",
+    "abp_rvm_get_info",
+    "abp_rvm_submit_rgba",
+    "abp_rvm_reset_recurrent",
+    "abp_rvm_try_acquire_alpha_r8",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeCreateAsync",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeSetWakeupCallback",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeDestroy",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeGetInfo",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeSubmitRgba",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeResetRecurrent",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeTryAcquireAlpha",
+}
 DEPTH_MODELS = ("zipdepth_192x320_wi8.tflite", "zipdepth_320x192_wi8.tflite", "dav2_s_392x392_wi8.tflite")
 DEPTH_CALIBRATION_DEMO = "depth_calibration_demo.mp4"
 DEPTH_ENGINE_EXPORTS = {
@@ -91,6 +177,7 @@ PLAYER_CALLBACKS = {
     "OnSecondaryTrackReady", "OnSecondaryTrackFailed", "OnTrackSwitchCommitted", "OnVideoHighestBitrateChanged",
     "OnPlayedFiveSeconds", "OnPlayedOneMinute", "IsPlayStatusChangedByNative", "IsLoadingStatusChangedByNative",
     "AspectRatioChangedByNative", "OnSeekableChangedByNative", "OnNativeSubtitleCues", "OnNativeSubtitleAvailable",
+    "OnNativeLoadingTelemetry", "OnChromaKeyShaderFailed",
 }
 PLAYER_METHODS = PLAYER_CALLBACKS | {
     "PlayDescriptor", "PrepareSecondaryDescriptor", "SetPlaybackSpeed",
@@ -235,9 +322,9 @@ def check_deep_links(app, launcher):
     require(sorted(found) == sorted(expected), "expected independent external playback and distribution pairing filters")
 
 
-def check_manifest(apk, debug, expected_code=None, expected_name=None, pico=False):
+def check_manifest(apk, debug, expected_code=None, expected_name=None, pico=False, package_suffix=""):
     root = manifest_tree(apk.read("AndroidManifest.xml"))
-    require(root.get("package") == PACKAGE, "incorrect applicationId")
+    require(root.get("package") == PACKAGE + package_suffix, "incorrect applicationId")
     code = int(root.get(ANDROID + "versionCode", "0"))
     require(1 <= code <= 2100000000, f"invalid versionCode {code}")
     require(expected_code is None or code == expected_code, f"versionCode {code}, expected {expected_code}")
@@ -357,8 +444,68 @@ def dex_classes(dex):
         yield descriptor[1:-1].decode("utf8", errors="replace").replace("/", ".")
 
 
-def elf_exports(elf):
-    require(len(elf) >= 4096 and elf[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<HH", elf, 16) == (3, 183),
+def dex_defined_methods(dex, class_descriptors):
+    """Yield (class_descriptor, method_name, proto_descriptor) defined in class_data_item for selected classes."""
+    require(dex.startswith(b"dex\n"), "invalid DEX magic")
+    strings_off, types_off, protos_off, methods_off, cls_count, cls_off = (
+        u32(dex, offset) for offset in (60, 68, 76, 92, 96, 100))
+
+    def read_uleb(pos):
+        val = shift = 0
+        while True:
+            b = dex[pos]
+            pos += 1
+            val |= (b & 0x7f) << shift
+            if not (b & 0x80):
+                return val, pos
+            shift += 7
+
+    def get_string(idx):
+        start = u32(dex, strings_off + 4 * idx)
+        _, start = read_uleb(start)
+        return dex[start:dex.index(0, start)].decode("utf8", errors="replace")
+
+    def get_type(idx):
+        return get_string(u32(dex, types_off + 4 * idx))
+
+    def get_proto(idx):
+        _, ret_idx, params_off = struct.unpack_from("<3I", dex, protos_off + 12 * idx)
+        params = []
+        if params_off:
+            pcount = u32(dex, params_off)
+            for j in range(pcount):
+                params.append(get_type(struct.unpack_from("<H", dex, params_off + 4 + 2 * j)[0]))
+        return "(" + "".join(params) + ")" + get_type(ret_idx)
+
+    for i in range(cls_count):
+        base = cls_off + 32 * i
+        type_idx = u32(dex, base)
+        desc = get_type(type_idx)
+        if desc not in class_descriptors:
+            continue
+        data_off = u32(dex, base + 24)
+        if not data_off:
+            continue
+        pos = data_off
+        sf, pos = read_uleb(pos)
+        inf, pos = read_uleb(pos)
+        dm, pos = read_uleb(pos)
+        vm, pos = read_uleb(pos)
+        for _ in range((sf + inf) * 2):
+            _, pos = read_uleb(pos)
+        for count in (dm, vm):
+            midx = 0
+            for _ in range(count):
+                diff, pos = read_uleb(pos)
+                _, pos = read_uleb(pos)  # access_flags
+                _, pos = read_uleb(pos)  # code_off
+                midx += diff
+                c_idx, p_idx, n_idx = struct.unpack_from("<HHI", dex, methods_off + 8 * midx)
+                yield (get_type(c_idx), get_string(n_idx), get_proto(p_idx))
+
+
+def elf_exports(elf, min_size=4096):
+    require(len(elf) >= min_size and elf[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<HH", elf, 16) == (3, 183),
             "Vulkan bridge must be an ARM64 little-endian shared library")
     programs, base = struct.unpack_from("<QQ", elf, 32)
     header, phsize, phnum, stride, count = struct.unpack_from("<5H", elf, 52)
@@ -697,21 +844,27 @@ def dev_default_addresses(project):
     return set(private_addresses(source.read_bytes()))
 
 
-def audit(path, debug, expected_code=None, expected_name=None, pico=False, native_bridge=None):
+def audit(path, debug, expected_code=None, expected_name=None, pico=False, native_bridge=None, package_suffix=""):
     with ZipFile(path) as apk:
         names = set(apk.namelist())
         require(len(names) == len(apk.infolist()), "duplicate ZIP member")
-        activity, label, app, permissions, code, version_name = check_manifest(apk, debug, expected_code, expected_name, pico)
+        activity, label, app, permissions, code, version_name = check_manifest(
+            apk, debug, expected_code, expected_name, pico, package_suffix=package_suffix)
         bridge = ABI + "libvulkansurface.so"
         expected = {bridge, SHADER, NOTICES, UNITY + "level0", UNITY + "globalgamemanagers", UNITY + "globalgamemanagers.assets",
                     UNITY + "RuntimeInitializeOnLoads.json", UNITY + "Managed/Metadata/global-metadata.dat"}
         meta_libs = {"libOVRPlugin.so", "libmrutilitykitshared.so"}
-        pico_libs = {"libPxrPlatform.so", *PICO_MONO2STEREO_LIBS}
+        pico_libs = {"libPxrPlatform.so", PICO_FFMPEG_LIB, *PICO_MONO2STEREO_LIBS, *PICO_RVM_LIBS, *PICO_ASR_LIBS}
         expected.update(ABI + n for n in ("libil2cpp.so", "libunity.so", "libUnityOpenXR.so", "libopenxr_loader.so",
                                            *(pico_libs if pico else meta_libs), *DEPTH_LIBS))
         require(not ({Path(n).name for n in names} & (meta_libs if pico else pico_libs)), "cross-platform XR plugin")
         require(not any(n.startswith("assets/mono2stereo/") for n in names),
                 "pretrained B3110 Mono2Stereo models must never be bundled in APK")
+        if pico:
+            expected.update("assets/Rvm/" + m for m in PICO_RVM_MODELS)
+        else:
+            require(not any(n.lower().startswith("assets/rvm/") or n.lower().endswith("rvm_mobilenetv3_fp16.tflite") for n in names),
+                    "PICO-only RVM matting models must never be bundled in Quest APK")
         expected.update("assets/Depth/" + m for m in DEPTH_MODELS)
         expected.add("assets/Depth/" + DEPTH_CALIBRATION_DEMO)
         require(not expected - names, "missing APK members: " + str(sorted(expected - names)))
@@ -741,6 +894,54 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
                 if mono_source.is_file():
                     require(packaged_mono == mono_source.read_bytes(),
                             f"packaged {mono_lib} differs from Tools/PicoMono2Stereo/arm64-v8a")
+            for rvm_lib in PICO_RVM_LIBS:
+                packaged_rvm = apk.read(ABI + rvm_lib)
+                rvm_exports = elf_exports(packaged_rvm)  # validates ARM64 ELF integrity & 16KB PT_LOAD alignment
+                require(PICO_RVM_JNI_EXPORTS <= rvm_exports,
+                        f"missing {rvm_lib} exports: " + str(sorted(PICO_RVM_JNI_EXPORTS - rvm_exports)))
+                rvm_source = PROJECT / "Tools/RvmEngine/arm64-v8a" / rvm_lib
+                if rvm_source.is_file():
+                    require(packaged_rvm == rvm_source.read_bytes(),
+                            f"packaged {rvm_lib} differs from Tools/RvmEngine/arm64-v8a")
+            for asr_lib in PICO_ASR_LIBS:
+                packaged_asr = apk.read(ABI + asr_lib)
+                asr_exports = elf_exports(packaged_asr)  # validates ARM64 ELF integrity & 16KB PT_LOAD alignment
+                if asr_lib == "libabplayer_asr.so":
+                    require(PICO_ASR_JNI_EXPORTS <= asr_exports,
+                            f"missing {asr_lib} JNI exports: " + str(sorted(PICO_ASR_JNI_EXPORTS - asr_exports)))
+                asr_source = PROJECT / "Tools/PicoAsr/arm64-v8a" / asr_lib
+                if asr_source.is_file():
+                    require(packaged_asr == asr_source.read_bytes(),
+                            f"packaged {asr_lib} differs from Tools/PicoAsr/arm64-v8a")
+            for rvm_model_name in PICO_RVM_MODELS:
+                rvm_member = "assets/Rvm/" + rvm_model_name
+                rvm_info = apk.getinfo(rvm_member)
+                require(rvm_info.compress_type == ZIP_STORED and rvm_info.compress_size == rvm_info.file_size,
+                        f"{rvm_member}: must be stored uncompressed (ZIP_STORED)")
+                rvm_bytes = apk.read(rvm_member)
+                require(len(rvm_bytes) >= 1_000_000 and rvm_bytes[4:8] == b"TFL3",
+                        f"{rvm_member}: invalid TFLite model header or size")
+                rvm_model_source = PROJECT / "Tools/RvmEngine/models" / rvm_model_name
+                if rvm_model_source.is_file():
+                    require(rvm_bytes == rvm_model_source.read_bytes(),
+                            f"packaged {rvm_member} differs from Tools/RvmEngine/models")
+            require(ABI + "libISDKEngineTelemetry.so" not in names,
+                    "PICO APK must exclude Meta libISDKEngineTelemetry.so")
+            isdk_member = ABI + "libInteractionSdk.so"
+            require(isdk_member in names, "PICO APK missing no-telemetry stub libInteractionSdk.so")
+            isdk_bytes = apk.read(isdk_member)
+            isdk_exports = elf_exports(isdk_bytes, min_size=1024)  # validates ARM64 ELF integrity & 16KB PT_LOAD alignment
+            require("isdk_NativeComponent_Activate" in isdk_exports,
+                    "PICO stub libInteractionSdk.so missing isdk_NativeComponent_Activate")
+            require(b"createTelemetryHandler" not in isdk_bytes and b"OsSdkLoader" not in isdk_bytes,
+                    "PICO APK still bundles Meta telemetry inside libInteractionSdk.so")
+            ffmpeg_member = ABI + PICO_FFMPEG_LIB
+            require(ffmpeg_member in names, f"PICO APK missing {PICO_FFMPEG_LIB}")
+            leaked_ffmpeg = [n for n in names if n.endswith("/" + PICO_FFMPEG_LIB) and n != ffmpeg_member]
+            require(not leaked_ffmpeg, f"unexpected non-arm64 {PICO_FFMPEG_LIB} in PICO APK: {sorted(leaked_ffmpeg)}")
+            ffmpeg_exports = elf_exports(apk.read(ffmpeg_member))  # validates ARM64 ELF integrity & 16KB PT_LOAD alignment
+            require(PICO_FFMPEG_JNI_EXPORTS <= ffmpeg_exports,
+                    f"missing {PICO_FFMPEG_LIB} JNI exports: " + str(sorted(PICO_FFMPEG_JNI_EXPORTS - ffmpeg_exports)))
         for model_name in DEPTH_MODELS:
             member = "assets/Depth/" + model_name
             info = apk.getinfo(member)
@@ -793,12 +994,19 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
         methods = managed_methods(apk.read(UNITY + "Managed/Metadata/global-metadata.dat"))
         missing = PLAYER_METHODS - methods.get("ABPlayer.MyVulkanSurfacePlugin", set())
         if pico:
-            missing |= {"OnPicoVideoSurface", "OnPicoSourceHeight", "SyncPicoFlatOrientation"} - methods.get(
+            missing |= {"OnPicoVideoSurface", "OnPicoSourceHeight", "SyncPicoFlatOrientation",
+                        "OnPicoVideoColorInfo", "OnPicoCandidateColorInfo",
+                        "OnNativeRvmStateChanged", "OnRvmShaderFailed"} - methods.get(
                 "ABPlayer.MyVulkanSurfacePlugin", set())
-            require(all(control in shader for control in (b"uHdrTransfer", b"uSharedMono", b"uRoomTransmission")),
+            require(all(control in shader for control in (b"uHdrTransfer", b"uSharedMono", b"uPicoPanoWrap",
+                                                          b"uRoomTransmission", b"uDv5OutputHdr", b"uDv5InputMode",
+                                                          b"uRvmMaskTex", b"uRvmParams", b"uRvmMaskTexel")),
                     "PICO shader controls missing")
             symbols = {b"InitializePicoPlayer", b"BindPicoSurface", b"RetirePicoSurface", b"EnablePicoMeshOutput",
-                       b"SetFlatRoomTransmission", b"SetPicoSceneVideo", b"SetPicoFlatFlipY"}
+                       b"SetFlatRoomTransmission", b"SetPicoSceneVideo", b"SetPicoFlatFlipY", b"setPicoBrowserFlipY",
+                       b"GetPicoHdrHardwareCaps", b"SetPicoNativeHdrDecoderAllowed", b"SetPicoDv5StaticRestoreAllowed",
+                       b"SetPicoSdrColorCalibration",
+                       b"SetRvmMattingConfig", b"SetRvmMattingParams", b"GetRvmMattingStatus"}
             for entry in names:
                 if entry.endswith(".dex"):
                     dex = apk.read(entry)
@@ -831,8 +1039,13 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
                 JAVA_NAMESPACE + ".DecodeCapabilities",
                 JAVA_NAMESPACE + ".Mono2StereoModelStore",
                 JAVA_NAMESPACE + ".PicoMono2StereoPipeline",
+                JAVA_NAMESPACE + ".NativeRvmPipeline",
+                JAVA_NAMESPACE + ".NativeAsrPipeline",
+                JAVA_NAMESPACE + ".NativeAsrJni",
+                JAVA_NAMESPACE + ".SmbBridge",
+                JAVA_NAMESPACE + ".SmbDataSource",
                 "com.ss.android.spatial.videoplayer.mono2stereo.Mono2StereoJNI",
-            }
+            } | PICO_FFMPEG_CLASSES
         classes = set()
         words = RETIRED + ("performancetestruninfo", "performancetestrunsettings") + (() if debug else ("abplayer-loopback-fixture", ":18791", ":18792"))
         markers = [(w, w.lower().encode(enc)) for w in words for enc in ("utf8", "utf-16le", "utf-16be")]
@@ -843,6 +1056,11 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
                             "unbindProvider", "saveExternalSourceCredential", "loadExternalSourceCredential"}
         if pico:
             provider_symbols.update({"bindProviderWithWake", "com.abplayer.action.MEDIA_PROVIDER_WAKE"})
+        ffmpeg_methods = set(PICO_FFMPEG_METHODS) if pico else set()
+        phase2_methods = set(PICO_PHASE2_METHODS) if pico else set()
+        scene_methods = {("Lcom/abplayer/xr/PlayerAPI;", "pollSceneDynamics", "()J"),
+                         ("Lcom/abplayer/xr/PlayerAPI;", "pollFilmDynamics", "()I")}
+        method_check_classes = {c for c, _, _ in (ffmpeg_methods | phase2_methods | scene_methods)}
         pairing_symbols = {PAIRING_SCHEME, "SetPairingPrompt", "OnPairingKey", "OnExternalConfigJson",
                            "TakePendingConfigJson", "AcknowledgeConfig", "saveAvmCredential", "loadAvmCredential"}
         for name in sorted(names):
@@ -859,12 +1077,26 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
                 require(False, f"{name}: private LAN address {addr}")
             if re.fullmatch(r"classes(?:[2-9]\d*|1\d+)?\.dex", name):
                 classes.update(dex_classes(data))
+                if method_check_classes:
+                    defined = set(dex_defined_methods(data, method_check_classes))
+                    ffmpeg_methods -= defined
+                    phase2_methods -= defined
+                    scene_methods -= defined
                 pairing_symbols = {s for s in pairing_symbols if s.encode() + b"\0" not in data}
                 provider_symbols = {s for s in provider_symbols if s.encode() + b"\0" not in data}
                 dex_count += 1
         require(not pairing_symbols, "missing Android pairing symbols: " + str(sorted(pairing_symbols)))
         require(required <= classes, "missing DEX class definitions: " + str(sorted(required - classes)))
+        if not pico:
+            leaked_ffmpeg_dex = sorted(PICO_FFMPEG_CLASSES & classes)
+            require(not leaked_ffmpeg_dex, "PICO FFmpeg DEX classes leaked into Quest APK: " + str(leaked_ffmpeg_dex))
+            if not debug:
+                leaked_pico_dex = sorted(PICO_ONLY_RELEASE_DEX_CLASSES & classes)
+                require(not leaked_pico_dex, "PICO-only DEX classes leaked into Quest Release APK: " + str(leaked_pico_dex))
         require(not provider_symbols, "missing media provider methods: " + str(sorted(provider_symbols)))
+        require(not ffmpeg_methods, "missing FFmpeg DEX method definitions: " + str(sorted(ffmpeg_methods)))
+        require(not phase2_methods, "missing PICO Phase 2 DEX method definitions: " + str(sorted(phase2_methods)))
+        require(not scene_methods, "missing scene audio methods: " + str(sorted(scene_methods)))
         require((JAVA_NAMESPACE + ".OutputProbe" in classes) == debug, "Java output probe build type mismatch")
         recorder = {JAVA_NAMESPACE + ".debugrec." + n for n in ("ScreenRecorder", "ScreenRecordActivity", "ScreenRecordService", "VrApiLogcatCollector")}
         declared = {n.get(ANDROID + "name") for n in [*app.findall("activity"), *app.findall("service")]}
@@ -886,7 +1118,7 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
             for name in ("FieldDebugRecorder", "FieldDebugTopBarWidget", "PicoFieldTrace"):
                 require(("ABPlayer.FieldDebug." + name in methods) == field_debug_complete,
                         f"{name} does not match Android FieldDebug components")
-        return dict(build="Debug" if debug else "Release", package=PACKAGE, versionCode=code,
+        return dict(build="Debug" if debug else "Release", package=PACKAGE + package_suffix, versionCode=code,
                     versionName=version_name, label=label, activity=activity,
                     pairingScheme=PAIRING_SCHEME, dexFiles=dex_count, dexClasses=len(classes), coreClasses=sorted(CORE), jni=JNI,
                     requiredElfExports=len(required_exports), managedCallbacks=len(PLAYER_CALLBACKS),
@@ -895,6 +1127,7 @@ def audit(path, debug, expected_code=None, expected_name=None, pico=False, nativ
                     preloadedPlugin="libvulkansurface", thirdPartyNotices=NOTICES, fieldDebug=field_debug_complete,
                     depthLibs=list(DEPTH_LIBS), depthEngineExports=len(DEPTH_ENGINE_EXPORTS),
                     depthModels=list(DEPTH_MODELS),
+                    rvmModels=list(PICO_RVM_MODELS) if pico else [],
                     debugProbe=debug, devDefaultAddresses=sorted(allowed_dev_addrs),
                     shader=SHADER, scannedMembers=len(names), legacyHits=0, privateLanHits=0)
 
@@ -925,11 +1158,13 @@ def main():
     parser.add_argument("--native-bridge", type=Path, help="compare against the isolated project's ARM64 build")
     parser.add_argument("--version-code", type=int, help="expected android:versionCode in the binary manifest")
     parser.add_argument("--version-name", help="expected android:versionName in the binary manifest")
+    parser.add_argument("--package-suffix", default="", help="expected experimental package suffix")
     parser.add_argument("--replay", choices=("present", "absent"), help="explicitly require a Debug or Release player")
     args = parser.parse_args()
     debug = args.replay == "present" if args.replay else args.apk.stem.lower().endswith("-debug")
     try:
-        report = audit(args.apk, debug, args.version_code, args.version_name, args.pico, args.native_bridge)
+        report = audit(args.apk, debug, args.version_code, args.version_name, args.pico, args.native_bridge,
+                       package_suffix=args.package_suffix)
         if args.field_debug:
             require(report["fieldDebug"] == (args.field_debug == "present"), "FieldDebug build type mismatch")
         report["sourceFilesScanned"] = check_source_addresses(PROJECT)

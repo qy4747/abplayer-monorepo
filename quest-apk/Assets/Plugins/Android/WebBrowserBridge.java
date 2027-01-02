@@ -2,9 +2,11 @@ package com.abplayer.xr;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 import android.view.View;
@@ -20,10 +22,12 @@ import android.webkit.WebViewClient;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 import com.unity3d.player.UnityPlayer;
+import java.io.File;
 import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.HttpUrl;
 import org.json.JSONArray;
@@ -32,6 +36,12 @@ import org.json.JSONObject;
 
 public final class WebBrowserBridge {
     private static final String TAG = "ABPlayerBrowser";
+    private static final long HTTP_CACHE_LIMIT_BYTES = 96L * 1024L * 1024L;
+    private static final long CACHE_CHECK_COOLDOWN_MS = 30L * 60L * 1000L;
+    private static final AtomicBoolean CACHE_CHECK_RUNNING = new AtomicBoolean(false);
+    private static volatile long lastCacheCheckMs;
+    private static volatile boolean cacheTrimPending;
+
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final WebSniffer sniffer = new WebSniffer();
     private final AtomicReference<String> state = new AtomicReference<>();
@@ -51,7 +61,16 @@ public final class WebBrowserBridge {
     private int progress;
     private boolean isolatedProfile;
     private volatile boolean pageHidden;
+    private volatile boolean flipY;
+    private boolean retriedDesktop;
     private CookieManager cookies;
+
+    public void setPicoBrowserFlipY(boolean enabled) {
+        flipY = enabled;
+        if (host != null) ui.post(() -> {
+            if (host != null) host.setFlipY(flipY);
+        });
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     public void open(Surface surface, int width, int height) {
@@ -77,11 +96,13 @@ public final class WebBrowserBridge {
             publish();
             return;
         }
-        closeViewOnUi();
+        // A navigation can already be queued while Unity waits for its external Surface.
+        if (host != null || view != null) closeViewOnUi();
         try {
             Activity activity = UnityPlayer.currentActivity;
             host = new HardwareSurfaceWebView(
                 activity, surface, width, height, HardwareSurfaceWebView.DEFAULT_DENSITY_DPI);
+            host.setFlipY(flipY);
             view = host.getWebView();
 
             isolatedProfile = false;
@@ -118,7 +139,7 @@ public final class WebBrowserBridge {
             view.setWebViewClient(new BrowserClient());
             view.setDownloadListener((u, agent, disposition, mime, length) -> {
                 if (view == null) return;
-                message = "网页请求下载，可播放的视频会列在右侧";
+                message = "网页请求下载，可播放的视频会列在「网页视频」中";
                 sniffer.observe(u, mime, false, Collections.emptyMap());
                 publish();
             });
@@ -127,7 +148,18 @@ public final class WebBrowserBridge {
                 + " isolated=" + isolatedProfile
                 + " ua=" + settings.getUserAgentString());
 
-            if (!pendingUrl.isEmpty()) {
+            if (cacheTrimPending) {
+                cacheTrimPending = false;
+                try {
+                    view.clearCache(true);
+                    Log.i(TAG, "Trimmed deferred WebView HTTP disk cache");
+                } catch (RuntimeException ignored) {}
+            } else if (activity != null) {
+                scheduleHttpCacheCapCheck(activity.getApplicationContext(), sessionId, isolatedProfile);
+            }
+
+            message = "";
+            if (!pageHidden && !pendingUrl.isEmpty()) {
                 String toLoad = pendingUrl;
                 pendingUrl = "";
                 view.loadUrl(toLoad);
@@ -159,7 +191,7 @@ public final class WebBrowserBridge {
         }
 
         @Override public void onShowCustomView(View customView, CustomViewCallback callback) {
-            if (host == null) {
+            if (pageHidden || host == null) {
                 if (callback != null) callback.onCustomViewHidden();
                 return;
             }
@@ -175,7 +207,18 @@ public final class WebBrowserBridge {
 
     private final class BrowserClient extends WebViewClient {
         @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest request) {
-            return WebSniffer.http(request.getUrl().toString()) == null;
+            HttpUrl link = WebSniffer.http(request.getUrl().toString());
+            if (link == null || w != view) return true;
+            if (!request.isForMainFrame() || !"GET".equalsIgnoreCase(request.getMethod())) return false;
+            if (request.hasGesture() && !request.isRedirect()) retriedDesktop = false;
+            HttpUrl desktop = WebSniffer.desktopPage(link);
+            // Allow a site that insists on mobile to finish instead of looping between hosts.
+            if (desktop.equals(link) || retriedDesktop || pageHidden) return false;
+            retriedDesktop = true;
+            WebSettings settings = w.getSettings();
+            settings.setUserAgentString(WebSniffer.desktopUserAgent(settings.getUserAgentString()));
+            w.loadUrl(desktop.toString());
+            return true;
         }
 
         @Override public void onPageStarted(WebView w, String u, Bitmap favicon) {
@@ -245,13 +288,13 @@ public final class WebBrowserBridge {
         sniffer.clear();
         sniffer.observe(url, "", false, Collections.emptyMap());
         ui.removeCallbacks(scan);
-        ui.postDelayed(scan, 750);
+        if (!pageHidden) ui.postDelayed(scan, 750);
     }
 
     // No JavascriptInterface on arbitrary pages. Read visible media URLs, never request bodies.
     private final Runnable scan = new Runnable() {
         @Override public void run() {
-            if (view == null) return;
+            if (view == null || pageHidden) return;
             int page = generation;
             view.evaluateJavascript("Array.from(document.querySelectorAll('video,video source')).slice(0,24)"
                     + ".filter(n=>{let v=n.tagName==='VIDEO'?n:n.closest('video');if(!v)return false;"
@@ -260,7 +303,7 @@ public final class WebBrowserBridge {
                     + "if(v.closest('[class*=\"txp_ad\"],[id*=\"txp_ad\"],[class*=\"preroll\"],[class*=\"ad-container\"],[class*=\"ad_container\"]'))return false;"
                     + "return true;})"
                     + ".map(v=>[(v.currentSrc||v.src||'').slice(0,8193),(v.type||'').slice(0,80)])", json -> {
-                if (page != generation || view == null || json == null) return;
+                if (pageHidden || page != generation || view == null || json == null) return;
                 try {
                     JSONArray items = new JSONArray(json);
                     boolean changed = false;
@@ -306,30 +349,37 @@ public final class WebBrowserBridge {
         } catch (JSONException ignored) {}
     }
 
-    public void navigate(String address) {
+    public boolean navigate(String address) {
+        String target = WebSniffer.address(address);
+        if (target.isEmpty()) return false;
         ui.post(() -> {
-            String target = WebSniffer.address(address);
-            if (target.isEmpty()) {
-                message = "仅支持 HTTP 或 HTTPS 网址";
-                publish();
-                return;
-            }
+            retriedDesktop = false;
+            if (pageHidden && view != null) view.onResume();
+            pageHidden = false;
             if (view == null) {
-                pendingUrl = target;
+                if (message.isEmpty()) pendingUrl = target;
+                else publish(); // Surface startup failed or the renderer exited.
                 return;
             }
-            if (pageHidden) {
-                pageHidden = false;
-                view.onResume();
-            }
+            pendingUrl = "";
             if (host != null && host.isFullscreen()) host.hideCustomView();
             view.loadUrl(target);
+        });
+        return true;
+    }
+
+    public void exitFullscreen() {
+        // A delayed second press must never consume a page from WebView history.
+        ui.post(() -> {
+            if (host != null && host.isFullscreen()) host.hideCustomView();
+            publish();
         });
     }
 
     public void history(int step) {
         ui.post(() -> {
             if (view == null) return;
+            retriedDesktop = false;
             if (step == 0) {
                 if (!pageHidden && !url.isEmpty()) view.reload();
                 return;
@@ -361,12 +411,13 @@ public final class WebBrowserBridge {
             if (!visible) {
                 editing = -1;
                 focus.set(null);
+                launch.set(null);
                 ui.removeCallbacks(scan);
+                if (host != null) host.cancelInput();
                 if (host != null && host.isFullscreen()) host.hideCustomView();
-                final int hideGen = generation;
                 final boolean[] paused = { false };
                 Runnable pauseOnce = () -> {
-                    if (paused[0] || !pageHidden || sid != sessionId || view != w || generation != hideGen) return;
+                    if (paused[0] || !pageHidden || sid != sessionId || view != w) return;
                     paused[0] = true;
                     w.onPause();
                 };
@@ -377,7 +428,10 @@ public final class WebBrowserBridge {
                 publish();
             } else {
                 w.onResume();
-                if (!url.isEmpty()) {
+                if (!pendingUrl.isEmpty()) {
+                    w.loadUrl(pendingUrl);
+                    pendingUrl = "";
+                } else if (!url.isEmpty()) {
                     ui.removeCallbacks(scan);
                     ui.postDelayed(scan, 500);
                 }
@@ -414,11 +468,11 @@ public final class WebBrowserBridge {
             if (action != 2 || host.isFullscreen()) return;
             int page = generation;
             ui.postDelayed(() -> {
-                if (view == null || page != generation) return;
+                if (view == null || pageHidden || page != generation || host.isFullscreen()) return;
                 view.evaluateJavascript("(()=>{let e=document.activeElement;"
                     + "if(!e||!e.matches('textarea,input:not([type]),input[type=text],input[type=search],input[type=email],input[type=tel],input[type=url],input[type=password],input[type=number]')||e.readOnly||e.disabled)return null;"
                     + "window.__abpEdit=e;return {secret:e.type=='password',text:e.type=='password'?'':e.value.slice(0,2048)}})()", json -> {
-                    if (page != generation || view == null || json == null || !json.startsWith("{")) return;
+                    if (pageHidden || page != generation || view == null || json == null || !json.startsWith("{")) return;
                     try {
                         JSONObject field = new JSONObject(json);
                         field.getBoolean("secret");
@@ -436,7 +490,7 @@ public final class WebBrowserBridge {
     }
 
     public void wheel(float vScrollUnits) {
-        ui.post(() -> { if (!pageHidden && host != null) host.dispatchWheel(vScrollUnits); });
+        ui.post(() -> { if (!pageHidden && host != null) host.queueWheel(vScrollUnits); });
     }
 
     public void scroll(int dy) {
@@ -445,7 +499,7 @@ public final class WebBrowserBridge {
 
     public void text(String value, boolean submit) {
         ui.post(() -> {
-            if (view == null || editing != generation) return;
+            if (pageHidden || view == null || editing != generation) return;
             String quoted = JSONObject.quote(value == null ? "" : value);
             view.evaluateJavascript("(()=>{let e=window.__abpEdit;if(!e||e!==document.activeElement)return;"
                 + "let p=e.tagName==='TEXTAREA'?HTMLTextAreaElement:HTMLInputElement;"
@@ -485,6 +539,7 @@ public final class WebBrowserBridge {
         ui.removeCallbacksAndMessages(null);
         generation++;
         pendingUrl = "";
+        url = pageTitle = "";
         loading = false;
         progress = 0;
         view = null;
@@ -499,5 +554,82 @@ public final class WebBrowserBridge {
         sniffer.clear();
         focus.set(null);
         launch.set(null);
+    }
+
+    private void scheduleHttpCacheCapCheck(final Context appCtx, final int sid, final boolean isIsolated) {
+        if (appCtx == null) return;
+        long now = SystemClock.elapsedRealtime();
+        if (lastCacheCheckMs != 0L && now - lastCacheCheckMs < CACHE_CHECK_COOLDOWN_MS) return;
+        if (!CACHE_CHECK_RUNNING.compareAndSet(false, true)) return;
+        lastCacheCheckMs = now;
+        Thread worker = new Thread(() -> {
+            try {
+                boolean exceeded = isWebViewHttpCacheOverLimit(appCtx, isIsolated, HTTP_CACHE_LIMIT_BYTES);
+                if (!exceeded) return;
+                ui.post(() -> {
+                    if (sid == sessionId && view != null) {
+                        try {
+                            view.clearCache(true);
+                            cacheTrimPending = false;
+                            Log.i(TAG, "Trimmed WebView HTTP disk cache (exceeded 96 MiB)");
+                        } catch (RuntimeException ignored) {}
+                    } else {
+                        cacheTrimPending = true;
+                    }
+                });
+            } catch (Throwable ignored) {
+            } finally {
+                CACHE_CHECK_RUNNING.set(false);
+            }
+        }, "ABPlayerWebCacheCheck");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private static boolean isWebViewHttpCacheOverLimit(Context appCtx, boolean isIsolated, long limitBytes) {
+        long[] total = { 0L };
+        File dataDir = appCtx.getDataDir();
+        if (dataDir != null) {
+            File webViewRoot = new File(dataDir, "app_webview");
+            File scopedRoot = isIsolated ? new File(webViewRoot, "WebViewProfile_ABPlayerBrowser") : new File(webViewRoot, "Default");
+            scanWebViewCacheRoot(scopedRoot.isDirectory() ? scopedRoot : webViewRoot, total, limitBytes, 0);
+            if (total[0] > limitBytes) return true;
+        }
+        File cacheDir = appCtx.getCacheDir();
+        if (cacheDir != null) {
+            sumDirBounded(new File(cacheDir, "WebView"), total, limitBytes, 0);
+        }
+        return total[0] > limitBytes;
+    }
+
+    private static void scanWebViewCacheRoot(File dir, long[] total, long limitBytes, int depth) {
+        if (dir == null || depth > 3 || total[0] > limitBytes || !dir.isDirectory()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (total[0] > limitBytes) return;
+            if (!child.isDirectory()) continue;
+            String name = child.getName();
+            if ("Cache".equals(name) || "Code Cache".equals(name)
+                || "GPUCache".equals(name) || "ShaderCache".equals(name)) {
+                sumDirBounded(child, total, limitBytes, 0);
+            } else {
+                scanWebViewCacheRoot(child, total, limitBytes, depth + 1);
+            }
+        }
+    }
+
+    private static void sumDirBounded(File dir, long[] total, long limitBytes, int depth) {
+        if (dir == null || depth > 6 || total[0] > limitBytes || !dir.isDirectory()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (total[0] > limitBytes) return;
+            if (child.isFile()) {
+                total[0] += Math.max(0L, child.length());
+            } else if (child.isDirectory()) {
+                sumDirBounded(child, total, limitBytes, depth + 1);
+            }
+        }
     }
 }

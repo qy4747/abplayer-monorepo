@@ -738,7 +738,7 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 
 	case obHeadset:
 		p.icon, p.title = iconQuest, "连接头显"
-		p.desc = "用数据线连接 Quest 或 PICO Space Pro，戴上头显允许 USB 调试。"
+		p.desc = "用数据线连接 Quest 或 PICO，戴上头显允许 USB 调试。"
 		p.primaryOK = v.dev != nil && !v.apkBusy
 		openInstaller := func(manual bool) {
 			a.mu.Lock()
@@ -853,7 +853,7 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 			case (pico || v.st.manualAPK) && adjacentAPK:
 				src, srcText = checkDone, fmt.Sprintf("已发现同目录安装包：%s (%s)", v.localAPK.Name, humanBytes(v.localAPK.Size))
 			case pico:
-				src, srcText = checkIdle, "选择 PICO Space Pro 专用 APK"
+				src, srcText = checkIdle, "选择 PICO 专用 APK"
 			case v.st.manualAPK:
 				src, srcText = checkIdle, "手动选择本地 APK"
 			case current:

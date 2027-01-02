@@ -64,6 +64,7 @@ namespace ABPlayer
         // /play if tvcore explicitly rejected it before creating the session.
         internal static bool CanRetryLocalRequest(string method, string path, long status, string code, string action)
         {
+            if (path == "/api/v1/play/interact") return false;
             if (status == 401 || status == 403)
                 return string.IsNullOrEmpty(code) || code == "unauthorized";
             if (status == 0) return method == "GET";
@@ -72,10 +73,11 @@ namespace ABPlayer
                 ((status == 502 && code == "upstream") || (status == 504 && code == "timeout"));
         }
 
-        // A late response or retry for a superseded /api/v1/play request (or after switching
-        // the active external source) must abort without re-issuing playback or rebinding.
-        internal static bool IsRequestSuperseded(bool endpointChanged, bool isPlayRequest, int requestSeq, int latestPlaySeq) =>
-            endpointChanged || (isPlayRequest && requestSeq != latestPlaySeq);
+        // A late response or retry for a superseded /api/v1/play request, a cancelled browse/search
+        // request (e.g. user switched comic sub-source), or after switching the active external
+        // source must abort without re-issuing playback or rebinding.
+        internal static bool IsRequestSuperseded(bool endpointChanged, bool isPlayRequest, int requestSeq, int latestPlaySeq, bool callerCancelled = false) =>
+            callerCancelled || endpointChanged || (isPlayRequest && requestSeq != latestPlaySeq);
 
         // When a local bound request hits a disconnect or stale-token failure without an
         // immediate auto-retry (e.g. POST /api/v1/play on status 0, or attempt 1 failure),
@@ -432,13 +434,45 @@ namespace ABPlayer
             if (!hasAuthUi || string.IsNullOrWhiteSpace(modeId)) return false;
             if (authModes == null || authModes.Length == 0) return canImport;
             string target = modeId.Trim();
+            bool isPromotedIdj = target.StartsWith("idj_vp_", StringComparison.OrdinalIgnoreCase) ||
+                                 target.StartsWith("idj_cms_", StringComparison.OrdinalIgnoreCase) ||
+                                 target.StartsWith("idj_sd_", StringComparison.OrdinalIgnoreCase);
             for (int i = 0; i < authModes.Length; i++)
             {
                 string entry = (authModes[i] ?? "").Trim();
-                if (entry.Length > 0 && string.Equals(entry, target, StringComparison.OrdinalIgnoreCase))
+                if (entry.Length == 0) continue;
+                if (string.Equals(entry, target, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (entry.EndsWith("*", StringComparison.Ordinal))
+                {
+                    string prefix = entry.Substring(0, entry.Length - 1);
+                    if (prefix.Length == 0 || target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                if (isPromotedIdj && (string.Equals(entry, "idj_video", StringComparison.OrdinalIgnoreCase) ||
+                                      string.Equals(entry, "idj_shortdrama", StringComparison.OrdinalIgnoreCase)))
                     return true;
             }
             return false;
+        }
+
+        public static bool IsSourceManagementMode(string modeId)
+        {
+            string m = (modeId ?? "").Trim().ToLowerInvariant();
+            return m == "tvbox" || m.StartsWith("idj_", StringComparison.Ordinal);
+        }
+
+        public static string ResolveModeActionLabel(string modeId, bool signedIn, bool canProviderAuth)
+        {
+            if (signedIn) return "已登录";
+            string m = (modeId ?? "").Trim().ToLowerInvariant();
+            if (canProviderAuth)
+            {
+                if (m.StartsWith("idj_", StringComparison.Ordinal)) return "订阅管理";
+                if (m == "tvbox") return "源设置";
+                return "登录";
+            }
+            return "扫码登录";
         }
 
         public static bool ShouldShowModeAuth(bool signedIn, bool needsLogin, bool canQr, bool hasQrCap, bool supportsProviderAuth) =>
@@ -631,6 +665,395 @@ namespace ABPlayer
                         return savedModeId;
             }
             return orderedIds[0] ?? "";
+        }
+
+        /// <summary>
+        /// Filters ordered mode/source IDs against a hidden set, guaranteeing at least one ID remains visible
+        /// so the user can never lock themselves into an empty mode bar.
+        /// </summary>
+        public static List<string> FilterVisibleIds(IReadOnlyList<string> orderedIds, IReadOnlyCollection<string> hiddenIds)
+        {
+            var unique = ApplySavedOrder(orderedIds, null);
+            if (unique.Count == 0 || hiddenIds == null || hiddenIds.Count == 0)
+                return unique;
+            var hidden = new HashSet<string>(hiddenIds, StringComparer.Ordinal);
+            var visible = new List<string>(unique.Count);
+            for (int i = 0; i < unique.Count; i++)
+            {
+                if (!hidden.Contains(unique[i]))
+                    visible.Add(unique[i]);
+            }
+            if (visible.Count == 0)
+                visible.Add(unique[0]);
+            return visible;
+        }
+
+        public static void SplitFilterHierarchy(
+            IReadOnlyList<string> filterKeys,
+            out string subSiteKey,
+            out string primaryCategoryKey,
+            out List<string> secondaryKeys)
+        {
+            subSiteKey = "";
+            primaryCategoryKey = "";
+            secondaryKeys = new List<string>();
+            if (filterKeys == null || filterKeys.Count == 0) return;
+
+            var remaining = new List<string>(filterKeys.Count);
+            for (int i = 0; i < filterKeys.Count; i++)
+            {
+                string k = (filterKeys[i] ?? "").Trim();
+                if (k.Length == 0) continue;
+                if (subSiteKey.Length == 0 && string.Equals(k, "site", StringComparison.OrdinalIgnoreCase))
+                    subSiteKey = k;
+                else
+                    remaining.Add(k);
+            }
+            if (remaining.Count == 0) return;
+
+            if (remaining.Count == 1)
+            {
+                primaryCategoryKey = remaining[0];
+                return;
+            }
+
+            int primaryIdx = -1;
+            for (int i = 0; i < remaining.Count; i++)
+            {
+                string k = remaining[i].ToLowerInvariant();
+                if (k is "type" or "cat" or "category" or "class" or "tab")
+                {
+                    primaryIdx = i;
+                    break;
+                }
+            }
+            if (primaryIdx >= 0)
+            {
+                primaryCategoryKey = remaining[primaryIdx];
+                for (int i = 0; i < remaining.Count; i++)
+                    if (i != primaryIdx) secondaryKeys.Add(remaining[i]);
+            }
+            else
+            {
+                secondaryKeys.AddRange(remaining);
+            }
+        }
+
+        public static bool IsLoopbackUrl(Uri uri)
+        {
+            if (uri == null || !uri.IsAbsoluteUri) return false;
+            if (!string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+                return false;
+            string h = (uri.Host ?? "").Trim().ToLowerInvariant();
+            return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]";
+        }
+
+        public static string DehydrateBookmarkMediaUrl(string rawUrl, string endpointOrigin, string endpointMediaOrigin)
+        {
+            string raw = (rawUrl ?? "").Trim();
+            if (raw.Length == 0 || raw.StartsWith("/", StringComparison.Ordinal))
+                return raw;
+            if (!Uri.TryCreate(raw, UriKind.Absolute, out var u))
+                return raw;
+            if ((!string.IsNullOrWhiteSpace(endpointOrigin) && IsSameOrigin(endpointOrigin, raw)) ||
+                (!string.IsNullOrWhiteSpace(endpointMediaOrigin) && IsSameOrigin(endpointMediaOrigin, raw)) ||
+                IsLoopbackUrl(u))
+            {
+                return u.PathAndQuery;
+            }
+            return raw;
+        }
+
+        public static string RehydrateBookmarkMediaUrl(string storedUrl, string liveOrigin, string liveMediaOrigin)
+        {
+            string raw = (storedUrl ?? "").Trim();
+            if (raw.Length == 0) return "";
+            if (raw.StartsWith("/", StringComparison.Ordinal))
+            {
+                if (string.IsNullOrWhiteSpace(liveOrigin) && string.IsNullOrWhiteSpace(liveMediaOrigin))
+                    return "";
+                return ResolveMediaUrl(liveOrigin ?? "", liveMediaOrigin, raw);
+            }
+            if (Uri.TryCreate(raw, UriKind.Absolute, out var loopUri) && IsLoopbackUrl(loopUri))
+            {
+                if (string.IsNullOrWhiteSpace(liveOrigin) && string.IsNullOrWhiteSpace(liveMediaOrigin))
+                    return "";
+                return ResolveMediaUrl(liveOrigin ?? "", liveMediaOrigin, loopUri.PathAndQuery);
+            }
+            return raw;
+        }
+
+        public static bool ShouldIncludeInCatalogTab(string tabId, string currentCatalogSource, string itemSource)
+        {
+            if (string.Equals(tabId, "favorites", StringComparison.Ordinal) &&
+                string.Equals(currentCatalogSource, "bilibili", StringComparison.OrdinalIgnoreCase))
+            {
+                return string.Equals(itemSource, "bilibili", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(itemSource, SourceId, StringComparison.OrdinalIgnoreCase);
+            }
+            return string.Equals(itemSource, currentCatalogSource, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool MatchesVideoFavoriteSearch(
+            string title,
+            string author,
+            string rawAuthor,
+            string endpointName,
+            string query)
+        {
+            string q = (query ?? "").Trim();
+            if (q.Length == 0) return true;
+            return (!string.IsNullOrEmpty(title) && title.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (!string.IsNullOrEmpty(author) && author.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (!string.IsNullOrEmpty(rawAuthor) && rawAuthor.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (!string.IsNullOrEmpty(endpointName) && endpointName.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+    }
+
+    /// <summary>
+    /// Pure layout, grouping, ordering, and visibility invariants for the main Left Navigation Rail.
+    /// Separates Content Sources (upper zone) from Tools &amp; System entries (lower zone) with a visual divider,
+    /// keeps "settings" pinned and non-hideable, and guarantees at least one available content source stays visible.
+    /// </summary>
+    public static class CatalogRailRules
+    {
+        public const string FolderRoute = "folders";
+
+        public static readonly string[] DefaultContentRoutes =
+        {
+            "bilibili",
+            FolderRoute,
+            "local",
+            RemoteMediaRules.CloudDriveSourceId,
+            RemoteMediaRules.EmbySourceId,
+            ExternalSourceRules.SourceId,
+            "lounge"
+        };
+
+        public static readonly string[] DefaultMovableSystemRoutes =
+        {
+            "browser",
+            "tasks"
+        };
+
+        public const string PinnedSettingsRoute = "settings";
+        public const float DividerExtraGap = 18f;
+
+        public static string NormalizeRoute(string route)
+        {
+            string r = (route ?? "").Trim();
+            return string.Equals(r, "pc_folder", StringComparison.Ordinal) ? FolderRoute : r;
+        }
+
+        public static bool IsContentRoute(string route)
+        {
+            string r = NormalizeRoute(route);
+            for (int i = 0; i < DefaultContentRoutes.Length; i++)
+                if (string.Equals(DefaultContentRoutes[i], r, StringComparison.Ordinal))
+                    return true;
+            return false;
+        }
+
+        public static bool IsKnownRoute(string route)
+        {
+            string r = NormalizeRoute(route);
+            if (string.Equals(r, PinnedSettingsRoute, StringComparison.Ordinal)) return true;
+            if (IsContentRoute(r)) return true;
+            for (int i = 0; i < DefaultMovableSystemRoutes.Length; i++)
+                if (string.Equals(DefaultMovableSystemRoutes[i], r, StringComparison.Ordinal))
+                    return true;
+            return false;
+        }
+
+        public static bool CanHideRoute(string route)
+        {
+            string r = NormalizeRoute(route);
+            return IsKnownRoute(r) && !string.Equals(r, PinnedSettingsRoute, StringComparison.Ordinal);
+        }
+
+        static List<string> NormalizeSavedRoutes(IReadOnlyCollection<string> routes)
+        {
+            if (routes == null || routes.Count == 0) return null;
+            var list = new List<string>(routes.Count);
+            foreach (var raw in routes)
+            {
+                string r = NormalizeRoute(raw);
+                if (r.Length > 0 && !list.Contains(r)) list.Add(r);
+            }
+            return list;
+        }
+
+        public static List<string> ResolveOrderedRoutes(IReadOnlyList<string> savedOrder)
+        {
+            var normalized = NormalizeSavedRoutes(savedOrder);
+            var contentOrder = ExternalSourceRules.ApplySavedOrder(DefaultContentRoutes, normalized);
+            var systemOrder = ExternalSourceRules.ApplySavedOrder(DefaultMovableSystemRoutes, normalized);
+            var all = new List<string>(contentOrder.Count + systemOrder.Count + 1);
+            all.AddRange(contentOrder);
+            all.AddRange(systemOrder);
+            all.Add(PinnedSettingsRoute);
+            return all;
+        }
+
+        public static List<string> MoveRouteInGroup(IReadOnlyList<string> savedOrder, string route, int targetGroupIndex)
+        {
+            string target = NormalizeRoute(route);
+            var current = ResolveOrderedRoutes(savedOrder);
+            if (string.IsNullOrEmpty(target) || string.Equals(target, PinnedSettingsRoute, StringComparison.Ordinal))
+                return current;
+
+            if (IsContentRoute(target))
+            {
+                var content = new List<string>(DefaultContentRoutes.Length);
+                var system = new List<string>(DefaultMovableSystemRoutes.Length);
+                for (int i = 0; i < current.Count; i++)
+                {
+                    if (IsContentRoute(current[i])) content.Add(current[i]);
+                    else if (!string.Equals(current[i], PinnedSettingsRoute, StringComparison.Ordinal)) system.Add(current[i]);
+                }
+                var movedContent = ExternalSourceRules.ReorderId(content, target, targetGroupIndex);
+                var outList = new List<string>(movedContent.Count + system.Count + 1);
+                outList.AddRange(movedContent);
+                outList.AddRange(system);
+                outList.Add(PinnedSettingsRoute);
+                return outList;
+            }
+            else if (IsKnownRoute(target))
+            {
+                var content = new List<string>(DefaultContentRoutes.Length);
+                var system = new List<string>(DefaultMovableSystemRoutes.Length);
+                for (int i = 0; i < current.Count; i++)
+                {
+                    if (IsContentRoute(current[i])) content.Add(current[i]);
+                    else if (!string.Equals(current[i], PinnedSettingsRoute, StringComparison.Ordinal)) system.Add(current[i]);
+                }
+                var movedSystem = ExternalSourceRules.ReorderId(system, target, targetGroupIndex);
+                var outList = new List<string>(content.Count + movedSystem.Count + 1);
+                outList.AddRange(content);
+                outList.AddRange(movedSystem);
+                outList.Add(PinnedSettingsRoute);
+                return outList;
+            }
+            return current;
+        }
+
+        public static bool IsCapabilityAvailable(string route, bool isAvmConfigured, bool hasExternalEndpoint, bool isSpatialConfigured)
+        {
+            string r = NormalizeRoute(route);
+            if (r == "local") return isAvmConfigured;
+            if (r == ExternalSourceRules.SourceId) return hasExternalEndpoint;
+            if (r == "tasks") return isSpatialConfigured;
+            return IsKnownRoute(r);
+        }
+
+        public static List<string> ResolveVisibleRoutes(
+            IReadOnlyList<string> orderedRoutes,
+            IReadOnlyCollection<string> disabledRoutes,
+            bool isAvmConfigured,
+            bool hasExternalEndpoint,
+            bool isSpatialConfigured)
+        {
+            var ordered = orderedRoutes != null && orderedRoutes.Count > 0
+                ? ResolveOrderedRoutes(orderedRoutes)
+                : ResolveOrderedRoutes(null);
+            var normalizedDisabled = NormalizeSavedRoutes(disabledRoutes);
+            var disabled = normalizedDisabled != null
+                ? new HashSet<string>(normalizedDisabled, StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+
+            var visible = new List<string>(ordered.Count);
+            string firstAvailableContent = "";
+            int visibleContentCount = 0;
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                string r = ordered[i];
+                if (!IsCapabilityAvailable(r, isAvmConfigured, hasExternalEndpoint, isSpatialConfigured))
+                    continue;
+                bool isContent = IsContentRoute(r);
+                if (isContent && firstAvailableContent.Length == 0)
+                    firstAvailableContent = r;
+                bool isPinned = string.Equals(r, PinnedSettingsRoute, StringComparison.Ordinal);
+                if (!isPinned && disabled.Contains(r))
+                    continue;
+                visible.Add(r);
+                if (isContent) visibleContentCount++;
+            }
+
+            // Guarantee at least 1 available content source remains visible on the rail.
+            if (visibleContentCount == 0 && firstAvailableContent.Length > 0)
+                visible.Insert(0, firstAvailableContent);
+
+            return visible;
+        }
+
+        public static string ResolveFallbackContentRoute(
+            IReadOnlyList<string> visibleRoutes,
+            string foldedRoute = "",
+            bool canBrowsePcFolders = false)
+        {
+            string folded = NormalizeRoute(foldedRoute);
+            if (canBrowsePcFolders &&
+                folded is "local" or "cloud_drive" or "emby" &&
+                visibleRoutes != null)
+            {
+                for (int i = 0; i < visibleRoutes.Count; i++)
+                    if (string.Equals(NormalizeRoute(visibleRoutes[i]), FolderRoute, StringComparison.Ordinal))
+                        return FolderRoute;
+            }
+            if (visibleRoutes != null)
+            {
+                for (int i = 0; i < visibleRoutes.Count; i++)
+                    if (IsContentRoute(visibleRoutes[i]))
+                        return NormalizeRoute(visibleRoutes[i]);
+            }
+            return "bilibili";
+        }
+
+        public static void ComputeLayout(
+            IReadOnlyList<string> visibleRoutes,
+            float baseRailHeight,
+            out float targetRailHeight,
+            out float[] slotCenters,
+            out float dividerY)
+        {
+            int count = visibleRoutes?.Count ?? 0;
+            slotCenters = count > 0 ? new float[count] : Array.Empty<float>();
+            dividerY = -1f;
+            if (count == 0)
+            {
+                targetRailHeight = baseRailHeight;
+                return;
+            }
+
+            int contentCount = 0;
+            for (int i = 0; i < count; i++)
+                if (IsContentRoute(visibleRoutes[i])) contentCount++;
+            int systemCount = count - contentCount;
+            bool hasDivider = contentCount > 0 && systemCount > 0;
+            float extra = hasDivider ? DividerExtraGap : 0f;
+
+            float rawHeight = count > 5 ? Math.Max(baseRailHeight, 56f + (count - 1) * 46f) : baseRailHeight;
+            targetRailHeight = rawHeight + extra;
+
+            if (count == 1)
+            {
+                slotCenters[0] = targetRailHeight * 0.5f;
+                return;
+            }
+
+            float pad = count >= 5 ? 28f : (count == 2 ? 56f : 36f);
+            float baseSpan = Math.Max(1f, rawHeight - pad * 2f);
+            float step = baseSpan / (count - 1);
+            for (int i = 0; i < count; i++)
+            {
+                float c = pad + i * step;
+                if (hasDivider && i >= contentCount)
+                    c += DividerExtraGap;
+                slotCenters[i] = c;
+            }
+            if (hasDivider)
+                dividerY = (slotCenters[contentCount - 1] + slotCenters[contentCount]) * 0.5f;
         }
     }
 }

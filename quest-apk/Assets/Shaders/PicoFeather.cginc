@@ -97,6 +97,7 @@ float picoMeshAlpha(float2 uv)
     float2 w = picoWeights((uv-.5)*2.0*_ABPPanel.xy, d, edge).xy;
     float glow = w.y * _ABPStyle.w;
     float video = w.x * _ABPStyle.w;
+    if (_ABPTransport.w > .5) return video;
     float alpha = 1.0 - (1.0-glow)*(1.0-video)*_ABPTransport.x;
     return (1.0-glow)*video / max(alpha,.0001);
 }

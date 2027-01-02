@@ -52,11 +52,15 @@ final class NativeDepthPipeline {
     static final int PICO_SHARPNESS_BALANCED = 1;
     static final int PICO_SHARPNESS_SHARP = 2;
 
-    private boolean picoMode;
+    private boolean picoMode, useGpu;
     private int picoDepthSharpness = PICO_SHARPNESS_SOFT;
     String hdrSource;
+    String sharpenSource;
     private int boxHdr;
-    void setPicoMode() { picoMode = true; }
+    void setPicoMode(boolean gpuDepth) {
+        picoMode = true;
+        useGpu = gpuDepth;
+    }
 
     private String sharpnessTag() {
         switch (picoDepthSharpness) {
@@ -83,7 +87,7 @@ final class NativeDepthPipeline {
     }
     private int workerCount() {
         // LiteRT uses the last option for GPU batching or the XNNPACK fallback thread pool.
-        return picoMode ? Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors())) : 3;
+        return useGpu ? Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors())) : 3;
     }
     private static final int MESH_LANDSCAPE_COLS = 192;
     private static final int MESH_LANDSCAPE_ROWS = 108;
@@ -328,7 +332,8 @@ final class NativeDepthPipeline {
     private int meshDepthTex, meshDepthTexNext, meshDepthLerp, meshCutGuardTex, meshEyeSign, meshHalfStrength, meshConv, meshDepthMix;
     private int meshDepthContrast, meshEdgeBlend;
     private int meshHeldY, meshHeldUV, meshAlphaMaskTex, meshTexel, meshAspect;
-    private int meshBlur, meshSyncPulse, meshSyncWave, meshSaturation;
+    private int meshBlur, meshSyncPulse, meshSyncWave, meshSaturation, meshSharpen;
+    private int meshUseVfiRgb, meshVfiRgbTex;
 
     private static final String QUAD_VS =
         "attribute vec2 aPosition;\n" +
@@ -658,6 +663,8 @@ final class NativeDepthPipeline {
         "in vec2 vScreenUv;\n" +
         "uniform sampler2D uHeldY;\n" +
         "uniform sampler2D uHeldUV;\n" +
+        "uniform float uUseVfiRgb;\n" +
+        "uniform sampler2D uVfiRgbTex;\n" +
         "uniform sampler2D uAlphaMaskTex;\n" +
         "uniform float uRoomTransmission;\n" +
         "uniform vec2 uTexel;\n" +
@@ -668,6 +675,7 @@ final class NativeDepthPipeline {
         "uniform float uSaturation;\n" +
         "out vec4 fragColor;\n" +
         "vec3 heldRgb(vec2 p) {\n" +
+        "    if (uUseVfiRgb > 0.5) return texture(uVfiRgbTex, p).rgb;\n" +
         "    float y = texture(uHeldY, p).r;\n" +
         "    vec2 cbcr = texture(uHeldUV, p).rg - vec2(0.5);\n" +
         "    float r = y + 1.5748 * cbcr.y;\n" +
@@ -678,6 +686,12 @@ final class NativeDepthPipeline {
         "vec3 tap(vec2 uv, vec2 cMin, vec2 cMax) {\n" +
         "    return heldRgb(clamp(uv, cMin, cMax));\n" +
         "}\n" +
+        "float pictureLuma(vec2 uv, vec2 eyeMin, vec2 eyeMax) {\n" +
+        "    vec2 p = clamp(uv, eyeMin, eyeMax);\n" +
+        "    if (uUseVfiRgb > 0.5) return dot(texture(uVfiRgbTex, p).rgb, vec3(0.2126, 0.7152, 0.0722));\n" +
+        "    return texture(uHeldY, p).r;\n" +
+        "}\n" +
+        "// PICTURE_SHARPEN\n" +
         "vec3 blurred(vec3 centre, vec2 baseUV, vec2 cMin, vec2 cMax, vec2 scale) {\n" +
         "    vec2 d0 = vec2(0.95, 0.0) * scale;\n" +
         "    vec2 d1 = vec2(0.475, 0.823) * scale;\n" +
@@ -693,6 +707,7 @@ final class NativeDepthPipeline {
         "    float pulse = clamp(uSyncPulse, 0.0, 1.0);\n" +
         "    float radius = max(uBlurStrength, 0.0);\n" +
         "    vec3 rgb = tap(vVideoUv, cMin, cMax);\n" +
+        "    if (uPictureSharpen > 0.0) rgb = sharpenPicture(rgb, vVideoUv, cMin, cMax);\n" +
         "    if (radius > 0.0001) {\n" +
         "        rgb = blurred(rgb, vVideoUv, cMin, cMax, vec2(radius / max(uAspectRatio, 0.5), radius));\n" +
         "    }\n" +
@@ -1022,7 +1037,7 @@ final class NativeDepthPipeline {
             lastTelemetryOverflow = 0L;
             lastError = "";
             Log.i(TAG, (reuseWarmEngine ? "Reused warm" : "Enabled") + " Android native Overlay 3D (ZipDepth + ForwardMesh) profile=" + modelProfile +
-                " gpuRequested=" + picoMode + " workerCount=" + workerCount() + " fp16=" + useFp16Depth + " str=" + strength);
+                " gpuRequested=" + useGpu + " workerCount=" + workerCount() + " fp16=" + useFp16Depth + " str=" + strength);
         } catch (RuntimeException e) {
             failAndStop(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
         }
@@ -1063,6 +1078,26 @@ final class NativeDepthPipeline {
         float immersive, float sliderValue, float relightBlend, float outwardPad, float roomTransmission,
         float blurStrength, float syncPulse, float syncWave,
         float saturation
+    ) {
+        drawForwardMeshStereo(
+            surfaceW, surfaceH, hasDepthBuffer, invertTargetY,
+            heldYTex, heldUvTex, 0,
+            texelX, texelY,
+            aspectRatio, cornerRNorm, featherWidth, crop,
+            immersive, sliderValue, relightBlend, outwardPad, roomTransmission,
+            blurStrength, syncPulse, syncWave,
+            saturation, 0f
+        );
+    }
+
+    void drawForwardMeshStereo(
+        int surfaceW, int surfaceH, boolean hasDepthBuffer, boolean invertTargetY,
+        int heldYTex, int heldUvTex, int vfiRgbTex,
+        float texelX, float texelY,
+        float aspectRatio, float cornerRNorm, float featherWidth, float crop,
+        float immersive, float sliderValue, float relightBlend, float outwardPad, float roomTransmission,
+        float blurStrength, float syncPulse, float syncWave,
+        float saturation, float sharpen
     ) {
         DepthEntry entry = (currentDisplayIdx >= 0 && currentDisplayIdx < DEPTH_RING) ? depthRing[currentDisplayIdx] : null;
         if (entry == null || !entry.valid || entry.depthTex == 0 || meshProg == 0 || meshVbo == 0 || meshIbo == 0) {
@@ -1124,6 +1159,14 @@ final class NativeDepthPipeline {
             glBindTexture(GL_TEXTURE_2D, nextEntry.depthTex);
             glUniform1i(meshDepthTexNext, 5);
 
+            boolean useVfiRgb = vfiRgbTex != 0 && meshUseVfiRgb >= 0 && meshVfiRgbTex >= 0;
+            if (meshUseVfiRgb >= 0) glUniform1f(meshUseVfiRgb, useVfiRgb ? 1.0f : 0.0f);
+            if (meshVfiRgbTex >= 0) {
+                glActiveTexture(GL_TEXTURE6);
+                glBindTexture(GL_TEXTURE_2D, useVfiRgb ? vfiRgbTex : whiteGuardTexture());
+                glUniform1i(meshVfiRgbTex, 6);
+            }
+
             glUniform1f(meshDepthLerp, depthLerpVal);
             glUniform1f(meshHalfStrength, 0.5f * strength);
             glUniform1f(meshConv, convergence);
@@ -1136,6 +1179,7 @@ final class NativeDepthPipeline {
             glUniform1f(meshSyncPulse, syncPulse);
             glUniform1f(meshSyncWave, syncWave);
             if (meshSaturation >= 0) glUniform1f(meshSaturation, saturation);
+            if (meshSharpen >= 0) glUniform1f(meshSharpen, sharpen);
 
             glBindBuffer(GL_ARRAY_BUFFER, meshVbo);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, meshIbo);
@@ -1430,7 +1474,7 @@ final class NativeDepthPipeline {
             long off = afd.getStartOffset();
             long len = afd.getLength();
             if (fd >= 0 && len > 0L) {
-                h = nativeCreateFromFdAsync(fd, off, len, libDir, cacheDir, cacheKey, picoMode ? 1 : 0, 0, workerCount());
+                h = nativeCreateFromFdAsync(fd, off, len, libDir, cacheDir, cacheKey, useGpu ? 1 : 0, 0, workerCount());
             }
         } catch (IOException e) {
             if (precompile) {
@@ -1443,7 +1487,7 @@ final class NativeDepthPipeline {
         if (precompile) return h; // Never extract a model on the video thread speculatively.
         if (h == 0L) {
             String extracted = extractModelToCache(modelFile);
-            h = nativeCreateAsync(extracted, libDir, cacheDir, cacheKey, picoMode ? 1 : 0, 0, workerCount());
+            h = nativeCreateAsync(extracted, libDir, cacheDir, cacheKey, useGpu ? 1 : 0, 0, workerCount());
         }
         if (h == 0L) {
             throw new IllegalStateException("nativeCreate failed for " + modelFile);
@@ -2306,7 +2350,7 @@ final class NativeDepthPipeline {
         maskOutwardPad = glGetUniformLocation(alphaMaskProg, "uOutwardPad");
 
         if (isEs3) {
-            meshProg = linkProgram(MESH_VS, MESH_FS);
+            meshProg = linkProgram(MESH_VS, MESH_FS.replace("// PICTURE_SHARPEN", sharpenSource));
             meshUvAttr = glGetAttribLocation(meshProg, "aUv");
             meshDepthTex = glGetUniformLocation(meshProg, "uDepthTex");
             meshDepthTexNext = glGetUniformLocation(meshProg, "uDepthTexNext");
@@ -2329,6 +2373,9 @@ final class NativeDepthPipeline {
             meshSyncPulse = glGetUniformLocation(meshProg, "uSyncPulse");
             meshSyncWave = glGetUniformLocation(meshProg, "uSyncWave");
             meshSaturation = glGetUniformLocation(meshProg, "uSaturation");
+            meshSharpen = glGetUniformLocation(meshProg, "uPictureSharpen");
+            meshUseVfiRgb = glGetUniformLocation(meshProg, "uUseVfiRgb");
+            meshVfiRgbTex = glGetUniformLocation(meshProg, "uVfiRgbTex");
         }
 
         shadersReady = true;

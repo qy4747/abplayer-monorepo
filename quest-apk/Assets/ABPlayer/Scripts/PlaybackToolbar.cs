@@ -24,22 +24,37 @@ namespace ABPlayer
         readonly DanmakuController danmakuController;
         readonly PlaybackDanmakuPopup danmakuPopup;
         readonly PlaybackPartsPopup partsPopup;
-        readonly Button depthButton, upgradePcButton, formatButton, toneButton, subtitleButton, danmakuButton, favorite, partButton;
-        readonly Button endModeButton;
-        readonly TMP_Text endModeLabel;
+        readonly Button depthButton, formatButton, toneButton, subtitleButton, danmakuButton, favorite, partButton;
+        readonly Button endModeButton, partSwitchButton;
+        readonly TMP_Text endModeLabel, partSwitchLabel;
         readonly Button creatorAvatarButton, creatorNameButton;
         readonly Image creatorNameHitSurface;
-        readonly ButtonHoverColorEffect depthHover, upgradePcHover, formatHover, toneHover, subtitleHover, danmakuHover, partHover;
+        readonly ButtonHoverColorEffect depthHover, formatHover, toneHover, subtitleHover, danmakuHover, partHover;
         readonly RawImage depthIcon, toneIcon, subtitleIcon, formatChevron;
-        readonly Image depthRing, upgradePcSurface, toneActiveDot, subtitleActiveDot, danmakuActiveDot, modeSurface, favoriteIcon, seekLock;
+        readonly Image depthRing, toneActiveDot, subtitleActiveDot, danmakuActiveDot, modeSurface, favoriteIcon, seekLock;
         readonly RectTransform gestureMeterTrack, gestureMeterFill;
         readonly Material depthRingMat;
-        readonly Toggle immersive;
-        readonly TMP_Text mode, status, hoverTipText, upgradePcLabel, partLabel, danmakuIconLabel;
+        readonly TMP_Text mode, status, hoverTipText, partLabel, danmakuIconLabel;
         readonly RectTransform hoverTipRoot, titleMaskRect, authorLineRect;
-        readonly RectTransform depthRect, upgradePcRect, formatRect, partRect, subtitleRect, danmakuRect, toneRect, dividerRect;
-        readonly RectTransform playRect, immersionRect, brightnessRect, favoriteRect;
-        readonly float baseFavoriteAt, iconSize = 42f, iconStep = 46f, formatWidth = 110f, upgradePcWidth = 92f, partWidth = 82f, dividerGap = 14f, titleStart = 122f;
+        readonly RectTransform depthRect, formatRect, partRect, subtitleRect, danmakuRect, toneRect, dividerRect;
+        readonly RectTransform playRect, brightnessRect, favoriteRect;
+#if !ABPLAYER_PICO
+        readonly RectTransform upgradePcRect, immersionRect;
+        readonly Toggle immersive;
+        readonly Button upgradePcButton;
+        readonly ButtonHoverColorEffect upgradePcHover;
+        readonly Image upgradePcSurface;
+        readonly TMP_Text upgradePcLabel;
+        int lastUpgradeVisualKey = -1;
+        string lastUpgradeText = "";
+        internal const float StandardDepthRight = FavoriteRight + 5 * iconStep + dividerGap + 2 * iconSize + formatWidth + 20f;
+#endif
+#if ABPLAYER_FIELD_DEBUG
+        internal const float FavoriteRight = 46f + FieldDebug.FieldDebugTopBarWidget.PlaybackRightReserve;
+#else
+        internal const float FavoriteRight = 46f;
+#endif
+        const float iconSize = 42f, iconStep = 46f, formatWidth = 110f, upgradePcWidth = 92f, partWidth = 82f, dividerGap = 14f, titleStart = 122f;
         readonly MarqueeTextEffect titleMarquee;
         Feed feed;
         string feedback = "";
@@ -58,8 +73,6 @@ namespace ABPlayer
         int lastBoundGen = -1;
         string lastBoundContentKey = "";
         int lastDepthVisualKey = -1;
-        int lastUpgradeVisualKey = -1;
-        string lastUpgradeText = "";
         float lastDepthProgress = -1f;
         bool lastFormatOpen;
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
@@ -80,7 +93,8 @@ namespace ABPlayer
         public bool AdjustingDanmaku => danmakuPopup && danmakuPopup.IsOpen;
         public bool AdjustingParts => partsPopup && partsPopup.IsOpen;
         public bool IsTonePopupHoveredOrOpen => tonePopup && (tonePopup.IsOpen || tonePopup.IsHovered);
-        public bool IsPopupHoveredOrOpen => IsTonePopupHoveredOrOpen ||
+        public bool IsPopupHoveredOrOpen =>
+            IsTonePopupHoveredOrOpen ||
             (formatPopup && (formatPopup.IsOpen || formatPopup.IsHovered)) ||
             (depthCalibrationPopup && (depthCalibrationPopup.IsOpen || depthCalibrationPopup.IsHovered)) ||
             (subtitlePopup && (subtitlePopup.IsOpen || subtitlePopup.IsHovered)) ||
@@ -115,25 +129,8 @@ namespace ABPlayer
             back.anchorMin = back.anchorMax = new Vector2(0, 1);
             back.anchoredPosition = new Vector2(40, -29);
 
-            // Unified ABPlayer geometry: all right controls share the same 42px control rhythm
-            // inside the 90px pill curve and cleanly above the timeline clocks.
-            float favoriteAt = 46f;
-#if ABPLAYER_FIELD_DEBUG
-            favoriteAt += FieldDebug.FieldDebugTopBarWidget.PlaybackRightReserve;
-#endif
-            baseFavoriteAt = favoriteAt;
-            float brightnessAt = favoriteAt + iconStep;
-            float immersionAt = brightnessAt + iconStep;
-            float playAt = immersionAt + iconStep;
-            float dividerRight = playAt + iconSize * .5f + dividerGap * .5f;
-            float toneCenter = dividerRight + dividerGap * .5f + iconSize * .5f;
-            float subtitleCenter = toneCenter + iconStep;
-            float danmakuCenter = subtitleCenter + iconStep;
-            float formatRight = danmakuCenter + iconSize * .5f + 10f;
-            float depthCenter = formatRight + formatWidth + 10f + iconSize * .5f;
-            float partRight = depthCenter + iconSize * .5f + 10f;
-            float initialTitleRight = depthCenter + iconSize * .5f + 16f;
-            float initialHoverTipRight = depthCenter + iconSize * .5f + 10f;
+            float initialTitleRight = StandardDepthRight + iconSize * .5f + 16f;
+            float initialHoverTipRight = StandardDepthRight + iconSize * .5f + 10f;
 
             // Keep ABPlayer's circular avatar, original title mask, typefaces and transport icons.
             var avatar = view.TopBarCreatorAvatar.rectTransform;
@@ -185,7 +182,7 @@ namespace ABPlayer
             var iconAtlas = Resources.Load<Texture2D>("PlaybackIcons");
 
             // Circular monoline 3D icon button with V2 optical prism ring (converting comet / ready emerald pulse / active 3D halo).
-            depthButton = CircularIconButton(transport, "转 3D", iconAtlas, 0, OnDepthButtonClicked, depthCenter,
+            depthButton = CircularIconButton(transport, "转 3D", iconAtlas, 0, OnDepthButtonClicked,
                 out depthHover, out depthIcon, "depth");
             depthRect = (RectTransform)depthButton.transform;
             if (style.frameShader)
@@ -221,7 +218,6 @@ namespace ABPlayer
             formatRect = Rect(transport, "格式");
             formatRect.anchorMin = formatRect.anchorMax = new Vector2(1f, .5f);
             formatRect.pivot = new Vector2(1f, .5f);
-            formatRect.anchoredPosition = new Vector2(-formatRight, 0f);
             formatRect.sizeDelta = new Vector2(formatWidth, 34f);
             modeSurface = Surface(formatRect, new Color(1f, 1f, 1f, .18f), true, style.Pill);
             formatButton = AttachButton(formatRect, modeSurface);
@@ -258,11 +254,11 @@ namespace ABPlayer
             formatChevron.color = style.ink;
             formatChevron.raycastTarget = false;
 
+#if !ABPLAYER_PICO
             // Manual PC 3D upgrade pill shown only when 3D is open and PC 3D is online.
             upgradePcRect = Rect(transport, "升级 PC 3D");
             upgradePcRect.anchorMin = upgradePcRect.anchorMax = new Vector2(1f, .5f);
             upgradePcRect.pivot = new Vector2(1f, .5f);
-            upgradePcRect.anchoredPosition = new Vector2(-(depthCenter + iconSize * .5f + 8f), 0f);
             upgradePcRect.sizeDelta = new Vector2(upgradePcWidth, 34f);
             upgradePcSurface = Surface(upgradePcRect, new Color(.20f, .56f, .96f, .42f), true, style.Pill);
             upgradePcButton = AttachButton(upgradePcRect, upgradePcSurface);
@@ -283,12 +279,12 @@ namespace ABPlayer
             upgradePcLabel.fontStyle = FontStyles.Bold;
             Stretch(upgradePcLabel.rectTransform);
             upgradePcRect.gameObject.SetActive(false);
+#endif
 
             // Compact segment switcher pill shown only for multi-part videos (e.g. "分段 1/2").
             partRect = Rect(transport, "分段");
             partRect.anchorMin = partRect.anchorMax = new Vector2(1f, .5f);
             partRect.pivot = new Vector2(1f, .5f);
-            partRect.anchoredPosition = new Vector2(-partRight, 0f);
             partRect.sizeDelta = new Vector2(partWidth, 34f);
             var partBg = Surface(partRect, new Color(1f, 1f, 1f, .18f), true, style.Pill);
             partButton = AttachButton(partRect, partBg);
@@ -327,7 +323,7 @@ namespace ABPlayer
             hoverTipRoot.gameObject.SetActive(false);
 
             // Circular monoline Tone / Picture button opening the floating Tone popup panel.
-            toneButton = CircularIconButton(transport, "色调", iconAtlas, 1, ToggleToneMenu, toneCenter,
+            toneButton = CircularIconButton(transport, "色调", iconAtlas, 1, ToggleToneMenu,
                 out toneHover, out toneIcon, "tone");
             toneRect = (RectTransform)toneButton.transform;
             var dotRect = Rect(toneButton.transform, "Tone active dot");
@@ -338,7 +334,7 @@ namespace ABPlayer
             toneActiveDot.enabled = false;
 
             // Circular monoline Subtitle button opening the floating Subtitle popup panel.
-            subtitleButton = CircularIconButton(transport, "字幕", SubtitleIconTexture(), -1, ToggleSubtitleMenu, subtitleCenter,
+            subtitleButton = CircularIconButton(transport, "字幕", SubtitleIconTexture(), -1, ToggleSubtitleMenu,
                 out subtitleHover, out subtitleIcon, "subtitle");
             subtitleRect = (RectTransform)subtitleButton.transform;
             var subDotRect = Rect(subtitleButton.transform, "Subtitle active dot");
@@ -349,7 +345,7 @@ namespace ABPlayer
             subtitleActiveDot.enabled = false;
 
             // Circular Danmaku ("弹") icon button opening the floating Above-Screen Danmaku popup.
-            danmakuButton = CircularGlyphButton(transport, "弹幕", "弹", ToggleDanmakuMenu, danmakuCenter,
+            danmakuButton = CircularGlyphButton(transport, "弹幕", "弹", ToggleDanmakuMenu,
                 out danmakuHover, out danmakuIconLabel, "danmaku");
             danmakuRect = (RectTransform)danmakuButton.transform;
             var dmDotRect = Rect(danmakuButton.transform, "Danmaku active dot");
@@ -360,17 +356,27 @@ namespace ABPlayer
             danmakuActiveDot.enabled = false;
 
             dividerRect = Rect(transport, "Control divider");
-            RightBox(dividerRect, dividerRight, 19, 1.5f, 20);
             Surface(dividerRect, new Color(1f, 1f, 1f, .22f), false, null);
 
-            playRect = StockIcon(root, "PlayButton", playAt);
-            immersionRect = StockIcon(root, "ImmersiveToggle", immersionAt);
+            playRect = StockIcon(root, "PlayButton");
+#if ABPLAYER_PICO
+            root.Find("ImmersiveToggle")?.gameObject.SetActive(false);
+            mode.enableAutoSizing = partLabel.enableAutoSizing = true;
+            mode.fontSizeMin = partLabel.fontSizeMin = 11.5f;
+            mode.fontSizeMax = 14f;
+            partLabel.fontSizeMax = 13.5f;
+            depthIcon.rectTransform.sizeDelta = toneIcon.rectTransform.sizeDelta =
+                subtitleIcon.rectTransform.sizeDelta = new Vector2(29f, 29f);
+            danmakuIconLabel.fontSize = 20f;
+#else
+            immersionRect = StockIcon(root, "ImmersiveToggle");
             immersive = immersionRect.GetComponentInChildren<Toggle>(true);
             immersive.onValueChanged.AddListener(Relighted.SetImmersiveHaloMode);
-            brightnessRect = StockIcon(root, "BrightnessButton", brightnessAt);
+#endif
+            brightnessRect = StockIcon(root, "BrightnessButton");
 
             // Reuse ABPlayer's authored LikeButton (42x42 borderless circle hover + crisp heart outline/filled icon).
-            favoriteRect = StockIcon(root, "LikeButton", favoriteAt);
+            favoriteRect = StockIcon(root, "LikeButton");
             favoriteRect.gameObject.SetActive(true);
             favoriteRect.name = "收藏";
             favorite = view.TopBarLikeButton ? view.TopBarLikeButton : favoriteRect.GetComponent<Button>();
@@ -395,7 +401,7 @@ namespace ABPlayer
             tonePopup.Initialize(style, sharedUiParent, player, manager, view, msg => Feedback(msg, 2.4f));
             // Floating frosted-glass 3D & VR spatial format dropdown (shown for 3D / VR180 / VR360 playback).
             formatPopup = hostOwner.gameObject.AddComponent<PlaybackFormatPopup>();
-            formatPopup.Initialize(style, sharedUiParent, player, manager, view, msg => Feedback(msg, 2.4f));
+            formatPopup.Initialize(style, sharedUiParent, player, manager, view, msg => Feedback(msg, 2.4f, peekInImmersive: true));
             // Floating frosted-glass On-Device 3D visual calibration popup (all 9 depth settings).
             depthCalibrationPopup = hostOwner.gameObject.AddComponent<PlaybackDepthCalibrationPopup>();
             depthCalibrationPopup.Initialize(style, sharedUiParent, player, manager, view, msg => Feedback(msg, 2.4f));
@@ -412,6 +418,9 @@ namespace ABPlayer
             // Scrollable Multi-P / Episode / File-Part selector popup.
             partsPopup = hostOwner.gameObject.AddComponent<PlaybackPartsPopup>();
             partsPopup.Initialize(style, sharedUiParent, player, manager, view, msg => Feedback(msg, 2.2f));
+#if ABPLAYER_PICO
+            pulse = new PicoEnhancementPulse(toneRect, toneIcon, toneActiveDot, tonePopup, style);
+#endif
             if (view.brightnessController) view.brightnessController.OnBrightnessModeChanged += OnBrightnessModeChanged;
 
             var timeline = Rect(root, "Playback time and status");
@@ -427,6 +436,17 @@ namespace ABPlayer
                 else if (hoveredTool == "endMode") hoveredTool = "";
             };
             endModeButton.gameObject.SetActive(false);
+            partSwitchButton = PillButton(timeline, "切分集内", TogglePartSwitchMode, style, fontSize: 14f);
+            partSwitchButton.name = "切集模式";
+            RightBox((RectTransform)partSwitchButton.transform, style.playerTimelineInset + 84f, style.playerBarHeight - 34f, 76f, 30f);
+            partSwitchLabel = partSwitchButton.GetComponentInChildren<TMP_Text>(true);
+            partSwitchLabel.name = "PartSwitchLabel";
+            partSwitchButton.gameObject.AddComponent<CatalogHover>().Change = over =>
+            {
+                if (over) { hoveredTool = "partSwitch"; hoverEnteredAt = Time.unscaledTime; }
+                else if (hoveredTool == "partSwitch") hoveredTool = "";
+            };
+            partSwitchButton.gameObject.SetActive(false);
             var elapsed = PanelText(timeline, "Elapsed time", "", style.playerCaptionSize, style.muted);
             var total = PanelText(timeline, "Duration", "", style.playerCaptionSize, style.muted);
             float clockInset = 26f;
@@ -466,6 +486,7 @@ namespace ABPlayer
                 player.OnDevice3DStateChanged += Refresh;
             }
             if (manager) manager.PartsChanged += RefreshParts;
+            VideoPlayerManager.PreferPartSwitchChanged += RefreshPartSwitchLabel;
             PlaybackSourceResolverRegistry.Changed += OnResolverChanged;
             OnResolverChanged(PlaybackSourceResolverRegistry.Current);
             BindFeed(manager ? manager.CurrentPlayingFeed : null);
@@ -498,6 +519,7 @@ namespace ABPlayer
             Feedback(manager.ExplainDepthUnavailableReason(), 2.2f);
         }
 
+#if !ABPLAYER_PICO
         void OnUpgradePcClicked()
         {
             if (!manager) return;
@@ -513,12 +535,11 @@ namespace ABPlayer
                 Feedback(manager.IsSwitching ? switchMsg : (string.IsNullOrEmpty(manager.ConversionMessage) ? "已发起 PC 3D 转换" : manager.ConversionMessage), 2.4f);
             Refresh();
         }
+#endif
 
         bool ShouldShowDepthControl() => manager != null ? manager.ShouldShowDepthButton : feed != null;
 
         bool ShouldShowFormatControl() => manager != null && manager.ShouldShowFormatButton;
-
-        bool ShouldShowUpgradePcControl() => manager != null && manager.ShouldShowUpgradePcButton;
 
         void CycleEndMode()
         {
@@ -546,13 +567,45 @@ namespace ABPlayer
             SetPillSelected(endModeButton, manager.EndMode != PlaybackEndMode.Return);
         }
 
+        void TogglePartSwitchMode()
+        {
+            if (!manager || !VideoPlayerManager.SupportsEndMode(feed)) return;
+            Haptics.Click();
+            string scope = manager.CurrentPartSwitchScope;
+            string scopeLabel = TaskPlaylistRules.ResolvePartSwitchScopeLabel(scope);
+            bool next = !VideoPlayerManager.GetPreferPartSwitchForScope(scope);
+            VideoPlayerManager.SetPreferPartSwitchForScope(scope, next);
+            RefreshPartSwitchLabel();
+            Feedback(next
+                ? $"{scopeLabel}切集已记住：优先切分集内"
+                : $"{scopeLabel}切集已记住：直接切列表下一部", 2.2f);
+        }
+
+        string PartSwitchHint()
+        {
+            if (!manager) return "";
+            string scope = manager.CurrentPartSwitchScope;
+            string scopeLabel = TaskPlaylistRules.ResolvePartSwitchScopeLabel(scope);
+            bool preferPart = VideoPlayerManager.GetPreferPartSwitchForScope(scope);
+            return preferPart
+                ? $"{scopeLabel}：滑动/下一个优先切分集内"
+                : $"{scopeLabel}：滑动/下一个直接切列表下一部";
+        }
+
+        void RefreshPartSwitchLabel()
+        {
+            if (!partSwitchButton || !partSwitchLabel || !manager) return;
+            bool preferPart = manager.PreferPartSwitchForCurrentFeed;
+            partSwitchLabel.text = preferPart ? "切分集内" : "切下一部";
+            SetPillSelected(partSwitchButton, preferPart);
+        }
+
         void RefreshDepthVisibility()
         {
             if (!transport || !depthButton) return;
             bool showDepth = ShouldShowDepthControl();
             bool showFormat = ShouldShowFormatControl();
-            bool showUpgradePc = ShouldShowUpgradePcControl();
-            bool changed = lastLayoutShowEndMode != VideoPlayerManager.SupportsEndMode(feed);
+            bool changed = !layoutInitialized || lastLayoutShowEndMode != VideoPlayerManager.SupportsEndMode(feed);
             if (depthButton.gameObject.activeSelf != showDepth)
             {
                 depthButton.gameObject.SetActive(showDepth);
@@ -563,13 +616,11 @@ namespace ABPlayer
                 formatRect.gameObject.SetActive(showFormat);
                 changed = true;
             }
-            if (upgradePcRect && upgradePcRect.gameObject.activeSelf != showUpgradePc)
-            {
-                upgradePcRect.gameObject.SetActive(showUpgradePc);
-                changed = true;
-            }
+#if !ABPLAYER_PICO
+            changed |= lastLayoutShowUpgradePc != (manager && manager.ShouldShowUpgradePcButton);
+#endif
             if (changed)
-                ReflowRightControls(favorite && favorite.gameObject.activeSelf, showFormat, showDepth, showUpgradePc, partButton && partButton.gameObject.activeSelf);
+                ReflowRightControls(favorite && favorite.gameObject.activeSelf, showFormat, showDepth, partButton && partButton.gameObject.activeSelf);
         }
 
         static RectTransform Header(Transform parent, string name)
@@ -612,13 +663,12 @@ namespace ABPlayer
             rect.anchorMax = Vector2.one;
         }
 
-        Button CircularIconButton(RectTransform row, string name, Texture2D atlas, int slot, Action action, float centerFromRight,
+        Button CircularIconButton(RectTransform row, string name, Texture2D atlas, int slot, Action action,
             out ButtonHoverColorEffect hover, out RawImage iconGraphic, string hoverTag)
         {
             var rect = Rect(row, name);
             rect.anchorMin = rect.anchorMax = new Vector2(1f, .5f);
             rect.pivot = new Vector2(.5f, .5f);
-            rect.anchoredPosition = new Vector2(-centerFromRight, 0f);
             rect.sizeDelta = new Vector2(42f, 42f);
 
             var bg = Surface(rect, Color.clear, true, style.circleSprite);
@@ -651,13 +701,12 @@ namespace ABPlayer
             return button;
         }
 
-        Button CircularGlyphButton(RectTransform row, string name, string glyph, Action action, float centerFromRight,
+        Button CircularGlyphButton(RectTransform row, string name, string glyph, Action action,
             out ButtonHoverColorEffect hover, out TMP_Text glyphLabel, string hoverTag)
         {
             var rect = Rect(row, name);
             rect.anchorMin = rect.anchorMax = new Vector2(1f, .5f);
             rect.pivot = new Vector2(.5f, .5f);
-            rect.anchoredPosition = new Vector2(-centerFromRight, 0f);
             rect.sizeDelta = new Vector2(42f, 42f);
 
             var bg = Surface(rect, Color.clear, true, style.circleSprite);
@@ -684,11 +733,10 @@ namespace ABPlayer
             return button;
         }
 
-        RectTransform StockIcon(RectTransform root, string name, float fromRight)
+        RectTransform StockIcon(RectTransform root, string name)
         {
             var icon = (RectTransform)root.Find(name);
             icon.SetParent(transport, false);
-            icon.anchoredPosition = new Vector2(-fromRight, 0);
             return icon;
         }
 
@@ -843,10 +891,15 @@ namespace ABPlayer
             if (!transport) return;
             bool changed = !ReferenceEquals(feed, value);
             feed = value;
+#if !ABPLAYER_PICO
             if (immersive) immersive.SetIsOnWithoutNotify(Relighted.GetImmersiveHaloMode());
+#endif
             if (changed)
             {
-                ResetSocial();
+#if ABPLAYER_PICO
+                pulse.Reset();
+#endif
+                ResetSocial(followVideo: BiliFeed);
                 feedback = "";
                 hoveredTool = "";
                 ApplyTitleAndTooltipLayout(false, "", force: true);
@@ -867,10 +920,8 @@ namespace ABPlayer
                     repository != null;
                 bool showDepth = ShouldShowDepthControl();
                 bool showFormat = ShouldShowFormatControl();
-                bool showUpgradePc = ShouldShowUpgradePcControl();
                 depthButton.gameObject.SetActive(showDepth);
                 if (formatRect) formatRect.gameObject.SetActive(showFormat);
-                if (upgradePcRect) upgradePcRect.gameObject.SetActive(showUpgradePc);
                 favorite.gameObject.SetActive(showFavorite);
                 titleMarquee?.ResetImmediate();
                 view.TopBarTittle.rectTransform.anchoredPosition = Vector2.zero;
@@ -879,7 +930,7 @@ namespace ABPlayer
                 view.TopBarCreatorName.color = style.muted;
                 UpdateCreatorClickability();
                 BindVisibleAvatar();
-                ReflowRightControls(showFavorite, showFormat, showDepth, showUpgradePc, lastPartCount > 1 && lastPartIndex >= 0);
+                ReflowRightControls(showFavorite, showFormat, showDepth, lastPartCount > 1 && lastPartIndex >= 0);
             }
             subtitleController?.BindFeed(feed);
             danmakuController?.BindFeed(feed);
@@ -915,8 +966,13 @@ namespace ABPlayer
 
         bool lastLayoutShowFormat = true;
 
-        void ReflowRightControls(bool showFavorite, bool showFormat, bool showDepth, bool showUpgradePc, bool showPart)
+        void ReflowRightControls(bool showFavorite, bool showFormat, bool showDepth, bool showPart)
         {
+#if ABPLAYER_PICO
+            const bool showUpgradePc = false;
+#else
+            bool showUpgradePc = manager && manager.ShouldShowUpgradePcButton;
+#endif
             bool showEndMode = VideoPlayerManager.SupportsEndMode(feed);
             if (layoutInitialized && showEndMode == lastLayoutShowEndMode && showFavorite == lastLayoutShowFavorite && showFormat == lastLayoutShowFormat &&
                 showDepth == lastLayoutShowDepth && showUpgradePc == lastLayoutShowUpgradePc && showPart == lastLayoutShowPart)
@@ -929,10 +985,19 @@ namespace ABPlayer
             lastLayoutShowPart = showPart;
             lastLayoutShowEndMode = showEndMode;
             endModeButton.gameObject.SetActive(showEndMode);
-            home?.Presentation?.SetTimelineEndInset(showEndMode ? 90f : 0f);
-            if (showEndMode) RefreshEndModeLabel();
+            partSwitchButton.gameObject.SetActive(showEndMode);
+            home?.Presentation?.SetTimelineEndInset(showEndMode ? 174f : 0f);
+            if (showEndMode)
+            {
+                RefreshEndModeLabel();
+                RefreshPartSwitchLabel();
+            }
 
-            float cursor = baseFavoriteAt;
+#if ABPLAYER_PICO
+            float leftEdge = LayoutPicoControls(showFavorite, showFormat, showDepth, showPart);
+#else
+            upgradePcRect.gameObject.SetActive(showUpgradePc);
+            float cursor = FavoriteRight;
             if (showFavorite)
             {
                 if (favoriteRect) favoriteRect.anchoredPosition = new Vector2(-cursor, 0f);
@@ -988,6 +1053,7 @@ namespace ABPlayer
                 if (partRect) partRect.anchoredPosition = new Vector2(-partRight, 0f);
                 leftEdge = partRight + partSize;
             }
+#endif
             float titleRight = leftEdge + 14f;
             float tipRight = leftEdge + 10f;
             currentBaseTitleRight = titleRight;
@@ -1050,7 +1116,7 @@ namespace ABPlayer
                         ? label
                         : (isBiliPart ? $"P{idx + 1}/{count}" : $"分段 {idx + 1}/{count}");
                 }
-                ReflowRightControls(favorite && favorite.gameObject.activeSelf, formatRect && formatRect.gameObject.activeSelf, depthButton && depthButton.gameObject.activeSelf, upgradePcRect && upgradePcRect.gameObject.activeSelf, show);
+                ReflowRightControls(favorite && favorite.gameObject.activeSelf, formatRect && formatRect.gameObject.activeSelf, depthButton && depthButton.gameObject.activeSelf, show);
             }
             long activeCid = manager ? manager.CurrentPartCid : (feed?.bilibiliCid ?? 0L);
             int activeFileId = manager ? manager.CurrentFileId : (feed?.avmFileId ?? 0);
@@ -1146,7 +1212,8 @@ namespace ABPlayer
             if (depthHover) depthHover.SetSelected(stereo && manager.OrdinaryFlat);
 
             int stateKey = (switching ? 4 : converting ? 2 : stereo ? 1 : 0) * 2 + (canChange ? 1 : 0);
-            bool reservedPlaceholder = !canChange && !converting && !switching && (!state.CanUsePc || manager.IsOnDevice3DBlockedByResolution);
+            bool reservedPlaceholder = !canChange && !converting && !switching &&
+                (!state.CanUsePc || manager.IsOnDevice3DBlockedByResolution || manager.IsOnDevice3DBlockedByDv5);
             if (reservedPlaceholder) stateKey |= 32;
             if (depthRing && depthRingMat)
             {
@@ -1219,6 +1286,7 @@ namespace ABPlayer
             }
             lastDepthVisualKey = stateKey;
 
+#if !ABPLAYER_PICO
             if (upgradePcButton && state.ShowUpgradePc)
             {
                 bool interactable = state.CanUpgradePc;
@@ -1251,6 +1319,7 @@ namespace ABPlayer
                     }
                 }
             }
+#endif
         }
 
         bool CanOpenCurrentUploader()
@@ -1310,6 +1379,7 @@ namespace ABPlayer
                         ? "查看作者主页"
                         : "查看 UP主投稿")
                     : "";
+#if !ABPLAYER_PICO
             if (hoveredTool == "upgradePc")
             {
                 if (state.Switching) return "正在切换 PC 3D…";
@@ -1319,6 +1389,7 @@ namespace ABPlayer
                 if (state.Live?.Full == true) return "已有 PC 3D 缓存 · 点击切换";
                 return "手动发起 PC 3D 转换";
             }
+#endif
             if (hoveredTool == "depth")
             {
                 if (manager.IsOnDevice3DBlockedByResolution && !state.Stereo && !state.Switching && !state.Warming)
@@ -1329,6 +1400,7 @@ namespace ABPlayer
                 {
                     "端侧 3D" => "开启端侧 3D",
                     "8K 暂不支持 3D" => "8K 暂不支持端侧 3D",
+                    "P5 暂不支持 3D" => "杜比视界 Profile 5 暂不支持端侧 3D",
                     "取消开启" => "取消端侧 3D",
                     "切回 2D" => manager.IsOnDevice3DActive ? "关闭端侧 3D" : manager.IsPcRealtimePlayback ? "关电脑实时 3D" : "关闭缓存 3D",
                     "切换中" => "切换中…",
@@ -1349,6 +1421,8 @@ namespace ABPlayer
                 return AdjustingFormat ? "收起格式" : "空间格式";
             if (hoveredTool == "endMode")
                 return EndModeHint();
+            if (hoveredTool == "partSwitch")
+                return PartSwitchHint();
             if (hoveredTool == "part")
                 return AdjustingParts ? "收起选集" : "选集 · 分段";
             if (hoveredTool == "tone")
@@ -1368,6 +1442,7 @@ namespace ABPlayer
             UpdateCreatorClickability();
             RefreshParts();
             RefreshDepthVisibility();
+            if (partSwitchButton && partSwitchButton.gameObject.activeSelf) RefreshPartSwitchLabel();
             var state = new VideoPlayerManager.DepthToolbarState(manager);
             bool canChange = state.CanChange;
             bool depthInteractable = canChange;
@@ -1417,9 +1492,13 @@ namespace ABPlayer
             UpdateDepthVisuals(state);
 
             bool toneAdjusted = player && (!player.IsPictureNeutral || (player.PlaybackSpeed > 0.01f && Mathf.Abs(player.PlaybackSpeed - 1f) > 0.03f));
+#if ABPLAYER_PICO
+            pulse.Update(player, toneAdjusted, AdjustingTone);
+#else
             if (toneActiveDot) toneActiveDot.enabled = toneAdjusted;
-            if (toneHover) toneHover.SetSelected(AdjustingTone);
             Tint(toneIcon, toneAdjusted ? new Color(1f, .92f, .72f, 1f) : Color.white);
+#endif
+            if (toneHover) toneHover.SetSelected(AdjustingTone);
 
             bool subReady = subtitleController && subtitleController.Enabled && subtitleController.HasTrack;
             bool subBusy = subtitleController && (subtitleController.IsTranscribing || subtitleController.IsResolving);
@@ -1517,7 +1596,10 @@ namespace ABPlayer
                 player.OnDevice3DStateChanged -= Refresh;
             }
             if (manager) manager.PartsChanged -= RefreshParts;
+            VideoPlayerManager.PreferPartSwitchChanged -= RefreshPartSwitchLabel;
+#if !ABPLAYER_PICO
             if (immersive) immersive.onValueChanged.RemoveListener(Relighted.SetImmersiveHaloMode);
+#endif
             if (view && view.brightnessController) view.brightnessController.OnBrightnessModeChanged -= OnBrightnessModeChanged;
             if (tonePopup) UnityEngine.Object.Destroy(tonePopup);
             if (formatPopup) UnityEngine.Object.Destroy(formatPopup);
@@ -1527,6 +1609,9 @@ namespace ABPlayer
             if (danmakuController) UnityEngine.Object.Destroy(danmakuController);
             if (partsPopup) UnityEngine.Object.Destroy(partsPopup);
             if (depthRingMat) UnityEngine.Object.Destroy(depthRingMat);
+#if ABPLAYER_PICO
+            pulse?.Dispose();
+#endif
         }
         internal void ShowFeedback(string message, float seconds = 2.4f, bool peekInImmersive = false,
             float meter01 = -1f, float meterOrigin01 = -1f) =>

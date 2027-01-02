@@ -76,16 +76,19 @@ XrResult XRAPI_CALL started(XrSession,XrFutureEXT f,XrSenseDataProviderStartComp
 }
 XrResult XRAPI_CALL queryRoom(XrSenseDataProviderPICO,XrSenseDataQueryInfoPICO* q,XrFutureEXT* f) {
     auto filter=reinterpret_cast<XrSenseDataFilterSemanticPICO*>(q->filter);
-    assert(filter && filter->semanticCount==5);
+    assert(filter && filter->semanticCount==11);
+    assert(filter->semantics[7]==XR_SEMANTIC_LABEL_BED_PICO && filter->semantics[8]==XR_SEMANTIC_LABEL_SCREEN_PICO);
+    assert(filter->semantics[9]==XR_SEMANTIC_LABEL_DOOR_PICO && filter->semantics[10]==XR_SEMANTIC_LABEL_CURTAIN_PICO);
+    assert(filter->semantics[5]==XR_SEMANTIC_LABEL_CHAIR_PICO && filter->semantics[6]==XR_SEMANTIC_LABEL_SOFA_PICO);
     *f=(XrFutureEXT)6; return XR_SUCCESS;
 }
 XrResult XRAPI_CALL queried(XrSenseDataProviderPICO,XrFutureEXT f,XrSenseDataQueryCompletionPICO* c) {
     assert(f==(XrFutureEXT)6); c->futureResult=XR_SUCCESS; c->snapshot=(XrSenseDataSnapshotPICO)7; return XR_SUCCESS;
 }
 XrResult XRAPI_CALL list(XrSenseDataProviderPICO,XrQueriedSenseDataGetInfoPICO* get,XrQueriedSenseDataPICO* out) {
-    assert(get->snapshot==(XrSenseDataSnapshotPICO)7 && out->spatialEntityCapacityInput>=3);
-    out->spatialEntityCountOutput=empty ? 0:3;
-    for (int i=0;i<3;i++) out->spatialEntities[i].entity=(XrSpatialEntityIdPICO)(uintptr_t)(i+1);
+    assert(get->snapshot==(XrSenseDataSnapshotPICO)7 && out->spatialEntityCapacityInput>=6);
+    out->spatialEntityCountOutput=empty ? 0:6;
+    for (int i=0;i<6;i++) out->spatialEntities[i].entity=(XrSpatialEntityIdPICO)(uintptr_t)(i+1);
     return XR_SUCCESS;
 }
 XrResult XRAPI_CALL component(XrSenseDataSnapshotPICO s,XrSpatialEntityComponentGetInfoBaseHeaderPICO* in,
@@ -96,7 +99,8 @@ XrResult XRAPI_CALL component(XrSenseDataSnapshotPICO s,XrSpatialEntityComponent
         auto r=reinterpret_cast<XrSpatialEntitySemanticDataPICO*>(out);
         auto id=(uintptr_t)reinterpret_cast<XrSpatialEntitySemanticGetInfoPICO*>(in)->entity;
         r->semanticCountOutput=1; r->semanticLabels[0]=id==1 ? XR_SEMANTIC_LABEL_WALL_PICO :
-            id==2 ? XR_SEMANTIC_LABEL_TABLE_PICO : XR_SEMANTIC_LABEL_FLOOR_PICO;
+            id==2 ? XR_SEMANTIC_LABEL_TABLE_PICO : id==4 ? XR_SEMANTIC_LABEL_BED_PICO :
+            id==5 ? XR_SEMANTIC_LABEL_SCREEN_PICO : id==6 ? XR_SEMANTIC_LABEL_DOOR_PICO : XR_SEMANTIC_LABEL_FLOOR_PICO;
         break;
     }
     case XR_TYPE_SPATIAL_ENTITY_LOCATION_GET_INFO_PICO: {
@@ -109,6 +113,8 @@ XrResult XRAPI_CALL component(XrSenseDataSnapshotPICO s,XrSpatialEntityComponent
     case XR_TYPE_SPATIAL_ENTITY_BOUNDING_BOX_2D_GET_INFO_PICO:
         reinterpret_cast<XrSpatialEntityBoundingBox2DDataPICO*>(out)->boundingBox2D={{0,1},{6,4}}; break;
     case XR_TYPE_SPATIAL_ENTITY_BOUNDING_BOX_3D_GET_INFO_PICO:
+        if ((uintptr_t)reinterpret_cast<XrSpatialEntityBoundingBox3DGetInfoPICO*>(in)->entity==5)
+            return XR_ERROR_FEATURE_UNSUPPORTED;
         reinterpret_cast<XrSpatialEntityBoundingBox3DDataPICO*>(out)->boundingBox3D.extents={1,.8f,2}; break;
     case XR_TYPE_SPATIAL_ENTITY_POLYGON_GET_INFO_PICO: {
         auto poly=reinterpret_cast<XrSpatialEntityPolygonDataPICO*>(out);
@@ -122,9 +128,97 @@ XrResult XRAPI_CALL release(XrSenseDataSnapshotPICO) { ++releases;return XR_SUCC
 XrResult XRAPI_CALL stop(XrSenseDataProviderPICO) { ++stops;return XR_SUCCESS; }
 XrResult XRAPI_CALL destroy(XrSenseDataProviderPICO) { ++destroys;return XR_SUCCESS; }
 #endif
+static int enumFormatMode = 0; // 0=normal, 1=large(>64)+grow-retry, 2=second-call-fails
+static int enumFormatFillCalls = 0;
+XrResult XRAPI_CALL enumSwapchainFormats(XrSession s,uint32_t cap,uint32_t* outCount,int64_t* formats) {
+    assert(s==session && outCount);
+    if (enumFormatMode == 2) {
+        *outCount = 3;
+        if (!cap || !formats) return XR_SUCCESS;
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
+    if (enumFormatMode == 1) {
+        if (!cap || !formats) {
+            *outCount = 66;
+            return XR_SUCCESS;
+        }
+        ++enumFormatFillCalls;
+        if (cap < 70u) {
+            *outCount = 70;
+            return XR_ERROR_SIZE_INSUFFICIENT;
+        }
+        *outCount = 70;
+        for (uint32_t i = 0; i < 68u; ++i) formats[i] = 43;
+        formats[68] = 64;
+        formats[69] = 97;
+        return XR_SUCCESS;
+    }
+    static const int64_t supported[]{43, 64, 97};
+    *outCount=3;
+    if (!cap || !formats) return XR_SUCCESS;
+    if (cap < 3u) return XR_ERROR_SIZE_INSUFFICIENT;
+    for (uint32_t i=0;i<3u;++i) formats[i]=supported[i];
+    return XR_SUCCESS;
+}
+#if defined(XR_FB_color_space)
+static int enumColorMode = 0; // 0=normal, 1=large(>32)+grow-retry
+static int setColorSpaceCalls = 0;
+static XrColorSpaceFB lastSetColorSpace = XR_COLOR_SPACE_UNMANAGED_FB;
+XrResult XRAPI_CALL getSystemMock(XrInstance, const XrSystemGetInfo*, XrSystemId* sysId) {
+    *sysId = (XrSystemId)42;
+    return XR_SUCCESS;
+}
+XrResult XRAPI_CALL getSystemPropsMock(XrInstance, XrSystemId sysId, XrSystemProperties* props) {
+    assert(sysId == (XrSystemId)42 && props);
+    if (props->next) {
+        auto cs = reinterpret_cast<XrSystemColorSpacePropertiesFB*>(props->next);
+        if (cs->type == XR_TYPE_SYSTEM_COLOR_SPACE_PROPERTIES_FB) {
+            cs->colorSpace = XR_COLOR_SPACE_P3_FB;
+        }
+    }
+    return XR_SUCCESS;
+}
+XrResult XRAPI_CALL setColorSpaceMock(XrSession s, XrColorSpaceFB cs) {
+    assert(s == session);
+    ++setColorSpaceCalls;
+    lastSetColorSpace = cs;
+    return XR_SUCCESS;
+}
+XrResult XRAPI_CALL enumColorSpaces(XrSession s,uint32_t cap,uint32_t* outCount,XrColorSpaceFB* spaces) {
+    assert(s==session && outCount);
+    if (enumColorMode == 1) {
+        if (!cap || !spaces) {
+            *outCount = 34;
+            return XR_SUCCESS;
+        }
+        if (cap < 38u) {
+            *outCount = 38;
+            return XR_ERROR_SIZE_INSUFFICIENT;
+        }
+        *outCount = 38;
+        for (uint32_t i = 0; i < 36u; ++i) spaces[i] = XR_COLOR_SPACE_REC709_FB;
+        spaces[36] = XR_COLOR_SPACE_P3_FB;
+        spaces[37] = XR_COLOR_SPACE_REC2020_FB;
+        return XR_SUCCESS;
+    }
+    static const XrColorSpaceFB supported[]{XR_COLOR_SPACE_REC709_FB, XR_COLOR_SPACE_REC2020_FB, XR_COLOR_SPACE_P3_FB};
+    *outCount=3;
+    if (!cap || !spaces) return XR_SUCCESS;
+    if (cap < 3u) return XR_ERROR_SIZE_INSUFFICIENT;
+    for (uint32_t i=0;i<3u;++i) spaces[i]=supported[i];
+    return XR_SUCCESS;
+}
+#endif
 XrResult XRAPI_CALL lookup(XrInstance,const char* name,PFN_xrVoidFunction* out) {
 #define ENTRY(n,f) if (!std::strcmp(name,#n)) { *out=reinterpret_cast<PFN_xrVoidFunction>(static_cast<PFN_##n>(f)); return XR_SUCCESS; }
     ENTRY(xrEndFrame,finish)
+    ENTRY(xrEnumerateSwapchainFormats,enumSwapchainFormats)
+#if defined(XR_FB_color_space)
+    ENTRY(xrGetSystem,getSystemMock)
+    ENTRY(xrGetSystemProperties,getSystemPropsMock)
+    ENTRY(xrEnumerateColorSpacesFB,enumColorSpaces)
+    ENTRY(xrSetColorSpaceFB,setColorSpaceMock)
+#endif
 #if defined(XR_PICO_scene_capture) && defined(XR_PICO_spatial_sensing)
     ENTRY(xrCreateSenseDataProviderPICO,make)
     ENTRY(xrStartSenseDataProviderAsyncPICO,begin)
@@ -149,6 +243,40 @@ int main() {
     assert(proc(instance,"xrEndFrame",&raw)==XR_SUCCESS);
     auto end=reinterpret_cast<PFN_xrEndFrame>(raw);
     PicoRoomSession(session,1);
+    const int expectedHdrCaps = hdrCapProbed | hdrCapRgb10A2 | hdrCapRgba16F
+#if defined(XR_FB_color_space)
+        | hdrCapRec2020 | hdrCapDisplayP3
+#endif
+        ;
+    assert(PicoRoomHdrCaps()==expectedHdrCaps);
+#if defined(XR_FB_color_space)
+    assert(PicoRoomNativeColorSpace() == static_cast<int>(XR_COLOR_SPACE_P3_FB));
+    assert((PicoRoomColorSpaceMask() & (1 << XR_COLOR_SPACE_P3_FB)) != 0);
+    assert((PicoRoomColorSpaceMask() & (1 << XR_COLOR_SPACE_REC2020_FB)) != 0);
+    assert((PicoRoomColorSpaceMask() & (1 << XR_COLOR_SPACE_REC709_FB)) != 0);
+    assert(PicoRoomSetColorSpace(static_cast<int>(XR_COLOR_SPACE_P3_FB)) == XR_SUCCESS);
+    assert(setColorSpaceCalls == 1 && lastSetColorSpace == XR_COLOR_SPACE_P3_FB);
+#endif
+    // Verify dynamic OpenXR two-call enumeration (>64 formats + XR_ERROR_SIZE_INSUFFICIENT retry)
+    enumFormatMode = 1;
+    enumFormatFillCalls = 0;
+#if defined(XR_FB_color_space)
+    enumColorMode = 1;
+#endif
+    PicoRoomSession(session,1);
+    assert(enumFormatFillCalls == 2);
+    assert(PicoRoomHdrCaps()==expectedHdrCaps);
+    // Verify failed second enumeration does NOT set hdrCapProbed
+    enumFormatMode = 2;
+#if defined(XR_FB_color_space)
+    enumColorMode = 0;
+#endif
+    PicoRoomSession(session,1);
+    assert((PicoRoomHdrCaps() & hdrCapProbed) == 0);
+    assert((PicoRoomHdrCaps() & (hdrCapRgb10A2 | hdrCapRgba16F)) == 0);
+    enumFormatMode = 0;
+    PicoRoomSession(session,1);
+    assert(PicoRoomHdrCaps()==expectedHdrCaps);
     XrCompositionLayerColorScaleBiasKHR style{XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR,nullptr,
         {.8f,1,1,.8f},{0,.12f,0,0}};
     XrCompositionLayerPassthroughFB room{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB,&style};
@@ -279,11 +407,14 @@ int main() {
     auto step=[&]{assert(PicoRoomStep(instance,&phase,&count)==XR_SUCCESS);};
     step(); assert(phase==3 && count==0);
     pending=true; step(); assert(phase==4);
-    pending=false; step(); assert(phase==5); step(); assert(phase==7 && count==3);
+    pending=false; step(); assert(phase==5); step(); assert(phase==7 && count==6);
     Receiver data{}; XrVector2f points[6]{};
     assert(PicoRoomReceiver(0,space,&data,points,6)==4 && points[0].x==-3 && points[2].y==3 && data.pose.position.z==-2);
     assert(PicoRoomReceiver(1,space,&data,points,6)==1 && data.extent.depth==2);
     assert(PicoRoomReceiver(2,space,&data,points,4)==0 && PicoRoomReceiver(2,space,&data,points,6)==5);
+    assert(PicoRoomReceiver(3,space,&data,points,6)==1 && data.kind==XR_SEMANTIC_LABEL_BED_PICO);
+    assert(PicoRoomReceiver(4,space,&data,points,6)==1 && data.box.position.y==1 && data.extent.depth==.02f);
+    assert(PicoRoomReceiver(5,space,&data,points,6)==4 && data.kind==XR_SEMANTIC_LABEL_DOOR_PICO);
     invalidPose=true;
     assert(PicoRoomReceiver(0,space,&data,points,6)==0);
     PicoRoomClose(); PicoRoomClose();
@@ -297,5 +428,7 @@ int main() {
     PicoRoomSession(session,0);
     const int before=frames;
     PicoRoomTint(0,1,.3f); assert(end(session,&frame)==XR_SUCCESS && frames==before+1);
-    puts("PICO room: passthrough-only tint, fallback, scene lifecycle passed");
+    PicoRoomSession({},0);
+    assert(PicoRoomHdrCaps()==0);
+    puts("PICO room: passthrough-only tint, fallback, scene lifecycle, HDR caps probe passed");
 }

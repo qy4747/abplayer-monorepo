@@ -12,7 +12,7 @@ using Usages = UnityEngine.InputSystem.CommonUsages;
 public static class OVRInput
 {
     [Flags] public enum Controller { None = 0, LTouch = 1, RTouch = 2, Touch = 3, LHand = 4, RHand = 8, Hands = 12 }
-    public enum Button { One, Two, Three, Four, PrimaryIndexTrigger, SecondaryIndexTrigger, PrimaryHandTrigger, SecondaryHandTrigger, Menu, SecondaryThumbstick }
+    public enum Button { One, Two, Three, Four, PrimaryIndexTrigger, SecondaryIndexTrigger, PrimaryHandTrigger, SecondaryHandTrigger, Menu, PrimaryThumbstick, SecondaryThumbstick }
     public enum Axis1D { PrimaryIndexTrigger, PrimaryHandTrigger }
     public enum Axis2D { PrimaryThumbstick, SecondaryThumbstick }
 
@@ -76,7 +76,7 @@ public static class OVRInput
     static Controller Side(Button button, Controller side)
     {
         if (side != Controller.Touch) return side;
-        return button is Button.Three or Button.Four or Button.Menu or Button.PrimaryHandTrigger or Button.PrimaryIndexTrigger
+        return button is Button.Three or Button.Four or Button.Menu or Button.PrimaryHandTrigger or Button.PrimaryIndexTrigger or Button.PrimaryThumbstick
             ? Controller.LTouch : Controller.RTouch;
     }
 
@@ -85,7 +85,7 @@ public static class OVRInput
         Button.One or Button.Three => "primaryButton",
         Button.Two or Button.Four => "secondaryButton",
         Button.Menu => "menu",
-        Button.SecondaryThumbstick => "thumbstickClicked",
+        Button.PrimaryThumbstick or Button.SecondaryThumbstick => "thumbstickClicked",
         Button.PrimaryHandTrigger or Button.SecondaryHandTrigger => "gripPressed",
         _ => "triggerPressed"
     };
@@ -111,6 +111,7 @@ public static class OVRInput
         Check(Button.Three, Controller.LTouch, "primaryButton");
         Check(Button.Four, Controller.LTouch, "secondaryButton");
         Check(Button.Menu, Controller.LTouch, "menu");
+        Check(Button.PrimaryThumbstick, Controller.LTouch, "thumbstickClicked");
         Check(Button.SecondaryThumbstick, Controller.RTouch, "thumbstickClicked");
         Check(Button.PrimaryIndexTrigger, Controller.LTouch, "triggerPressed");
         Check(Button.SecondaryIndexTrigger, Controller.RTouch, "triggerPressed");

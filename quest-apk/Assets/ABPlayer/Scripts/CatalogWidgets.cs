@@ -433,6 +433,11 @@ namespace ABPlayer
             if (eventData == null || eventData.button != PointerEventData.InputButton.Left) return;
             bool hadPress = pointerDownActive;
             pointerDownActive = false;
+#if ABPLAYER_PICO
+            if (PicoControllerRay.IsCancelling(eventData.pointerId)) return;
+#else
+            if (Interaction.CommonData.IsRestingPointer(eventData.pointerId)) return;
+#endif
             if (!UseManagedSystemKeyboard || !hadPress || eventData.dragging || !CanInteract()) return;
             ActivateFieldOnly();
             ScheduleManagedOpen(forceReopen: true);

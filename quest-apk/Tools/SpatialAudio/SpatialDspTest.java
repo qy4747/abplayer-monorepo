@@ -37,6 +37,17 @@ public final class SpatialDspTest {
         environmentReverbSwitchingIsSmooth();
         environmentReverbRespectsOffTransparent();
         lowSampleRatesStayFiniteAndAudible();
+        surround51ChannelLocalization();
+        surround71ChannelLocalization();
+        surroundHeadTrackingRotatesRoom();
+        surroundNeverClips();
+        surroundSwitchingAndHeadMotionAreSmooth();
+        surroundChunkingDoesNotMatter();
+        surroundLoudnessParityAndPresets();
+        surroundChannelSwitchAndZeroStereoRegression();
+        surroundAntipodal180ModeSwitchConverges();
+        surroundChannelSwitchContinuity();
+        surroundSpeed();
         speed();
         System.out.println(failures == 0 ? "ALL PASS" : failures + " FAILED");
         System.exit(failures == 0 ? 0 : 1);
@@ -116,6 +127,41 @@ public final class SpatialDspTest {
         SpatialDsp.Control control = control(mode, preset);
         face(control, yaw, 0);
         return run(new SpatialDsp(RATE, control), in, 1024);
+    }
+
+    private static float[] interleave(int channels, float[]... tracks) {
+        int frames = tracks[0].length;
+        float[] out = new float[frames * channels];
+        for (int f = 0; f < frames; f++) {
+            int base = f * channels;
+            for (int c = 0; c < channels; c++) out[base + c] = tracks[c][f];
+        }
+        return out;
+    }
+
+    private static float[] singleChannel(int channels, int chIndex, float[] signal) {
+        int frames = signal.length;
+        float[] out = new float[frames * channels];
+        for (int f = 0; f < frames; f++) out[f * channels + chIndex] = signal[f];
+        return out;
+    }
+
+    private static float[] runMulti(SpatialDsp dsp, float[] in, int channels, int chunk) {
+        int frames = in.length / channels;
+        float[] out = new float[2 * frames], a = new float[channels * chunk], b = new float[2 * chunk];
+        for (int done = 0; done < frames; done += chunk) {
+            int count = Math.min(chunk, frames - done);
+            System.arraycopy(in, channels * done, a, 0, channels * count);
+            dsp.process(a, b, count, channels, (long) (done * 1e9 / RATE));
+            System.arraycopy(b, 0, out, 2 * done, 2 * count);
+        }
+        return out;
+    }
+
+    private static float[] renderMulti(int mode, int preset, double yaw, int channels, float[] in) {
+        SpatialDsp.Control control = control(mode, preset);
+        face(control, yaw, 0);
+        return runMulti(new SpatialDsp(RATE, control), in, channels, 1024);
     }
 
     // ---- measurements --------------------------------------------------------------------------
@@ -611,6 +657,333 @@ public final class SpatialDspTest {
         boolean altered = dsp.process(in, out, 20000, 0);
         check("off + Standard stays untouched even with a scene reverb profile loaded", !altered && java.util.Arrays.equals(in, out),
             "altered=" + altered);
+    }
+
+    private static void surround51ChannelLocalization() {
+        float[] sig = noise(3 * RATE, 51, 0.12);
+        int skip = RATE / 4;
+
+        float[] fl = renderMulti(SPATIAL, STANDARD, 0, 6, singleChannel(6, SpatialDsp.CH_FL, sig));
+        float[] fr = renderMulti(SPATIAL, STANDARD, 0, 6, singleChannel(6, SpatialDsp.CH_FR, sig));
+        float[] fc = renderMulti(SPATIAL, STANDARD, 0, 6, singleChannel(6, SpatialDsp.CH_FC, sig));
+        float[] lfe = renderMulti(SPATIAL, STANDARD, 0, 6, singleChannel(6, SpatialDsp.CH_LFE, sig));
+        float[] bl = renderMulti(SPATIAL, STANDARD, 0, 6, singleChannel(6, SpatialDsp.CH_BL, sig));
+        float[] br = renderMulti(SPATIAL, STANDARD, 0, 6, singleChannel(6, SpatialDsp.CH_BR, sig));
+
+        double flIld = band(channel(fl, 0), skip, 3000, 6000) - band(channel(fl, 1), skip, 3000, 6000);
+        double frIld = band(channel(fr, 1), skip, 3000, 6000) - band(channel(fr, 0), skip, 3000, 6000);
+        double flLag = lag(channel(fl, 0), channel(fl, 1), skip, 60);
+        double frLag = lag(channel(fr, 1), channel(fr, 0), skip, 60);
+
+        double fcLag = lag(channel(fc, 0), channel(fc, 1), skip, 40);
+        double fcDiff = Math.abs(level(channel(fc, 0), skip) - level(channel(fc, 1), skip));
+        double lfeLag = lag(channel(lfe, 0), channel(lfe, 1), skip, 40);
+        double lfeDiff = Math.abs(level(channel(lfe, 0), skip) - level(channel(lfe, 1), skip));
+
+        double blIld = band(channel(bl, 0), skip, 3000, 6000) - band(channel(bl, 1), skip, 3000, 6000);
+        double brIld = band(channel(br, 1), skip, 3000, 6000) - band(channel(br, 0), skip, 3000, 6000);
+        double blLag = lag(channel(bl, 0), channel(bl, 1), skip, 60);
+        double brLag = lag(channel(br, 1), channel(br, 0), skip, 60);
+
+        boolean ok = flIld > 5 && Math.abs(flIld - frIld) < 0.5 && flLag > 8 && Math.abs(flLag - frLag) < 0.5
+            && Math.abs(fcLag) < 0.25 && fcDiff < 0.2
+            && Math.abs(lfeLag) < 0.25 && lfeDiff < 0.2
+            && blIld > flIld + 3 && Math.abs(blIld - brIld) < 0.5
+            && blLag > flLag + 10 && Math.abs(blLag - brLag) < 0.5;
+        check("5.1 (6ch) channels localize to FL/FR/FC/LFE/BL/BR without channel swap", ok,
+            "FL ild=" + fmt(flIld) + " lag=" + fmt(flLag) + ", FC lag=" + fmt(fcLag)
+                + ", LFE diff=" + fmt(lfeDiff) + ", BL ild=" + fmt(blIld) + " lag=" + fmt(blLag));
+    }
+
+    private static void surround71ChannelLocalization() {
+        float[] sig = noise(3 * RATE, 71, 0.12);
+        int skip = RATE / 4;
+
+        float[] bl = renderMulti(SPATIAL, STANDARD, 0, 8, singleChannel(8, SpatialDsp.CH_BL, sig));
+        float[] br = renderMulti(SPATIAL, STANDARD, 0, 8, singleChannel(8, SpatialDsp.CH_BR, sig));
+        float[] sl = renderMulti(SPATIAL, STANDARD, 0, 8, singleChannel(8, SpatialDsp.CH_SL, sig));
+        float[] sr = renderMulti(SPATIAL, STANDARD, 0, 8, singleChannel(8, SpatialDsp.CH_SR, sig));
+
+        double slLag = lag(channel(sl, 0), channel(sl, 1), skip, 60);
+        double srLag = lag(channel(sr, 1), channel(sr, 0), skip, 60);
+        double blLag = lag(channel(bl, 0), channel(bl, 1), skip, 60);
+        double brLag = lag(channel(br, 1), channel(br, 0), skip, 60);
+        double slTreble = band(channel(sl, 0), skip, 6000, 12000);
+        double blTreble = band(channel(bl, 0), skip, 6000, 12000);
+
+        // SL/SR at ±90 deg have larger Woodworth ITD than BL/BR at ±135 deg, while BL/BR carry stronger rear dulling.
+        boolean ok = slLag > blLag + 6 && Math.abs(slLag - srLag) < 0.5 && Math.abs(blLag - brLag) < 0.5
+            && blLag > 12 && slLag > 26 && blTreble < slTreble - 2.0;
+        check("7.1 (8ch) separates side (±90deg) and back (±135deg) speakers with mirrored cues", ok,
+            "SL lag=" + fmt(slLag) + " SR lag=" + fmt(srLag)
+                + ", BL lag=" + fmt(blLag) + " BR lag=" + fmt(brLag)
+                + ", BL-SL treble=" + fmt(blTreble - slTreble) + " dB");
+    }
+
+    private static void surroundHeadTrackingRotatesRoom() {
+        float[] sig = noise(3 * RATE, 72, 0.12);
+        int skip = RATE / 4;
+
+        // Turning 90 deg right in 7.1 puts SR (+90 deg) dead ahead of the nose and FC (0 deg) at the left ear.
+        float[] srYaw90 = renderMulti(ANCHORED, STANDARD, 90, 8, singleChannel(8, SpatialDsp.CH_SR, sig));
+        double srLag = lag(channel(srYaw90, 0), channel(srYaw90, 1), skip, 60);
+        double srIld = Math.abs(band(channel(srYaw90, 0), skip, 3000, 6000) - band(channel(srYaw90, 1), skip, 3000, 6000));
+
+        float[] fcYaw90 = renderMulti(ANCHORED, STANDARD, 90, 8, singleChannel(8, SpatialDsp.CH_FC, sig));
+        double fcLag = lag(channel(fcYaw90, 0), channel(fcYaw90, 1), skip, 60);
+
+        // Turning 180 deg puts BL (-135 deg in room) at +45 deg front-right -> right ear leads and is louder.
+        float[] blYaw180 = renderMulti(ANCHORED, STANDARD, 180, 8, singleChannel(8, SpatialDsp.CH_BL, sig));
+        double blLag180 = lag(channel(blYaw180, 1), channel(blYaw180, 0), skip, 60);
+        double blIld180 = band(channel(blYaw180, 1), skip, 3000, 6000) - band(channel(blYaw180, 0), skip, 3000, 6000);
+
+        // Turning 90 deg right in 5.1 puts BR (+110 deg) at +20 deg front-right -> right ear leads.
+        float[] br51Yaw90 = renderMulti(ANCHORED, STANDARD, 90, 6, singleChannel(6, SpatialDsp.CH_BR, sig));
+        double br51Lag = lag(channel(br51Yaw90, 1), channel(br51Yaw90, 0), skip, 60);
+
+        boolean ok = Math.abs(srLag) < 0.5 && srIld < 0.5
+            && fcLag > 26
+            && blLag180 > 12 && blIld180 > 6
+            && Math.abs(br51Lag - woodworth(20)) <= 2.5;
+        check("5.1/7.1 head tracking rigidly anchors virtual speakers in the room", ok,
+            "yaw90 SR lag=" + fmt(srLag) + " ild=" + fmt(srIld)
+                + ", FC lag=" + fmt(fcLag)
+                + ", yaw180 BL R-lead=" + fmt(blLag180) + " ild=" + fmt(blIld180)
+                + ", 5.1 yaw90 BR R-lead=" + fmt(br51Lag));
+    }
+
+    private static void surroundNeverClips() {
+        int frames = 2 * RATE;
+        Random random = new Random(73);
+        float[][] tracks = new float[8][frames];
+        for (int c = 0; c < 8; c++) {
+            for (int i = 0; i < frames; i++) {
+                tracks[c][i] = (c % 2 == 0) ? ((i / (200 + 37 * c)) % 2 == 0 ? 1f : -1f) : (random.nextFloat() * 2f - 1f);
+            }
+        }
+        float[] in51 = interleave(6, tracks[0], tracks[1], tracks[2], tracks[3], tracks[4], tracks[5]);
+        float[] in71 = interleave(8, tracks[0], tracks[1], tracks[2], tracks[3], tracks[4], tracks[5], tracks[6], tracks[7]);
+
+        double worst = 0;
+        for (int channels : new int[] {6, 8}) {
+            float[] in = channels == 6 ? in51 : in71;
+            for (int preset = 0; preset < SpatialDsp.PRESETS.length; preset++) {
+                for (int mode = OFF; mode <= ANCHORED; mode++) {
+                    worst = Math.max(worst, peakOf(renderMulti(mode, preset, 65, channels, in)));
+                }
+            }
+            SpatialDsp.Control cavern = control(ANCHORED, NIGHT);
+            cavern.setEnvironmentReverb(0f, 0.75f, 8000f, 2.5f);
+            face(cavern, 45, 0);
+            worst = Math.max(worst, peakOf(runMulti(new SpatialDsp(RATE, cavern), in, channels, 1024)));
+        }
+        check("full-scale all-channel 5.1/7.1 bursts never clip across all modes, presets and cavern reverb",
+            worst <= 0.9801, "peak " + worst);
+    }
+
+    private static void surroundSwitchingAndHeadMotionAreSmooth() {
+        int frames = 3 * RATE, step = 480;
+        float[][] s = new float[8][];
+        // Eight channels summed at 0.12 keep the signal in the linear range (peak ~0.5) so we test
+        // mode/preset/pose transition smoothness without engaging the 0.98 peak limiter.
+        for (int c = 0; c < 8; c++) s[c] = sine(frames, 180 + c * 31, 0.12);
+        double worstSwitch = 0, worstTurn = 0, calmRef = 0;
+        for (int channels : new int[] {6, 8}) {
+            float[] in = channels == 6
+                ? interleave(6, s[0], s[1], s[2], s[3], s[4], s[5])
+                : interleave(8, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+            SpatialDsp.Control ctrl = control(OFF, STANDARD);
+            face(ctrl, 35, 0);
+            SpatialDsp dsp = new SpatialDsp(RATE, ctrl);
+            float[] out = new float[2 * frames], a = new float[channels * step], b = new float[2 * step];
+            int[] modes = {OFF, ANCHORED, SPATIAL, OFF, SPATIAL, ANCHORED};
+            for (int done = 0, tick = 0; done + step <= frames; done += step, tick++) {
+                if (tick % 23 == 0) ctrl.setMode(modes[(tick / 23) % modes.length]);
+                if (tick % 37 == 0) ctrl.setPreset((tick / 37) % SpatialDsp.PRESETS.length);
+                System.arraycopy(in, channels * done, a, 0, channels * step);
+                dsp.process(a, b, step, channels, (long) (done * 1e9 / RATE));
+                System.arraycopy(b, 0, out, 2 * done, 2 * step);
+            }
+            worstSwitch = Math.max(worstSwitch, Math.max(curvature(channel(out, 0), 0), curvature(channel(out, 1), 0)));
+
+            // 300 deg/s head turn at 90 Hz
+            int turnStep = RATE / 90;
+            float[] steady = renderMulti(ANCHORED, STANDARD, 90, channels, in);
+            calmRef = Math.max(calmRef, curvature(channel(steady, 0), RATE / 4));
+            SpatialDsp.Control turnCtrl = control(ANCHORED, STANDARD);
+            SpatialDsp turnDsp = new SpatialDsp(RATE, turnCtrl);
+            float[] turnOut = new float[2 * turnStep * (frames / turnStep)];
+            float[] ta = new float[channels * turnStep], tb = new float[2 * turnStep];
+            for (int done = 0; done + turnStep <= frames; done += turnStep) {
+                face(turnCtrl, 300.0 * done / RATE, (long) (done * 1e9 / RATE));
+                System.arraycopy(in, channels * done, ta, 0, channels * turnStep);
+                turnDsp.process(ta, tb, turnStep, channels, (long) (done * 1e9 / RATE));
+                System.arraycopy(tb, 0, turnOut, 2 * done, 2 * turnStep);
+            }
+            worstTurn = Math.max(worstTurn, Math.max(curvature(channel(turnOut, 0), RATE / 4), curvature(channel(turnOut, 1), RATE / 4)));
+        }
+        check("5.1/7.1 mode/preset switching and fast head turns are click-free",
+            worstSwitch < 0.005 && worstTurn <= Math.max(0.005, 2.5 * calmRef),
+            "switchCurv=" + worstSwitch + ", turnCurv=" + worstTurn + ", steady=" + calmRef);
+    }
+
+    private static void surroundChunkingDoesNotMatter() {
+        boolean same = true;
+        for (int channels : new int[] {6, 8}) {
+            float[][] tracks = new float[channels][];
+            for (int c = 0; c < channels; c++) tracks[c] = noise(20000, 100 + channels * 10 + c, 0.12);
+            float[] in = interleave(channels, tracks);
+            float[] whole = null;
+            for (int chunk : new int[] {20000, 1, 7, 480, 1024, 4096}) {
+                SpatialDsp.Control ctrl = control(ANCHORED, CINEMA);
+                face(ctrl, 35, 0);
+                float[] out = runMulti(new SpatialDsp(RATE, ctrl), in, channels, chunk);
+                if (whole == null) whole = out;
+                else same &= java.util.Arrays.equals(whole, out);
+            }
+        }
+        check("5.1/7.1 output does not depend on Media3 buffer chunking", same, "6ch & 8ch chunks 1..20000");
+    }
+
+    private static void surroundLoudnessParityAndPresets() {
+        int frames = 5 * RATE, skip = RATE / 4;
+        float[][] tracks = new float[8][];
+        for (int c = 0; c < 8; c++) tracks[c] = noise(frames, 200 + c, 0.07);
+        float[] in51 = interleave(6, tracks[0], tracks[1], tracks[2], tracks[3], tracks[4], tracks[5]);
+        float[] in71 = interleave(8, tracks[0], tracks[1], tracks[2], tracks[3], tracks[4], tracks[5], tracks[6], tracks[7]);
+
+        double diff51 = level(channel(renderMulti(SPATIAL, STANDARD, 0, 6, in51), 0), skip)
+            - level(channel(renderMulti(OFF, STANDARD, 0, 6, in51), 0), skip);
+        double diff71 = level(channel(renderMulti(SPATIAL, STANDARD, 0, 8, in71), 0), skip)
+            - level(channel(renderMulti(OFF, STANDARD, 0, 8, in71), 0), skip);
+
+        // Dialogue preset lifts discrete FC presence and ducks surround BL/BR.
+        float[] voice = noise(5 * RATE, 220, 0.05);
+        float[] fcStd = channel(renderMulti(OFF, STANDARD, 0, 6, singleChannel(6, SpatialDsp.CH_FC, voice)), 0);
+        float[] fcDlg = channel(renderMulti(OFF, DIALOGUE, 0, 6, singleChannel(6, SpatialDsp.CH_FC, voice)), 0);
+        double speechBoost = band(fcDlg, RATE, 2200, 3500) - band(fcStd, RATE, 2200, 3500);
+        float[] blStd = channel(renderMulti(OFF, STANDARD, 0, 6, singleChannel(6, SpatialDsp.CH_BL, voice)), 0);
+        float[] blDlg = channel(renderMulti(OFF, DIALOGUE, 0, 6, singleChannel(6, SpatialDsp.CH_BL, voice)), 0);
+        double surroundDuck = band(blDlg, RATE, 500, 2000) - band(blStd, RATE, 500, 2000);
+
+        check("5.1/7.1 loudness matches dry downmix and Dialogue preset boosts FC while ducking surrounds",
+            Math.abs(diff51) <= 2.5 && Math.abs(diff71) <= 2.5
+                && speechBoost >= 5.0 && speechBoost <= 7.0
+                && surroundDuck <= -2.0 && surroundDuck >= -3.0,
+            "5.1 parity=" + fmt(diff51) + " dB, 7.1 parity=" + fmt(diff71)
+                + " dB, FC boost=" + fmt(speechBoost) + " dB, BL duck=" + fmt(surroundDuck) + " dB");
+    }
+
+    private static void surroundChannelSwitchAndZeroStereoRegression() {
+        SpatialDsp.Control ctrl = control(OFF, STANDARD);
+        SpatialDsp dsp = new SpatialDsp(RATE, ctrl);
+        float[] stereoIn = stereo(noise(4096, 301, 0.2), noise(4096, 302, 0.2));
+        float[] out = new float[stereoIn.length];
+        boolean altered1 = dsp.process(stereoIn, out, 4096, 0);
+        boolean exact1 = !altered1 && java.util.Arrays.equals(stereoIn, out);
+
+        ctrl.setMode(ANCHORED);
+        face(ctrl, 40, 0);
+        float[] in51 = singleChannel(6, SpatialDsp.CH_BL, noise(4096, 303, 0.2));
+        boolean altered51 = dsp.process(in51, out, 4096, 6, 0);
+        float[] in71 = singleChannel(8, SpatialDsp.CH_SR, noise(4096, 304, 0.2));
+        boolean altered71 = dsp.process(in71, out, 4096, 8, 0);
+
+        // Switching back to 2ch OFF + Standard must stay bit-exact with zero residue.
+        ctrl.setMode(OFF);
+        float[] out2 = new float[stereoIn.length];
+        boolean altered2 = dsp.process(stereoIn, out2, 4096, 2, 0);
+        boolean exact2 = !altered2 && java.util.Arrays.equals(stereoIn, out2);
+
+        check("switching 2ch -> 6ch -> 8ch -> 2ch preserves bit-exact stereo bypass and zero residue",
+            exact1 && altered51 && altered71 && exact2,
+            "exact1=" + exact1 + " a51=" + altered51 + " a71=" + altered71 + " exact2=" + exact2);
+    }
+
+    private static void surroundAntipodal180ModeSwitchConverges() {
+        // Reproduces 180-degree SPATIAL -> ANCHORED mode switch where 7.1 SR (+1,0,0 -> -1,0,0)
+        // and FC (0,0,+1 -> 0,0,-1) jump to exact antipodes. Both must converge to match direct ANCHORED.
+        float[] pulse = new float[2048];
+        pulse[300] = 0.5f;
+        float[] srDirect = renderMulti(ANCHORED, STANDARD, 180, 8, singleChannel(8, SpatialDsp.CH_SR, pulse));
+        int directDiff = peak(channel(srDirect, 1), 280, 400) - peak(channel(srDirect, 0), 280, 400);
+
+        SpatialDsp.Control ctrl = control(SPATIAL, STANDARD);
+        face(ctrl, 180, 0);
+        SpatialDsp dsp = new SpatialDsp(RATE, ctrl);
+        // Settle in SPATIAL, switch to ANCHORED while facing 180 deg away, let glide settle 0.5s, then test impulse.
+        runMulti(dsp, new float[8 * 4096], 8, 1024);
+        ctrl.setMode(ANCHORED);
+        runMulti(dsp, new float[8 * (RATE / 2)], 8, 1024);
+        float[] srSwitched = runMulti(dsp, singleChannel(8, SpatialDsp.CH_SR, pulse), 8, 1024);
+        int switchedDiff = peak(channel(srSwitched, 1), 280, 400) - peak(channel(srSwitched, 0), 280, 400);
+
+        // Also check 2ch FC at 180 deg (front -> rear) converges to rear treble attenuation.
+        float[] voice = noise(2 * RATE, 74, 0.1);
+        SpatialDsp.Control stereoCtrl = control(SPATIAL, STANDARD);
+        face(stereoCtrl, 180, 0);
+        SpatialDsp stereoDsp = new SpatialDsp(RATE, stereoCtrl);
+        run(stereoDsp, new float[2 * 4096], 1024);
+        stereoCtrl.setMode(ANCHORED);
+        run(stereoDsp, new float[2 * (RATE / 2)], 1024);
+        float[] backSwitched = channel(run(stereoDsp, stereo(voice, voice), 1024), 0);
+        float[] frontRef = channel(render(ANCHORED, STANDARD, 0, stereo(voice, voice)), 0);
+        double rearTrebleDrop = band(backSwitched, RATE / 4, 6000, 12000) - band(frontRef, RATE / 4, 6000, 12000);
+
+        check("180deg SPATIAL -> ANCHORED converges instead of deadlocking at antipode",
+            Math.abs(switchedDiff - directDiff) <= 1 && directDiff >= 25 && rearTrebleDrop <= -3.0,
+            "SR directDiff=" + directDiff + " switchedDiff=" + switchedDiff + ", stereo rearDrop=" + fmt(rearTrebleDrop) + " dB");
+    }
+
+    private static void surroundChannelSwitchContinuity() {
+        // Continuous 100 Hz center tone across a 6ch -> 8ch mid-stream track switch must not click.
+        int part = 2048;
+        float[] tone = sine(2 * part, 100.0, 0.8);
+        float[] part1 = new float[part * 6];
+        for (int f = 0; f < part; f++) part1[f * 6 + SpatialDsp.CH_FC] = tone[f];
+        float[] part2 = new float[part * 8];
+        for (int f = 0; f < part; f++) part2[f * 8 + SpatialDsp.CH_FC] = tone[part + f];
+
+        SpatialDsp.Control ctrl = control(ANCHORED, STANDARD);
+        face(ctrl, 0, 0);
+        SpatialDsp dsp = new SpatialDsp(RATE, ctrl);
+        float[] out1 = new float[2 * part], out2 = new float[2 * part];
+        dsp.process(part1, out1, part, 6, 0);
+        dsp.flushForChannelSwitch();
+        dsp.process(part2, out2, part, 8, (long) (part * 1e9 / RATE));
+
+        float prevL = out1[2 * (part - 1)], prevR = out1[2 * (part - 1) + 1];
+        double maxBoundaryStep = Math.max(Math.abs(out2[0] - prevL), Math.abs(out2[1] - prevR));
+        for (int f = 1; f < 256; f++) {
+            maxBoundaryStep = Math.max(maxBoundaryStep, Math.abs(out2[2 * f] - out2[2 * (f - 1)]));
+            maxBoundaryStep = Math.max(maxBoundaryStep, Math.abs(out2[2 * f + 1] - out2[2 * (f - 1) + 1]));
+        }
+        check("6ch -> 8ch mid-stream track switch bridges seamlessly without waveform click",
+            maxBoundaryStep < 0.025 && Math.abs(prevL) > 0.2,
+            "prevL=" + fmt(prevL) + ", maxBoundaryStep=" + maxBoundaryStep);
+    }
+
+    private static void surroundSpeed() {
+        int frames = 30 * RATE, step = 1024;
+        float[][] tracks = new float[8][];
+        for (int c = 0; c < 8; c++) tracks[c] = noise(frames, 400 + c, 0.12);
+        float[] in71 = interleave(8, tracks);
+        SpatialDsp.Control control = control(ANCHORED, NIGHT);
+        control.setEnvironmentReverb(-14f, 0.55f, 5500f, 1.8f);
+        float[] a = new float[8 * step], b = new float[2 * step];
+        double best = 0;
+        for (int pass = 0; pass < 3; pass++) {
+            SpatialDsp dsp = new SpatialDsp(RATE, control);
+            long start = System.nanoTime();
+            for (int done = 0; done + step <= frames; done += step) {
+                face(control, 120.0 * done / RATE, (long) (done * 1e9 / RATE));
+                System.arraycopy(in71, 8 * done, a, 0, 8 * step);
+                dsp.process(a, b, step, 8, (long) (done * 1e9 / RATE));
+            }
+            best = Math.max(best, 30.0 / ((System.nanoTime() - start) * 1e-9));
+        }
+        check("7.1 (8ch) anchored + Night + scene reverb renders at least 15x faster than real time",
+            best >= 15, fmt(best) + "x real time");
     }
 
     private static void speed() {

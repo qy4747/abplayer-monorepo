@@ -633,8 +633,8 @@ func (a *App) finishPairing(gen uint64, ack syncpush.AckResult, err error) {
 		for _, d := range a.devices {
 			if d.Serial == sel.target {
 				model = strings.TrimSpace(d.Model)
-				if d.IsPico() {
-					model = "PICO Space Pro"
+				if pico := d.PicoModel(); pico != "" {
+					model = pico
 				}
 				break
 			}

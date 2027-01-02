@@ -40,7 +40,7 @@ namespace ABPlayer
             var sync = scene.syncShaderVariable;
             var glowMaterial = Relighted.GetSptialVideoGlowingMaterial();
             bool feather = Relighted.IsVideoFeatherEnabled();
-            bool outward = feather && Relighted.GetOutwardFeatherMode();
+            bool outward = feather && !(player && player.IsPortraitPassthroughActive) && Relighted.GetOutwardFeatherMode();
             bool environment = VirtualEnvironmentManager.RequiresUnderlayHolePunch;
             float blend = sync ? sync.CurrentRelightBlend : (Relighted.GetImmersiveRelightMode() ? 1f : 0f);
             EnvironmentScreenHole.ComputeFlatFeatherMetrics(screen.transform.localScale, feather, environment,

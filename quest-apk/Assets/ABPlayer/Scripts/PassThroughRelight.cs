@@ -84,12 +84,13 @@ namespace ABPlayer
             average = Relighted.GetScreenAverageTexture();
             player = FindFirstObjectByType<MyVulkanSurfacePlugin>();
             bool inPano = player && player.IsPanoMode.Value;
+            bool chromaActive = player && player.IsPortraitPassthroughActive;
             bool inVirtualEnv = VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible;
             if (ovrManager) ovrManager.shouldBoundaryVisibilityBeSuppressed = !inPano && !inVirtualEnv;
             if (!layer) return;
             layer.enabled = true;
             layer.overridePerLayerColorScaleAndOffset = true;
-            if (player) layer.hidden = inPano || (inVirtualEnv && !VirtualEnvironmentManager.KeepPassthroughVisible);
+            if (player) layer.hidden = (inPano && !chromaActive) || (!inPano && inVirtualEnv && !VirtualEnvironmentManager.KeepPassthroughVisible);
         }
 
         void Update()
@@ -97,11 +98,15 @@ namespace ABPlayer
             if (!ovrManager) ovrManager = OVRManager.instance;
             if (!player) return;
             bool inPano = player.IsPanoMode.Value;
+            bool chromaActive = player.IsPortraitPassthroughActive;
             bool musicStageActive = LoungeMusicStage.OwnsEnvironment;
             bool inVirtualEnv = musicStageActive
                 ? LoungeMusicStage.SuppressesPassthrough
                 : VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible;
-            bool roomVisible = !inPano && (!inVirtualEnv || (!musicStageActive && VirtualEnvironmentManager.KeepPassthroughVisible));
+            bool windowPassthrough = !inPano && inVirtualEnv && WindowPassthroughController.IsWindowVisible;
+            bool bypassRoomDimming = chromaActive || (windowPassthrough && !VirtualEnvironmentManager.RoomWindowsVisible);
+            bool roomVisible = (inPano && chromaActive) ||
+                (!inPano && (!inVirtualEnv || (!musicStageActive && VirtualEnvironmentManager.KeepPassthroughVisible)));
             bool showingRoom = roomVisible && layer && layer.hidden;
             bool suppressBoundary = !inPano && !inVirtualEnv;
             if (ovrManager && ovrManager.shouldBoundaryVisibilityBeSuppressed != suppressBoundary)
@@ -112,6 +117,12 @@ namespace ABPlayer
                 currentLutWeight = 0f;
                 ClearLutFromLayer();
                 if (inPano) return;
+            }
+            if (bypassRoomDimming && layer && roomVisible)
+            {
+                currentLutWeight = 0f;
+                ClearLutFromLayer();
+                layer.colorScale = Vector4.one;
             }
             if (!average) return;
 
@@ -200,7 +211,7 @@ namespace ABPlayer
                 }
             }
 
-            bool immersiveRelight = roomVisible && Relighted.GetImmersiveRelightMode();
+            bool immersiveRelight = roomVisible && !bypassRoomDimming && Relighted.GetImmersiveRelightMode();
             float intensity = Mathf.Clamp01(Relighted.GetExternalIntensity());
             float dt = Mathf.Min(Time.unscaledDeltaTime, 1f / 20f);
 
@@ -283,11 +294,15 @@ namespace ABPlayer
             }
             if (layer && roomVisible)
 #if ABPLAYER_PICO
-                layer.colorScale = new Vector4(smoothed.r, smoothed.g, smoothed.b, 1f);
+                layer.colorScale = bypassRoomDimming
+                    ? Vector4.one
+                    : new Vector4(smoothed.r, smoothed.g, smoothed.b, 1f);
 #else
                 layer.colorScale = VirtualEnvironmentManager.RoomWindowsVisible
                     ? new Vector4(smoothed.r * .79f, smoothed.g * .94f, smoothed.b, 1f)
-                    : new Vector4(smoothed.r, smoothed.g, smoothed.b, 1f);
+                    : bypassRoomDimming
+                        ? Vector4.one
+                        : new Vector4(smoothed.r, smoothed.g, smoothed.b, 1f);
 #endif
         }
 

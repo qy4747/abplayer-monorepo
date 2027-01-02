@@ -535,7 +535,9 @@ namespace ABPlayer
                 yield break;
             }
 
-            string cacheKey = $"{AuthVersion}|{(string.IsNullOrEmpty(bvid) ? "av" + aidStr : bvid)}";
+            int auth = AuthVersion;
+            string cacheKey = $"{auth}|{(string.IsNullOrEmpty(bvid) ? "av" + aidStr : bvid)}";
+            if (music) cacheKey += "|music";
             if (viewCache.TryGetValue(cacheKey, out var cached) &&
                 (Time.unscaledTime - cached.fetchedAt) < ViewCacheTtlSeconds)
             {
@@ -543,21 +545,47 @@ namespace ABPlayer
                 yield break;
             }
 
+            void Complete(ViewInfo value)
+            {
+                if (viewCache.Count > 128) viewCache.Clear();
+                viewCache[cacheKey] = (Time.unscaledTime, value);
+                done?.Invoke(value, null);
+            }
+
             string query = !string.IsNullOrEmpty(bvid) ? "bvid=" + Uri.EscapeDataString(bvid) : "aid=" + Uri.EscapeDataString(aidStr);
             JObject json = null;
             long httpCode = 0;
-            yield return SendJsonGet(ApiOrigin + "/x/web-interface/view?" + query, (j, c, _, __) => { json = j; httpCode = c; });
+            void Receive(JObject body, long status, List<string> _, string __) { json = body; httpCode = status; }
 
+            // Full views can embed the entire UGC season and exceed Android's 2 MiB response limit.
+            bool needView = !music;
+            if (music)
+            {
+                yield return SendJsonGet(ApiOrigin + "/x/player/pagelist?" + query + "&jsonp=jsonp", Receive);
+                if (auth != AuthVersion) yield break;
+                bool hasCode = TryReadInt(json?["code"], out int status);
+                if (hasCode && status == 0 && json["data"] is JArray parts)
+                {
+                    var album = new ViewInfo { Bvid = bvid };
+                    AddVideoParts(album, parts);
+                    album.DefaultCid = album.Parts.Find(p => p.Cid > 0)?.Cid ?? 0;
+                    if (album.DefaultCid > 0) { Complete(album); yield break; }
+                }
+                // Retry missing or malformed directories, not login, rate limit or deleted-video errors.
+                needView = httpCode is 404 or >= 500 || (httpCode == 200 && (!hasCode || status == 0));
+            }
+            if (needView)
+                yield return SendJsonGet(ApiOrigin + "/x/web-interface/view?" + query, Receive);
             if (json == null)
             {
                 done?.Invoke(null, FormatNetworkError(httpCode, "查询 B站视频信息失败"));
                 yield break;
             }
-            int code = (int?)json["code"] ?? -1;
+            int code = int.TryParse(json["code"]?.ToString(), out int value) ? value : -1;
             var data = json["data"] as JObject;
             if (code != 0 || data == null)
             {
-                string msg = (string)json["message"] ?? $"code={code}";
+                string msg = TryReadString(json["message"], $"code={code}");
                 done?.Invoke(null, music && code == -404 ? FavoriteMusic.Unavailable : "B站视频不可用：" + msg);
                 yield break;
             }
@@ -591,16 +619,20 @@ namespace ABPlayer
                 Stats = ParseArchiveStats(data["stat"] as JObject, data)
             };
 
-            var pages = data["pages"] as JArray;
+            AddVideoParts(info, data["pages"] as JArray);
+            Complete(info);
+        }
+
+        static void AddVideoParts(ViewInfo info, JArray pages)
+        {
             if (pages != null && pages.Count > 0)
             {
                 for (int i = 0; i < pages.Count; i++)
                 {
                     if (pages[i] is not JObject pObj) continue;
-                    int pNo = (int?)pObj["page"] ?? (i + 1);
-                    if (pNo <= 0) pNo = i + 1;
-                    long pCid = (long?)pObj["cid"] ?? 0L;
-                    string partTitle = StripHtmlTags((string)pObj["part"] ?? "");
+                    if (!int.TryParse(pObj["page"]?.ToString(), out int pNo) || pNo <= 0) pNo = i + 1;
+                    long.TryParse(pObj["cid"]?.ToString(), out long pCid);
+                    string partTitle = StripHtmlTags(TryReadString(pObj["part"]));
                     double pDur = ParseDuration(pObj["duration"]);
                     // Store clean partTitle without prepending "P{pNo} " so VideoPlayerManager.FormatOnlinePartLabel never double-prefixes.
                     // When partTitle is empty on multi-P videos, leave Label empty so FormatOnlinePartLabel renders "P{pNo}" instead of "P{pNo} P{pNo}".
@@ -614,26 +646,22 @@ namespace ABPlayer
                         AvmFileId = 0,
                         Label = label,
                         DurationSeconds = pDur > 0 ? pDur : info.DurationSeconds,
-                        Url = $"https://www.bilibili.com/video/{resolvedBvid}" + (pNo > 1 ? $"?p={pNo}" : "")
+                        Url = $"https://www.bilibili.com/video/{info.Bvid}" + (pNo > 1 ? $"?p={pNo}" : "")
                     });
                 }
             }
-            else if (defaultCid > 0)
+            else if (info.DefaultCid > 0)
             {
                 info.Parts.Add(new PlaybackPartInfo
                 {
                     Page = 1,
-                    Cid = defaultCid,
+                    Cid = info.DefaultCid,
                     AvmFileId = 0,
                     Label = "P1",
                     DurationSeconds = info.DurationSeconds,
-                    Url = "https://www.bilibili.com/video/" + resolvedBvid
+                    Url = "https://www.bilibili.com/video/" + info.Bvid
                 });
             }
-
-            if (viewCache.Count > 128) viewCache.Clear();
-            viewCache[cacheKey] = (Time.unscaledTime, info);
-            done?.Invoke(info, null);
         }
 
         IEnumerator FetchPgcSeasonInfo(long epId, long seasonId, Action<ViewInfo, string> done)
@@ -891,16 +919,27 @@ namespace ABPlayer
                 }
             }
 
-            int[] preferredSdrTargets = { 120, 116, 112 };
-            for (int i = 0; i < preferredSdrTargets.Length && result.Count < 2; i++)
+#if ABPLAYER_PICO
+            int[] preferredTargets = { 125, 129, 120, 116, 112 };
+            const int maxSupplements = 3;
+#else
+            int[] preferredTargets = { 120, 116, 112 };
+            const int maxSupplements = 2;
+#endif
+            for (int i = 0; i < preferredTargets.Length && result.Count < maxSupplements; i++)
             {
-                int candidate = preferredSdrTargets[i];
+                int candidate = preferredTargets[i];
                 bool advertised = supportedIds.Contains(candidate) || acceptIds.Contains(candidate);
                 if (!advertised || presentPlayableIds.Contains(candidate)) continue;
+                bool vipPrimary = candidate == 120
+#if ABPLAYER_PICO
+                    || candidate == 125 || candidate == 129
+#endif
+                    ;
                 // Avoid wasting calls for verified non-VIP accounts unless Bilibili itself returned a higher tier or explicitly listed it in accept_quality.
                 bool allowedForAccount = candidate < highestReturned ||
                                          acceptIds.Contains(candidate) ||
-                                         ((IsVip || !SessionVerified) && candidate == 120);
+                                         ((IsVip || !SessionVerified) && vipPrimary);
                 if (allowedForAccount)
                     result.Add(candidate);
             }
@@ -975,6 +1014,30 @@ namespace ABPlayer
             {
                 targetDash["audio"] = sAudio.DeepClone();
             }
+            if (!HasPlayableDashAudioSection(targetDash["dolby"]) && HasPlayableDashAudioSection(supDash["dolby"]))
+            {
+                targetDash["dolby"] = supDash["dolby"].DeepClone();
+            }
+            if (!HasPlayableDashAudioSection(targetDash["flac"]) && HasPlayableDashAudioSection(supDash["flac"]))
+            {
+                targetDash["flac"] = supDash["flac"].DeepClone();
+            }
+        }
+
+        bool HasPlayableDashAudioSection(JToken section)
+        {
+            if (section is not JObject obj) return false;
+            var audio = obj["audio"];
+            if (audio is JArray arr)
+            {
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    if (arr[i] is JObject item && CollectMediaUrls(item).Count > 0)
+                        return true;
+                }
+                return false;
+            }
+            return audio is JObject single && CollectMediaUrls(single).Count > 0;
         }
 
         static JObject UnwrapPgcPlayInfo(JObject json)
@@ -1128,7 +1191,7 @@ namespace ABPlayer
         {
             string preference = MyVulkanSurfacePlugin.NormalizeQualityKey(preferredQuality);
             bool request4k = preference == "4k" || preference == "120";
-            bool check4k = LoggedIn && (IsVip || !SessionVerified) && (request4k || preference == "auto");
+            bool check4k = LoggedIn && (IsVip || !SessionVerified) && (request4k || preference == "4k_hdr" || preference == "auto");
             string cacheKey = $"{AuthVersion}|pgc|{episode.BilibiliEpisodeId}|{episode.Cid}";
             if (!forceRefresh && CachedDash(cacheKey, request4k) is JObject cached &&
                 (request4k || !check4k || !NeedsPgcUpgrade(cached, BestDashTrack(cached, preferredQuality), false)))
@@ -1211,9 +1274,10 @@ namespace ABPlayer
                 yield break;
             }
 
-            if (winningRoute >= 0 && !request4k)
+            if (winningRoute >= 0)
             {
                 var supplementQns = FindSupplementQualitiesToFetch(resolved);
+                if (request4k) supplementQns.Remove(120);
                 for (int i = 0; i < supplementQns.Count; i++)
                 {
                     JObject supInfo = null;
@@ -1292,8 +1356,20 @@ namespace ABPlayer
             // Older responses can omit the VIP tiers entirely when only the
             // guest rendition was supplied. Do not retry ordinary 1080p shows.
             return best.TierRank <= 300 ||
-                   (info["accept_quality"] as JArray)?.Values<int>().Contains(120) == true ||
-                   (info["support_formats"] as JArray)?.OfType<JObject>().Any(f => (int?)f["quality"] == 120) == true;
+                   (info["accept_quality"] as JArray)?.Values<int>().Any(q => q == 120
+#if ABPLAYER_PICO
+                       || q == 125 || q == 129
+#endif
+                   ) == true ||
+                   (info["support_formats"] as JArray)?.OfType<JObject>().Any(f =>
+                   {
+                       int q = (int?)f["quality"] ?? 0;
+                       return q == 120
+#if ABPLAYER_PICO
+                           || q == 125 || q == 129
+#endif
+                           ;
+                   }) == true;
         }
 
         DashCandidate BestDashTrack(JObject data, string preference)
@@ -1389,7 +1465,7 @@ namespace ABPlayer
             var returnedQualities = new HashSet<int>();
             var orderedTiers = OrderedDashTiers(videoArr, preferredQuality, returnedQualities);
             if (orderedTiers.Count == 0) return false;
-            var bestAudio = dash["audio"] is JArray audioArr ? PickBestStereoAacAudio(audioArr) : null;
+            var bestAudio = PickBestDashAudio(dash, out var fallbackAacAudio);
 
             var qualityEntries = new List<(int rank, PlaybackQualityOption opt)>(orderedTiers.Count + 4);
             var presentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1505,6 +1581,30 @@ namespace ABPlayer
                     StrictOriginHeaders = false
                 }
                 : null;
+            descriptor.FallbackAudioTrack = fallbackAacAudio != null
+                ? new PlaybackTrackSpec
+                {
+                    Urls = new List<string>(fallbackAacAudio.Urls),
+                    Headers = new Dictionary<string, string>(mediaHeaders, StringComparer.OrdinalIgnoreCase),
+                    MimeType = fallbackAacAudio.MimeType,
+                    Codec = fallbackAacAudio.Codecs,
+                    Bandwidth = fallbackAacAudio.Bandwidth,
+                    DurationMs = durationMs,
+                    CacheKey = "",
+                    BypassCache = true,
+                    StrictOriginHeaders = false
+                }
+                : null;
+#if ABPLAYER_PICO
+            if (chosen.IsHdr || orderedTiers.Any(t => t.IsHdr))
+            {
+                Debug.Log($"[BiliVideo] pref={preferredQuality} selected={chosen.TierKey}(qn={chosen.Qn},codec={chosen.Codecs},{chosen.Width}x{chosen.Height}@{chosen.Fps:0.#}) tiers={string.Join(",", orderedTiers.Select(t => $"{t.TierKey}:{t.Qn}"))}");
+            }
+            if (bestAudio != null && BilibiliMediaUrlRules.IsSurroundOrHiResAudio(bestAudio.Codecs, bestAudio.MimeType))
+            {
+                Debug.Log($"[BiliAudio] selected codec={bestAudio.Codecs} mime={bestAudio.MimeType} bw={bestAudio.Bandwidth} fallbackAac={(fallbackAacAudio != null)}");
+            }
+#endif
             return true;
         }
 
@@ -1755,41 +1855,89 @@ namespace ABPlayer
             public string MimeType;
             public string Codecs;
             public long Bandwidth;
+            public int Channels;
             public int Preference;
+        }
+
+        static void AppendDashAudioTokens(JToken token, string defaultCodec, List<(JObject obj, string fallbackCodec)> dst)
+        {
+            if (token is JArray arr)
+            {
+                foreach (var item in arr.OfType<JObject>())
+                    dst.Add((item, defaultCodec));
+            }
+            else if (token is JObject single)
+            {
+                dst.Add((single, defaultCodec));
+            }
         }
 
         AudioCandidate PickBestStereoAacAudio(JArray audioArr)
         {
-            AudioCandidate best = null;
-            foreach (var aObj in audioArr.OfType<JObject>())
+            if (audioArr == null) return null;
+            var list = new List<(JObject obj, string fallbackCodec)>();
+            AppendDashAudioTokens(audioArr, "", list);
+            return PickBestAudioFromList(list, allowSurroundHiRes: false);
+        }
+
+        AudioCandidate PickBestDashAudio(JObject dash, out AudioCandidate fallbackAac)
+        {
+            fallbackAac = null;
+            if (dash == null) return null;
+
+            var standardList = new List<(JObject obj, string fallbackCodec)>();
+            AppendDashAudioTokens(dash["audio"], "", standardList);
+            var bestStandard = PickBestAudioFromList(standardList, allowSurroundHiRes: false);
+
+#if ABPLAYER_PICO
+            var allList = new List<(JObject obj, string fallbackCodec)>(standardList.Count + 4);
+            allList.AddRange(standardList);
+            if (dash["dolby"] is JObject dolbyObj)
+                AppendDashAudioTokens(dolbyObj["audio"], "ec-3", allList);
+            if (dash["flac"] is JObject flacObj)
+                AppendDashAudioTokens(flacObj["audio"], "fLaC", allList);
+
+            var best = PickBestAudioFromList(allList, allowSurroundHiRes: true);
+            if (best != null && (BilibiliMediaUrlRules.IsSurroundOrHiResAudio(best.Codecs, best.MimeType) || best.Channels > 2))
             {
+                if (bestStandard != null && (bestStandard.Urls == null || best.Urls == null ||
+                    bestStandard.Urls.Count == 0 || best.Urls.Count == 0 ||
+                    !string.Equals(bestStandard.Urls[0], best.Urls[0], StringComparison.Ordinal)))
+                {
+                    fallbackAac = bestStandard;
+                }
+            }
+            return best ?? bestStandard;
+#else
+            return bestStandard;
+#endif
+        }
+
+        AudioCandidate PickBestAudioFromList(List<(JObject obj, string fallbackCodec)> entries, bool allowSurroundHiRes)
+        {
+            AudioCandidate best = null;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var aObj = entries[i].obj;
                 var urls = CollectMediaUrls(aObj);
                 if (urls.Count == 0) continue;
                 string codecs = ((string)aObj["codecs"] ?? "").Trim();
+                if (codecs.Length == 0 && !string.IsNullOrEmpty(entries[i].fallbackCodec))
+                    codecs = entries[i].fallbackCodec;
                 string mime = ((string)aObj["mimeType"] ?? (string)aObj["mime_type"] ?? "audio/mp4").Trim();
                 long bw = (long?)aObj["bandwidth"] ?? 0L;
-                string cLow = codecs.ToLowerInvariant();
-                bool implicitMp4 = cLow.Length == 0 && mime.IndexOf("audio/mp4", StringComparison.OrdinalIgnoreCase) >= 0;
-#if ABPLAYER_PICO
-                // SpatialAudioProcessor accepts mono and stereo PCM only. A higher bitrate
-                // surround representation must not silently turn off the user's spatial mix.
                 var count = aObj["channelCount"] ?? aObj["channel_count"] ?? aObj["channels"];
                 int.TryParse(count?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int channels);
-                bool aac = cLow == "aac" || cLow == "mp4a" || cLow == "mp4a.40" ||
-                           (cLow.StartsWith("mp4a.40.", StringComparison.Ordinal) && cLow != "mp4a.40.34");
-                // Bilibili often omits channel counts. Keep the best such AAC and use
-                // multichannel only as a fallback when no DSP-compatible AAC is offered.
-                int preference = !aac && !implicitMp4 ? 0 : channels > 2 ? 1 :
-                    !aac ? 2 : channels == 1 ? 3 : channels == 2 ? 5 : 4;
-#else
-                int preference = cLow.StartsWith("mp4a", StringComparison.Ordinal) || implicitMp4 ? 1 : 0;
-#endif
+                int preference = BilibiliMediaUrlRules.RankDashAudioCandidate(codecs, mime, channels, allowSurroundHiRes);
+                if (preference < 0) continue;
+
                 var cand = new AudioCandidate
                 {
                     Urls = urls,
                     MimeType = string.IsNullOrEmpty(mime) ? "audio/mp4" : mime,
                     Codecs = codecs,
                     Bandwidth = bw,
+                    Channels = channels,
                     Preference = preference
                 };
                 if (best == null ||
@@ -1911,8 +2059,11 @@ namespace ABPlayer
 
         internal static bool BelowRequestedResolution(string preference, int width, int height)
         {
+            string p = (preference ?? "").Trim().ToLowerInvariant();
+            if (p.EndsWith("_hdr", StringComparison.Ordinal))
+                p = p.Substring(0, p.Length - 4);
             int edge = ResolutionEdge(width, height);
-            int min = preference switch
+            int min = p switch
             {
                 "8k" => 4000, "4k" => 2000, "2k" => 1400,
                 "1080p60" or "1080p" => 1000, "720p60" or "720p" => 700,
@@ -1934,9 +2085,21 @@ namespace ABPlayer
 #if ABPLAYER_PICO
             if (qn == 125 || qn == 129)
             {
-                // HDR does not imply 4K. Keep one entry per actual resolution/rate.
-                ClassifyQualityTier(0, width, height, fps, out key, out label, out rank);
-                label = (shortEdge > 0 ? label + " " : "") + "HDR 转 SDR";
+                // PICO Space Pro supports native 10-bit PQ/HLG HDR output. Give HDR tracks
+                // a distinct tier key per actual resolution/rate so they never collide with SDR.
+                if (shortEdge > 0)
+                {
+                    ClassifyQualityTier(0, width, height, fps, out key, out label, out rank);
+                    key += "_hdr";
+                    label += " HDR";
+                    rank += 15;
+                }
+                else
+                {
+                    key = "4k_hdr";
+                    label = "HDR";
+                    rank = 815;
+                }
                 return;
             }
 #endif
@@ -1994,6 +2157,16 @@ namespace ABPlayer
 
         static bool IsBetterWithinTier(DashCandidate candidate, DashCandidate current)
         {
+#if ABPLAYER_PICO
+            if (candidate.IsHdr && current.IsHdr)
+            {
+                if (candidate.Fps != current.Fps) return candidate.Fps > current.Fps;
+                // Prefer standard PQ/HLG HDR (qn=125) over HDR Vivid (qn=129) at equal fps.
+                if (candidate.Qn != current.Qn) return candidate.Qn == 125;
+                if (candidate.CodecPref != current.CodecPref) return candidate.CodecPref > current.CodecPref;
+                return candidate.Bandwidth > current.Bandwidth;
+            }
+#endif
             // Prefer SDR over HDR/DV inside the same tier (e.g. qn=120 over qn=125/129),
             // then higher Qn (e.g. 1080P+ qn=112 over 1080P qn=80), then codec pref, then bandwidth.
             bool candSdr = candidate.Qn != 125 && candidate.Qn != 126 && candidate.Qn != 129;
@@ -2010,6 +2183,10 @@ namespace ABPlayer
         static DashCandidate SelectPreferredTier(List<DashCandidate> orderedHighToLow, string preferredQuality)
         {
             string pref = (preferredQuality ?? "").Trim().ToLowerInvariant();
+#if ABPLAYER_PICO
+            bool forceSdr = MyVulkanSurfacePlugin.Instance != null &&
+                            MyVulkanSurfacePlugin.Instance.HdrPreference == HdrOutputPreference.ForceSdr;
+#endif
             if (pref.Length == 0 || pref == "auto")
             {
 #if !ABPLAYER_PICO
@@ -2024,6 +2201,15 @@ namespace ABPlayer
                 {
                     if (orderedHighToLow[i].TierRank <= 810)
                         return orderedHighToLow[i];
+                }
+#else
+                if (forceSdr)
+                {
+                    for (int i = 0; i < orderedHighToLow.Count; i++)
+                    {
+                        if (!orderedHighToLow[i].IsHdr)
+                            return orderedHighToLow[i];
+                    }
                 }
 #endif
                 return orderedHighToLow[0];
@@ -2041,16 +2227,30 @@ namespace ABPlayer
             // 2. Cap-based graceful match (e.g. "2k" -> highest <= 1440p; "4k" when guest -> highest available)
             int desiredRank = pref switch
             {
-                "8k" => 900,
 #if ABPLAYER_PICO
-                "4320p" => 900,
-#endif
+                "8k_hdr" => 915,
+                "8k" or "4320p" => forceSdr ? 900 : 915,
+                "4k_hdr" => 825,
+                "4k" or "2160p" => forceSdr ? 810 : 825,
+                "2k_hdr" => 765,
+                "2k" or "1440p" => forceSdr ? 750 : 765,
+                "1080p60_hdr" => 715,
+                "1080p60" => forceSdr ? 700 : 715,
+                "1080p_hdr" => 615,
+                "1080p" or "1080p+" => forceSdr ? 600 : 615,
+                "720p60_hdr" => 515,
+                "720p60" => forceSdr ? 500 : 515,
+                "720p_hdr" => 415,
+                "720p" => forceSdr ? 400 : 415,
+#else
+                "8k" => 900,
                 "4k" or "2160p" => 810,
                 "2k" or "1440p" => 750,
                 "1080p60" => 700,
                 "1080p" or "1080p+" => 600,
                 "720p60" => 500,
                 "720p" => 400,
+#endif
                 "480p" => 300,
                 "360p" => 200,
                 _ => 810

@@ -8,10 +8,16 @@
     <Compile Include="../../Assets/ABPlayer/Scripts/PlaybackDecision.cs" Link="PlaybackDecision.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/PicoPcVideo.cs" Link="PicoPcVideo.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/StereoAspect.cs" Link="StereoAspect.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/StereoAutoDetectRules.cs" Link="StereoAutoDetectRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/DualSubtitleRules.cs" Link="DualSubtitleRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/OfflineAsrRules.cs" Link="OfflineAsrRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/OfflineAsrModelStore.cs" Link="OfflineAsrModelStore.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/OfflineAsrCacheStore.cs" Link="OfflineAsrCacheStore.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/TaskPlaylistRules.cs" Link="TaskPlaylistRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/PhotoViewerRules.cs" Link="PhotoViewerRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/BilibiliSearchSuggestRules.cs" Link="BilibiliSearchSuggestRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/BilibiliMediaUrlRules.cs" Link="BilibiliMediaUrlRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/BilibiliCoverStore.cs" Link="BilibiliCoverStore.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/BilibiliStatsRules.cs" Link="BilibiliStatsRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/BilibiliWbiSigner.cs" Link="BilibiliWbiSigner.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/BilibiliAppFeedRules.cs" Link="BilibiliAppFeedRules.cs" />
@@ -25,17 +31,30 @@
     <Compile Include="../../Assets/ABPlayer/Scripts/MusicWorlds/BloomScore.cs" Link="BloomScore.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/MusicWorlds/MusicScore.cs" Link="MusicScore.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/RemoteMediaRules.cs" Link="RemoteMediaRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/SmbRules.cs" Link="SmbRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/WebDavXmlParser.cs" Link="WebDavXmlParser.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/CloudDriveRules.cs" Link="CloudDriveRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/CloudDriveBrowser.cs" Link="CloudDriveBrowser.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/EmbyRules.cs" Link="EmbyRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/PlaybackLoadingRules.cs" Link="PlaybackLoadingRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/EmbyChapterRules.cs" Link="EmbyChapterRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/DeviceFolderRules.cs" Link="DeviceFolderRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/ScreenCurvatureRules.cs" Link="ScreenCurvatureRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/VideoEnhanceRules.cs" Link="VideoEnhanceRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/PictureToneRules.cs" Link="PictureToneRules.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/BrowserBookmarkRules.cs" Link="BrowserBookmarkRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/ComicFavoriteRules.cs" Link="ComicFavoriteRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/Environments/ScenePackageDiscovery.cs" Link="ScenePackageDiscovery.cs" />
     <Compile Include="../../Assets/ABPlayerSceneKit/SceneFoveation.cs" Link="SceneFoveation.cs" />
     <Compile Include="../../Assets/ABPlayer/Scripts/SceneFoveationRules.cs" Link="SceneFoveationRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/PlaybackControlsRules.cs" Link="PlaybackControlsRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/PlaybackLoopBookmarkRules.cs" Link="PlaybackLoopBookmarkRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/PerVideoSettingsRules.cs" Link="PerVideoSettingsRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/ChromaKeyRules.cs" Link="ChromaKeyRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/RvmMattingRules.cs" Link="RvmMattingRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/WindowPassthroughRules.cs" Link="WindowPassthroughRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/SurroundAudioRules.cs" Link="SurroundAudioRules.cs" />
+    <Compile Include="../../Assets/ABPlayer/Scripts/HdrColorRules.cs" Link="HdrColorRules.cs" />
     <Compile Include="../../Assets/ABPlayerSceneKit/Director/DirectorScript.cs" Link="DirectorScript.cs" />
     <Compile Include="../../Assets/ABPlayerSceneKit/Director/StageDirector.cs" Link="StageDirector.cs" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />

@@ -23,9 +23,14 @@ namespace ABPlayer
 
         public const string BRIGHTNESS_PREFS_KEY = "ABPlayer.EnvironmentBrightness";
         public const float DEFAULT_BRIGHTNESS = 0.4f;
+#if ABPLAYER_PICO
+        public const float BrightnessModeTopBarWidth = 768f;
+        internal Button HaloButton { get; private set; }
+#else
         public const float BrightnessModeTopBarWidth = 600f;
+#endif
         public const float StandardTopBarWidth = 950f;
-        public const float BrightnessModeColliderWidth = .96f;
+        public const float BrightnessModeColliderWidth = BrightnessModeTopBarWidth * .0016f;
         public const float ExpandedColliderWidth = 1.8f;
 
         public event Action<bool> OnBrightnessModeChanged;
@@ -36,6 +41,7 @@ namespace ABPlayer
         private double saveAt = -1;
         private float pendingBrightness;
         private float _currentBrightness = DEFAULT_BRIGHTNESS;
+        private float _playbackLightLevel;
         private UnityEngine.UI.Button _immersiveRelightButton;
         private UnityEngine.UI.Button _featherModeButton;
         private TMP_Text _featherModeLabel;
@@ -43,7 +49,6 @@ namespace ABPlayer
         private TMP_Text _featherLink3DLabel;
         private TMP_Text _brightnessFeedbackLabel;
         private float _brightnessFeedbackUntil;
-        private bool _sliderLayoutAdjusted;
 
         public UnityEngine.UI.Button ImmersiveRelightButton => _immersiveRelightButton;
         public UnityEngine.UI.Button FeatherModeButton => _featherModeButton;
@@ -103,6 +108,13 @@ namespace ABPlayer
                 brightnessSlider.gameObject.SetActive(brightnessMode);
             if (backButton != null)
                 backButton.gameObject.SetActive(brightnessMode);
+#if ABPLAYER_PICO
+            if (HaloButton)
+            {
+                LayoutBrightnessControls();
+                CatalogWidgets.SetPillSelected(HaloButton, Relighted.GetImmersiveHaloMode());
+            }
+#endif
             if (_immersiveRelightButton != null)
             {
                 _immersiveRelightButton.gameObject.SetActive(brightnessMode);
@@ -221,12 +233,8 @@ namespace ABPlayer
             _currentBrightness = value;
             Relighted.SetExternalIntensity(value);
             bool immersive = Relighted.GetImmersiveRelightMode();
-            float visualLevel = immersive ? Mathf.Lerp(0.45f, 1f, Mathf.Clamp01(value)) : value;
-            SetBrightnessIconAlpha(visualLevel);
-            if (directionalLight != null)
-            {
-                directionalLight.intensity = maxLightIntensity * visualLevel;
-            }
+            _playbackLightLevel = immersive ? Mathf.Lerp(0.45f, 1f, Mathf.Clamp01(value)) : value;
+            SetBrightnessIconAlpha(_playbackLightLevel);
         }
 
         private void EnsureImmersiveRelightToggle()
@@ -236,56 +244,40 @@ namespace ABPlayer
             var parent = brightnessSlider.transform.parent;
             if (style == null || parent == null) return;
 
-            if (!_sliderLayoutAdjusted && brightnessSlider.transform is RectTransform sliderRt)
+            Button Control(string caption, Action action, bool selected)
             {
-                // BrightnessModeTopBarWidth = 600px (0.96m collider at 0.0016 scale); back button ends at -542px.
-                // Slider is 182px wide (455 * 0.4, spanning [-530, -348]), followed on the right by:
-                // "羽化:原版/外扩" ([-336, -234]), "羽化随3D" ([-226, -130]), and "沉浸染光" ([-122, -14]).
-                sliderRt.sizeDelta = new Vector2(455f, sliderRt.sizeDelta.y);
-                sliderRt.anchoredPosition = new Vector2(-439f, sliderRt.anchoredPosition.y);
-                _sliderLayoutAdjusted = true;
+                var button = CatalogWidgets.PillButton(parent, caption, action, style, selected, false, 14.5f);
+                button.gameObject.SetActive(brightnessMode);
+                return button;
             }
 
-            var featherBtn = ABPlayer.CatalogWidgets.PillButton(
-                parent, "羽化:原版", ToggleOutwardFeatherMode, style,
-                Relighted.GetOutwardFeatherMode(), false, 14.5f);
+            var featherBtn = Control("羽化:原版", ToggleOutwardFeatherMode, Relighted.GetOutwardFeatherMode());
             featherBtn.name = "羽化模式";
-            var featherRt = (RectTransform)featherBtn.transform;
-            featherRt.localScale = Vector3.one;
-            featherRt.anchorMin = featherRt.anchorMax = new Vector2(1f, 0.5f);
-            featherRt.pivot = new Vector2(1f, 0.5f);
-            featherRt.anchoredPosition = new Vector2(-234f, 0f);
-            featherRt.sizeDelta = new Vector2(102f, 36f);
             _featherModeLabel = featherBtn.GetComponentInChildren<TMP_Text>(true);
-            featherBtn.gameObject.SetActive(brightnessMode);
             _featherModeButton = featherBtn;
             RefreshFeatherModeVisual();
 
-            var link3DBtn = ABPlayer.CatalogWidgets.PillButton(
-                parent, "羽化随3D", ToggleFeatherLink3D, style,
-                Relighted.GetFeatherLink3D(), false, 14.5f);
+            var link3DBtn = Control("羽化随3D", ToggleFeatherLink3D, Relighted.GetFeatherLink3D());
             link3DBtn.name = "羽化联动3D";
-            var link3DRt = (RectTransform)link3DBtn.transform;
-            link3DRt.localScale = Vector3.one;
-            link3DRt.anchorMin = link3DRt.anchorMax = new Vector2(1f, 0.5f);
-            link3DRt.pivot = new Vector2(1f, 0.5f);
-            link3DRt.anchoredPosition = new Vector2(-130f, 0f);
-            link3DRt.sizeDelta = new Vector2(96f, 36f);
             _featherLink3DLabel = link3DBtn.GetComponentInChildren<TMP_Text>(true);
-            link3DBtn.gameObject.SetActive(brightnessMode);
             _featherLink3DButton = link3DBtn;
             RefreshFeatherLink3DVisual();
 
-            var btn = ABPlayer.CatalogWidgets.PillButton(
-                parent, "沉浸染光", ToggleImmersiveRelightMode, style,
-                Relighted.GetImmersiveRelightMode(), false, 14.5f);
-            btn.name = "沉浸染光";
+#if ABPLAYER_PICO
+            HaloButton = Control("银幕光晕", () =>
+            {
+                Haptics.Click();
+                Relighted.SetImmersiveHaloMode(!Relighted.GetImmersiveHaloMode());
+                CatalogWidgets.SetPillSelected(HaloButton, Relighted.GetImmersiveHaloMode());
+            }, Relighted.GetImmersiveHaloMode());
+            const string relightCaption = "环境染光";
+#else
+            const string relightCaption = "沉浸染光";
+#endif
+            var btn = Control(relightCaption, ToggleImmersiveRelightMode, Relighted.GetImmersiveRelightMode());
+            _immersiveRelightButton = btn;
+            LayoutBrightnessControls();
             var rt = (RectTransform)btn.transform;
-            rt.localScale = Vector3.one;
-            rt.anchorMin = rt.anchorMax = new Vector2(1f, 0.5f);
-            rt.pivot = new Vector2(1f, 0.5f);
-            rt.anchoredPosition = new Vector2(-14f, 0f);
-            rt.sizeDelta = new Vector2(108f, 36f);
 
             var label = btn.GetComponentInChildren<TMP_Text>(true);
             var relightTex = Resources.Load<Texture2D>("RelightIcon");
@@ -309,9 +301,43 @@ namespace ABPlayer
                     pill.BindIcon(iconImg);
             }
 
-            btn.gameObject.SetActive(brightnessMode);
-            _immersiveRelightButton = btn;
             RefreshImmersiveRelightVisual();
+        }
+
+        private void LayoutBrightnessControls()
+        {
+#if ABPLAYER_PICO
+            const float gap = 10f, height = 40f;
+            float right = 18f;
+            Place(_immersiveRelightButton, 116f);
+            // Photos have their own backdrop switch and must not change the video preference.
+            bool video = CatalogHomeView.Instance?.IsPhotoOpen != true;
+            HaloButton.gameObject.SetActive(brightnessMode && video);
+            if (video) Place(HaloButton, 100f);
+            Place(_featherLink3DButton, 100f);
+            Place(_featherModeButton, 112f);
+#else
+            const float gap = 8f, height = 36f;
+            float right = 14f;
+            Place(_immersiveRelightButton, 108f);
+            Place(_featherLink3DButton, 96f);
+            Place(_featherModeButton, 102f);
+#endif
+            // Keep 12 px between the authored back button, the scaled slider and the first pill.
+            float leftEdge = BrightnessModeTopBarWidth - 70f;
+            float rightEdge = right - gap + 12f;
+            var slider = (RectTransform)brightnessSlider.transform;
+            slider.sizeDelta = new Vector2((leftEdge - rightEdge) / slider.localScale.x, slider.sizeDelta.y);
+            slider.anchoredPosition = new Vector2(-(leftEdge + rightEdge) / 2, slider.anchoredPosition.y);
+
+            void Place(Button button, float width)
+            {
+                var rect = (RectTransform)button.transform;
+                rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(1f, .5f);
+                rect.anchoredPosition = new Vector2(-right, 0f);
+                rect.sizeDelta = new Vector2(width, height);
+                right += width + gap;
+            }
         }
 
         public void ToggleOutwardFeatherMode()
@@ -459,6 +485,10 @@ namespace ABPlayer
 
         private void Update()
         {
+            float catalogLight = DEFAULT_BRIGHTNESS * Relighted.GetBrowsingEnvironmentLight();
+            float intensity = maxLightIntensity * Mathf.Lerp(catalogLight, _playbackLightLevel, VirtualEnvironmentManager.PlaybackLightBlend);
+            if (directionalLight && !Mathf.Approximately(directionalLight.intensity, intensity))
+                directionalLight.intensity = intensity;
             if (saveAt >= 0 && Time.realtimeSinceStartupAsDouble >= saveAt) FlushBrightness();
             if (_brightnessFeedbackLabel != null && _brightnessFeedbackLabel.gameObject.activeSelf &&
                 Time.unscaledTime >= _brightnessFeedbackUntil)

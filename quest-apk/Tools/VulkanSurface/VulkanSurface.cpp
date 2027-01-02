@@ -3,8 +3,15 @@
 #include "VulkanFrames.h"
 #include <android/hardware_buffer_jni.h>
 #include <android/log.h>
+#ifdef __ANDROID__
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+#endif
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -76,18 +83,28 @@ FrameView published;
 JavaVM* vm;
 jclass playerClass;
 jmethodID releaseMethod;
+jmethodID importFailedMethod;
 
 // The Java producer keeps ImageReader, Image and HardwareBuffer alive by id
 // until this callback. Closing just the NDK reference cannot return an Image.
-void returnImage(int32_t id) {
+void callPlayerStaticInt(jmethodID method, int32_t id) {
+    if (!vm || !playerClass || !method) return;
     JNIEnv* env = nullptr;
     const auto status = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
     if (status == JNI_EDETACHED) {
         if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
     } else if (status != JNI_OK) return;
-    env->CallStaticVoidMethod(playerClass, releaseMethod, static_cast<jint>(id));
+    env->CallStaticVoidMethod(playerClass, method, static_cast<jint>(id));
     if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
     if (status == JNI_EDETACHED) vm->DetachCurrentThread();
+}
+
+void returnImage(int32_t id) {
+    callPlayerStaticInt(releaseMethod, id);
+}
+
+void notifyImportFailed(int32_t id) {
+    callPlayerStaticInt(importFailedMethod, id);
 }
 
 void drain(bool closingDevice) {
@@ -162,7 +179,7 @@ void UNITY_INTERFACE_API render(int event, void* data) {
     }
     auto view = frames->acquire(state.commandBuffer, input.buffer, input.id);
     AHardwareBuffer_release(input.buffer);
-    if (!view.texture) { returnImage(input.id); return; }
+    if (!view.texture) { notifyImportFailed(input.id); returnImage(input.id); return; }
     std::lock_guard<std::mutex> guard(mailbox);
     published = view;
 }
@@ -206,6 +223,8 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_abplayer_xr_PlayerAPI_SendHardwar
         auto local = env->GetObjectClass(player);
         if (!local) return JNI_FALSE;
         releaseMethod = env->GetStaticMethodID(local, "releaseSpecificResource", "(I)V");
+        importFailedMethod = env->GetStaticMethodID(local, "onNativeImportFailed", "(I)V");
+        if (env->ExceptionCheck()) env->ExceptionClear();
         if (releaseMethod && env->GetJavaVM(&vm) == JNI_OK)
             playerClass = static_cast<jclass>(env->NewGlobalRef(local));
         env->DeleteLocalRef(local);
@@ -223,4 +242,136 @@ extern "C" JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* unloading, void*) {
         env->DeleteGlobalRef(playerClass);
         playerClass = nullptr;
     }
+}
+
+#ifdef __ANDROID__
+namespace {
+std::once_flag eglOesOnce;
+PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC pfnGetNativeClientBuffer = nullptr;
+PFNEGLCREATEIMAGEKHRPROC pfnCreateImageKHR = nullptr;
+PFNEGLDESTROYIMAGEKHRPROC pfnDestroyImageKHR = nullptr;
+PFNGLEGLIMAGETARGETTEXTURE2DOESPROC pfnImageTargetTexture2DOES = nullptr;
+
+void initEglOesProcs() {
+    std::call_once(eglOesOnce, [] {
+        pfnGetNativeClientBuffer = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(
+            eglGetProcAddress("eglGetNativeClientBufferANDROID"));
+        pfnCreateImageKHR = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
+            eglGetProcAddress("eglCreateImageKHR"));
+        pfnDestroyImageKHR = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+            eglGetProcAddress("eglDestroyImageKHR"));
+        pfnImageTargetTexture2DOES = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+            eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+    });
+}
+} // namespace
+#endif
+
+extern "C" JNIEXPORT jlong JNICALL Java_com_abplayer_xr_PlayerAPI_BindHardwareBufferToOesTexture(
+    JNIEnv* env, jclass, jobject hardwareBuffer, jint oesTexId) {
+    if (!hardwareBuffer || oesTexId <= 0) return 0;
+    auto* buffer = AHardwareBuffer_fromHardwareBuffer(env, hardwareBuffer);
+    if (!buffer) return 0;
+#ifdef __ANDROID__
+    initEglOesProcs();
+    if (!pfnGetNativeClientBuffer || !pfnCreateImageKHR || !pfnDestroyImageKHR || !pfnImageTargetTexture2DOES) {
+        return 0;
+    }
+    EGLDisplay dpy = eglGetCurrentDisplay();
+    if (dpy == EGL_NO_DISPLAY) return 0;
+    EGLClientBuffer clientBuf = pfnGetNativeClientBuffer(buffer);
+    if (!clientBuf) return 0;
+    while (glGetError() != GL_NO_ERROR) {}
+    const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+    EGLImageKHR image = pfnCreateImageKHR(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, clientBuf, attrs);
+    if (image == EGL_NO_IMAGE_KHR) return 0;
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, static_cast<GLuint>(oesTexId));
+    pfnImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, static_cast<GLeglImageOES>(image));
+    if (glGetError() != GL_NO_ERROR) {
+        pfnDestroyImageKHR(dpy, image);
+        return 0;
+    }
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(image));
+#else
+    AHardwareBuffer_Desc desc{};
+    AHardwareBuffer_describe(buffer, &desc);
+    if (desc.width == 0 || desc.height == 0) return 0;
+    AHardwareBuffer_acquire(buffer);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(buffer));
+#endif
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_abplayer_xr_PlayerAPI_DestroyHardwareBufferEglImage(
+    JNIEnv*, jclass, jlong imageHandle) {
+    if (imageHandle == 0) return;
+#ifdef __ANDROID__
+    initEglOesProcs();
+    EGLDisplay dpy = eglGetCurrentDisplay();
+    if (dpy != EGL_NO_DISPLAY && pfnDestroyImageKHR) {
+        pfnDestroyImageKHR(dpy, reinterpret_cast<EGLImageKHR>(static_cast<uintptr_t>(imageHandle)));
+    }
+#else
+    auto* buffer = reinterpret_cast<AHardwareBuffer*>(static_cast<uintptr_t>(imageHandle));
+    AHardwareBuffer_release(buffer);
+#endif
+}
+
+#ifdef __ANDROID__
+namespace {
+bool hasEglExtensionToken(const char* extList, const char* token) {
+    if (!extList || !token || !*token) return false;
+    const size_t len = std::strlen(token);
+    const char* p = extList;
+    while (*p) {
+        while (*p == ' ') ++p;
+        const char* start = p;
+        while (*p && *p != ' ') ++p;
+        if (static_cast<size_t>(p - start) == len && std::memcmp(start, token, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+#endif
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_abplayer_xr_PlayerAPI_CreateNoConfigEglContext(
+    JNIEnv*, jclass, jlong displayHandle, jlong pbufferHandle, jint clientVersion) {
+    if (displayHandle == 0 || pbufferHandle == 0 || clientVersion < 2) return JNI_FALSE;
+#ifdef __ANDROID__
+    EGLDisplay dpy = reinterpret_cast<EGLDisplay>(static_cast<uintptr_t>(displayHandle));
+    EGLSurface surf = reinterpret_cast<EGLSurface>(static_cast<uintptr_t>(pbufferHandle));
+    if (dpy == EGL_NO_DISPLAY || surf == EGL_NO_SURFACE) return JNI_FALSE;
+    const char* exts = eglQueryString(dpy, EGL_EXTENSIONS);
+    if (!hasEglExtensionToken(exts, "EGL_KHR_no_config_context")) return JNI_FALSE;
+    const EGLint attrs[] = {EGL_CONTEXT_CLIENT_VERSION, static_cast<EGLint>(clientVersion), EGL_NONE};
+    EGLContext ctx = eglCreateContext(dpy, static_cast<EGLConfig>(nullptr), EGL_NO_CONTEXT, attrs);
+    if (ctx == EGL_NO_CONTEXT) return JNI_FALSE;
+    if (!eglMakeCurrent(dpy, surf, surf, ctx)) {
+        eglDestroyContext(dpy, ctx);
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+#else
+    (void)displayHandle;
+    (void)pbufferHandle;
+    (void)clientVersion;
+    return JNI_FALSE;
+#endif
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_abplayer_xr_PlayerAPI_DestroyCurrentEglContext(
+    JNIEnv*, jclass, jlong displayHandle) {
+    if (displayHandle == 0) return;
+#ifdef __ANDROID__
+    EGLDisplay dpy = reinterpret_cast<EGLDisplay>(static_cast<uintptr_t>(displayHandle));
+    if (dpy == EGL_NO_DISPLAY) return;
+    EGLContext ctx = eglGetCurrentContext();
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (ctx != EGL_NO_CONTEXT) {
+        eglDestroyContext(dpy, ctx);
+    }
+#else
+    (void)displayHandle;
+#endif
 }

@@ -22,7 +22,7 @@ float4 picoProject(float3 positionWS)
         float2 p = (origin.xy-ray.xy*(origin.z/ray.z)) * _ABPScale;
         w = picoWeights(p,d,edge);
     }
-    float v = w.x*_ABPStyle.w;
+    float v = _ABPTransport.w > .5 ? 0 : w.x*_ABPStyle.w;
     float g = w.y*_ABPStyle.w;
     bool mesh = _ABPTransport.z > .5;
     if (v >= .99999 && g < .00001)

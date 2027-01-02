@@ -44,10 +44,15 @@ namespace ABPlayer
 
         bool PreferPicoPanoramaMesh()
         {
-            // B3110 accepts and swaps the Equirect underlay even when only the
-            // transport bar is visible. Composite into the eye pass on this model.
+            if (PreferNativeEquirectForHdr())
+            {
+                Debug.Log("[PICO video] Panorama output native Equirect (10-bit HDR)");
+                return false;
+            }
+            // B3110 can hide the Equirect underlay. OS 5 can ignore its image-layout flip.
+            // Keep the user's explicit route and use the eye pass by default on both.
             bool useMesh = IsPicoEmulator() || picoPreferPanoramaMesh ||
-                PlayerPrefs.GetInt("ABPlayer.Pico.PanoramaMesh", IsSwan ? 1 : 0) != 0;
+                PlayerPrefs.GetInt("ABPlayer.Pico.PanoramaMesh", IsSwan || PicoDevice.IsFourSeries ? 1 : 0) != 0;
             Debug.Log("[PICO video] Panorama output " + (useMesh ? "Vulkan AHB" : "native Equirect"));
             return useMesh;
         }
@@ -78,6 +83,7 @@ namespace ABPlayer
                 if (CallPlayerApi("RoutePicoPanorama", panoVersion))
                 {
                     panoSurfaceRouted = true;
+                    SyncConfirmedPicoHdrDecision();
                     return;
                 }
             }
@@ -97,6 +103,7 @@ namespace ABPlayer
             panoFrameReady = nativeSessionConfirmed = HasFrame = true;
             RefreshNativePlaybackState();
             SyncPicoPanorama();
+            SyncConfirmedPicoHdrDecision();
             picoPanorama.enabled = true;
             Debug.Log($"[PICO video] Vulkan panorama v={panoVersion} {nativeTexture.width}x{nativeTexture.height} {Projection} layout={StereoLayout}");
             panoFade.Play(this, panoOverlayFadeInDuration, t => picoPanoramaAlpha = t);
@@ -107,6 +114,41 @@ namespace ABPlayer
             picoPanorama.transform.SetPositionAndRotation(PanoramaEyePosition, panoOrientation);
             picoPanoramaMaterial.SetVector("_ProjectionParamsPano",
                 new Vector4(Projection == VideoProjection.Equirect360 ? 1f : 0f, StereoLayout, 1f / PanoZoom - 1f, PanoDisparity));
+            picoPanoramaMaterial.SetVector("_PanoExtra",
+                new Vector4(PanoVerticalOffset, StereoEyesSwapped ? 1f : 0f, 0f, 0f));
+            bool chromaActive = IsChromaKeyActive;
+            bool rvmActive = !chromaActive && picoFrameDv5Mode < 0 && IsRvmMattingActive && Projection == VideoProjection.Equirect180;
+            if (chromaActive)
+            {
+                picoPanoramaMaterial.EnableKeyword("ABPLAYER_PANO_CHROMA");
+                picoPanoramaMaterial.DisableKeyword("ABPLAYER_PANO_RVM");
+                picoPanoramaMaterial.SetFloat("_ChromaKeyMode", (float)ChromaKey.Mode);
+                picoPanoramaMaterial.SetVector("_ChromaKeyParams",
+                    new Vector4(ChromaKey.Tolerance, ChromaKey.Smoothness, ChromaKey.SpillSuppression, 0f));
+            }
+            else if (rvmActive)
+            {
+                picoPanoramaMaterial.DisableKeyword("ABPLAYER_PANO_CHROMA");
+                picoPanoramaMaterial.EnableKeyword("ABPLAYER_PANO_RVM");
+                float mix = StepRvmPanoramaVisualMix();
+                picoPanoramaMaterial.SetVector("_RvmParams",
+                    new Vector4(RvmMatting.Threshold, RvmMatting.EdgeSoftness, RvmMatting.ForegroundBoost, mix));
+            }
+            else
+            {
+                picoPanoramaMaterial.DisableKeyword("ABPLAYER_PANO_CHROMA");
+                picoPanoramaMaterial.DisableKeyword("ABPLAYER_PANO_RVM");
+            }
+            if (picoFrameDv5Mode >= 0)
+            {
+                picoPanoramaMaterial.EnableKeyword("ABPLAYER_ENABLE_DV5");
+                picoPanoramaMaterial.SetFloat("_Dv5OutputHdr", 0f);
+                picoPanoramaMaterial.SetFloat("_Dv5InputMode", (float)picoFrameDv5Mode);
+            }
+            else
+            {
+                picoPanoramaMaterial.DisableKeyword("ABPLAYER_ENABLE_DV5");
+            }
             picoPanoramaMaterial.SetVector("_VideoToneGain", toneGain);
             picoPanoramaMaterial.SetVector("_VideoToneOffset", toneOffset);
             picoPanoramaMaterial.SetFloat("_VideoSaturation", toneSaturation);

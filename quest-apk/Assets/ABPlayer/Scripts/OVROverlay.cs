@@ -5,6 +5,7 @@ using ByteDance.PICO.XR;
 using UnityEngine;
 
 // ABPlayer's UI/cursor/subtitle quad adapter. Video owns its own external surface.
+[DefaultExecutionOrder(115)]
 public sealed class OVROverlay : MonoBehaviour
 {
     public enum OverlayType { None = 0, Underlay = 1, Overlay = 2 }
@@ -28,7 +29,7 @@ public sealed class OVROverlay : MonoBehaviour
     private bool warned, submitted, failed, autoPresentHooked, reportedAutoPresent;
     private static bool qualitySupersamplingAllowed = true;
     private static bool qualitySharpeningAllowed = true;
-    private int lastSubmission = -1, lastRenderCallback = -1;
+    private int lastSubmission = -1, lastRenderCallback = -1, lateUpdatedFrame = -1;
     private int result;
 #if DEVELOPMENT_BUILD
     internal int ReplayFrame { get; private set; } = -1;
@@ -70,6 +71,7 @@ public sealed class OVROverlay : MonoBehaviour
     private void OnDisable()
     {
         SyncAutoPresentHooks(false);
+        lateUpdatedFrame = -1;
         submitted = false;
         if (layer) layer.enabled = false;
     }
@@ -98,18 +100,23 @@ public sealed class OVROverlay : MonoBehaviour
         }
     }
 
-    [BeforeRenderOrder(150)]
-    private void AutoBeforeRender() => AutoPreRender(Camera.main);
+    [BeforeRenderOrder(175)]
+    private void AutoBeforeRender()
+    {
+        if (lateUpdatedFrame != Time.frameCount) return;
+        AutoPreRender(Camera.main);
+    }
 
     private void AutoPreRender(Camera cam)
     {
-        if (!autoPresent || !cam || cam != Camera.main) return;
+        if (!autoPresent || !cam || cam != Camera.main || lateUpdatedFrame != Time.frameCount) return;
         lastRenderCallback = Time.frameCount;
         Present(cam);
     }
 
     private void LateUpdate()
     {
+        lateUpdatedFrame = Time.frameCount;
         if (!autoPresent) return;
         if (!autoPresentHooked && isActiveAndEnabled && Application.platform == RuntimePlatform.Android)
             SyncAutoPresentHooks(true);

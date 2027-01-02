@@ -109,7 +109,7 @@ namespace ABPlayer
 
 #endif
 
-        void BindMesh(Material mat)
+        void BindMesh(Material mat, bool occlude = false)
         {
             if (meshVideo != mat)
             {
@@ -125,8 +125,9 @@ namespace ABPlayer
             if (!mat) return;
             // The backdrop stores the final straight-alpha coverage, so the
             // foreground contributes only the complementary RGB fraction.
-            mat.SetFloat("_SrcBlendAlpha",(float)BlendMode.Zero);
-            mat.SetFloat("_DstBlendAlpha",(float)BlendMode.One);
+            // Occluded pixels never run the video fragment, so only the visible mesh can write its alpha.
+            mat.SetFloat("_SrcBlendAlpha",(float)(occlude ? BlendMode.One : BlendMode.Zero));
+            mat.SetFloat("_DstBlendAlpha",(float)(occlude ? BlendMode.OneMinusSrcAlpha : BlendMode.One));
             if (mat.HasProperty("_PremultiplyAlpha"))
             {
                 mat.SetFloat("_SrcBlend",(float)BlendMode.SrcAlpha);
@@ -151,7 +152,8 @@ namespace ABPlayer
             SyncedRgb = syncedRgb;
             buffer = syncedRgb ? (int)(seq & int.MaxValue) : player.NativeBuffersThisSelection;
             int format = syncedRgb ? 0 : player.VideoTextureLayout;
-            BindMesh(mesh);
+            bool occlude = mesh && EnvironmentScreenHole.RoomForeground;
+            BindMesh(mesh, occlude);
             bool feather = Relighted.IsVideoFeatherEnabled();
             bool outward = feather && Relighted.GetOutwardFeatherMode();
             float crop = native && (feather || player.StereoLayout != 0) && !(format != 0 && player.NativeEyeFlatten>=1f)
@@ -163,7 +165,7 @@ namespace ABPlayer
             var glow = Relighted.GetSptialVideoGlowingMaterial();
             Shader.SetGlobalVector("_ABPFocus",new Vector4(glow ? glow.GetFloat("_Immersive") : 0,
                 glow ? glow.GetFloat("_SliderValue") : .61146724f,0,0));
-            Shader.SetGlobalVector("_ABPTransport",new Vector4(ambient,0,native ? 0:1,0));
+            Shader.SetGlobalVector("_ABPTransport",new Vector4(ambient,0,native ? 0:1,occlude ? 1:0));
             Shader.SetGlobalTexture("_ABPPerimeter",scene.filteredsmooth32Texture);
             composite.SetVector("_ABPOrigin",screen.position);
             composite.SetVector("_ABPRight",screen.right);

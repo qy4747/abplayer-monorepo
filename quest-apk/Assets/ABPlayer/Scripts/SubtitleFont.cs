@@ -1,11 +1,36 @@
 using System.Collections.Generic;
 using TMPro;
 using UnityEngine;
+using UnityEngine.TextCore.LowLevel;
 
 namespace ABPlayer
 {
     public sealed class SubtitleFont : ScriptableObject
     {
+        sealed class EmptyFontAssetWarningFilter : ILogHandler
+        {
+            readonly ILogHandler inner;
+
+            public EmptyFontAssetWarningFilter(ILogHandler inner) => this.inner = inner;
+
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                // TMP_FontAsset.CreateFontAsset(string, ...) invokes CreateFontAssetInstance(null, ...)
+                // before assigning m_SourceFontFilePath, emitting a premature warning for "[]" on every
+                // valid OS font path (e.g. NotoSansCJK-Regular.ttc and NotoSansSymbols-Regular-Subsetted*.ttf
+                // on PICO Android 16) when TMP_Settings.warningsDisabled is enabled.
+                if (logType == LogType.Warning)
+                {
+                    string msg = args is { Length: > 0 } && format == "{0}" ? args[0] as string : format;
+                    if (msg == "Unable to load font face for [] font asset.")
+                        return;
+                }
+                inner?.LogFormat(logType, context, format, args);
+            }
+
+            public void LogException(System.Exception exception, Object context) =>
+                inner?.LogException(exception, context);
+        }
         public Font source;
         public Font traditionalChinese;
         public Font korean;
@@ -15,6 +40,43 @@ namespace ABPlayer
         static readonly Dictionary<TMP_FontAsset, TMP_FontAsset> loungeFaces = new();
         static TMP_FontAsset loungeFallback;
         static List<TMP_FontAsset> authoredFallbacks;
+
+#if ABPLAYER_PICO
+        static TMP_FontAsset catalogExtension;
+
+        // TMP otherwise rasterizes one missing glyph at a time inside the first canvas draw.
+        internal static void PrepareCatalogGlyphs(List<CatalogMedia> items, int first, int end, int keepStart, int keepEnd)
+        {
+            if (!catalogExtension || authoredFallbacks == null || authoredFallbacks.Count != 1) return;
+            var baked = authoredFallbacks[0];
+            if (!baked) return;
+            System.Text.StringBuilder missing = null;
+            for (int i = first; i < end && i < items.Count; i++)
+            {
+                if (i >= keepStart && i < keepEnd) continue;
+                Collect(items[i].Title);
+                Collect(items[i].Author);
+            }
+            if (missing == null) return;
+#if ABPLAYER_FIELD_DEBUG
+            using var stage = new FieldDebug.PicoFieldTrace.Stage("catalog.glyphs", always: true);
+#endif
+            catalogExtension.TryAddCharacters(missing.ToString());
+
+            void Collect(string text)
+            {
+                if (string.IsNullOrEmpty(text)) return;
+                // Bound work on long titles. Normal TMP fallback still handles the rest of the text.
+                for (int j = 0; j < text.Length && j < 128; j++)
+                {
+                    if (missing?.Length >= 256) break;
+                    char c = text[j];
+                    if (c < '\u4e00' || c > '\u9fff' || baked.HasCharacter(c) || catalogExtension.HasCharacter(c)) continue;
+                    (missing ??= new System.Text.StringBuilder(128)).Append(c);
+                }
+            }
+        }
+#endif
 
         // Keep the card's original Latin and 64pt CJK faces ahead of the extra baked glyphs.
         internal static TMP_FontAsset ForLoungeList(TMP_FontAsset original)
@@ -71,8 +133,12 @@ namespace ABPlayer
             foreach (var face in new[] { primaryFace, config.source != primaryFace ? config.source : null })
             {
                 if (!face || runtime.Exists(f => f && f.sourceFontFile == face)) continue;
-                AddFace(TMP_FontAsset.CreateFontAsset(face, 64, 8,
-                    UnityEngine.TextCore.LowLevel.GlyphRenderMode.SDFAA, 1024, 1024, AtlasPopulationMode.Dynamic, true), face.name);
+                var extension = TMP_FontAsset.CreateFontAsset(face, 64, 8,
+                    UnityEngine.TextCore.LowLevel.GlyphRenderMode.SDFAA, 1024, 1024, AtlasPopulationMode.Dynamic, true);
+                AddFace(extension, face.name);
+#if ABPLAYER_PICO
+                if (face == primaryFace) catalogExtension = extension;
+#endif
             }
             if (Application.platform == RuntimePlatform.Android)
             {
@@ -89,10 +155,7 @@ namespace ABPlayer
 
             void AddSystemFont(string file, int index = 0)
             {
-                string path = "/system/fonts/" + file;
-                if (System.IO.File.Exists(path))
-                    AddFace(TMP_FontAsset.CreateFontAsset(path, index, 64, 8,
-                        UnityEngine.TextCore.LowLevel.GlyphRenderMode.SDFAA, 1024, 1024), file);
+                AddFace(TryCreateSystemFontAsset("/system/fonts/" + file, file, index), file);
             }
 
             void AddFace(TMP_FontAsset extension, string name)
@@ -116,19 +179,131 @@ namespace ABPlayer
             }
         }
 
+        internal static TMP_FontAsset TryCreateSystemFontAsset(string path, string name, int index = 0)
+        {
+            if (string.IsNullOrEmpty(path) || index < 0) return null;
+            try
+            {
+                var info = new System.IO.FileInfo(path);
+                if (!info.Exists || info.Length <= 0) return null;
+                if (FontEngine.LoadFontFace(path, 64, index) != FontEngineError.Success)
+                    return null;
+                if (FontEngine.GetFaceInfo().pointSize <= 0)
+                    return null;
+            }
+            catch (System.Exception)
+            {
+                return null;
+            }
+
+            var logger = Debug.unityLogger;
+            var previousHandler = logger.logHandler;
+            TMP_FontAsset asset = null;
+            try
+            {
+                logger.logHandler = new EmptyFontAssetWarningFilter(previousHandler);
+                asset = TMP_FontAsset.CreateFontAsset(
+                    path, index, 64, 8, GlyphRenderMode.SDFAA, 1024, 1024);
+            }
+            catch (System.Exception)
+            {
+                if (asset) DestroyTemp(asset);
+                return null;
+            }
+            finally
+            {
+                logger.logHandler = previousHandler;
+            }
+
+            if (!asset) return null;
+
+            asset.name = name + " (runtime)";
+            bool faceFailed = false;
+            void OnLog(string condition, string stackTrace, LogType type)
+            {
+                if (type is LogType.Warning or LogType.Error or LogType.Exception &&
+                    condition != null && condition.Contains("Unable to load font face"))
+                    faceFailed = true;
+            }
+            Application.logMessageReceived += OnLog;
+            try
+            {
+                asset.ReadFontAssetDefinition();
+            }
+            catch (System.Exception)
+            {
+                faceFailed = true;
+            }
+            finally
+            {
+                Application.logMessageReceived -= OnLog;
+            }
+
+            if (faceFailed || asset.faceInfo.pointSize <= 0)
+            {
+                DestroyTemp(asset);
+                return null;
+            }
+            return asset;
+        }
+
 #if UNITY_EDITOR
         public static void CheckCatalogFallback()
         {
             var root = new GameObject("Catalog glyph check", typeof(Canvas), typeof(UnityEngine.UI.RectMask2D));
+            TMP_FontAsset osTtf = null;
+            TMP_FontAsset osTtc = null;
             try
             {
+                int fontFaceWarnings = 0;
+                void CountFontFaceWarnings(string condition, string stackTrace, LogType type)
+                {
+                    if (condition != null && condition.Contains("Unable to load font face"))
+                        fontFaceWarnings++;
+                }
+                Application.logMessageReceived += CountFontFaceWarnings;
+                try
+                {
+                    if (TryCreateSystemFontAsset("C:/Windows/Fonts/__missing_abp_font__.ttf", "missing", 0) != null)
+                        throw new System.InvalidOperationException("Missing OS font path was not filtered");
+                    if (System.IO.File.Exists("C:/Windows/Fonts/arial.ttf"))
+                    {
+                        if (TryCreateSystemFontAsset("C:/Windows/Fonts/arial.ttf", "arial.ttf", 99) != null)
+                            throw new System.InvalidOperationException("Out-of-range OS font face index was not filtered");
+                        osTtf = TryCreateSystemFontAsset("C:/Windows/Fonts/arial.ttf", "arial.ttf", 0);
+                        if (!osTtf || !osTtf.HasCharacter('A', false, true))
+                            throw new System.InvalidOperationException("Valid OS TTF fallback failed dynamic glyph lookup");
+                    }
+                    if (System.IO.File.Exists("C:/Windows/Fonts/msyh.ttc"))
+                    {
+                        osTtc = TryCreateSystemFontAsset("C:/Windows/Fonts/msyh.ttc", "msyh.ttc", 1);
+                        if (!osTtc || !osTtc.HasCharacter('中', false, true))
+                            throw new System.InvalidOperationException("Valid OS TTC face fallback failed dynamic glyph lookup");
+                    }
+                }
+                finally
+                {
+                    Application.logMessageReceived -= CountFontFaceWarnings;
+                }
+                if (fontFaceWarnings != 0)
+                    throw new System.InvalidOperationException($"Unexpected font face load warnings ({fontFaceWarnings})");
+
                 Install();
+#if ABPLAYER_PICO
+                var cards = new List<CatalogMedia> {
+                    new() { Title = "湖" }, new() { Title = "设置暴雪", Author = "石桥" }, new() { Title = "溪" }
+                };
+                PrepareCatalogGlyphs(cards, 0, 2, 0, 1);
+                if (!catalogExtension || !catalogExtension.HasCharacters("暴雪石桥") ||
+                    catalogExtension.HasCharacter('设') || catalogExtension.HasCharacter('湖') || catalogExtension.HasCharacter('溪'))
+                    throw new System.InvalidOperationException("PICO catalog must batch only missing title and author glyphs entering the grid");
+#endif
                 root.GetComponent<Canvas>().renderMode = RenderMode.WorldSpace;
                 var label = Instantiate(CatalogAppearance.Active.cardTemplate.Title, root.transform, false);
                 CatalogCard.ConfigureLabel(label);
                 label.overflowMode = TextOverflowModes.Overflow;
                 label.gameObject.SetActive(true);
-                const string sample = "A暴雪粉丝融宗爽帅鸣潮宵";
+                const string sample = "A暴雪粉丝融宗爽帅鸣潮宵上章下章教育";
                 label.canvasRenderer.cull = true;
                 label.text = sample;
                 label.ForceMeshUpdate();
@@ -148,6 +323,8 @@ namespace ABPlayer
             }
             finally
             {
+                DestroyTemp(osTtf);
+                DestroyTemp(osTtc);
                 DestroyImmediate(root);
                 Restore();
             }
@@ -162,6 +339,9 @@ namespace ABPlayer
 
         static void Restore()
         {
+#if ABPLAYER_PICO
+            catalogExtension = null;
+#endif
             Application.quitting -= Restore;
             if (authoredFallbacks != null)
             {

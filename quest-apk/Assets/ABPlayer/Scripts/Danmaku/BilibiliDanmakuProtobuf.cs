@@ -25,6 +25,7 @@ namespace ABPlayer
         public long Ctime;
         public int Weight;
         public int Pool;
+        internal DanmakuReaction? CachedMood;
 
         public bool IsScroll => Mode == 1 || Mode == 2 || Mode == 3;
         public bool IsBottom => Mode == 4;

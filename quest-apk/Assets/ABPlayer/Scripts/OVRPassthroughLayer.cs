@@ -68,7 +68,8 @@ public sealed class OVRPassthroughLayer : MonoBehaviour
                 LoungeMusicStage.SuppressesPassthrough ||
                 (VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible &&
                  !VirtualEnvironmentManager.KeepPassthroughVisible)));
-        if (hidden || VirtualEnvironmentManager.RequiresUnderlayHolePunch || FixedVenueAdapter.IsSeated)
+        if (hidden || VirtualEnvironmentManager.RequiresUnderlayHolePunch || FixedVenueAdapter.IsSeated ||
+            (player && player.IsPortraitPassthroughActive))
         {
             if (Light.Active || RoomMask != Color.clear) ResetMask();
             return;
