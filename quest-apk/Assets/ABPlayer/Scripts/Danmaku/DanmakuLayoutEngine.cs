@@ -16,13 +16,16 @@ namespace ABPlayer
         public readonly float Hype;
         public readonly float Tension;
         public readonly float RawPerSec;
+        public readonly DanmakuReaction Mood;
 
-        public DanmakuCrowdPulse(float density, float hype, float tension, float rawPerSec)
+        public DanmakuCrowdPulse(float density, float hype, float tension, float rawPerSec,
+            DanmakuReaction mood = DanmakuReaction.Speech)
         {
             Density = density;
             Hype = hype;
             Tension = tension;
             RawPerSec = rawPerSec;
+            Mood = mood;
         }
     }
 
@@ -926,26 +929,35 @@ namespace ABPlayer
             pool.Push(a);
         }
 
-        // Zero-allocation crowd surge & mood probe over the sorted timeline for
-        // audio-visual-danmaku tri-source cue fusion (e.g. InkFrame).
-        public DanmakuCrowdPulse SampleCrowdPulse(long ptsMs)
+        bool AcceptMood(DanmakuItem item) => item.Weight >= minWeight &&
+            (!item.IsTop || allowTop) && (!item.IsBottom || allowBottom);
+
+        // Sample the sorted timeline independently of lane collisions.
+        public DanmakuCrowdPulse SampleCrowdPulse(long ptsMs, bool followPlayback = false)
         {
             if (timeline.Count == 0 || ptsMs < 0L)
                 return default;
-            int winStartMs = (int)Math.Max(0L, ptsMs - 1200L);
-            int winEndMs = (int)Math.Min(int.MaxValue, ptsMs + 800L);
+            // InkFrame anticipates a cut. Concert lights and ink washes follow the actual comment.
+            int winStartMs = (int)Math.Max(0L, ptsMs - (followPlayback ? 2000L : 1200L));
+            int winEndMs = (int)Math.Min(int.MaxValue-1, ptsMs + (followPlayback ? 0L : 800L));
             int lo = LowerBound(winStartMs);
             int total = 0, hype = 0, tension = 0;
             const int maxScan = 64;
+            if (followPlayback) lo = Math.Max(lo, LowerBound(winEndMs+1)-maxScan);
+            Span<int> votes = stackalloc int[6];
+            votes.Clear();
+            var dominant = DanmakuReaction.Speech;
             for (int i = lo; i < timeline.Count && total < maxScan; i++)
             {
                 var item = timeline[i];
                 if (item.ProgressMs > winEndMs) break;
-                if (item.Weight < minWeight) continue;
+                if (!AcceptMood(item)) continue;
                 total++;
-                var mood = DanmakuKeywords.Classify(item.Content);
+                var mood = item.CachedMood ??= DanmakuKeywords.Classify(item.Content);
                 if (mood == DanmakuReaction.Cheer || mood == DanmakuReaction.Surprise) hype++;
                 else if (mood == DanmakuReaction.Tension) tension++;
+                if (mood != DanmakuReaction.Speech && ++votes[(int)mood] >= votes[(int)dominant])
+                    dominant = mood;
             }
             if (total == 0) return default;
 
@@ -955,15 +967,24 @@ namespace ABPlayer
             float baselinePerSec = 0f;
             if (baseEndMs > baseStartMs)
             {
-                int baseCount = LowerBound(baseEndMs) - LowerBound(baseStartMs);
+                int start = LowerBound(baseStartMs), end = LowerBound(baseEndMs);
+                int baseCount = end-start;
+                if (followPlayback && (minWeight > 0 || !allowTop || !allowBottom))
+                {
+                    baseCount = 0;
+                    for (int i=end-1; i>=start && i>=end-512; --i)
+                        if (AcceptMood(timeline[i])) baseCount++;
+                }
                 baselinePerSec = Mathf.Max(0f, baseCount) / ((baseEndMs - baseStartMs) * 0.001f);
             }
             float curPerSec = total * 0.5f; // 2.0 s window
             float surge = curPerSec / Mathf.Max(1.5f, baselinePerSec);
             float density = Mathf.Clamp01((surge - 1.35f) / 2.65f) * Mathf.Clamp01(total / 4f);
             float hypeScore = Mathf.Clamp01(hype / 3.0f) * Mathf.Clamp01(0.45f + 0.55f * density);
+            if (followPlayback)
+                hypeScore = Mathf.Clamp01(hype * (.38f + .10f*density));
             float tensionScore = Mathf.Clamp01(tension / 2.5f);
-            return new DanmakuCrowdPulse(density, hypeScore, tensionScore, curPerSec);
+            return new DanmakuCrowdPulse(density, hypeScore, tensionScore, curPerSec, dominant);
         }
 
         int LowerBound(int targetMs)

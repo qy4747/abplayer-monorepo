@@ -43,6 +43,16 @@ final class FilmDynamicsTest {
         for (boolean floats : new boolean[] {false,true}) {
             FilmDynamics meter = new FilmDynamics();
             FilmDynamics spare = new FilmDynamics();
+            FilmDynamics level = new FilmDynamics();
+            tone(level, 900, .04, 45, floats);
+            long quiet = level.pollScene(now);
+            tone(level, 900, .2, 45, floats);
+            long loud = level.pollScene(now);
+            if ((quiet >>> 32) == 0 || loud >>> 32 <= quiet >>> 32 || (int)loud != level.poll(now))
+                throw new AssertionError("scene level or event packing");
+            if (level.pollScene(now + 400_000_000L) != 0) throw new AssertionError("stale scene level");
+            level.flush();
+            if (level.pollScene(now + 410_000_000L) != 0) throw new AssertionError("level after flush");
             int hit = tone(meter, 800, .68, 4, floats);
             if ((tone(meter, 900, .02, 65, floats) & FilmDynamics.FLAGS_MASK) != 0)
                 throw new AssertionError("quiet false trigger");
@@ -84,6 +94,18 @@ final class FilmDynamicsTest {
                 throw new AssertionError("stale peak");
             meter.flush();
             if (meter.poll(now) != 0) throw new AssertionError("seek");
+            tone(meter, 950, .08, 65, floats);
+            for (int i=0; i<6; i++) {
+                tone(meter, 80, .27, 6, floats);
+                if (((meter.poll(now) >> FilmDynamics.KICK_SHIFT) & 63) < 30)
+                    throw new AssertionError("kick lost on beat " + i);
+                tone(meter, 950, .08, 34, floats);
+                if (((meter.poll(now) >> FilmDynamics.KICK_SHIFT) & 63) != 0)
+                    throw new AssertionError("sustained or treble kick");
+            }
+            tone(meter, 80, .3, 4, floats);
+            meter.flush();
+            if (meter.poll(now) != 0) throw new AssertionError("kick survived seek");
         }
         System.out.println("Film dynamics: PCM16 and float (dual-band + intensity + buildup) passed");
     }

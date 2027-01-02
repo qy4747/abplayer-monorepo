@@ -113,4 +113,52 @@ public class TaskPlaylistRegressions
             new[] { "bilibili|BV1c", "bilibili|BV1a", "local|avm:17", "local|avm:1073741825:1073741825" },
             playlist.ConvertAll(m => m.Key));
     }
+
+    [Fact]
+    public void TryStepPartIndexStepsWithinSectionAndReportsEpisodeBoundaries()
+    {
+        var sections = new[] { "", "", "", "预告", "预告" };
+        bool SameSection(int a, int b) => sections[a] == sections[b];
+
+        // Forward and backward inside main section.
+        Assert.True(TaskPlaylistRules.TryStepPartIndex(sections.Length, 0, 1, SameSection, out int nextIdx, out string nextHint));
+        Assert.Equal(1, nextIdx);
+        Assert.Null(nextHint);
+
+        Assert.True(TaskPlaylistRules.TryStepPartIndex(sections.Length, 2, -1, SameSection, out int prevIdx, out string prevHint));
+        Assert.Equal(1, prevIdx);
+        Assert.Null(prevHint);
+
+        // Start of episode list reports first-part boundary.
+        Assert.False(TaskPlaylistRules.TryStepPartIndex(sections.Length, 0, -1, SameSection, out _, out string firstHint));
+        Assert.Equal(TaskPlaylistRules.FirstPartBoundaryHint, firstHint);
+
+        // End of main section does not cross into trailers and reports last-part boundary.
+        Assert.False(TaskPlaylistRules.TryStepPartIndex(sections.Length, 2, 1, SameSection, out _, out string secEndHint));
+        Assert.Equal(TaskPlaylistRules.LastPartBoundaryHint, secEndHint);
+
+        // Single-part video returns false with no part boundary hint (caller falls through to playlist).
+        Assert.False(TaskPlaylistRules.TryStepPartIndex(1, 0, 1, null, out _, out string singleHint));
+        Assert.Null(singleHint);
+    }
+
+    [Fact]
+    public void PartSwitchScopeSeparatesSourcesAndExternalModes()
+    {
+        Assert.Equal("bilibili", TaskPlaylistRules.ResolvePartSwitchScope("bilibili"));
+        Assert.Equal("B站", TaskPlaylistRules.ResolvePartSwitchScopeLabel("bilibili"));
+
+        Assert.Equal("ext_source:douyin", TaskPlaylistRules.ResolvePartSwitchScope("ext_source", "douyin"));
+        Assert.Equal("抖音", TaskPlaylistRules.ResolvePartSwitchScopeLabel("ext_source:douyin"));
+
+        Assert.Equal("ext_source:tvbox", TaskPlaylistRules.ResolvePartSwitchScope("ext_source", "tvbox"));
+        Assert.Equal("影视", TaskPlaylistRules.ResolvePartSwitchScopeLabel("ext_source:tvbox"));
+
+        Assert.Equal("ext_source:idj_shortdrama", TaskPlaylistRules.ResolvePartSwitchScope("ext_source", "idj_shortdrama"));
+        Assert.Equal("i短剧", TaskPlaylistRules.ResolvePartSwitchScopeLabel("ext_source:idj_shortdrama"));
+
+        Assert.Equal("emby", TaskPlaylistRules.ResolvePartSwitchScope("emby"));
+        Assert.Equal("local", TaskPlaylistRules.ResolvePartSwitchScope("local"));
+        Assert.Equal(TaskPlaylistRules.GlobalPartSwitchScope, TaskPlaylistRules.ResolvePartSwitchScope(""));
+    }
 }

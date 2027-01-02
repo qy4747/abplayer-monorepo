@@ -45,6 +45,22 @@ namespace ABPlayer
             yield return source.Lyrics(tracks[1], song, l => lyrics = l);
             if (lyrics?.Lines.Count != 2 || !lyrics.Lines[0].text.StartsWith("P2") || lyrics.Lines[1].ms != 14000)
                 throw new Exception("B站 P2 subtitle timing or language failed");
+
+            ids.Add("952700101");
+            yield return source.Browse(new LoungeQuery(), (l, _) => list = l);
+            string error = "";
+            yield return source.Detail(list.Items.Single(i => i.Id == "952700101"), (d, e) => { album = d; error = e; });
+            tracks = album?.Routes[0].items;
+            if (tracks?.Count != 379 || tracks[100].Title != "收藏 100" || tracks[100].Episode != null ||
+                tracks[101].Id != "BV1fav000102" || tracks[101].Episode != "4000000001" ||
+                tracks[280].Title != "曲目 180" || tracks[280].Index != 180 || tracks[280].Seconds != 240 ||
+                tracks[378].Id != "BV1fav000200")
+                throw new Exception("B站 single view failure broke favorite playlist: " + error);
+            yield return source.Play(tracks[280], "", (s, _) => song = s);
+            if (song?.Audio?.Id != "4000000180") throw new Exception("B站 music selected the wrong part");
+            song = null;
+            yield return source.Play(tracks[100], "", (s, _) => song = s);
+            if (song?.Audio?.Id != "2000000") throw new Exception("B站 deferred favorite playback failed");
         }
 
         // The editor verification runner pumps enumerators itself, outside the runtime coroutine scheduler.
@@ -401,6 +417,11 @@ namespace ABPlayer
             yield return WaitFor(() => !home.State.Loading, "lounge list ready");
             yield return home.VerifyInlinePlaylist(directory);
             yield return WaitFor(() => !home.State.Loading, "lounge list restored");
+            var toolbarButtons = home.ToolbarRoot.GetComponentsInChildren<UnityEngine.UI.Button>(true)
+                .Where(b => b.gameObject.activeInHierarchy).Select(b => b.name).ToArray();
+            AssertLounge(toolbarButtons.Contains("漫画") && toolbarButtons.Contains("音乐") &&
+                toolbarButtons.Contains("本机目录") && !toolbarButtons.Any(n => n.Contains("测试唱片行")),
+                "flat row-2 lounge sources without endpoint dropdown fallback: " + string.Join(",", toolbarButtons));
             AssertLounge(placement.panel.gameObject.activeInHierarchy && eye.gameObject.activeInHierarchy &&
                 net.gameObject.activeInHierarchy && SceneManager.GetActiveScene() == original, "main panel reused");
 
@@ -436,6 +457,14 @@ namespace ABPlayer
             AssertLounge(reader.Spread && reader.Rtl && reader.LoadedPageCount == 4 && reader.OverlayOpen, "initial overlay reader");
             AssertLounge(!reader.StereoEnabled, "comic stereo defaults off");
             reader.SetToolbarVisible(true);
+            AssertLounge(home.Presentation.Shell.sizeDelta == new Vector2(BrightnessController.StandardTopBarWidth, PhotoToolbar.BarHeight)
+                && home.ToolbarRoot.localScale == Vector3.one, "comic reader uses photo toolbar geometry");
+            home.ToolbarRoot.GetComponentsInChildren<UnityEngine.UI.Button>(true)
+                .Single(b => b.gameObject.activeSelf && b.name == "收藏").onClick.Invoke();
+            AssertLounge(home.ComicFavoritesCount == 1, "reader toolbar adds comic to on-device favorites");
+            home.ToolbarRoot.GetComponentsInChildren<UnityEngine.UI.Button>(true)
+                .Single(b => b.gameObject.activeSelf && b.name == "已收藏").onClick.Invoke();
+            AssertLounge(home.ComicFavoritesCount == 0, "reader toolbar removes comic from on-device favorites");
             home.ToolbarRoot.GetComponentsInChildren<UnityEngine.UI.Button>(true)
                 .Single(b => b.gameObject.activeSelf && b.name == "漫画 3D").onClick.Invoke();
             AssertLounge(reader.StereoEnabled && reader.VerifyDualRouteStereoOverlay(),
@@ -488,6 +517,22 @@ namespace ABPlayer
             AssertLounge(audioCtrl.HasSong && audioCtrl.AudioGeneration == generation, "independent audio");
             var env = VirtualEnvironmentManager.Instance;
             var originalVenue = env ? env.ActiveDescriptor : null;
+            AssertLounge(env && env.SelectEnvironment("starsea", immediate: true, persist: false), "open Starsea with music");
+            bool linked = env.FilmLinkEnabled;
+            env.SetFilmLinkEnabled(true, persist: false);
+            audioCtrl.Pause(false); // Editor has no Android callback to advance from buffering to playing.
+            var lights = new MaterialPropertyBlock();
+            yield return WaitFor(() =>
+            {
+                if (!(env.ActiveAdapter is FixedVenueAdapter arena) || !arena.room) return false;
+                arena.room.GetPropertyBlock(lights);
+                return lights.GetVector("_StarStage").y > .05f;
+            }, "Starsea lamps followed music without a video");
+            env.SetFilmLinkEnabled(false, persist: false);
+            yield return null;
+            ((FixedVenueAdapter)env.ActiveAdapter).room.GetPropertyBlock(lights);
+            AssertLounge(lights.GetVector("_StarStage").y == 0 && lights.GetVector("_StarFinale") == Vector4.zero, "Starsea link off");
+            env.SetFilmLinkEnabled(linked, persist: false);
             AssertLounge(env && env.SelectEnvironment("mist-meadow", immediate: true, persist: false), "open built-in meadow");
             yield return WaitFor(() => env.ActiveEnvironmentInstance && env.ActiveEnvironmentInstance.activeSelf, "visible venue");
             var venue = env ? env.ActiveEnvironmentInstance : null;

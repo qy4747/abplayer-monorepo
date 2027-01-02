@@ -14,6 +14,7 @@ namespace ABPlayer
 
     public sealed class SubtitleCue
     {
+        public int Ordinal;
         public string Id;
         public long StartMs;
         public long EndMs;
@@ -39,12 +40,14 @@ namespace ABPlayer
         public string Kind = "";
         public string Language = "";
         public string TranslationLanguage = "";
+        public string Label = "";
         public string JsonUrl = "";
         public string VttUrl = "";
         public readonly List<SubtitleCue> Cues = new();
         public readonly List<SubtitleDepthFrame> DepthFrames = new();
 
         long[] prefixMaxEnd = Array.Empty<long>();
+        public int Revision { get; private set; }
 
         public void RebuildIndex()
         {
@@ -57,10 +60,12 @@ namespace ABPlayer
             long maxEnd = 0;
             for (int i = 0; i < Cues.Count; i++)
             {
+                Cues[i].Ordinal = i + 1;
                 if (Cues[i].EndMs > maxEnd) maxEnd = Cues[i].EndMs;
                 prefixMaxEnd[i] = maxEnd;
             }
             DepthFrames.Sort((a, b) => a.PtsMs.CompareTo(b.PtsMs));
+            Revision++;
         }
 
         /// <summary>
@@ -86,6 +91,59 @@ namespace ABPlayer
                 if (Cues[i].EndMs > ptsMs) results.Add(Cues[i]);
             }
             results.Reverse();
+        }
+
+        /// <summary>
+        /// Evaluates active cues for <paramref name="playbackMs"/> shifted by an independent
+        /// <paramref name="offsetMs"/>. Clears results when playbackMs - offsetMs &lt; 0 so 0ms cues never show early.
+        /// </summary>
+        public void GetActiveCuesWithOffset(long playbackMs, int offsetMs, List<SubtitleCue> results)
+        {
+            if (!DualSubtitleRules.TryComputeEffectiveQueryTimeMs(playbackMs, offsetMs, out long effectiveMs))
+            {
+                results.Clear();
+                return;
+            }
+            GetActiveCues(effectiveMs, results);
+        }
+
+        /// <summary>
+        /// Parses an SRT, WebVTT, or ASS/SSA subtitle document directly in C# into an indexed SubtitleTrack.
+        /// </summary>
+        public static SubtitleTrack FromText(
+            string content,
+            string formatHint = "",
+            string id = "",
+            string sourceId = "",
+            string kind = "sidecar",
+            string language = "",
+            string label = "")
+        {
+            var parsed = DualSubtitleRules.ParseTextCues(content, formatHint);
+            if (parsed == null || parsed.Count == 0) return null;
+
+            var track = new SubtitleTrack
+            {
+                Id = id ?? "",
+                SourceId = sourceId ?? "",
+                Kind = string.IsNullOrEmpty(kind) ? "sidecar" : kind,
+                Language = language ?? "",
+                Label = label ?? ""
+            };
+            for (int i = 0; i < parsed.Count; i++)
+            {
+                var c = parsed[i];
+                track.Cues.Add(new SubtitleCue
+                {
+                    Id = c.Id,
+                    StartMs = c.StartMs,
+                    EndMs = c.EndMs,
+                    Text = c.Text,
+                    Translation = c.Translation
+                });
+            }
+            track.RebuildIndex();
+            return track;
         }
 
         public static SubtitleTrack FromJson(JObject json, string jsonUrl = "", string vttUrl = "")
@@ -167,6 +225,7 @@ namespace ABPlayer
         public float RetreatDegS;
         public float DeadbandDeg;
         public SubtitlePlacementMode Mode;
+        public bool SeatedScreenFrame;
 
         public static StereoSubtitleGeometry Defaults => new()
         {
@@ -336,8 +395,28 @@ namespace ABPlayer
                 };
             }
 
-            if (frames == null || frames.Count == 0)
+            SubtitleCuePlan MissingDepthFallback()
+            {
+                if (ScreenCurvatureRules.ShouldKeepAutoStereoSubtitleInPicture(
+                        isStereoVideo, hasDepthSamples: false, g.SeatedScreenFrame))
+                {
+                    float zSeated = ScreenCurvatureRules.ComputeSeatedStereoFallbackSubtitleZ(g.ScreenM, g.NearM);
+                    return new SubtitleCuePlan
+                    {
+                        InPicture = true,
+                        Reason = "seated-in-picture",
+                        ZM = zSeated,
+                        Disparity = Disparity(zSeated, g),
+                        AngleDeg = VergenceDeg(zSeated, g.IpdM) - baseAngle,
+                        Shot = null,
+                        EndMs = cue.EndMs
+                    };
+                }
                 return Band("missing", null);
+            }
+
+            if (frames == null || frames.Count == 0)
+                return MissingDepthFallback();
 
             var samples = new List<SubtitleDepthFrame>();
             for (int i = 0; i < frames.Count; i++)
@@ -346,11 +425,11 @@ namespace ABPlayer
                 if (f != null && f.PtsMs >= cue.StartMs && f.PtsMs < cue.EndMs)
                     samples.Add(f);
             }
-            if (samples.Count == 0) return Band("missing", null);
+            if (samples.Count == 0) return MissingDepthFallback();
             samples.Sort((a, b) => a.PtsMs.CompareTo(b.PtsMs));
 
             int? shot = samples[0].Shot;
-            if (!shot.HasValue) return Band("missing", null);
+            if (!shot.HasValue) return MissingDepthFallback();
             int? lastShot = samples[samples.Count - 1].Shot;
             for (int i = 1; i < samples.Count; i++)
             {

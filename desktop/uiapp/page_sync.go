@@ -77,7 +77,7 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 
 	ui.Scroll(c.Key("sync-page-scroll")).Fill().Scrollbars(false).Children(func() {
 		ui.Column(c.Key("page-sync")).FillWidth().Gap(14).Padding(0, 0, 20, 0).Children(func() {
-			renderPageHeader(c, pal, "sync-head", "头显", "用数据线连接 Quest 或 PICO Space Pro，安装应用并同步后即可拔线看片", nil)
+			renderPageHeader(c, pal, "sync-head", "头显", "用数据线连接 Quest 或 PICO，安装应用并同步后即可拔线看片", nil)
 
 			// Card 1: Headset Connection Card
 			surfaceCard(c.Key("sync-device-card"), pal, 12, 14, 18).FillWidth().Gap(10).Children(func() {

@@ -96,7 +96,8 @@ namespace ABPlayer
         private PanoModeController _panoModeController;
         private OVROverlay _flatOverlay;
         private GameObject _flatOverlayGameObject;
-        private OVROverlay panoOverlay;
+        private OVROverlay panoOverlay, retiringPanoOverlay;
+        private HeadsetPlatformId panoPlatform;
         private bool flatBound, flatFrameReady, unityRgbFrameReady, panoRequested;
         private bool panoSurfaceRouted, panoDeadlineArmed, panoFrameReady;
         private OnDeviceDepthController onDeviceDepth;
@@ -192,7 +193,9 @@ namespace ABPlayer
         }
         public bool OnDevice3DVisuallyActive =>
             ComputeOnDevice3DVisuallyActive(OnDevice3DOverlayActive, OnDevice3DMeshActive, onDevice3DExiting, stereoUpgradeHandoffActive);
-        public bool UsingMeshVideoOutput => !IsAndroidPlayer || OnDevice3DMeshActive;
+        bool roomRgbRequested;
+        bool RoomMeshReady => !IsPortraitPassthroughActive && roomRgbRequested && lastNativeFrameFullRgb && VideoTexture && VideoTexture == nativeTexture;
+        public bool UsingMeshVideoOutput => !IsAndroidPlayer || OnDevice3DMeshActive || RoomMeshReady;
         public event Action OnDevice3DStateChanged;
         private Quaternion panoAnchorRotation = Quaternion.identity;
         private Quaternion panoOrientation = Quaternion.identity;
@@ -373,10 +376,12 @@ namespace ABPlayer
 
         public enum PictureTone { Original, Warm, Cool }
         public PictureTone Tone { get; private set; }
-        public const int PictureChannelCount = PictureToneRules.ChannelCount;
+        public const int PictureChannelCount = PictureToneRules.ChannelCount + 1;
         public const int PictureMin = PictureToneRules.MinValue, PictureMax = PictureToneRules.MaxValue;
         public const string PicturePrefsKey = "ABPlayer.Picture.Settings";
-        readonly int[] pictureValues = new int[PictureChannelCount]; // [0]=Brightness, [1]=Contrast, [2]=Temp, [3]=Tint, [4]=Saturation
+        const string SharpenPrefsKey = "ABPlayer.Picture.Sharpen";
+        readonly int[] pictureValues = new int[PictureChannelCount];
+        int lastSentSharpen = -1;
         Vector4 toneGain = Vector4.one;
         Vector4 toneOffset = Vector4.zero;
         float toneSaturation = 1f;
@@ -385,7 +390,8 @@ namespace ABPlayer
         public event Action PictureSettingsChanged;
 
         public int GetPictureValue(int channel) => (uint)channel < PictureChannelCount ? pictureValues[channel] : 0;
-        public bool IsPictureNeutral => PictureToneRules.IsNeutral(pictureValues);
+        internal int PictureSharpen => pictureValues[PictureToneRules.SharpenChannel];
+        public bool IsPictureNeutral => PictureSharpen == 0 && PictureToneRules.IsNeutral(pictureValues);
         public bool MatchesTonePreset(PictureTone preset) => PictureToneRules.MatchesPreset(pictureValues, (int)preset);
 
         internal static bool CanPersistPictureSettings()
@@ -405,22 +411,31 @@ namespace ABPlayer
             if (!CanPersistPictureSettings()) return;
             string saved = PlayerPrefs.GetString(PicturePrefsKey, "");
             PictureToneRules.TryParseSerialized(saved, pictureValues);
+            pictureValues[PictureToneRules.SharpenChannel] = PictureToneRules.ClampSharpen(PlayerPrefs.GetInt(SharpenPrefsKey, 0));
         }
 
         void SavePictureSettings()
         {
             if (!CanPersistPictureSettings()) return;
             PlayerPrefs.SetString(PicturePrefsKey, PictureToneRules.Serialize(pictureValues));
+            PlayerPrefs.SetInt(SharpenPrefsKey, PictureSharpen);
         }
 
         public void SetPictureValue(int channel, int value, bool persist = true)
         {
             if ((uint)channel >= PictureChannelCount) return;
-            int clamped = PictureToneRules.ClampValue(value);
+            bool sharpen = channel == PictureToneRules.SharpenChannel;
+            int clamped = sharpen ? PictureToneRules.ClampSharpen(value) : PictureToneRules.ClampValue(value);
             if (pictureValues[channel] == clamped) return;
+            if (sharpen && persist && clamped > 0 && pictureValues[channel] == 0)
+                loadingHud?.FirstEnable(PlaybackLoadingHud.Badge.Detail);
             pictureValues[channel] = clamped;
-            SyncToneEnum();
-            ApplyPictureTone();
+            if (sharpen) SyncNativePictureSharpen();
+            else
+            {
+                SyncToneEnum();
+                ApplyPictureTone();
+            }
             if (persist) SavePictureSettings();
             PictureSettingsChanged?.Invoke();
         }
@@ -441,7 +456,11 @@ namespace ABPlayer
             PictureSettingsChanged?.Invoke();
         }
 
-        public void ResetPictureSettings() => SetPictureTone(PictureTone.Original);
+        public void ResetPictureSettings()
+        {
+            pictureValues[PictureToneRules.SharpenChannel] = 0;
+            SetPictureTone(PictureTone.Original);
+        }
 
         public void SetPictureTone(PictureTone value)
         {
@@ -475,6 +494,14 @@ namespace ABPlayer
             if (material.HasProperty("_VideoSaturation")) material.SetFloat("_VideoSaturation", toneSaturation);
         }
 
+        internal void SyncNativePictureSharpen(bool force = false)
+        {
+            if (!IsAndroidPlayer) return;
+            int value = VideoEnhanceController.Instance?.SharpenPaused == true ? 0 : PictureSharpen;
+            if ((force || lastSentSharpen != value) && CallPlayerApi("SetPictureSharpen", value))
+                lastSentSharpen = value;
+        }
+
         void SyncNativePictureSaturation(bool force = false)
         {
             if (!IsAndroidPlayer) return;
@@ -505,6 +532,7 @@ namespace ABPlayer
             toneSaturation = satMul;
             ApplyToneToVideoMaterial();
             SyncNativePictureSaturation();
+            SyncNativePictureSharpen();
             ApplyResolutionPaywallFlatAlpha();
             if (panoOverlay)
             {
@@ -576,6 +604,8 @@ namespace ABPlayer
             onDeviceDepth = GetComponent<OnDeviceDepthController>();
             if (!onDeviceDepth) onDeviceDepth = gameObject.AddComponent<OnDeviceDepthController>();
             LoadPictureSettings();
+            LoadChromaKeyTuningPrefs();
+            LoadRvmMattingPrefs();
             LoadQualityPreference();
             LoadSpeedPreference();
             SyncToneEnum();
@@ -587,6 +617,7 @@ namespace ABPlayer
         private void Update()
         {
             TickPlayback();
+            TickRvmExitSafety();
             if (IsAndroidPlayer && panoRequested && panoSurfaceRouted && !panoDeadlineArmed &&
                 !double.IsPositiveInfinity(panoDeadline) && HasFrame && !IsLoading)
             {
@@ -613,8 +644,13 @@ namespace ABPlayer
             if (IsAndroidPlayer && flatBound)
             {
                 TickOnDevice3DAndroid();
+                bool roomRgb = !panoRequested && Projection == VideoProjection.Flat && !onDevice3DRequested &&
+                    !OnDevice3DActive && !onDevice3DExiting && !IsPortraitPassthroughActive && EnvironmentScreenHole.RoomForeground;
+                if (roomRgb != roomRgbRequested && CallPlayerApi("SetUnityRgbOutput", roomRgb, roomRgb, 1920, 1080))
+                    roomRgbRequested = roomRgb;
                 bool meshOwnsFlat = OnDevice3DMeshActive && !onDevice3DExiting;
-                bool useFlat = !meshOwnsFlat && (!panoRequested || !panoOverlay || panoOverlay.colorScale.w < .99f);
+                // Leave the underlay up until the first full frame replaces the low-resolution lighting texture.
+                bool useFlat = !meshOwnsFlat && !RoomMeshReady && (!panoRequested || !panoOverlay || panoOverlay.colorScale.w < .99f);
                 if (useFlat && !isFlatOverlayModeActive) EnableFlatOverlayMode();
                 else if (!useFlat && isFlatOverlayModeActive)
                 {
@@ -667,6 +703,9 @@ namespace ABPlayer
             if (Mathf.Abs(PlaybackSpeed - 1f) >= 0.005f)
                 CallPlayerApi("SetPlaybackSpeed", PlaybackSpeed);
             SyncNativePictureSaturation(force: true);
+            SyncNativePictureSharpen(force: true);
+            SyncChromaAndPanoAlignmentNative();
+            SyncRvmMattingNative();
         }
 
         public void Play()
@@ -930,6 +969,9 @@ namespace ABPlayer
         {
             if (projection != VideoProjection.Flat && (onDevice3DRequested || OnDevice3DActive))
                 RequestOnDevice3D(false, immediateExit: true);
+            if ((projection == VideoProjection.Equirect360 || (projection == VideoProjection.Equirect180 && !RvmMatting.Vr180PopOutEnabled))
+                && IsRvmMattingBusyOrActive)
+                ForceAbortRvmMatting("projection_unsupported");
             Projection = projection;
             RefreshDisplayAspect();
             CallPlayerApi("SetProjection", (int)projection);
@@ -1066,12 +1108,22 @@ namespace ABPlayer
             panoFade.Stop(this);
             CallPlayerApi("SetPanoDisparity", PanoDisparity);
             CallPlayerApi("SetPanoZoom", PanoZoom);
+            SyncChromaAndPanoAlignmentNative();
+            panoPlatform = ResolveHeadsetPlatform();
             if (panoOverlay)
             {
                 panoOverlay.transform.SetPositionAndRotation(panoAnchorPosition, panoOrientation);
                 if (panoOverlay.externalSurfaceObject != IntPtr.Zero) BindPano(panoOverlay);
                 return;
             }
+            CreatePanoSurface(DesiredPanoWidth);
+        }
+
+        int DesiredPanoWidth => StereoAspect.PanoSurfaceWidth(panoPlatform,
+            Projection == VideoProjection.Equirect180, StereoLayout, ActiveVideoWidth, ActiveVideoHeight);
+
+        void CreatePanoSurface(int width)
+        {
             var host = new GameObject("PanoModeOverlay");
             host.SetActive(false);
             host.transform.SetParent(transform, false);
@@ -1081,8 +1133,8 @@ namespace ABPlayer
             layer.currentOverlayType = OVROverlay.OverlayType.Underlay;
             layer.currentOverlayShape = OVROverlay.OverlayShape.Equirect;
             layer.isExternalSurface = true;
-            layer.externalSurfaceWidth = 7680;
-            layer.externalSurfaceHeight = 3840;
+            layer.externalSurfaceWidth = width;
+            layer.externalSurfaceHeight = width / 2;
             layer.compositionDepth = -1;
             layer.overrideTextureRectMatrix = true;
             layer.overridePerLayerColorScaleAndOffset = true;
@@ -1175,6 +1227,17 @@ namespace ABPlayer
                 Transform eye = ResolvePanoEye();
                 if (eye) panoAnchorPosition = eye.position;
                 panoOverlay.transform.SetPositionAndRotation(panoAnchorPosition, panoOrientation);
+                // Dimensions may arrive after entry or change with the track. Keep the old surface until the new one presents.
+                if (panoFrameReady && ActiveVideoWidth > 0 && ActiveVideoHeight > 0
+                    && panoOverlay.externalSurfaceWidth != DesiredPanoWidth)
+                {
+                    panoFade.Stop(this);
+                    retiringPanoOverlay = panoOverlay;
+                    panoVersion++;
+                    panoSurfaceRouted = panoFrameReady = panoDeadlineArmed = false;
+                    panoDeadline = Time.realtimeSinceStartupAsDouble + 3.0;
+                    CreatePanoSurface(DesiredPanoWidth);
+                }
             }
             if (isFlatOverlayModeActive)
             {
@@ -1466,7 +1529,7 @@ namespace ABPlayer
 
         public void SetFlatOverlayVisible(bool visible)
         {
-            visible &= !resumeTransitionActive;
+            visible &= !resumeTransitionActive && !RoomMeshReady;
             FlatOverlayVisible = visible;
             ApplyResolutionPaywallFlatAlpha();
         }
@@ -1650,15 +1713,49 @@ namespace ABPlayer
 
         public event Action<long> PrimarySeekRequested;
 
-        public void ApplyVideoEnhanceConfig(OnDeviceSrShaderMode srMode, float srStrength)
+        public void ApplyVideoEnhanceConfig(
+            OnDeviceSrShaderMode srMode,
+            float srStrength,
+            Anime4kTier animeTier = Anime4kTier.Off,
+            OnDeviceVfiMode vfiMode = OnDeviceVfiMode.Off)
         {
             if (!IsAndroidPlayer) return;
-            CallPlayerApi("SetVideoEnhanceConfig", (int)srMode, srStrength);
+            if (!CallPlayerApi("SetVideoEnhanceConfig", (int)srMode, srStrength, (int)animeTier, (int)vfiMode))
+            {
+                CallPlayerApi("SetVideoEnhanceConfig", (int)srMode, srStrength);
+            }
         }
 
-        public void RefreshNativeDisplayTiming()
+        internal int GetRenderedEnhancement()
+        {
+            if (!IsAndroidPlayer || PlayerAPI == null) return -1;
+            try { return PlayerAPI.Call<int>("GetRenderedEnhancement"); }
+            catch { return -1; }
+        }
+
+        internal string GetAudioBadge()
+        {
+            if (!IsAndroidPlayer || PlayerAPI == null) return "";
+            try { return PlayerAPI.Call<string>("GetAudioBadge") ?? ""; }
+            catch (AndroidJavaException) { return ""; }
+        }
+
+        public string GetNativeVideoEnhanceStatus()
+        {
+            if (!IsAndroidPlayer) return "";
+            var api = PlayerAPI;
+            if (api == null) return "";
+            try { return api.Call<string>("GetVideoEnhanceStatus") ?? ""; }
+            catch { return ""; }
+        }
+
+        public void RefreshNativeDisplayTiming(float openXrHz = 0f)
         {
             if (!IsAndroidPlayer) return;
+            if (openXrHz >= 55f && openXrHz <= 245f && float.IsFinite(openXrHz))
+            {
+                if (CallPlayerApi("RefreshDisplayTiming", openXrHz)) return;
+            }
             CallPlayerApi("RefreshDisplayTiming");
         }
 
@@ -1720,7 +1817,7 @@ namespace ABPlayer
             if (enabled)
             {
                 if (!HasFrame || PlaybackError != null || panoRequested || Projection != VideoProjection.Flat || StereoLayout != 0 ||
-                    IsOnDevice3DResolutionUnsupported)
+                    IsOnDevice3DResolutionUnsupported || IsActiveVideoDv5 || !RvmMattingRules.CanEnableOnDevice3D(CurrentChromaKeyMode, IsRvmMattingBusyOrActive))
                     return false;
                 if (IsAndroidPlayer)
                 {
@@ -1959,6 +2056,7 @@ namespace ABPlayer
                     onDeviceDepth ? onDeviceDepth.StereoStrength : OnDeviceDepthController.DefaultStereoStrength,
                     onDeviceDepth ? onDeviceDepth.Convergence : OnDeviceDepthController.DefaultConvergence);
                 UpdateQuestGpuBoostForOnDevice3D(false);
+                roomRgbRequested = false;
                 CallPlayerApi("SetUnityRgbOutput", false, false, 1280, 720);
                 onDeviceDepth?.SyncAndroidNativeState(false, false, "None", "None", "");
                 if (flatBound && !panoRequested)
@@ -2011,6 +2109,7 @@ namespace ABPlayer
                     onDeviceDepth ? onDeviceDepth.StereoStrength : OnDeviceDepthController.DefaultStereoStrength,
                     onDeviceDepth ? onDeviceDepth.Convergence : OnDeviceDepthController.DefaultConvergence);
                 UpdateQuestGpuBoostForOnDevice3D(false);
+                roomRgbRequested = false;
                 CallPlayerApi("SetUnityRgbOutput", false, false, 1280, 720);
                 onDeviceDepth?.SyncAndroidNativeState(false, false, "None", "None", "");
             }
@@ -2158,6 +2257,18 @@ namespace ABPlayer
             if (int.TryParse(bitrateStr, out int br)) HighestBitrate.Value = br;
         }
 
+        // Update the toolbar on format changes without polling the decoder from every Unity frame.
+        public bool IsDv5Active { get; private set; }
+
+        [UnityEngine.Scripting.Preserve]
+        public void OnActiveVideoDv5Changed(string payload)
+        {
+            if (!TryReadUpdate(payload, out var value) || !bool.TryParse(value, out bool dv5) || dv5 == IsDv5Active) return;
+            IsDv5Active = dv5;
+            OnDevice3DStateChanged?.Invoke();
+            FormatChanged?.Invoke();
+        }
+
         [UnityEngine.Scripting.Preserve]
         public void OnVideoDimensionsChanged(string dimsStr)
         {
@@ -2173,6 +2284,7 @@ namespace ABPlayer
             ActiveVideoWidth = w;
             ActiveVideoHeight = h;
             if (dimensionsChanged && StereoLayout != 0) RefreshDisplayAspect();
+            if (dimensionsChanged) NotifyVideoDimensionsChanged(w, h);
             bool nowUnsupported = IsOnDevice3DResolutionUnsupported;
             if (nowUnsupported && (onDevice3DRequested || OnDevice3DOverlayActive))
             {
@@ -2222,6 +2334,13 @@ namespace ABPlayer
         public void OnPanoModeEnabled(string payload)
         {
             if (!panoRequested || !panoOverlay || !TryReadUpdate(payload, out string value) || !int.TryParse(value, out int version) || version != panoVersion) return;
+            if (retiringPanoOverlay)
+            {
+                panoOverlay.colorScale = retiringPanoOverlay.colorScale;
+                panoOverlay.colorOffset = retiringPanoOverlay.colorOffset;
+                Destroy(retiringPanoOverlay.gameObject);
+                retiringPanoOverlay = null;
+            }
             panoDeadline = double.PositiveInfinity;
             panoDeadlineArmed = false;
             panoFrameReady = true;
@@ -2255,6 +2374,8 @@ namespace ABPlayer
             panoFrameReady = false;
             panoFade.Stop(this);
             if (panoOverlay) Destroy(panoOverlay.gameObject);
+            if (retiringPanoOverlay) Destroy(retiringPanoOverlay.gameObject);
+            retiringPanoOverlay = null;
             panoOverlay = null;
             if (flatBound)
             {

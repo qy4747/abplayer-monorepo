@@ -24,6 +24,9 @@ namespace ABPlayer
         public bool AvmEnabled = true;
         public bool CloudDriveEnabled = true;
         public bool EmbyEnabled = true;
+        public string[] RailOrder = Array.Empty<string>();
+        public string[] DisabledRailRoutes = Array.Empty<string>();
+        public string RailSignature = "";
         public bool IsSpatialConfigured;
         public bool BilibiliLoggedIn;
         public string BilibiliUserName = "";
@@ -47,8 +50,19 @@ namespace ABPlayer
         public bool IsLegacyDesktopForComicUpload =>
             ComicStereoRules.IsLegacyDesktopForComicUpload(CanUseRtx3D, SpatialHealthKnown, PhotoUploadRenderSupported);
         public bool CanUsePcEnhance => IsSpatialOnline && Enhance != null && Enhance.Available;
-        public bool CanShowTasks => IsSpatialConfigured;
+        public bool CanShowTasks => IsSpatialConfigured && !IsRailRouteDisabled("tasks");
         public bool CanTranslate => IsSpatialOnline && BilingualTranslate;
+
+        public bool IsRailRouteDisabled(string route) =>
+            DisabledRailRoutes != null && Array.Exists(DisabledRailRoutes, r => string.Equals(r, route, StringComparison.Ordinal));
+
+        public List<string> VisibleRailRoutes(bool hasExternalEndpoint) =>
+            CatalogRailRules.ResolveVisibleRoutes(
+                CatalogRailRules.ResolveOrderedRoutes(RailOrder),
+                DisabledRailRoutes,
+                IsAvmConfigured,
+                hasExternalEndpoint,
+                IsSpatialConfigured);
     }
 
     [Serializable]
@@ -193,6 +207,7 @@ namespace ABPlayer
         public long AuthorMid;
         public string ExternalAuthorId = "";
         public string ExternalModeId = "";
+        [NonSerialized] internal DouyinSession Douyin;
         public string AuthorAvatarUrl = "";
         public string CoverUrl = "";
         public string ViewType = "";
@@ -223,6 +238,7 @@ namespace ABPlayer
 
         public PlaybackTrackSpec VideoTrack;
         public PlaybackTrackSpec AudioTrack;
+        public PlaybackTrackSpec FallbackAudioTrack;
         public List<PlaybackDurlSegment> DurlSegments = new();
         public List<PlaybackPartInfo> Parts = new();
         public List<PlaybackQualityOption> Qualities = new();
@@ -347,6 +363,8 @@ namespace ABPlayer
             if (VideoTrack != null) root["videoTrack"] = VideoTrack.ToJson();
             if (AudioTrack != null && AudioTrack.Urls != null && AudioTrack.Urls.Count > 0)
                 root["audioTrack"] = AudioTrack.ToJson();
+            if (FallbackAudioTrack != null && FallbackAudioTrack.Urls != null && FallbackAudioTrack.Urls.Count > 0)
+                root["fallbackAudioTrack"] = FallbackAudioTrack.ToJson();
             if (DurlSegments != null && DurlSegments.Count > 0)
             {
                 var segs = new JArray();

@@ -6,6 +6,19 @@ namespace PlaybackRules.Tests
     public sealed class PictureToneTests
     {
         [Fact]
+        public void SharpenIsUnsignedAndIndependentOfTonePresetsAndLegacyPreferences()
+        {
+            Assert.Equal(0, PictureToneRules.ClampSharpen(-5));
+            Assert.Equal(100, PictureToneRules.ClampSharpen(105));
+            Assert.Equal("65", PictureToneRules.FormatChannelValue(PictureToneRules.SharpenChannel, 65));
+            var values = new[] { 0, 0, 40, 0, 0, 65 };
+            Assert.True(PictureToneRules.MatchesPreset(values, PictureToneRules.PresetWarm));
+            Assert.Equal("0,0,40,0,0", PictureToneRules.Serialize(values));
+            Assert.True(PictureToneRules.TryParseSerialized("0,0,0,0", values));
+            Assert.Equal(65, values[PictureToneRules.SharpenChannel]);
+        }
+
+        [Fact]
         public void ComputeSaturationMultiplier_MapsEndpointsNeutralAndClamps()
         {
             Assert.Equal(0.0f, PictureToneRules.ComputeSaturationMultiplier(-50), 4);

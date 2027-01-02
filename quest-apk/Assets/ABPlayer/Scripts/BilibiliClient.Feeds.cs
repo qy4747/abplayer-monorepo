@@ -342,6 +342,42 @@ namespace ABPlayer
             page.Next = hasMore ? (pageNum + 1).ToString(CultureInfo.InvariantCulture) : "";
         }
 
+        internal const int RelatedCount = 6;
+
+        internal IEnumerator RelatedVideos(long aid, Action<CatalogPage> done)
+        {
+            int auth = AuthVersion;
+            JObject json = null;
+            yield return SendJsonGet($"{ApiOrigin}/x/web-interface/archive/related?aid={Number(aid)}",
+                (result, _, _, _) => json = result);
+            done(auth == AuthVersion ? ParseRelatedVideos(aid, json) : new CatalogPage { Message = "账号已切换" });
+        }
+
+        CatalogPage ParseRelatedVideos(long aid, JObject json)
+        {
+            var page = new CatalogPage();
+            string error = InteractionError(json, "推荐加载失败");
+            if (error != null || json?["data"] is not JArray rows)
+            {
+                page.Message = error ?? "未收到有效推荐";
+                return page;
+            }
+            var seen = new HashSet<long> { aid };
+            foreach (var token in rows)
+            {
+                if (token is not JObject row || !TryReadLong(row["aid"], out long id) || id <= 0) continue;
+                string bv = TryReadString(row["bvid"]).Trim();
+                if (bv.Length != 12 || ExtractBvid(bv) != bv || string.IsNullOrWhiteSpace(TryReadString(row["title"])) ||
+                    !seen.Add(id)) continue;
+                var item = ParseArchiveMedia(row);
+                item.Uri = "https://www.bilibili.com/video/" + bv;
+                page.Items.Add(item);
+                if (page.Items.Count == RelatedCount) break;
+            }
+            if (page.Items.Count == 0) page.Message = "暂无相关推荐";
+            return page;
+        }
+
         IEnumerator BrowseRecommend(int pageNum, CatalogPage page)
         {
             int authSnap = AuthVersion;

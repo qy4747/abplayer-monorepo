@@ -12,7 +12,8 @@ namespace ABPlayer
     public enum VideoFrameInterpMode
     {
         Off = 0,
-        PcAi = 1
+        OnDevice = 1,
+        PcAi = 2
     }
 
     public enum HeadsetPlatformId
@@ -36,7 +37,16 @@ namespace ABPlayer
     public enum VideoVfiRoute
     {
         Off = 0,
-        PcRealtime = 1
+        OnDevice72 = 1,
+        OnDeviceFull = 2,
+        PcRealtime = 3
+    }
+
+    public enum OnDeviceVfiMode
+    {
+        Off = 0,
+        Vsync72 = 1,
+        FullRefresh = 2
     }
 
     public enum OnDeviceSrShaderMode
@@ -44,6 +54,13 @@ namespace ABPlayer
         Off = 0,
         SgsrV1 = 1,
         AnimeLumaCnn = 2
+    }
+
+    public enum Anime4kTier
+    {
+        Off = 0,
+        Small = 1,
+        Medium = 2
     }
 
     /// <summary>
@@ -64,6 +81,14 @@ namespace ABPlayer
         public float SgsrEdgeSharpness { get; set; }
         public bool AllowAnimeLumaCnn { get; set; }
         public int AnimeCnnMaxSourceHeight { get; set; }
+        public Anime4kTier PreferredAnime4kTier { get; set; }
+
+        // On-device clean-room MEMC frame interpolation thresholds
+        public bool AllowOnDeviceVfi { get; set; }
+        public bool AllowOnDeviceVfiFullHz { get; set; }
+        public int OnDeviceVfiMaxSourceHeight { get; set; }
+        public int OnDeviceVfi3DMaxSourceHeight { get; set; }
+        public bool AllowOnDeviceVfiWithOnDevice3D { get; set; }
 
         // Layer / display descriptors (never hardcoded inside GLSL shaders)
         public int NominalOverlayEyeWidth { get; set; }
@@ -91,6 +116,12 @@ namespace ABPlayer
                     SgsrEdgeSharpness = 2.2f,
                     AllowAnimeLumaCnn = true,
                     AnimeCnnMaxSourceHeight = 1080,
+                    PreferredAnime4kTier = Anime4kTier.Small,
+                    AllowOnDeviceVfi = true,
+                    AllowOnDeviceVfiFullHz = true,
+                    OnDeviceVfiMaxSourceHeight = 2160,
+                    OnDeviceVfi3DMaxSourceHeight = 1440,
+                    AllowOnDeviceVfiWithOnDevice3D = false,
                     NominalOverlayEyeWidth = 2560,
                     NominalOverlayEyeHeight = 2160,
                     SupportsSharedMono = false,
@@ -110,6 +141,12 @@ namespace ABPlayer
                     SgsrEdgeSharpness = 2.2f,
                     AllowAnimeLumaCnn = true,
                     AnimeCnnMaxSourceHeight = 1080,
+                    PreferredAnime4kTier = Anime4kTier.Medium,
+                    AllowOnDeviceVfi = true,
+                    AllowOnDeviceVfiFullHz = true,
+                    OnDeviceVfiMaxSourceHeight = 2160,
+                    OnDeviceVfi3DMaxSourceHeight = 1440,
+                    AllowOnDeviceVfiWithOnDevice3D = true,
                     NominalOverlayEyeWidth = 3840,
                     NominalOverlayEyeHeight = 2160,
                     SupportsSharedMono = true,
@@ -129,6 +166,12 @@ namespace ABPlayer
                     SgsrEdgeSharpness = 1.8f,
                     AllowAnimeLumaCnn = false,
                     AnimeCnnMaxSourceHeight = 0,
+                    PreferredAnime4kTier = Anime4kTier.Off,
+                    AllowOnDeviceVfi = true,
+                    AllowOnDeviceVfiFullHz = false,
+                    OnDeviceVfiMaxSourceHeight = 1080,
+                    OnDeviceVfi3DMaxSourceHeight = 720,
+                    AllowOnDeviceVfiWithOnDevice3D = false,
                     NominalOverlayEyeWidth = 1920,
                     NominalOverlayEyeHeight = 2160,
                     SupportsSharedMono = false,
@@ -148,6 +191,12 @@ namespace ABPlayer
                     SgsrEdgeSharpness = 2.0f,
                     AllowAnimeLumaCnn = true,
                     AnimeCnnMaxSourceHeight = 1080,
+                    PreferredAnime4kTier = Anime4kTier.Small,
+                    AllowOnDeviceVfi = true,
+                    AllowOnDeviceVfiFullHz = true,
+                    OnDeviceVfiMaxSourceHeight = 2160,
+                    OnDeviceVfi3DMaxSourceHeight = 1440,
+                    AllowOnDeviceVfiWithOnDevice3D = false,
                     NominalOverlayEyeWidth = 2560,
                     NominalOverlayEyeHeight = 2160,
                     SupportsSharedMono = false,
@@ -167,6 +216,12 @@ namespace ABPlayer
                     SgsrEdgeSharpness = 1.8f,
                     AllowAnimeLumaCnn = false,
                     AnimeCnnMaxSourceHeight = 0,
+                    PreferredAnime4kTier = Anime4kTier.Off,
+                    AllowOnDeviceVfi = true,
+                    AllowOnDeviceVfiFullHz = false,
+                    OnDeviceVfiMaxSourceHeight = 1080,
+                    OnDeviceVfi3DMaxSourceHeight = 720,
+                    AllowOnDeviceVfiWithOnDevice3D = false,
                     NominalOverlayEyeWidth = 1920,
                     NominalOverlayEyeHeight = 2160,
                     SupportsSharedMono = false,
@@ -185,7 +240,7 @@ namespace ABPlayer
             string cpu = (processorType ?? "").Trim().ToLowerInvariant();
             string gpu = (gpuName ?? "").Trim().ToLowerInvariant();
 
-            if (model.Contains("pico") && (model.Contains("space") || model.Contains("pro") || model.Contains("swan") || model.Contains("ultra")))
+            if (model.Contains("pico") && (model.Contains("space") || model.Contains("pro") || model.Contains("swan") || model.Contains("ultra") || model.Contains("b3110")))
                 return HeadsetPlatformId.PicoSpacePro;
             if (model.Contains("quest 3s") || model.Contains("panther"))
                 return HeadsetPlatformId.Quest3S;
@@ -195,7 +250,8 @@ namespace ABPlayer
                 return HeadsetPlatformId.Quest2;
 
             if (gpu.Contains("adreno 740") || gpu.Contains("adreno (tm) 740") || gpu.Contains("adreno 750") ||
-                gpu.Contains("adreno 830") || cpu.Contains("xr2 gen 2") || cpu.Contains("xr2+ gen 2") ||
+                gpu.Contains("adreno 830") || gpu.Contains("adreno 840") || gpu.Contains("adreno (tm) 840") ||
+                cpu.Contains("xr2 gen 2") || cpu.Contains("xr2+ gen 2") ||
                 cpu.Contains("sm8550") || cpu.Contains("sm8650") || cpu.Contains("kalama") || cpu.Contains("pineapple"))
             {
                 return model.Contains("pico") ? HeadsetPlatformId.PicoSpacePro : HeadsetPlatformId.Quest3;
@@ -256,10 +312,44 @@ namespace ABPlayer
 
         // Live health signals for graceful degradation
         public bool ThermalThrottled;
+        public bool RvmMattingActive;
         public bool SustainedFrameDrops;
+        public bool AnimeTierDowngraded;
+        public bool AnimeOverloaded;
+        public int NativeVfiStepDown; // 0 = nominal, 1 = stepped down Full->60fps, 2 = circuit breaker tripped
+        public bool NativeVfiUnavailable; // true when native zero-copy VFI binding is unavailable on this device
         public bool PcStreamUnstable;
         public bool InHeavyVirtualEnvironment;
         public bool IsFeedShortStream;
+    }
+
+    // A committed track reports zero dimensions during handoff, then the enhanced output.
+    // Only the original stream's format determines whether to keep the PC session.
+    internal readonly struct PcEnhanceSource
+    {
+        readonly string content, session, uri;
+        readonly int width, height;
+        readonly float fps;
+
+        public PcEnhanceSource(string content, string session, string uri, VideoEnhanceEvalInput original)
+        {
+            this.content = content;
+            this.session = session;
+            this.uri = uri;
+            width = original.SourceWidth;
+            height = original.SourceHeight;
+            fps = original.SourceFps;
+        }
+
+        public bool Matches(string contentId, string playbackSession, string sourceUri) =>
+            width > 0 && height > 0 && content == contentId && session == playbackSession && uri == sourceUri;
+
+        public void ApplyFormat(VideoEnhanceEvalInput input)
+        {
+            input.SourceWidth = width;
+            input.SourceHeight = height;
+            input.SourceFps = fps;
+        }
     }
 
     public sealed class VideoEnhanceDecision
@@ -269,6 +359,8 @@ namespace ABPlayer
 
         public OnDeviceSrShaderMode OnDeviceSrMode { get; set; }
         public float OnDeviceSrStrength { get; set; }
+        public Anime4kTier OnDeviceAnimeTier { get; set; }
+        public OnDeviceVfiMode OnDeviceVfi { get; set; }
 
         public bool WantPcEnhanceSession { get; set; }
         public string PcSrMode { get; set; } = "off";
@@ -279,6 +371,9 @@ namespace ABPlayer
         // 0 = leave current display refresh rate unchanged
         public float RecommendedDisplayHz { get; set; }
 
+        public VideoEnhanceRoute RenderedSrRoute { get; internal set; }
+        public VideoVfiRoute RenderedVfiRoute { get; internal set; }
+        public bool RenderedSharpen { get; internal set; }
         public string ActiveBadge { get; set; } = "原画直出";
         public string StatusReason { get; set; } = "";
     }
@@ -287,7 +382,12 @@ namespace ABPlayer
     {
         public const float MinVfiSourceFps = 22.5f;
         public const float MaxVfiSourceFps = 32.5f;
+        public const float MinOnDeviceVfiSourceFps = 10.0f;
+        public const float MaxOnDeviceVfiSourceFps = 33.5f;
         public const double MinCinemaMatchDurationSeconds = 180.0;
+
+        public static int AvmSourceFile(int descriptorId, int playingId, int catalogId) =>
+            descriptorId > 0 ? descriptorId : playingId > 0 ? playingId : catalogId;
 
         public static bool IsPcLocalMediaSource(string source, string uri)
         {
@@ -333,15 +433,53 @@ namespace ABPlayer
             if (shortEdge > profile.SrMaxSourceHeight) return false;
             int outW = eyeW > 0 ? eyeW : profile.NominalOverlayEyeWidth;
             int outH = eyeH > 0 ? eyeH : profile.NominalOverlayEyeHeight;
+            if (srcH > srcW && outW > outH) (outW, outH) = (outH, outW);
             float scale = ComputeScaleFactor(srcW, srcH, outW, outH);
             return scale >= profile.SrMinScaleFactor;
         }
 
-        public static bool SourceQualifiesForVfi(float srcFps, bool isLive, bool isPanoramic, bool isOnDevice3D, bool isPc3D)
+        public static bool SourceQualifiesForOnDeviceVfi(
+            VideoEnhancePlatformProfile profile,
+            int srcW, int srcH, float srcFps,
+            bool isLive, bool isPanoramic, bool isOnDevice3D, bool isNativeStereo, bool isPc3D,
+            out string blockReason)
         {
-            if (isLive || isPanoramic || isOnDevice3D || isPc3D) return false;
-            if (!float.IsFinite(srcFps)) return false;
-            return srcFps >= MinVfiSourceFps && srcFps <= MaxVfiSourceFps;
+            blockReason = "";
+            if (profile == null || !profile.AllowOnDeviceVfi)
+            {
+                blockReason = "当前设备不支持端侧补帧";
+                return false;
+            }
+            if (srcW <= 0 || srcH <= 0) return false;
+            if (isLive) { blockReason = "直播流不启用补帧"; return false; }
+            if (isPanoramic) { blockReason = "全景视频不启用补帧"; return false; }
+            if (isPc3D) { blockReason = "PC 3D 流不叠加端侧补帧"; return false; }
+            if (isOnDevice3D && !profile.AllowOnDeviceVfiWithOnDevice3D)
+            {
+                blockReason = "端侧 2D 转 3D 开启时已自动暂停端侧补帧，关闭 3D 后恢复";
+                return false;
+            }
+            if (float.IsFinite(srcFps) && srcFps > 0.5f)
+            {
+                if (srcFps > MaxOnDeviceVfiSourceFps) { blockReason = "片源已达高帧率，原画直出"; return false; }
+                if (srcFps < MinOnDeviceVfiSourceFps) { blockReason = "仅对 10–33fps 片源生效"; return false; }
+            }
+            if (srcW > 0 && srcH > 0)
+            {
+                int perEyeW = isNativeStereo && srcW > srcH * 2 ? srcW / 2 : srcW;
+                int shortEdge = Math.Min(perEyeW, srcH);
+                int maxH = (isOnDevice3D || isNativeStereo)
+                    ? (profile.OnDeviceVfi3DMaxSourceHeight > 0 ? profile.OnDeviceVfi3DMaxSourceHeight : 1440)
+                    : (profile.OnDeviceVfiMaxSourceHeight > 0 ? profile.OnDeviceVfiMaxSourceHeight : 2160);
+                if (shortEdge > maxH)
+                {
+                    blockReason = (isOnDevice3D || isNativeStereo)
+                        ? $"3D 模式下限 ≤{maxH}p 片源开启端侧补帧"
+                        : $"端侧补帧最高支持 {maxH}p 片源";
+                    return false;
+                }
+            }
+            return true;
         }
 
         public static float ResolveCinemaRefreshRate(VideoEnhanceEvalInput input)
@@ -386,6 +524,36 @@ namespace ABPlayer
             return 0f;
         }
 
+        static bool HasAvailableRate(float[] avail, float target)
+        {
+            if (avail == null || avail.Length == 0) return false;
+            for (int i = 0; i < avail.Length; i++)
+            {
+                if (Math.Abs(avail[i] - target) < 0.6f) return true;
+            }
+            return false;
+        }
+
+        public static float ResolveOnDeviceVfiDisplayRate(VideoEnhanceEvalInput input, VideoVfiRoute vfiRoute)
+        {
+            if (input == null) return 0f;
+            if (vfiRoute == VideoVfiRoute.OnDevice72) return 72f;
+            if (vfiRoute != VideoVfiRoute.OnDeviceFull) return 0f;
+
+            var p = input.Platform;
+            float defHz = p != null && p.DefaultDisplayRefreshHz > 50f ? p.DefaultDisplayRefreshHz : 90f;
+            float fps = input.SourceFps;
+            float[] avail = input.AvailableDisplayHz ?? Array.Empty<float>();
+            if (float.IsFinite(fps))
+            {
+                if (fps >= 23.5f && fps <= 24.5f && HasAvailableRate(avail, 96f))
+                    return 96f;
+                if (fps > 24.5f && fps <= 25.5f && HasAvailableRate(avail, 100f))
+                    return 100f;
+            }
+            return defHz;
+        }
+
         public static VideoEnhanceDecision Evaluate(VideoEnhanceEvalInput input)
         {
             if (input == null)
@@ -400,9 +568,23 @@ namespace ABPlayer
 
             bool blockedByProjection = input.IsPanoramic;
             bool srQualifies = !blockedByProjection && SourceQualifiesForSr(profile, input.SourceWidth, input.SourceHeight, eyeW, eyeH);
-            bool vfiQualifies = SourceQualifiesForVfi(input.SourceFps, input.IsLive, input.IsPanoramic, input.IsOnDevice3DActive, input.IsPc3DActive);
+            bool pcVfiQualifies = !input.IsLive && !input.IsPanoramic && !input.IsOnDevice3DActive && !input.IsPc3DActive
+                                  && float.IsFinite(input.SourceFps)
+                                  && input.SourceFps >= MinVfiSourceFps && input.SourceFps <= MaxVfiSourceFps;
+            bool wantOnDeviceVfiPref = input.VfiPreference == VideoFrameInterpMode.OnDevice;
+            string vfiBlockReason = "";
+            bool onDeviceVfiQualifies = wantOnDeviceVfiPref && SourceQualifiesForOnDeviceVfi(
+                profile, input.SourceWidth, input.SourceHeight, input.SourceFps,
+                input.IsLive, input.IsPanoramic, input.IsOnDevice3DActive, input.IsNativeStereo, input.IsPc3DActive,
+                out vfiBlockReason);
 
-            bool canUsePc = input.AllowPcAutoEnhance &&
+            bool rvmActive = input.RvmMattingActive;
+            const string rvmPauseReason = "AI 人像抠像开启中，已暂停端侧增强";
+
+            // Never hijack into a PC transcode session when the user explicitly requested on-device MEMC or AI RVM.
+            bool canUsePc = !wantOnDeviceVfiPref &&
+                            !rvmActive &&
+                            input.AllowPcAutoEnhance &&
                             input.IsPcLocalSource &&
                             !input.IsLive &&
                             !input.IsPanoramic &&
@@ -412,85 +594,69 @@ namespace ABPlayer
                             !input.PcStreamUnstable &&
                             pc.Available;
 
-            // --- 1. Resolve Super-Resolution route ---
-            VideoEnhanceRoute srRoute = VideoEnhanceRoute.Off;
-            OnDeviceSrShaderMode onDeviceSrMode = OnDeviceSrShaderMode.Off;
-            float srStrength = 0f;
-            string pcSrMode = "off";
-            string srReason = "";
-
-            if (input.SrPreference != VideoSuperResMode.Off && srQualifies)
-            {
-                int shortEdge = Math.Min(input.SourceWidth, input.SourceHeight);
-                bool isHd1080 = shortEdge > 900;
-                float baseSrStrength = isHd1080
-                    ? Math.Max(1.0f, profile.SgsrEdgeSharpness * 0.62f)
-                    : profile.SgsrEdgeSharpness;
-                // Only spin up PC SR transcoding when source is genuinely low-res (<=900p) or headset targets 4K (e.g. PICO Space Pro).
-                bool pcSrWorthwhile = !isHd1080 || profile.PreferredPcTargetHeight >= 2160;
-                bool wantPcSr = canUsePc && pc.SupportsSr && pcSrWorthwhile;
-                if (wantPcSr)
-                {
-                    srRoute = VideoEnhanceRoute.PcRealtime;
-                    pcSrMode = input.SrPreference == VideoSuperResMode.Anime ? "anime" : "auto";
-                    // Keep lightweight SGSR armed as instant local fallback until PC stream commits
-                    onDeviceSrMode = OnDeviceSrShaderMode.SgsrV1;
-                    srStrength = baseSrStrength;
-                }
-                else
-                {
-                    bool allowAnime = input.SrPreference == VideoSuperResMode.Anime &&
-                                      profile.AllowAnimeLumaCnn &&
-                                      shortEdge <= profile.AnimeCnnMaxSourceHeight &&
-                                      !input.IsOnDevice3DActive &&
-                                      !input.IsNativeStereo &&
-                                      !input.ThermalThrottled &&
-                                      !input.SustainedFrameDrops;
-                    if (allowAnime)
-                    {
-                        srRoute = VideoEnhanceRoute.OnDeviceAnimeCnn;
-                        onDeviceSrMode = OnDeviceSrShaderMode.AnimeLumaCnn;
-                        srStrength = baseSrStrength;
-                    }
-                    else if (profile.AllowSgsr && !input.SustainedFrameDrops)
-                    {
-                        srRoute = VideoEnhanceRoute.OnDeviceSgsr;
-                        onDeviceSrMode = OnDeviceSrShaderMode.SgsrV1;
-                        srStrength = input.ThermalThrottled
-                            ? Math.Max(1.0f, baseSrStrength * 0.75f)
-                            : baseSrStrength;
-                        if (input.SrPreference == VideoSuperResMode.Anime && !allowAnime)
-                        {
-                            srReason = input.ThermalThrottled
-                                ? "设备温度偏高，动漫档已回退单Pass超分"
-                                : "当前条件自动使用端侧 SGSR 超分";
-                        }
-                    }
-                    else if (input.SustainedFrameDrops)
-                    {
-                        srReason = "帧率负载偏高，已暂关端侧超分";
-                    }
-                }
-            }
-            else if (input.SrPreference != VideoSuperResMode.Off)
-            {
-                srReason = blockedByProjection ? "全景视频不启用平面超分" : "片源已达超清，原画直出";
-            }
-
-            // --- 2. Resolve Frame Interpolation route (PC realtime AI only; zero on-device flow wobble) ---
+            // --- 0. Resolve On-Device MEMC first so SR knows whether to avoid extra Anime OES passes ---
             VideoVfiRoute vfiRoute = VideoVfiRoute.Off;
+            OnDeviceVfiMode onDeviceVfi = OnDeviceVfiMode.Off;
             string pcVfiMode = "off";
             string vfiReason = "";
 
-            if (input.VfiPreference == VideoFrameInterpMode.PcAi)
+            if (wantOnDeviceVfiPref)
             {
-                if (!vfiQualifies)
+                if (!onDeviceVfiQualifies)
+                {
+                    vfiReason = vfiBlockReason;
+                }
+                else if (rvmActive)
+                {
+                    vfiReason = rvmPauseReason;
+                }
+                else if (input.NativeVfiUnavailable)
+                {
+                    vfiReason = "设备零拷贝补帧不可用，已自动退回原生播放";
+                }
+                else if (input.NativeVfiStepDown >= 2 || input.SustainedFrameDrops)
+                {
+                    vfiReason = "GPU 负载触顶，已自动熔断回退原帧率";
+                }
+                else
+                {
+                    bool want72StepDown = !profile.AllowOnDeviceVfiFullHz || input.ThermalThrottled || input.NativeVfiStepDown == 1;
+                    if (want72StepDown)
+                    {
+                        bool canSwitchTo72 = input.AvailableDisplayHz == null
+                            || input.AvailableDisplayHz.Length == 0
+                            || HasAvailableRate(input.AvailableDisplayHz, 72f);
+                        if (canSwitchTo72)
+                        {
+                            vfiRoute = VideoVfiRoute.OnDevice72;
+                            onDeviceVfi = OnDeviceVfiMode.Vsync72;
+                            vfiReason = input.ThermalThrottled
+                                ? "设备温度偏高，已动态切至 72Hz 满同步补帧"
+                                : !profile.AllowOnDeviceVfiFullHz
+                                    ? "当前设备使用 72Hz 满同步稳态补帧"
+                                    : "GPU 负载偏高，已动态切至 72Hz 满同步补帧";
+                        }
+                        else
+                        {
+                            vfiReason = "当前设备不支持 72Hz 动态刷新，已回退原帧率";
+                        }
+                    }
+                    else
+                    {
+                        vfiRoute = VideoVfiRoute.OnDeviceFull;
+                        onDeviceVfi = OnDeviceVfiMode.FullRefresh;
+                    }
+                }
+            }
+            else if (input.VfiPreference == VideoFrameInterpMode.PcAi)
+            {
+                if (!pcVfiQualifies)
                 {
                     vfiReason = input.IsOnDevice3DActive || input.IsPc3DActive
-                        ? "3D 模式下自动关闭补帧"
+                        ? "PC 补帧不支持叠加端侧 3D（可切至端侧补帧）"
                         : input.IsPanoramic ? "全景视频不启用补帧"
                         : input.IsLive ? "直播流不启用补帧"
-                        : "仅对 24–30fps 片源生效";
+                        : "PC 补帧仅对 24–30fps 片源生效";
                 }
                 else if (canUsePc && pc.SupportsVfi)
                 {
@@ -500,11 +666,101 @@ namespace ABPlayer
                 else
                 {
                     vfiReason = !input.IsPcLocalSource
-                        ? "仅对电脑本地/AVM 视频启用 PC 补帧"
+                        ? "仅对电脑本地/AVM 视频启用 PC 补帧（在线视频可选端侧补帧）"
                         : !input.AllowPcAutoEnhance
                             ? "已在设置中关闭 PC 自动增强"
                             : (string.IsNullOrEmpty(pc.Reason) ? "PC 补帧当前不可用" : pc.Reason);
                 }
+            }
+
+            // --- 1. Resolve Super-Resolution route (SGSR stacks cleanly downstream of On-Device MEMC; Anime CNN mutually exclusive) ---
+            VideoEnhanceRoute srRoute = VideoEnhanceRoute.Off;
+            OnDeviceSrShaderMode onDeviceSrMode = OnDeviceSrShaderMode.Off;
+            Anime4kTier onDeviceAnimeTier = Anime4kTier.Off;
+            float srStrength = 0f;
+            string pcSrMode = "off";
+            string srReason = "";
+            bool wantAnime = input.SrPreference == VideoSuperResMode.Anime && vfiRoute == VideoVfiRoute.Off;
+
+            if (input.SrPreference != VideoSuperResMode.Off && srQualifies)
+            {
+                if (rvmActive)
+                {
+                    srReason = rvmPauseReason;
+                }
+                else
+                {
+                int shortEdge = Math.Min(input.SourceWidth, input.SourceHeight);
+                bool isHd1080 = shortEdge > 900;
+                float baseSrStrength = isHd1080
+                    ? Math.Max(1.0f, profile.SgsrEdgeSharpness * 0.62f)
+                    : profile.SgsrEdgeSharpness;
+                bool pcSrWorthwhile = !isHd1080 || profile.PreferredPcTargetHeight >= 2160;
+                bool wantPcSr = canUsePc && pc.SupportsSr && pcSrWorthwhile;
+                if (wantPcSr)
+                {
+                    srRoute = VideoEnhanceRoute.PcRealtime;
+                    pcSrMode = wantAnime ? "anime" : "auto";
+                    onDeviceSrMode = OnDeviceSrShaderMode.SgsrV1;
+                    srStrength = baseSrStrength;
+                }
+                else
+                {
+                    Anime4kTier baseTier = profile.PreferredAnime4kTier != Anime4kTier.Off
+                        ? profile.PreferredAnime4kTier
+                        : (profile.AllowAnimeLumaCnn ? Anime4kTier.Small : Anime4kTier.Off);
+                    bool allowAnime = wantAnime &&
+                                      profile.AllowAnimeLumaCnn &&
+                                      baseTier != Anime4kTier.Off &&
+                                      shortEdge <= profile.AnimeCnnMaxSourceHeight &&
+                                      !input.IsOnDevice3DActive &&
+                                      !input.IsNativeStereo &&
+                                      !input.ThermalThrottled &&
+                                      !input.SustainedFrameDrops &&
+                                      !input.AnimeOverloaded;
+                    if (allowAnime)
+                    {
+                        Anime4kTier effectiveTier = baseTier;
+                        bool highFps1080 = input.SourceFps > 35f && shortEdge > 720;
+                        if (effectiveTier == Anime4kTier.Medium && (input.AnimeTierDowngraded || highFps1080))
+                        {
+                            effectiveTier = Anime4kTier.Small;
+                            if (input.AnimeTierDowngraded)
+                            {
+                                srReason = "帧率负载偏高，Anime4K 已自动降档为 S";
+                            }
+                        }
+                        srRoute = VideoEnhanceRoute.OnDeviceAnimeCnn;
+                        onDeviceSrMode = OnDeviceSrShaderMode.AnimeLumaCnn;
+                        onDeviceAnimeTier = effectiveTier;
+                        srStrength = baseSrStrength;
+                    }
+                    else if (profile.AllowSgsr && !input.SustainedFrameDrops)
+                    {
+                        srRoute = VideoEnhanceRoute.OnDeviceSgsr;
+                        onDeviceSrMode = OnDeviceSrShaderMode.SgsrV1;
+                        srStrength = input.ThermalThrottled
+                            ? Math.Max(1.0f, baseSrStrength * 0.75f)
+                            : baseSrStrength;
+                        if (wantAnime)
+                        {
+                            srReason = input.ThermalThrottled
+                                ? "设备温度偏高，Anime4K 已回退单Pass超分"
+                                : input.AnimeOverloaded
+                                    ? "帧率负载偏高，Anime4K 已回退单Pass超分"
+                                    : "当前条件自动使用端侧 SGSR 超分";
+                        }
+                    }
+                    else if (input.SustainedFrameDrops)
+                    {
+                        srReason = "帧率负载偏高，已暂关端侧超分";
+                    }
+                }
+                }
+            }
+            else if (input.SrPreference != VideoSuperResMode.Off)
+            {
+                srReason = blockedByProjection ? "全景视频不启用平面超分" : "片源已达超清，原画直出";
             }
 
             // --- 3. Decoupling Hook #3: Compute dynamic headset-requested PC target height & fps ---
@@ -544,12 +800,15 @@ namespace ABPlayer
                 }
             }
 
-            // --- 4. Optional Cinema refresh match (suppressed only when PC VFI drives display cadence) ---
-            float cinemaHz = vfiRoute == VideoVfiRoute.PcRealtime
+            // --- 4. Dynamic 1:1 VSync display refresh rate for On-Device VFI, or Cinema refresh match when VFI is Off ---
+            float vfiTargetHz = ResolveOnDeviceVfiDisplayRate(input, vfiRoute);
+            float cinemaHz = vfiRoute != VideoVfiRoute.Off
                 ? 0f
                 : ResolveCinemaRefreshRate(input);
+            float recommendedHz = vfiTargetHz > 50f ? vfiTargetHz : cinemaHz;
 
-            string badge = FormatBadge(srRoute, vfiRoute, pcTargetH, pcTargetFps, cinemaHz, input.ThermalThrottled);
+            float displayHz = input.CurrentDisplayHz > 1f ? input.CurrentDisplayHz : profile.DefaultDisplayRefreshHz;
+            string badge = FormatBadge(srRoute, vfiRoute, onDeviceAnimeTier, pcTargetH, pcTargetFps, displayHz, vfiTargetHz, cinemaHz, input.ThermalThrottled);
             string reason = !string.IsNullOrEmpty(vfiReason) ? vfiReason : srReason;
 
             return new VideoEnhanceDecision
@@ -558,12 +817,14 @@ namespace ABPlayer
                 VfiRoute = vfiRoute,
                 OnDeviceSrMode = onDeviceSrMode,
                 OnDeviceSrStrength = srStrength,
+                OnDeviceAnimeTier = onDeviceAnimeTier,
+                OnDeviceVfi = onDeviceVfi,
                 WantPcEnhanceSession = wantPcSession,
                 PcSrMode = pcSrMode,
                 PcVfiMode = pcVfiMode,
                 PcRequestTargetHeight = pcTargetH,
                 PcRequestTargetFps = pcTargetFps,
-                RecommendedDisplayHz = cinemaHz,
+                RecommendedDisplayHz = recommendedHz,
                 ActiveBadge = badge,
                 StatusReason = reason
             };
@@ -588,7 +849,9 @@ namespace ABPlayer
                 ((int)decision.SrRoute).ToString(inv), "|",
                 ((int)decision.VfiRoute).ToString(inv), "|",
                 ((int)decision.OnDeviceSrMode).ToString(inv), "|",
+                ((int)decision.OnDeviceAnimeTier).ToString(inv), "|",
                 Math.Round(decision.OnDeviceSrStrength, 3).ToString(inv), "|",
+                ((int)decision.OnDeviceVfi).ToString(inv), "|",
                 decision.WantPcEnhanceSession ? "1|" : "0|",
                 decision.PcSrMode ?? "", "|",
                 decision.PcVfiMode ?? "", "|",
@@ -599,19 +862,82 @@ namespace ABPlayer
                 decision.StatusReason ?? "");
         }
 
-        static string FormatBadge(
-            VideoEnhanceRoute sr, VideoVfiRoute vfi,
-            int pcH, float pcFps, float cinemaHz, bool thermal)
+        internal static bool HoldRefresh(bool hasFrame, double now, ref double restoreAt)
         {
-            string srPart = sr switch
+            if (hasFrame) restoreAt = 0;
+            else if (restoreAt == 0) restoreAt = now + 2.5;
+            return now < restoreAt;
+        }
+
+        internal static void ApplyRenderedStatus(VideoEnhanceDecision decision, int rendered, bool pcCommitted, float hz)
+        {
+            // VideoOutput publishes the last display swap, independently of requested modes.
+            const int sgsr = 1, anime = 2, rcas = 4, vfi = 8, sharpen = 16;
+            decision.RenderedSrRoute = VideoEnhanceRoute.Off;
+            decision.RenderedVfiRoute = VideoVfiRoute.Off;
+            decision.RenderedSharpen = false;
+            if (decision.WantPcEnhanceSession && !pcCommitted)
+            {
+                decision.StatusReason = "正在准备电脑增强，切换成功后生效";
+            }
+            if (pcCommitted && decision.WantPcEnhanceSession)
+            {
+                if (decision.SrRoute == VideoEnhanceRoute.PcRealtime)
+                    decision.RenderedSrRoute = VideoEnhanceRoute.PcRealtime;
+                if (decision.VfiRoute == VideoVfiRoute.PcRealtime)
+                    decision.RenderedVfiRoute = VideoVfiRoute.PcRealtime;
+                decision.ActiveBadge = FormatBadge(
+                    decision.SrRoute == VideoEnhanceRoute.PcRealtime ? decision.SrRoute : VideoEnhanceRoute.Off,
+                    decision.VfiRoute, Anime4kTier.Off, decision.PcRequestTargetHeight, decision.PcRequestTargetFps,
+                    hz, 0, 0, false);
+                return;
+            }
+            if (rendered < 0)
+            {
+                decision.ActiveBadge = "等待画面确认";
+                return;
+            }
+            var srRoute = (rendered & anime) != 0 ? VideoEnhanceRoute.OnDeviceAnimeCnn :
+                (rendered & sgsr) != 0 ? VideoEnhanceRoute.OnDeviceSgsr : VideoEnhanceRoute.Off;
+            decision.RenderedSrRoute = srRoute;
+            var vfiRoute = (rendered & vfi) != 0 && decision.OnDeviceVfi != OnDeviceVfiMode.Off
+                ? decision.VfiRoute : VideoVfiRoute.Off;
+            decision.RenderedVfiRoute = vfiRoute;
+            decision.RenderedSharpen = (rendered & (sharpen | rcas)) != 0;
+            string path = (rendered & rcas) != 0 ? ((rendered & sgsr) != 0 ? "SGSR + RCAS" : "端侧锐化 RCAS") : null;
+            if ((rendered & sharpen) != 0)
+                path = (rendered & anime) != 0 ? "Anime4K + 锐化" :
+                    (rendered & sgsr) != 0 ? "SGSR + 锐化" : (rendered & rcas) != 0 ? "RCAS + 锐化" : "端侧锐化";
+            float cinemaHz = decision.VfiRoute == VideoVfiRoute.Off && string.IsNullOrEmpty(decision.StatusReason)
+                ? decision.RecommendedDisplayHz : 0f;
+            decision.ActiveBadge = FormatBadge(srRoute, vfiRoute, decision.OnDeviceAnimeTier, 0, 0, hz, hz, cinemaHz, false, path);
+            if (decision.WantPcEnhanceSession) return;
+            if (decision.OnDeviceVfi != OnDeviceVfiMode.Off && vfiRoute == VideoVfiRoute.Off)
+                decision.StatusReason = "当前画面未使用端侧补帧";
+            else if (decision.OnDeviceSrMode != OnDeviceSrShaderMode.Off && (rendered & (sgsr | anime | rcas)) == 0)
+                decision.StatusReason = "当前画面未使用端侧超分";
+            else if (decision.OnDeviceSrMode == OnDeviceSrShaderMode.AnimeLumaCnn && (rendered & anime) == 0)
+                decision.StatusReason = "当前画面已回退到常规增强";
+        }
+
+        static string FormatBadge(
+            VideoEnhanceRoute sr, VideoVfiRoute vfi, Anime4kTier animeTier,
+            int pcH, float pcFps, float displayHz, float vfiTargetHz, float cinemaHz, bool thermal, string appliedSr = null)
+        {
+            string srPart = appliedSr ?? (sr switch
             {
                 VideoEnhanceRoute.PcRealtime => pcH > 0 ? $"PC AI {pcH}p" : "PC AI 超分",
-                VideoEnhanceRoute.OnDeviceAnimeCnn => "端侧动漫超分",
+                VideoEnhanceRoute.OnDeviceAnimeCnn => animeTier == Anime4kTier.Medium
+                    ? "端侧 Anime4K (M)"
+                    : "端侧 Anime4K (S)",
                 VideoEnhanceRoute.OnDeviceSgsr => "端侧超分",
                 _ => ""
-            };
+            });
+            float fullHz = vfiTargetHz > 65f ? vfiTargetHz : displayHz;
             string vfiPart = vfi switch
             {
+                VideoVfiRoute.OnDevice72 => "端侧 72帧",
+                VideoVfiRoute.OnDeviceFull => fullHz > 65f ? $"端侧 {Math.Round(fullHz):0}帧" : "端侧满帧",
                 VideoVfiRoute.PcRealtime => pcFps > 0f ? $"PC {Math.Round(pcFps):0}fps" : "PC AI 补帧",
                 _ => cinemaHz > 50f ? $"影院 {Math.Round(cinemaHz):0}Hz" : ""
             };

@@ -18,7 +18,7 @@ Shader "Hidden/ABPlayer/MusicStageDome"
             Cull Front
             ZWrite Off
             ZTest LEqual
-            Blend Off
+            Blend One OneMinusSrcAlpha
 
             CGPROGRAM
             #pragma target 3.5
@@ -32,6 +32,7 @@ Shader "Hidden/ABPlayer/MusicStageDome"
             half4 _ColorA, _ColorB, _ColorC;
             float4 _Audio;       // x=bass, y=mid, z=high, w=beat
             float4 _StageParams; // x=theme(0..3), y=hasCover(0/1), z=time, w=fade
+            float _ABP_MusicPassthrough, _ABP_StraightAlpha;
 
             struct appdata
             {
@@ -133,6 +134,17 @@ Shader "Hidden/ABPlayer/MusicStageDome"
                     float r=length(d-moon);
                     float occlusion=length(d-normalize(moon+float3(.041,.032,0)));
                     float crescent=(1-smoothstep(.123,.126,r))*smoothstep(.12,.124,occlusion);
+                    if (_ABP_MusicPassthrough>.5)
+                    {
+                        float rim=exp2(-abs(r-.124)*258);
+                        float corona=exp2(-11*r)*smoothstep(.36,.08,r);
+                        half3 moonCol=half3(1,.62,.38)*(crescent*(.85-.65*d.y)+.34*corona)*(.92+.21*mid);
+                        moonCol+=half3(1,.54,.26)*rim*(.28+.72*crescent);
+                        half alphaBase=saturate(crescent*.96+rim*(.28+.68*crescent)+.32*corona);
+                        if (_ABP_StraightAlpha>.5)
+                            return half4(saturate(moonCol/max(alphaBase,.001)),alphaBase*fade);
+                        return half4(moonCol*fade,alphaBase*fade);
+                    }
                     float haze=exp2(-abs(d.y-.11)*6.5);
                     float dusk=exp2(-r*r*4.9);
                     half3 sky=half3(.003,.004,.024)+half3(.042,.041,.16)*haze;
@@ -142,6 +154,7 @@ Shader "Hidden/ABPlayer/MusicStageDome"
                     sky+=half3(.33,.29,.41)*starField(d,t,high)*smoothstep(.125,.16,r);
                     return half4(sky*fade,1);
                 }
+                if (_ABP_MusicPassthrough>.5) return 0;
                 // The liquid performances use a dark cyclorama. Reserve a quiet band
                 // below the sculpture and make the orbit an off-axis light source.
                 UNITY_BRANCH if (theme > 3.5)

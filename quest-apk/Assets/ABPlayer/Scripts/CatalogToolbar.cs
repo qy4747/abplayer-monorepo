@@ -142,7 +142,7 @@ namespace ABPlayer
             if (IsComicReaderOpen)
             {
                 search = null;
-                BuildComicReaderToolbar(y, height, debugReserve);
+                BuildComicReaderToolbar();
                 return;
             }
             if (InPcFolders)
@@ -541,6 +541,7 @@ namespace ABPlayer
             var scrimBtn=AttachButton(popoverBackdrop,scrim);
             scrimBtn.onClick.AddListener(ClosePopup);
             popover=Rect(main,name);
+            if (DouyinLayout) SizeCatalogHitArea(Style.panel.x);
             Box(popover,Style.inset,12,Style.panel.x-2*Style.inset,h);MenuSurface(popover,Style);
             popoverGroup=popover.gameObject.AddComponent<CanvasGroup>();
             popoverGroup.alpha=0f;
@@ -1113,7 +1114,7 @@ namespace ABPlayer
             return stage;
         }
 
-        static string FormatDuration(float seconds)
+        internal static string FormatDuration(float seconds)
         {
             var span=TimeSpan.FromSeconds(Math.Max(0,Mathf.FloorToInt(seconds)));
             return span.TotalHours>=1 ? span.ToString(@"h\:mm\:ss") : span.ToString(@"m\:ss");

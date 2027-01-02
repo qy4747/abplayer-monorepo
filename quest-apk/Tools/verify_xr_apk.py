@@ -26,6 +26,89 @@ NOTICE_TERMS = ("Twemoji", "Twitter, Inc.", "jdecked/twemoji", "CC BY 4.0",
                 "ISC License", "Lucide Icons and Contributors", "Permission to use, copy, modify, and/or distribute",
                 "LiteRT", "Depth Anything V2", "ZipDepth", "MIT License", "Apache License")
 DEPTH_LIBS = ("libLiteRt.so", "libLiteRtClGlAccelerator.so", "libabplayer_depth.so")
+FFMPEG_LIB = "libffmpegJNI.so"
+FFMPEG_JNI_EXPORTS = {
+    "JNI_OnLoad",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegLibrary_ffmpegGetVersion",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegLibrary_ffmpegGetInputBufferPaddingSize",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegLibrary_ffmpegHasDecoder",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegInitialize",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegDecode",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetChannelCount",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegGetSampleRate",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegReset",
+    "Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegRelease",
+}
+FFMPEG_CLASSES = {
+    "androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer",
+    "androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder",
+    "androidx.media3.decoder.ffmpeg.FfmpegLibrary",
+}
+FFMPEG_METHODS = {
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioRenderer;", "<init>",
+     "(Landroid/os/Handler;Landroidx/media3/exoplayer/audio/AudioRendererEventListener;Landroidx/media3/exoplayer/audio/AudioSink;)V"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegLibrary;", "isAvailable", "()Z"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegLibrary;", "supportsFormat", "(Ljava/lang/String;)Z"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegLibrary;", "ffmpegGetVersion", "()Ljava/lang/String;"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegLibrary;", "ffmpegGetInputBufferPaddingSize", "()I"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegLibrary;", "ffmpegHasDecoder", "(Ljava/lang/String;)Z"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "growOutputBuffer",
+     "(Landroidx/media3/decoder/SimpleDecoderOutputBuffer;I)Ljava/nio/ByteBuffer;"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegInitialize", "(Ljava/lang/String;[BZII)J"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegDecode",
+     "(JLjava/nio/ByteBuffer;ILandroidx/media3/decoder/SimpleDecoderOutputBuffer;Ljava/nio/ByteBuffer;I)I"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegGetChannelCount", "(J)I"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegGetSampleRate", "(J)I"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegReset", "(J[B)J"),
+    ("Landroidx/media3/decoder/ffmpeg/FfmpegAudioDecoder;", "ffmpegRelease", "(J)V"),
+}
+SMB_METHODS = {
+    ("Lcom/abplayer/xr/SmbBridge;", "startListDirectory", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)J"),
+    ("Lcom/abplayer/xr/SmbBridge;", "pollJsonResult", "(J)Ljava/lang/String;"),
+}
+ASR_LIBS = ("libabplayer_asr.so", "libsherpa-onnx-c-api.so", "libonnxruntime.so")
+ASR_JNI_EXPORTS = {
+    "Java_com_abplayer_xr_NativeAsrJni_nativeCreateEngine",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeDestroyEngine",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeCancelGeneration",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeSegmentPcm16",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeRecognizeUtterance",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeGetBackendStatus",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeIsRuntimeAvailable",
+    "Java_com_abplayer_xr_NativeAsrJni_nativeIsEngineReady",
+}
+ASR_METHODS = {
+    ("Lcom/abplayer/xr/NativeAsrPipeline;", "startSessionScoped",
+     "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZILjava/lang/String;Ljava/lang/String;JJII)I"),
+    ("Lcom/abplayer/xr/NativeAsrPipeline;", "pollSnapshotJson", "(I)Ljava/lang/String;"),
+}
+RVM_LIBS = ("libabplayer_rvm.so",)
+RVM_MODELS = ("rvm_mobilenetv3_fp16.tflite",)
+RVM_JNI_EXPORTS = {
+    "abp_rvm_create_async",
+    "abp_rvm_destroy",
+    "abp_rvm_get_info",
+    "abp_rvm_submit_rgba",
+    "abp_rvm_reset_recurrent",
+    "abp_rvm_try_acquire_alpha_r8",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeCreateAsync",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeSetWakeupCallback",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeDestroy",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeGetInfo",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeSubmitRgba",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeResetRecurrent",
+    "Java_com_abplayer_xr_NativeRvmPipeline_nativeTryAcquireAlpha",
+}
+PLAYER_API_METHODS = {
+    ("Lcom/abplayer/xr/PlayerAPI;", "QueryTrackSwitchState", "(Ljava/lang/String;)I"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "IsActiveVideoDv5", "()Z"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "SetRvmPlatformBudget", "(IIIIII)V"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "SetRvmMattingConfig", "(ZZFFFZLjava/lang/String;Ljava/lang/String;I)V"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "SetRvmMattingParams", "(FFFZ)V"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "GetRvmMattingStatus", "()Ljava/lang/String;"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "pollSceneDynamics", "()J"),
+    ("Lcom/abplayer/xr/PlayerAPI;", "pollFilmDynamics", "()I"),
+}
 DEPTH_MODELS = ("zipdepth_192x320_wi8.tflite", "zipdepth_320x192_wi8.tflite", "dav2_s_392x392_wi8.tflite")
 DEPTH_CALIBRATION_DEMO = "depth_calibration_demo.mp4"
 DEPTH_ENGINE_EXPORTS = {
@@ -50,8 +133,9 @@ DEPTH_ENGINE_EXPORTS = {
     "Java_com_abplayer_xr_NativeDepthPipeline_nativeSetWakeupCallback",
 }
 JNI = "Java_com_abplayer_xr_PlayerAPI_SendHardwareBufferToNative"
-CORE = {"PlayerAPI", "VideoOutput", "HardwareFrames", "NativeDepthPipeline", "AbPlayerActivity", "ExternalLaunchParser", "ExternalProviderBridge", "BiliAccountBridge",
-        "BiliWebLoginBridge", "HardwareSurfaceWebView", "WebBrowserBridge", "SpatialAudio", "SpatialAudioProcessor", "SpatialDsp"}
+CORE = {"PlayerAPI", "VideoOutput", "HardwareFrames", "NativeDepthPipeline", "NativeRvmPipeline", "AbPlayerActivity", "ExternalLaunchParser", "ExternalProviderBridge", "BiliAccountBridge",
+        "BiliWebLoginBridge", "HardwareSurfaceWebView", "WebBrowserBridge", "SpatialAudio", "SpatialAudioProcessor", "SpatialDsp", "SmbBridge", "SmbDataSource",
+        "NativeAsrPipeline", "NativeAsrJni"}
 MEDIA3 = {"androidx.media3.exoplayer.ExoPlayer", "androidx.media3.exoplayer.hls.HlsMediaSource",
           "androidx.media3.exoplayer.dash.DashMediaSource",
           "androidx.media3.exoplayer.source.MergingMediaSource",
@@ -70,12 +154,13 @@ RETIRED_TYPES = ("UIThemeToggle", "UIThemeGraphicStyle", "UIThemeSpriteStyle",
                  "EnableFrostedGlassUIPanelView", "SwitchEnvironmentManager")
 PLAYER_CALLBACKS = {
     "OnFlatOverlayModeEnabled", "OnFlatOverlayModeDisabled", "OnPanoModeEnabled", "OnPanoModeDisabled",
-    "UpdateVideoTime", "UpdateVideoProgressSliderValue", "OnVideoHighestResolutionChanged", "OnVideoDimensionsChanged", "OnPlaybackEnded",
+    "UpdateVideoTime", "UpdateVideoProgressSliderValue", "OnVideoHighestResolutionChanged", "OnVideoDimensionsChanged", "OnActiveVideoDv5Changed", "OnPlaybackEnded",
     "OnResumeSeekFrameRendered", "OnResumeSeekFailed", "OnTrackedFlatFrame", "OnTrackedUnityFrame", "OnTrackedPlaybackError",
-    "OnNativeDepthStateChanged",
+    "OnNativeDepthStateChanged", "OnNativeRvmStateChanged", "OnRvmShaderFailed",
     "OnSecondaryTrackReady", "OnSecondaryTrackFailed", "OnTrackSwitchCommitted", "OnVideoHighestBitrateChanged",
     "OnPlayedFiveSeconds", "OnPlayedOneMinute", "IsPlayStatusChangedByNative", "IsLoadingStatusChangedByNative",
     "AspectRatioChangedByNative", "OnSeekableChangedByNative", "OnNativeSubtitleCues", "OnNativeSubtitleAvailable",
+    "OnNativeLoadingTelemetry",
 }
 PLAYER_METHODS = PLAYER_CALLBACKS | {
     "PlayDescriptor", "PrepareSecondaryDescriptor", "SetPlaybackSpeed",
@@ -310,6 +395,66 @@ def dex_classes(dex):
         start += 1
         descriptor = dex[start:dex.index(0, start)]
         yield descriptor[1:-1].decode("utf8", errors="replace").replace("/", ".")
+
+
+def dex_defined_methods(dex, class_descriptors):
+    """Yield (class_descriptor, method_name, proto_descriptor) defined in class_data_item for selected classes."""
+    require(dex.startswith(b"dex\n"), "invalid DEX magic")
+    strings_off, types_off, protos_off, methods_off, cls_count, cls_off = (
+        u32(dex, offset) for offset in (60, 68, 76, 92, 96, 100))
+
+    def read_uleb(pos):
+        val = shift = 0
+        while True:
+            b = dex[pos]
+            pos += 1
+            val |= (b & 0x7f) << shift
+            if not (b & 0x80):
+                return val, pos
+            shift += 7
+
+    def get_string(idx):
+        start = u32(dex, strings_off + 4 * idx)
+        _, start = read_uleb(start)
+        return dex[start:dex.index(0, start)].decode("utf8", errors="replace")
+
+    def get_type(idx):
+        return get_string(u32(dex, types_off + 4 * idx))
+
+    def get_proto(idx):
+        _, ret_idx, params_off = struct.unpack_from("<3I", dex, protos_off + 12 * idx)
+        params = []
+        if params_off:
+            pcount = u32(dex, params_off)
+            for j in range(pcount):
+                params.append(get_type(struct.unpack_from("<H", dex, params_off + 4 + 2 * j)[0]))
+        return "(" + "".join(params) + ")" + get_type(ret_idx)
+
+    for i in range(cls_count):
+        base = cls_off + 32 * i
+        type_idx = u32(dex, base)
+        desc = get_type(type_idx)
+        if desc not in class_descriptors:
+            continue
+        data_off = u32(dex, base + 24)
+        if not data_off:
+            continue
+        pos = data_off
+        sf, pos = read_uleb(pos)
+        inf, pos = read_uleb(pos)
+        dm, pos = read_uleb(pos)
+        vm, pos = read_uleb(pos)
+        for _ in range((sf + inf) * 2):
+            _, pos = read_uleb(pos)
+        for count in (dm, vm):
+            midx = 0
+            for _ in range(count):
+                diff, pos = read_uleb(pos)
+                _, pos = read_uleb(pos)  # access_flags
+                _, pos = read_uleb(pos)  # code_off
+                midx += diff
+                c_idx, p_idx, n_idx = struct.unpack_from("<HHI", dex, methods_off + 8 * midx)
+                yield (get_type(c_idx), get_string(n_idx), get_proto(p_idx))
 
 
 def elf_exports(elf):
@@ -661,9 +806,10 @@ def audit(path, debug, expected_code=None, expected_name=None):
         expected = {bridge, SHADER, NOTICES, UNITY + "level0", UNITY + "globalgamemanagers", UNITY + "globalgamemanagers.assets",
                     UNITY + "RuntimeInitializeOnLoads.json", UNITY + "Managed/Metadata/global-metadata.dat"}
         expected.update(ABI + n for n in ("libil2cpp.so", "libunity.so", "libUnityOpenXR.so", "libopenxr_loader.so",
-                                           "libOVRPlugin.so", "libmrutilitykitshared.so", *DEPTH_LIBS))
+                                           "libOVRPlugin.so", "libmrutilitykitshared.so", *DEPTH_LIBS, *ASR_LIBS, *RVM_LIBS))
         expected.update("assets/Depth/" + m for m in DEPTH_MODELS)
         expected.add("assets/Depth/" + DEPTH_CALIBRATION_DEMO)
+        expected.update("assets/Rvm/" + m for m in RVM_MODELS)
         require(not expected - names, "missing APK members: " + str(sorted(expected - names)))
         leaked = [n for n in names if n.lower().endswith(".dll") or "x86_64" in n.lower()
                   or "midas_v21_small_256" in n.lower()
@@ -673,6 +819,13 @@ def audit(path, debug, expected_code=None, expected_name=None):
         depth_exports = elf_exports(apk.read(ABI + "libabplayer_depth.so"))
         require(DEPTH_ENGINE_EXPORTS <= depth_exports,
                 "missing libabplayer_depth.so ELF exports: " + str(sorted(DEPTH_ENGINE_EXPORTS - depth_exports)))
+        ffmpeg_member = ABI + FFMPEG_LIB
+        require(ffmpeg_member in names, f"APK missing {FFMPEG_LIB}")
+        leaked_ffmpeg = [n for n in names if n.endswith("/" + FFMPEG_LIB) and n != ffmpeg_member]
+        require(not leaked_ffmpeg, f"unexpected non-arm64 {FFMPEG_LIB} in APK: {sorted(leaked_ffmpeg)}")
+        ffmpeg_exports = elf_exports(apk.read(ffmpeg_member))  # validates ARM64 ELF integrity & 16KB PT_LOAD alignment
+        require(FFMPEG_JNI_EXPORTS <= ffmpeg_exports,
+                f"missing {FFMPEG_LIB} JNI exports: " + str(sorted(FFMPEG_JNI_EXPORTS - ffmpeg_exports)))
         for depth_lib in DEPTH_LIBS:
             packaged_lib = apk.read(ABI + depth_lib)
             if depth_lib != "libabplayer_depth.so":
@@ -680,6 +833,35 @@ def audit(path, debug, expected_code=None, expected_name=None):
             lib_source = PROJECT / "Assets/Plugins/Android" / depth_lib
             if lib_source.is_file():
                 require(packaged_lib == lib_source.read_bytes(), f"packaged {depth_lib} differs from Assets/Plugins/Android")
+        for asr_lib in ASR_LIBS:
+            packaged_asr = apk.read(ABI + asr_lib)
+            asr_exports = elf_exports(packaged_asr)  # validates ARM64 ELF integrity & 16KB PT_LOAD alignment
+            if asr_lib == "libabplayer_asr.so":
+                require(ASR_JNI_EXPORTS <= asr_exports,
+                        f"missing {asr_lib} JNI exports: " + str(sorted(ASR_JNI_EXPORTS - asr_exports)))
+            asr_source = PROJECT / "Assets/Plugins/Android" / asr_lib
+            if asr_source.is_file():
+                require(packaged_asr == asr_source.read_bytes(), f"packaged {asr_lib} differs from Assets/Plugins/Android")
+        for rvm_lib in RVM_LIBS:
+            packaged_rvm = apk.read(ABI + rvm_lib)
+            rvm_exports = elf_exports(packaged_rvm)  # validates ARM64 ELF integrity & 16KB PT_LOAD alignment
+            require(RVM_JNI_EXPORTS <= rvm_exports,
+                    f"missing {rvm_lib} exports: " + str(sorted(RVM_JNI_EXPORTS - rvm_exports)))
+            rvm_source = PROJECT / "Assets/Plugins/Android" / rvm_lib
+            if rvm_source.is_file():
+                require(packaged_rvm == rvm_source.read_bytes(), f"packaged {rvm_lib} differs from Assets/Plugins/Android")
+        for rvm_model_name in RVM_MODELS:
+            rvm_member = "assets/Rvm/" + rvm_model_name
+            rvm_info = apk.getinfo(rvm_member)
+            require(rvm_info.compress_type == ZIP_STORED and rvm_info.compress_size == rvm_info.file_size,
+                    f"{rvm_member}: must be stored uncompressed (ZIP_STORED)")
+            rvm_bytes = apk.read(rvm_member)
+            require(len(rvm_bytes) >= 1_000_000 and rvm_bytes[4:8] == b"TFL3",
+                    f"{rvm_member}: invalid TFLite model header or size")
+            rvm_model_source = PROJECT / "Assets/StreamingAssets/Rvm" / rvm_model_name
+            if rvm_model_source.is_file():
+                require(rvm_bytes == rvm_model_source.read_bytes(),
+                        f"packaged {rvm_member} differs from StreamingAssets/Rvm")
         for model_name in DEPTH_MODELS:
             member = "assets/Depth/" + model_name
             info = apk.getinfo(member)
@@ -696,7 +878,8 @@ def audit(path, debug, expected_code=None, expected_name=None):
                     f"packaged {demo_member} differs from StreamingAssets/Depth")
         shader = apk.read(SHADER)
         require(all(m in shader for m in (b"uFlatten", b"uFxOriginOffset", b"videoAlpha", b"uOutput",
-                                          b"uOnDevice3D", b"uWarpMapTex", b"uCutGuardTex", b"uDepthMix")),
+                                          b"uOnDevice3D", b"uWarpMapTex", b"uCutGuardTex", b"uDepthMix",
+                                          b"uRvmMaskTex", b"uRvmParams", b"uRvmMaskTexel")),
                 "incomplete flat video shader")
         begin, end = b"// BEGIN_HDR_TO_SDR", b"// END_HDR_TO_SDR"
         require(shader.count(begin) == shader.count(end) == 1 and
@@ -743,7 +926,7 @@ def audit(path, debug, expected_code=None, expected_name=None):
         has_replay = any(m.get("nameSpace") == "ABPlayer" and m.get("className") == "XrReplay"
                          for m in startup["root"])
         require(has_replay == debug, "replay startup registration mismatch")
-        required = {JAVA_NAMESPACE + "." + name for name in CORE} | MEDIA3
+        required = {JAVA_NAMESPACE + "." + name for name in CORE} | MEDIA3 | FFMPEG_CLASSES
         required.add(JAVA_NAMESPACE + ".DecodeCapabilities")
         classes = set()
         words = RETIRED + ("performancetestruninfo", "performancetestrunsettings") + (() if debug else ("abplayer-loopback-fixture", ":18791", ":18792"))
@@ -753,6 +936,14 @@ def audit(path, debug, expected_code=None, expected_name=None):
         dex_count = 0
         provider_symbols = {"discoverProvidersJson", "bindProvider", "getBoundStateJson", "trimMemory",
                             "unbindProvider", "saveExternalSourceCredential", "loadExternalSourceCredential"}
+        ffmpeg_methods = set(FFMPEG_METHODS)
+        ffmpeg_method_classes = {c for c, _, _ in ffmpeg_methods}
+        smb_methods = set(SMB_METHODS)
+        smb_method_classes = {c for c, _, _ in smb_methods}
+        asr_methods = set(ASR_METHODS)
+        asr_method_classes = {c for c, _, _ in asr_methods}
+        player_api_methods = set(PLAYER_API_METHODS)
+        player_api_classes = {c for c, _, _ in player_api_methods}
         pairing_symbols = {PAIRING_SCHEME, "SetPairingPrompt", "OnPairingKey", "OnExternalConfigJson",
                            "TakePendingConfigJson", "AcknowledgeConfig", "saveAvmCredential", "loadAvmCredential"}
         for name in sorted(names):
@@ -769,12 +960,24 @@ def audit(path, debug, expected_code=None, expected_name=None):
                 require(False, f"{name}: private LAN address {addr}")
             if re.fullmatch(r"classes(?:[2-9]\d*|1\d+)?\.dex", name):
                 classes.update(dex_classes(data))
+                if ffmpeg_methods:
+                    ffmpeg_methods -= set(dex_defined_methods(data, ffmpeg_method_classes))
+                if smb_methods:
+                    smb_methods -= set(dex_defined_methods(data, smb_method_classes))
+                if asr_methods:
+                    asr_methods -= set(dex_defined_methods(data, asr_method_classes))
+                if player_api_methods:
+                    player_api_methods -= set(dex_defined_methods(data, player_api_classes))
                 pairing_symbols = {s for s in pairing_symbols if s.encode() + b"\0" not in data}
                 provider_symbols = {s for s in provider_symbols if s.encode() + b"\0" not in data}
                 dex_count += 1
         require(not pairing_symbols, "missing Android pairing symbols: " + str(sorted(pairing_symbols)))
         require(required <= classes, "missing DEX class definitions: " + str(sorted(required - classes)))
         require(not provider_symbols, "missing media provider methods: " + str(sorted(provider_symbols)))
+        require(not ffmpeg_methods, "missing FFmpeg DEX method definitions: " + str(sorted(ffmpeg_methods)))
+        require(not smb_methods, "missing SMB DEX method definitions: " + str(sorted(smb_methods)))
+        require(not asr_methods, "missing ASR DEX method definitions: " + str(sorted(asr_methods)))
+        require(not player_api_methods, "missing PlayerAPI DEX method definitions: " + str(sorted(player_api_methods)))
         require((JAVA_NAMESPACE + ".OutputProbe" in classes) == debug, "Java output probe build type mismatch")
         recorder = {JAVA_NAMESPACE + ".debugrec." + n for n in ("ScreenRecorder", "ScreenRecordActivity", "ScreenRecordService", "VrApiLogcatCollector")}
         declared = {n.get(ANDROID + "name") for n in [*app.findall("activity"), *app.findall("service")]}
@@ -799,6 +1002,7 @@ def audit(path, debug, expected_code=None, expected_name=None):
                     preloadedPlugin="libvulkansurface", thirdPartyNotices=NOTICES, fieldDebug=field_debug_complete,
                     depthLibs=list(DEPTH_LIBS), depthEngineExports=len(DEPTH_ENGINE_EXPORTS),
                     depthModels=list(DEPTH_MODELS),
+                    rvmLibs=list(RVM_LIBS), rvmModels=list(RVM_MODELS),
                     debugProbe=debug, devDefaultAddresses=sorted(allowed_dev_addrs),
                     shader=SHADER, scannedMembers=len(names), legacyHits=0, privateLanHits=0)
 

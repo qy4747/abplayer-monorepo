@@ -28,7 +28,7 @@
 
 - **坐标系与裁剪面**：单位为米，`+Y` 向上，`+Z` 正前方，原点 `(0, 0, 0)` 为观众脚下地面（FloorLevel）。主相机 `near = 0.1m`、`far = 1000m`（360° 毛玻璃捕获相机 `far = 900m`），远景/天穹半径控制在 `<= 850m`。根对象必须启用、局部旋转归零、局部缩放 `(1, 1, 1)`。
 - **浮屏环境**（根下无 `FixedScreen` 直接子节点）：按真实地面定位，默认眼高约 `1.45–1.65m`，近身半径 `1.8–3.5m`、高度 `0–3.0m` 留净空，允许用户自由拖拽、倾斜和缩放银幕。
-- **固定屏场地**（根下有 `FixedScreen` 直接子节点）：按眼点 `(0, 1.25, 0)` 布置。`FixedScreen` 须为启用状态的 Unity Quad，移除 Collider、关闭 `MeshRenderer.enabled`，保留 `MeshFilter` 与 `MeshRenderer`；局部位置 `(0, y, z)` 满足 `|x| < 0.001`、`|y| < 100`、`z ∈ [1, 100]`，局部旋转归零，局部缩放 `(宽, 宽 × 9/16, 1)` 且 `宽 ∈ [0.54, 108]`；场景内须另含至少一个带网格的房间 `MeshRenderer`。播放器按媒体宽高比适配，禁止用动画驱动根节点或 `FixedScreen`。
+- **固定屏场地**（根下有 `FixedScreen` 直接子节点）：按眼点 `(0, 1.25, 0)` 布置。`FixedScreen` 须为启用状态的 Unity Quad，移除 Collider、关闭 `MeshRenderer.enabled`，保留 `MeshFilter` 与 `MeshRenderer`；局部位置 `(0, y, z)` 满足 `|x| < 0.001`、`|y| < 100`、`z ∈ [1, 100]`，局部旋转归零，局部缩放 `(宽, 宽 × 9/16, 1)` 且 `宽 ∈ [0.54, 108]`；场景内须另含至少一个带网格的房间 `MeshRenderer`。播放器按媒体宽高比适配，禁止用动画驱动根节点或 `FixedScreen`。银幕黑色背板、外框或遮幅装饰建议统一归入 `ScreenHousing` 子节点（也支持 `ScreenBacking` / `ScreenFrame` 或紧贴 `FixedScreen` 的独立静态底板），并保持后方背景墙面/天空闭合完整：用户点击“自由屏”解锁拖拽时，宿主会自动隐藏 `ScreenHousing` 节点并向房间 `MaterialPropertyBlock` 注入 `_HideScreenHousing`（解锁为 `1`，落座为 `0`）与 `_ScreenHousingMin` / `_ScreenHousingMax`（场馆局部空间包围盒；自定义 Shader 可在 `#include "Assets/ABPlayerSceneKit/ABPScene.cginc"` 前定义 `ABP_USE_SCREEN_HOUSING` 并调用 `ABPShouldHideScreenHousing(v.vertex.xyz)` 折叠一体化银幕壳体顶点），切回固定屏落座时自动恢复。
 - **允许的组件白名单**：仅允许 `Transform`、`MeshFilter`、`MeshRenderer`、`SkinnedMeshRenderer`、`LODGroup`、`Animator`、`ParticleSystem`、`ParticleSystemRenderer`、`LineRenderer`、`TrailRenderer`、`BillboardRenderer`、`Light`。移除所有默认 Collider；禁止任何脚本、DLL、Camera、AudioListener、AudioSource、动画事件、`StateMachineBehaviour`、物理组件或其他 AssetBundle 标签。
 - **参考文件**：`scene-reference.json` 仅用于只读核对现有场地的银幕位姿、弹幕模式、混响与联动配置，`adapter` 字段仅作说明，勿把宿主内部组件复制到包内。
 
@@ -73,6 +73,8 @@
 | `_ABPSceneTint` | 开启清单 `filmLink` 后可读 `(ambientRGB, luma)`，未联动时为 0 |
 | `_ABPSceneMirror`、`_ABPSceneMirrorInfo` | 开启 `filmLink` 且 `mirror` 后可用（单目校正反射纹理）；`Info = (width, averageLod, 0, available)`，仅在 `.w > 0.5` 时采样，关闭联动退回静态材质。动态浮屏反射须随距离展宽采样并平滑淡出 `travel -> 0+`，避免竖缝或水平硬切线 |
 | `_ABPlayerGlassCapture` | 宿主截取 360° 毛玻璃背景时为 `1`，平时为 `0`，可按需跳过贴脸或高开销效果 |
+
+**Quest 房间受光（可选）**。浮屏包通过脚本导出时设置 `SceneManifest.roomRelight = true`，宿主保留系统透视，复用 MRUK 房间权限和扫描结果。根下放启用的 `RoomRelight` 子节点及 MeshRenderer，材质队列为 2600–2750，声明 Float 属性 `_ABPRoomSurface` 并默认设为 0。常规绘制用它做透明背景。宿主另在墙、地面和天花板（缺失时用全局网格）绘制同一材质，仅该次绘制传入 `_ABPRoomSurface = 1` 和世界到场景根的矩阵 `_ABPRoomFromWorld`。用世界坐标转回场景空间计算光照，关闭深度写入，避免叠面重复增亮。未授权或无扫描数据时仅显示常规绘制。旧宿主不识别该字段，不能开启透视。
 
 ### 5.2 Animator 播放联动
 

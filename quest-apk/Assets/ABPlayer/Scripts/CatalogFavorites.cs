@@ -74,6 +74,13 @@ namespace ABPlayer
             return origin.GetLeftPart(UriPartial.Authority) + target.PathAndQuery;
         }
 
+        internal static string RewriteExternalUrl(string url, string liveOrigin, string liveMediaOrigin)
+        {
+            if (string.IsNullOrEmpty(url)) return url;
+            string healed = HealProxiedImageUrl(url);
+            return ExternalSourceRules.RehydrateBookmarkMediaUrl(healed, liveOrigin, liveMediaOrigin);
+        }
+
         public bool Contains(CatalogMedia media) =>
             media != null && !CatalogMedia.IsUnsupportedSource(media.Source, media.Uri) && entries.ContainsKey(media.CanonicalKey);
 

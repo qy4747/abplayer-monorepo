@@ -535,7 +535,9 @@ namespace ABPlayer
                 yield break;
             }
 
-            string cacheKey = $"{AuthVersion}|{(string.IsNullOrEmpty(bvid) ? "av" + aidStr : bvid)}";
+            int auth = AuthVersion;
+            string cacheKey = $"{auth}|{(string.IsNullOrEmpty(bvid) ? "av" + aidStr : bvid)}";
+            if (music) cacheKey += "|music";
             if (viewCache.TryGetValue(cacheKey, out var cached) &&
                 (Time.unscaledTime - cached.fetchedAt) < ViewCacheTtlSeconds)
             {
@@ -543,21 +545,47 @@ namespace ABPlayer
                 yield break;
             }
 
+            void Complete(ViewInfo value)
+            {
+                if (viewCache.Count > 128) viewCache.Clear();
+                viewCache[cacheKey] = (Time.unscaledTime, value);
+                done?.Invoke(value, null);
+            }
+
             string query = !string.IsNullOrEmpty(bvid) ? "bvid=" + Uri.EscapeDataString(bvid) : "aid=" + Uri.EscapeDataString(aidStr);
             JObject json = null;
             long httpCode = 0;
-            yield return SendJsonGet(ApiOrigin + "/x/web-interface/view?" + query, (j, c, _, __) => { json = j; httpCode = c; });
+            void Receive(JObject body, long status, List<string> _, string __) { json = body; httpCode = status; }
 
+            // Full views can embed the entire UGC season and exceed Android's 2 MiB response limit.
+            bool needView = !music;
+            if (music)
+            {
+                yield return SendJsonGet(ApiOrigin + "/x/player/pagelist?" + query + "&jsonp=jsonp", Receive);
+                if (auth != AuthVersion) yield break;
+                bool hasCode = TryReadInt(json?["code"], out int status);
+                if (hasCode && status == 0 && json["data"] is JArray parts)
+                {
+                    var album = new ViewInfo { Bvid = bvid };
+                    AddVideoParts(album, parts);
+                    album.DefaultCid = album.Parts.Find(p => p.Cid > 0)?.Cid ?? 0;
+                    if (album.DefaultCid > 0) { Complete(album); yield break; }
+                }
+                // Retry missing or malformed directories, not login, rate limit or deleted-video errors.
+                needView = httpCode is 404 or >= 500 || (httpCode == 200 && (!hasCode || status == 0));
+            }
+            if (needView)
+                yield return SendJsonGet(ApiOrigin + "/x/web-interface/view?" + query, Receive);
             if (json == null)
             {
                 done?.Invoke(null, FormatNetworkError(httpCode, "查询 B站视频信息失败"));
                 yield break;
             }
-            int code = (int?)json["code"] ?? -1;
+            int code = int.TryParse(json["code"]?.ToString(), out int value) ? value : -1;
             var data = json["data"] as JObject;
             if (code != 0 || data == null)
             {
-                string msg = (string)json["message"] ?? $"code={code}";
+                string msg = TryReadString(json["message"], $"code={code}");
                 done?.Invoke(null, music && code == -404 ? FavoriteMusic.Unavailable : "B站视频不可用：" + msg);
                 yield break;
             }
@@ -591,16 +619,20 @@ namespace ABPlayer
                 Stats = ParseArchiveStats(data["stat"] as JObject, data)
             };
 
-            var pages = data["pages"] as JArray;
+            AddVideoParts(info, data["pages"] as JArray);
+            Complete(info);
+        }
+
+        static void AddVideoParts(ViewInfo info, JArray pages)
+        {
             if (pages != null && pages.Count > 0)
             {
                 for (int i = 0; i < pages.Count; i++)
                 {
                     if (pages[i] is not JObject pObj) continue;
-                    int pNo = (int?)pObj["page"] ?? (i + 1);
-                    if (pNo <= 0) pNo = i + 1;
-                    long pCid = (long?)pObj["cid"] ?? 0L;
-                    string partTitle = StripHtmlTags((string)pObj["part"] ?? "");
+                    if (!int.TryParse(pObj["page"]?.ToString(), out int pNo) || pNo <= 0) pNo = i + 1;
+                    long.TryParse(pObj["cid"]?.ToString(), out long pCid);
+                    string partTitle = StripHtmlTags(TryReadString(pObj["part"]));
                     double pDur = ParseDuration(pObj["duration"]);
                     // Store clean partTitle without prepending "P{pNo} " so VideoPlayerManager.FormatOnlinePartLabel never double-prefixes.
                     // When partTitle is empty on multi-P videos, leave Label empty so FormatOnlinePartLabel renders "P{pNo}" instead of "P{pNo} P{pNo}".
@@ -614,26 +646,22 @@ namespace ABPlayer
                         AvmFileId = 0,
                         Label = label,
                         DurationSeconds = pDur > 0 ? pDur : info.DurationSeconds,
-                        Url = $"https://www.bilibili.com/video/{resolvedBvid}" + (pNo > 1 ? $"?p={pNo}" : "")
+                        Url = $"https://www.bilibili.com/video/{info.Bvid}" + (pNo > 1 ? $"?p={pNo}" : "")
                     });
                 }
             }
-            else if (defaultCid > 0)
+            else if (info.DefaultCid > 0)
             {
                 info.Parts.Add(new PlaybackPartInfo
                 {
                     Page = 1,
-                    Cid = defaultCid,
+                    Cid = info.DefaultCid,
                     AvmFileId = 0,
                     Label = "P1",
                     DurationSeconds = info.DurationSeconds,
-                    Url = "https://www.bilibili.com/video/" + resolvedBvid
+                    Url = "https://www.bilibili.com/video/" + info.Bvid
                 });
             }
-
-            if (viewCache.Count > 128) viewCache.Clear();
-            viewCache[cacheKey] = (Time.unscaledTime, info);
-            done?.Invoke(info, null);
         }
 
         IEnumerator FetchPgcSeasonInfo(long epId, long seasonId, Action<ViewInfo, string> done)
@@ -975,6 +1003,30 @@ namespace ABPlayer
             {
                 targetDash["audio"] = sAudio.DeepClone();
             }
+            if (!HasPlayableDashAudioSection(targetDash["dolby"]) && HasPlayableDashAudioSection(supDash["dolby"]))
+            {
+                targetDash["dolby"] = supDash["dolby"].DeepClone();
+            }
+            if (!HasPlayableDashAudioSection(targetDash["flac"]) && HasPlayableDashAudioSection(supDash["flac"]))
+            {
+                targetDash["flac"] = supDash["flac"].DeepClone();
+            }
+        }
+
+        bool HasPlayableDashAudioSection(JToken section)
+        {
+            if (section is not JObject obj) return false;
+            var audio = obj["audio"];
+            if (audio is JArray arr)
+            {
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    if (arr[i] is JObject item && CollectMediaUrls(item).Count > 0)
+                        return true;
+                }
+                return false;
+            }
+            return audio is JObject single && CollectMediaUrls(single).Count > 0;
         }
 
         static JObject UnwrapPgcPlayInfo(JObject json)
@@ -1389,7 +1441,7 @@ namespace ABPlayer
             var returnedQualities = new HashSet<int>();
             var orderedTiers = OrderedDashTiers(videoArr, preferredQuality, returnedQualities);
             if (orderedTiers.Count == 0) return false;
-            var bestAudio = dash["audio"] is JArray audioArr ? PickBestStereoAacAudio(audioArr) : null;
+            var bestAudio = PickBestDashAudio(dash, out var fallbackAacAudio);
 
             var qualityEntries = new List<(int rank, PlaybackQualityOption opt)>(orderedTiers.Count + 4);
             var presentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1499,6 +1551,20 @@ namespace ABPlayer
                     MimeType = bestAudio.MimeType,
                     Codec = bestAudio.Codecs,
                     Bandwidth = bestAudio.Bandwidth,
+                    DurationMs = durationMs,
+                    CacheKey = "",
+                    BypassCache = true,
+                    StrictOriginHeaders = false
+                }
+                : null;
+            descriptor.FallbackAudioTrack = fallbackAacAudio != null
+                ? new PlaybackTrackSpec
+                {
+                    Urls = new List<string>(fallbackAacAudio.Urls),
+                    Headers = new Dictionary<string, string>(mediaHeaders, StringComparer.OrdinalIgnoreCase),
+                    MimeType = fallbackAacAudio.MimeType,
+                    Codec = fallbackAacAudio.Codecs,
+                    Bandwidth = fallbackAacAudio.Bandwidth,
                     DurationMs = durationMs,
                     CacheKey = "",
                     BypassCache = true,
@@ -1755,37 +1821,85 @@ namespace ABPlayer
             public string MimeType;
             public string Codecs;
             public long Bandwidth;
+            public int Channels;
             public int Preference;
+        }
+
+        static void AppendDashAudioTokens(JToken token, string defaultCodec, List<(JObject obj, string fallbackCodec)> dst)
+        {
+            if (token is JArray arr)
+            {
+                foreach (var item in arr.OfType<JObject>())
+                    dst.Add((item, defaultCodec));
+            }
+            else if (token is JObject single)
+            {
+                dst.Add((single, defaultCodec));
+            }
         }
 
         AudioCandidate PickBestStereoAacAudio(JArray audioArr)
         {
-            AudioCandidate best = null;
-            foreach (var aObj in audioArr.OfType<JObject>())
+            if (audioArr == null) return null;
+            var list = new List<(JObject obj, string fallbackCodec)>();
+            AppendDashAudioTokens(audioArr, "", list);
+            return PickBestAudioFromList(list, allowSurroundHiRes: false);
+        }
+
+        AudioCandidate PickBestDashAudio(JObject dash, out AudioCandidate fallbackAac)
+        {
+            fallbackAac = null;
+            if (dash == null) return null;
+
+            var standardList = new List<(JObject obj, string fallbackCodec)>();
+            AppendDashAudioTokens(dash["audio"], "", standardList);
+            var bestStandard = PickBestAudioFromList(standardList, allowSurroundHiRes: false);
+
+            var allList = new List<(JObject obj, string fallbackCodec)>(standardList.Count + 4);
+            allList.AddRange(standardList);
+            if (dash["dolby"] is JObject dolbyObj)
+                AppendDashAudioTokens(dolbyObj["audio"], "ec-3", allList);
+            if (dash["flac"] is JObject flacObj)
+                AppendDashAudioTokens(flacObj["audio"], "fLaC", allList);
+
+            var best = PickBestAudioFromList(allList, allowSurroundHiRes: true);
+            if (best != null && (BilibiliMediaUrlRules.IsSurroundOrHiResAudio(best.Codecs, best.MimeType) || best.Channels > 2))
             {
+                if (bestStandard != null && (bestStandard.Urls == null || best.Urls == null ||
+                    bestStandard.Urls.Count == 0 || best.Urls.Count == 0 ||
+                    !string.Equals(bestStandard.Urls[0], best.Urls[0], StringComparison.Ordinal)))
+                {
+                    fallbackAac = bestStandard;
+                }
+            }
+            return best ?? bestStandard;
+        }
+
+        AudioCandidate PickBestAudioFromList(List<(JObject obj, string fallbackCodec)> entries, bool allowSurroundHiRes)
+        {
+            AudioCandidate best = null;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var aObj = entries[i].obj;
                 var urls = CollectMediaUrls(aObj);
                 if (urls.Count == 0) continue;
                 string codecs = ((string)aObj["codecs"] ?? "").Trim();
+                if (codecs.Length == 0 && !string.IsNullOrEmpty(entries[i].fallbackCodec))
+                    codecs = entries[i].fallbackCodec;
                 string mime = ((string)aObj["mimeType"] ?? (string)aObj["mime_type"] ?? "audio/mp4").Trim();
                 long bw = (long?)aObj["bandwidth"] ?? 0L;
-                string cLow = codecs.ToLowerInvariant();
-                bool implicitMp4 = cLow.Length == 0 && mime.IndexOf("audio/mp4", StringComparison.OrdinalIgnoreCase) >= 0;
-                // SpatialAudioProcessor accepts mono and stereo PCM only. A higher bitrate
-                // surround representation must not silently turn off the user's spatial mix.
                 var count = aObj["channelCount"] ?? aObj["channel_count"] ?? aObj["channels"];
                 int.TryParse(count?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int channels);
-                bool aac = cLow == "aac" || cLow == "mp4a" || cLow == "mp4a.40" ||
-                           (cLow.StartsWith("mp4a.40.", StringComparison.Ordinal) && cLow != "mp4a.40.34");
-                // Bilibili often omits channel counts. Keep the best such AAC and use
-                // multichannel only as a fallback when no DSP-compatible AAC is offered.
-                int preference = !aac && !implicitMp4 ? 0 : channels > 2 ? 1 :
-                    !aac ? 2 : channels == 1 ? 3 : channels == 2 ? 5 : 4;
+                int preference = BilibiliMediaUrlRules.RankDashAudioCandidate(codecs, mime, channels, allowSurroundHiRes);
+                if (preference < 0) continue;
+
                 var cand = new AudioCandidate
                 {
                     Urls = urls,
                     MimeType = string.IsNullOrEmpty(mime) ? "audio/mp4" : mime,
                     Codecs = codecs,
                     Bandwidth = bw,
+                    Channels = channels,
                     Preference = preference
                 };
                 if (best == null ||

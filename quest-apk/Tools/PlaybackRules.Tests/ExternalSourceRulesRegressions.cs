@@ -16,6 +16,8 @@ public class ExternalSourceRulesRegressions
     [InlineData("POST", "/api/v1/play", 504, "timeout", "retry", true)]
     [InlineData("POST", "/api/v1/play", 0, null, null, false)]
     [InlineData("POST", "/api/v1/play", 404, "not_found", "none", false)]
+    [InlineData("POST", "/api/v1/play/interact", 401, "unauthorized", "retry", false)]
+    [InlineData("POST", "/api/v1/play/interact", 504, "timeout", "retry", false)]
     [InlineData("POST", "/api/v1/auth/a/logout", 502, "upstream", "retry", false)]
     [InlineData("POST", "/api/v1/auth/a/qr", 0, null, null, false)]
     public void LocalRetryRequiresASafeRequestOrExplicitRejection(string method, string path,
@@ -25,16 +27,18 @@ public class ExternalSourceRulesRegressions
     }
 
     [Theory]
-    [InlineData(false, true, 1, 1, false)]
-    [InlineData(false, true, 1, 2, true)]
-    [InlineData(true, true, 2, 2, true)]
-    [InlineData(false, false, 0, 2, false)]
-    [InlineData(true, false, 0, 2, true)]
+    [InlineData(false, true, 1, 1, false, false)]
+    [InlineData(false, true, 1, 2, false, true)]
+    [InlineData(true, true, 2, 2, false, true)]
+    [InlineData(false, false, 0, 2, false, false)]
+    [InlineData(true, false, 0, 2, false, true)]
+    [InlineData(false, false, 0, 0, true, true)]
+    [InlineData(false, true, 1, 1, true, true)]
     public void SupersededPlayAndEndpointGuardBlocksStaleRetries(bool endpointChanged, bool isPlayRequest,
-        int requestSeq, int latestPlaySeq, bool expectedSuperseded)
+        int requestSeq, int latestPlaySeq, bool callerCancelled, bool expectedSuperseded)
     {
         Assert.Equal(expectedSuperseded, ExternalSourceRules.IsRequestSuperseded(
-            endpointChanged, isPlayRequest, requestSeq, latestPlaySeq));
+            endpointChanged, isPlayRequest, requestSeq, latestPlaySeq, callerCancelled));
     }
 
     [Theory]
@@ -354,5 +358,125 @@ public class ExternalSourceRulesRegressions
         Assert.Equal("iduanju", ExternalSourceRules.ResolveActiveModeId(ordered, "", "removed"));
         Assert.Equal("iyingshi", ExternalSourceRules.ResolveActiveModeId(ordered, "removed", "iyingshi"));
         Assert.Equal("", ExternalSourceRules.ResolveActiveModeId(System.Array.Empty<string>(), "douyin", "iyingshi"));
+    }
+
+    [Fact]
+    public void WildcardAuthModesActionLabelsAndFilterHierarchySupportPromotedIdjAndTvBox()
+    {
+        var authModes = new[] { "douyin", "tvbox", "idj_video", "idj_shortdrama" };
+        Assert.True(ExternalSourceRules.SupportsAuthMode(true, authModes, true, "idj_vp_com.test.v1"));
+        Assert.True(ExternalSourceRules.SupportsAuthMode(true, authModes, true, "idj_cms_c1"));
+        Assert.True(ExternalSourceRules.SupportsAuthMode(true, authModes, true, "idj_sd_com.test.s1"));
+        Assert.True(ExternalSourceRules.SupportsAuthMode(true, new[] { "idj_*" }, true, "idj_music"));
+        Assert.False(ExternalSourceRules.SupportsAuthMode(true, new[] { "douyin" }, true, "youtube"));
+
+        Assert.Equal("订阅管理", ExternalSourceRules.ResolveModeActionLabel("idj_vp_com.test.v1", false, true));
+        Assert.Equal("订阅管理", ExternalSourceRules.ResolveModeActionLabel("idj_sd_com.test.s1", false, true));
+        Assert.Equal("源设置", ExternalSourceRules.ResolveModeActionLabel("tvbox", false, true));
+        Assert.Equal("登录", ExternalSourceRules.ResolveModeActionLabel("douyin", false, true));
+        Assert.Equal("扫码登录", ExternalSourceRules.ResolveModeActionLabel("bili", false, false));
+        Assert.Equal("已登录", ExternalSourceRules.ResolveModeActionLabel("douyin", true, true));
+
+        // FilterVisibleIds keeps at least 1 visible item even if all are marked hidden.
+        Assert.Equal(new[] { "a", "c" }, ExternalSourceRules.FilterVisibleIds(new[] { "a", "b", "c" }, new[] { "b" }));
+        Assert.Equal(new[] { "a" }, ExternalSourceRules.FilterVisibleIds(new[] { "a", "b" }, new[] { "a", "b" }));
+
+        ExternalSourceRules.SplitFilterHierarchy(
+            new[] { "site", "type", "area", "year" },
+            out string siteKey,
+            out string primaryCatKey,
+            out var secondary);
+        Assert.Equal("site", siteKey);
+        Assert.Equal("type", primaryCatKey);
+        Assert.Equal(new[] { "area", "year" }, secondary);
+    }
+
+    [Fact]
+    public void CatalogRailRulesSeparateContentFromSystemPreserveCustomOrderAndKeepOneContentVisible()
+    {
+        var defaultOrder = CatalogRailRules.ResolveOrderedRoutes(null);
+        Assert.Equal("bilibili", defaultOrder[0]);
+        Assert.Equal("folders", defaultOrder[1]);
+        Assert.Equal("lounge", defaultOrder[6]);
+        Assert.Equal("browser", defaultOrder[7]);
+        Assert.Equal("tasks", defaultOrder[8]);
+        Assert.Equal("settings", defaultOrder[9]);
+
+        // Legacy "pc_folder" saved entries normalize cleanly to AvmFolderBrowser.Tab ("folders") without creating phantom slots.
+        var migrated = CatalogRailRules.ResolveOrderedRoutes(new[] { "pc_folder", "bilibili" });
+        Assert.Equal("folders", migrated[0]);
+        Assert.Equal("bilibili", migrated[1]);
+
+        var moved = CatalogRailRules.MoveRouteInGroup(null, "emby", 0);
+        Assert.Equal("emby", moved[0]);
+        Assert.Equal("settings", moved[^1]);
+
+        var sysMoved = CatalogRailRules.MoveRouteInGroup(moved, "tasks", 0);
+        Assert.Equal("tasks", sysMoved[7]);
+        Assert.Equal("browser", sysMoved[8]);
+        Assert.Equal("settings", sysMoved[9]);
+
+        // Even if every content source is marked disabled, at least 1 available content source stays visible, plus settings.
+        var allHidden = new[] { "bilibili", "folders", "local", "cloud_drive", "emby", "ext_source", "lounge", "browser", "tasks", "settings" };
+        var vis = CatalogRailRules.ResolveVisibleRoutes(moved, allHidden, isAvmConfigured: false, hasExternalEndpoint: false, isSpatialConfigured: true);
+        Assert.Contains("emby", vis);
+        Assert.Contains("settings", vis);
+        Assert.DoesNotContain("browser", vis);
+        Assert.DoesNotContain("tasks", vis);
+        Assert.Equal("emby", CatalogRailRules.ResolveFallbackContentRoute(vis));
+        Assert.Equal("folders", CatalogRailRules.ResolveFallbackContentRoute(new[] { "bilibili", "folders", "settings" }, "local", canBrowsePcFolders: true));
+
+        CatalogRailRules.ComputeLayout(
+            new[] { "emby", "bilibili", "browser", "settings" },
+            240f,
+            out float targetH,
+            out float[] centers,
+            out float dividerY);
+        Assert.Equal(4, centers.Length);
+        Assert.True(dividerY > centers[1] && dividerY < centers[2]);
+        Assert.Equal(240f + CatalogRailRules.DividerExtraGap, targetH);
+    }
+
+    [Fact]
+    public void ExternalVideoFavoritesHealEphemeralCoverUrlsAndAppearInPersonalFavorites()
+    {
+        // New bookmark dehydrates plugin-local cover/avatar URLs while keeping external CDN URLs untouched.
+        Assert.Equal("/api/v1/proxy?u=1",
+            ExternalSourceRules.DehydrateBookmarkMediaUrl(
+                "http://127.0.0.1:41234/api/v1/proxy?u=1",
+                "http://127.0.0.1:41234",
+                "http://127.0.0.1:41235"));
+        Assert.Equal("/media/thumb/9.jpg",
+            ExternalSourceRules.DehydrateBookmarkMediaUrl(
+                "http://127.0.0.1:41235/media/thumb/9.jpg",
+                "http://127.0.0.1:41234",
+                "http://127.0.0.1:41235"));
+        Assert.Equal("https://cdn.example.com/poster.jpg",
+            ExternalSourceRules.DehydrateBookmarkMediaUrl(
+                "https://cdn.example.com/poster.jpg",
+                "http://127.0.0.1:41234",
+                "http://127.0.0.1:41235"));
+
+        // Rehydration routes /api/ to live origin, /media/ to live mediaOrigin, and heals legacy 127.0.0.1:<dead_port> bookmarks.
+        Assert.Equal("", ExternalSourceRules.RehydrateBookmarkMediaUrl("/api/v1/proxy?u=1", "", null));
+        Assert.Equal("http://127.0.0.1:55100/api/v1/proxy?u=1",
+            ExternalSourceRules.RehydrateBookmarkMediaUrl("/api/v1/proxy?u=1", "http://127.0.0.1:55100", "http://127.0.0.1:55101"));
+        Assert.Equal("http://127.0.0.1:55101/media/thumb/9.jpg",
+            ExternalSourceRules.RehydrateBookmarkMediaUrl("/media/thumb/9.jpg", "http://127.0.0.1:55100", "http://127.0.0.1:55101"));
+        Assert.Equal("http://127.0.0.1:55100/api/v1/proxy?legacy=1",
+            ExternalSourceRules.RehydrateBookmarkMediaUrl("http://127.0.0.1:39999/api/v1/proxy?legacy=1", "http://127.0.0.1:55100", null));
+        Assert.Equal("",
+            ExternalSourceRules.RehydrateBookmarkMediaUrl("http://127.0.0.1:39999/api/v1/proxy?legacy=1", "", null));
+
+        // Bilibili "我的 -> 头显本地收藏" shows both Bilibili and External video favorites, while keeping AVM/cache isolated.
+        Assert.True(ExternalSourceRules.ShouldIncludeInCatalogTab("favorites", "bilibili", "bilibili"));
+        Assert.True(ExternalSourceRules.ShouldIncludeInCatalogTab("favorites", "bilibili", ExternalSourceRules.SourceId));
+        Assert.False(ExternalSourceRules.ShouldIncludeInCatalogTab("favorites", "bilibili", "local"));
+        Assert.False(ExternalSourceRules.ShouldIncludeInCatalogTab("cache", "bilibili", ExternalSourceRules.SourceId));
+        Assert.False(ExternalSourceRules.ShouldIncludeInCatalogTab("converted", "bilibili", ExternalSourceRules.SourceId));
+
+        Assert.True(ExternalSourceRules.MatchesVideoFavoriteSearch("庆余年 第二季", "古装 · 36集", "腾讯", "影视仓插件", "影视仓"));
+        Assert.True(ExternalSourceRules.MatchesVideoFavoriteSearch("庆余年 第二季", "古装 · 36集", "腾讯", "影视仓插件", "庆余年"));
+        Assert.False(ExternalSourceRules.MatchesVideoFavoriteSearch("庆余年 第二季", "古装 · 36集", "腾讯", "影视仓插件", "三体"));
     }
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -23,7 +24,9 @@ const (
 	sceneProtocol           = 1
 	maxSceneBytes           = 512 << 20
 	maxCreatorManifestBytes = 8192
-	maxCreatorScenes        = 32
+	maxCreatorScenes        = 128
+	maxSceneScanDepth       = 6
+	maxSceneScanFiles       = 512
 	creatorFolder           = "Creators"
 	unityFSHeaderSHA256     = "994e57aa327325e4db4b7c3c3e61f22fc01d84ff6f882e5c63ec78d001ac0eb5"
 )
@@ -39,14 +42,18 @@ type Scene struct {
 	SHA256    string `json:"sha256"`
 	Installed bool   `json:"-"`
 	Damaged   bool   `json:"-"`
-	// Only direct copies on the headset may retain a localized filename.
+	// Legacy direct copies on older headsets retain only a localized basename.
 	deviceFile string
 	rootCopy   bool
+	// Flexible headsets track the exact normalized relative path under ABPlayerScenes/.
+	devicePath string
+	legacyPair bool
 }
 
 type sceneCatalog struct {
 	CreatorPackageVersion int     `json:"creator_package_version,omitempty"`
 	RootScenePackages     bool    `json:"root_scene_packages,omitempty"`
+	FlexibleScenePaths    bool    `json:"flexible_scene_paths,omitempty"`
 	Protocol              int     `json:"protocol_version"`
 	Version               int     `json:"scene_protocol_version"`
 	Package               string  `json:"android_package"`
@@ -68,10 +75,19 @@ type creatorManifest struct {
 }
 
 var (
-	sceneID     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	creatorID   = regexp.MustCompile(`^user-[a-z0-9][a-z0-9-]{0,57}$`)
-	sceneDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	sceneID        = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	creatorID      = regexp.MustCompile(`^user-[a-z0-9][a-z0-9-]{0,57}$`)
+	sceneDigest    = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	copySuffixRe   = regexp.MustCompile(`(?:\s*(?:\(\d+\)|（\d+）|\[\d+\]))+$`)
 )
+
+func stripSceneCopySuffix(stem string) string {
+	trimmed := strings.TrimSpace(stem)
+	if trimmed == "" {
+		return ""
+	}
+	return strings.TrimSpace(copySuffixRe.ReplaceAllString(trimmed, ""))
+}
 
 func isSupportedScenePlatform(platform string) bool {
 	return platform == "quest-android" || platform == "android-xr"
@@ -237,6 +253,9 @@ func (st sceneStore) listFull() (sceneCatalog, []Scene, error) {
 	index, err := parseSceneCatalogFull(data, st.version)
 	if err != nil {
 		return sceneCatalog{}, nil, err
+	}
+	if index.FlexibleScenePaths {
+		return st.listFlexible(index)
 	}
 	scenes := append([]Scene(nil), index.Scenes...)
 	var script strings.Builder
@@ -433,6 +452,390 @@ func (st sceneStore) list() ([]Scene, error) {
 	return scenes, err
 }
 
+type deviceSceneFile struct {
+	relPath    string
+	stem       string
+	depth      int
+	inCreators bool
+	packed     bool
+	size       int64
+	hdrHash    string
+	hdrB64     string
+	hasJSON    bool
+}
+
+func listFlexibleScript(scenes []Scene) string {
+	var b strings.Builder
+	for _, s := range scenes {
+		if !s.External {
+			fmt.Fprintf(&b, "if [ -f %s.hidden ]; then printf 'builtin %s hidden\\n'; else printf 'builtin %s active\\n'; fi\n", s.ID, s.ID, s.ID)
+		} else {
+			fmt.Fprintf(&b, "if [ -f %s.part ]; then printf 'part %s\\n'; fi\n", s.ID, s.ID)
+		}
+	}
+	fmt.Fprintf(&b, `find . -maxdepth %d ! -path . \( -name '.*' -o -name '__MACOSX' \) -prune -o -type f -print | while IFS= read -r f; do
+  [ -f "$f" ] || continue
+  [ -L "$f" ] && continue
+  name=${f##*/}
+  lower=$(printf '%%s' "$name" | tr 'A-Z' 'a-z')
+  case "$lower" in
+    *.abscene)
+      sz=$(wc -c < "$f") || exit 1
+      sz=$(printf '%%s' "$sz" | tr -d ' \t\r\n')
+      [ "$sz" -gt 0 ] || continue
+      rel=${f#./}
+      rel_b64=$(printf '%%s' "$rel" | base64 | tr -d '\r\n')
+      h=$(head -c 8 "$f" | sha256sum) || exit 1
+      h=${h%%%% *}
+      if [ "$h" = "%x" ]; then
+        hdr=$(head -c %d "$f" | base64 | tr -d '\r\n')
+        printf 'file %%s packed %%s %%s\n' "$rel_b64" "$sz" "$hdr"
+      else
+        stem=${f%%.*}
+        hasjson=0
+        [ -f "${stem}.json" ] && hasjson=1
+        printf 'file %%s raw %%s %%s %%s\n' "$rel_b64" "$h" "$sz" "$hasjson"
+      fi
+      ;;
+  esac
+done
+for f in Creators/*.json; do
+  [ -f "$f" ] || continue
+  b=${f#Creators/}; id=${b%%.json}
+  case "$id" in ''|*[!a-z0-9-]*) continue;; esac
+  [ -f "Creators/$id.abscene" ] || printf 'missing_legacy %%s\n' "$id"
+done`, maxSceneScanDepth+1, sha256.Sum256([]byte(creatorMagic)), maxCreatorProbe)
+	return b.String()
+}
+
+func orderDeviceFiles(files []deviceSceneFile, creatorPriority bool) []deviceSceneFile {
+	out := append([]deviceSceneFile(nil), files...)
+	bucket := func(f deviceSceneFile) int {
+		if creatorPriority {
+			if f.inCreators {
+				if f.depth <= 1 {
+					return 0
+				}
+				return 1
+			}
+			if f.depth == 0 {
+				return 2
+			}
+			return 3
+		}
+		if !f.inCreators {
+			if f.depth == 0 {
+				return 0
+			}
+			return 1
+		}
+		if f.depth <= 1 {
+			return 2
+		}
+		return 3
+	}
+	sort.Slice(out, func(i, j int) bool {
+		bi, bj := bucket(out[i]), bucket(out[j])
+		if bi != bj {
+			return bi < bj
+		}
+		if out[i].depth != out[j].depth {
+			return out[i].depth < out[j].depth
+		}
+		return out[i].relPath < out[j].relPath
+	})
+	return out
+}
+
+func matchesOfficialFileName(stem string, s Scene) (exactID, exactTitle, copyMatch bool) {
+	exactID = strings.EqualFold(stem, s.ID)
+	title := strings.TrimSpace(s.Title)
+	exactTitle = title != "" && strings.EqualFold(strings.TrimSpace(stem), title)
+	if !exactID && !exactTitle {
+		stripped := stripSceneCopySuffix(stem)
+		if stripped != "" {
+			copyMatch = strings.EqualFold(stripped, s.ID) || (title != "" && strings.EqualFold(stripped, title))
+		}
+	}
+	return exactID, exactTitle, copyMatch
+}
+
+func (st sceneStore) listFlexible(index sceneCatalog) (sceneCatalog, []Scene, error) {
+	out, err := st.shell(listFlexibleScript(index.Scenes))
+	if err != nil {
+		return sceneCatalog{}, nil, err
+	}
+	builtinState := map[string]string{}
+	partPresent := map[string]bool{}
+	var files []deviceSceneFile
+	var missingLegacy []string
+
+	for _, rawLine := range strings.Split(strings.TrimSpace(out), "\n") {
+		fields := strings.Fields(rawLine)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "builtin":
+			if len(fields) == 3 && (fields[2] == "active" || fields[2] == "hidden") {
+				builtinState[fields[1]] = fields[2]
+			}
+		case "part":
+			if len(fields) == 2 {
+				partPresent[fields[1]] = true
+			}
+		case "missing_legacy":
+			if len(fields) == 2 && isValidDynamicSceneID(fields[1]) {
+				missingLegacy = append(missingLegacy, fields[1])
+			}
+		case "file":
+			if len(files) >= maxSceneScanFiles || len(fields) < 5 {
+				continue
+			}
+			rel := decodeRelativeScenePath(fields[1])
+			if rel == "" {
+				continue
+			}
+			parts := strings.Split(rel, "/")
+			base := parts[len(parts)-1]
+			stem := base[:len(base)-len(".abscene")]
+			depth := len(parts) - 1
+			inCreators := depth >= 1 && strings.EqualFold(parts[0], creatorFolder)
+			switch fields[2] {
+			case "packed":
+				if len(fields) != 5 {
+					continue
+				}
+				sz, convErr := strconv.ParseInt(fields[3], 10, 64)
+				if convErr != nil || sz <= 0 {
+					continue
+				}
+				files = append(files, deviceSceneFile{
+					relPath: rel, stem: stem, depth: depth, inCreators: inCreators,
+					packed: true, size: sz, hdrB64: fields[4],
+				})
+			case "raw":
+				if len(fields) != 6 || !sceneDigest.MatchString(fields[3]) {
+					continue
+				}
+				sz, convErr := strconv.ParseInt(fields[4], 10, 64)
+				if convErr != nil || sz <= 0 {
+					continue
+				}
+				files = append(files, deviceSceneFile{
+					relPath: rel, stem: stem, depth: depth, inCreators: inCreators,
+					size: sz, hdrHash: fields[3], hasJSON: fields[5] == "1",
+				})
+			}
+		}
+	}
+
+	scenes := append([]Scene(nil), index.Scenes...)
+	officialIDs := make(map[string]bool, len(scenes))
+	digestCounts := map[string]int{}
+	for _, s := range scenes {
+		officialIDs[s.ID] = true
+		if s.External && sceneDigest.MatchString(s.SHA256) {
+			digestCounts[s.SHA256]++
+		}
+	}
+
+	officialOrdered := orderDeviceFiles(files, false)
+	shaCache := map[string]string{}
+	hashFile := func(rel string) (string, error) {
+		if d, ok := shaCache[rel]; ok {
+			return d, nil
+		}
+		hOut, hErr := st.shell("sha256sum " + shellQuote("./"+rel))
+		if hErr != nil {
+			return "", hErr
+		}
+		hFields := strings.Fields(hOut)
+		if len(hFields) == 0 || !sceneDigest.MatchString(hFields[0]) {
+			return "", errors.New("无法识别头显场景校验值")
+		}
+		shaCache[rel] = hFields[0]
+		return hFields[0], nil
+	}
+
+	matchesOtherOfficial := func(stem, selfID string) bool {
+		for _, other := range scenes {
+			if !other.External || strings.EqualFold(other.ID, selfID) {
+				continue
+			}
+			a, b, c := matchesOfficialFileName(stem, other)
+			if a || b || c {
+				return true
+			}
+		}
+		return false
+	}
+
+	for i := range scenes {
+		s := &scenes[i]
+		if !s.External {
+			stVal, ok := builtinState[s.ID]
+			if !ok {
+				return sceneCatalog{}, nil, errors.New("头显未返回完整的场景状态")
+			}
+			s.Installed = stVal == "active"
+			continue
+		}
+
+		expectedBytes := s.Bytes
+		expectedSHA := s.SHA256
+		bestIdx := -1
+		bestTier := 99
+		for fi, f := range officialOrdered {
+			if f.packed {
+				continue
+			}
+			exactID, exactTitle, copyMatch := matchesOfficialFileName(f.stem, *s)
+			if !exactID && !exactTitle && !copyMatch {
+				continue
+			}
+			isUnityFS := f.hdrHash == unityFSHeaderSHA256 && f.size >= int64(len(unityFSMagic)) && f.size <= maxSceneBytes
+			tier := 99
+			if isUnityFS {
+				switch {
+				case exactID:
+					tier = 1
+				case exactTitle:
+					tier = 2
+				case copyMatch && !(f.hasJSON && isValidDynamicSceneID(f.stem) && !strings.EqualFold(f.stem, "catalog")):
+					tier = 3
+				}
+			} else if exactID || exactTitle {
+				tier = 5
+			}
+			if tier < bestTier {
+				bestTier = tier
+				bestIdx = fi
+				if bestTier == 1 {
+					break
+				}
+			}
+		}
+
+		if bestTier > 3 && expectedBytes > 0 && sceneDigest.MatchString(expectedSHA) && digestCounts[expectedSHA] == 1 {
+			for fi, f := range officialOrdered {
+				if f.packed || f.size != expectedBytes || f.hdrHash != unityFSHeaderSHA256 {
+					continue
+				}
+				if f.hasJSON && isValidDynamicSceneID(f.stem) && !strings.EqualFold(f.stem, "catalog") {
+					continue
+				}
+				if matchesOtherOfficial(f.stem, s.ID) {
+					continue
+				}
+				d, hErr := hashFile(f.relPath)
+				if hErr == nil && d == expectedSHA {
+					bestIdx = fi
+					bestTier = 4
+					break
+				}
+			}
+		}
+
+		if bestIdx < 0 {
+			if partPresent[s.ID] {
+				s.Damaged = true
+			}
+			continue
+		}
+
+		chosen := officialOrdered[bestIdx]
+		s.devicePath = chosen.relPath
+		s.Bytes = chosen.size
+		if chosen.hdrHash == unityFSHeaderSHA256 && chosen.size >= int64(len(unityFSMagic)) && chosen.size <= maxSceneBytes {
+			d, hErr := hashFile(chosen.relPath)
+			if hErr != nil {
+				return sceneCatalog{}, nil, hErr
+			}
+			s.SHA256 = d
+			s.Installed = true
+			s.Damaged = false
+		} else {
+			s.Installed = false
+			s.Damaged = true
+		}
+	}
+
+	creatorOrdered := orderDeviceFiles(files, true)
+	var creators []Scene
+	seenCreators := map[string]int{}
+	for _, f := range creatorOrdered {
+		if len(creators) >= maxCreatorScenes {
+			break
+		}
+		if f.packed {
+			item := st.packedStatus(Scene{devicePath: f.relPath, External: true, Creator: true}, strconv.FormatInt(f.size, 10), f.hdrB64, index.Unity)
+			if item.ID == "" || officialIDs[item.ID] {
+				continue
+			}
+			if _, duplicate := seenCreators[item.ID]; duplicate {
+				continue
+			}
+			seenCreators[item.ID] = len(creators)
+			creators = append(creators, item)
+			continue
+		}
+		if !f.hasJSON || !isValidDynamicSceneID(f.stem) || strings.EqualFold(f.stem, "catalog") || officialIDs[f.stem] {
+			continue
+		}
+		if _, duplicate := seenCreators[f.stem]; duplicate {
+			continue
+		}
+		jsonRel := f.relPath[:len(f.relPath)-len(".abscene")] + ".json"
+		manifestRaw, mErr := st.shell("head -c 8193 " + shellQuote("./"+jsonRel))
+		if mErr != nil {
+			continue
+		}
+		spec, pErr := parseCreatorManifest([]byte(manifestRaw), f.stem, index.Unity)
+		item := Scene{
+			ID: f.stem, Title: f.stem, External: true, Creator: true,
+			Bytes: f.size, devicePath: f.relPath, legacyPair: true,
+		}
+		if pErr == nil {
+			item.Title = spec.Title
+			item.Bytes = spec.Bytes
+			d, hErr := hashFile(f.relPath)
+			if hErr == nil {
+				item.SHA256 = d
+				item.Installed = f.hdrHash == unityFSHeaderSHA256 && f.size == spec.Bytes && d == spec.SHA256
+			}
+		}
+		item.Damaged = !item.Installed
+		seenCreators[item.ID] = len(creators)
+		creators = append(creators, item)
+	}
+
+	sort.Strings(missingLegacy)
+	for _, id := range missingLegacy {
+		if len(creators) >= maxCreatorScenes {
+			break
+		}
+		if officialIDs[id] {
+			continue
+		}
+		if _, duplicate := seenCreators[id]; duplicate {
+			continue
+		}
+		item := Scene{ID: id, Title: id, External: true, Creator: true, Damaged: true, legacyPair: true}
+		if manifestRaw, mErr := st.shell("head -c 8193 " + creatorFolder + "/" + id + ".json"); mErr == nil {
+			if spec, pErr := parseCreatorManifest([]byte(manifestRaw), id, index.Unity); pErr == nil {
+				item.Title = spec.Title
+				item.Bytes = spec.Bytes
+			}
+		}
+		seenCreators[id] = len(creators)
+		creators = append(creators, item)
+	}
+
+	scenes = append(scenes, creators...)
+	return index, scenes, nil
+}
+
 func sha256File(path string) (string, []byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -468,7 +871,13 @@ func loadLocalCatalogHint(dir string) localCatalogHint {
 // localized names and known hashes, but keep accepting new builds by name.
 func resolveOfficialScene(index sceneCatalog, byID map[string]Scene, fileName, digest string, hint localCatalogHint) (Scene, error) {
 	stem := strings.TrimSuffix(fileName, filepath.Ext(fileName))
+	stripped := stripSceneCopySuffix(stem)
 	named, byFilename := byID[strings.ToLower(stem)]
+	if (!byFilename || named.Creator) && stripped != "" && !strings.EqualFold(stripped, stem) {
+		if alt, ok := byID[strings.ToLower(stripped)]; ok && !alt.Creator {
+			named, byFilename = alt, true
+		}
+	}
 	targetID := ""
 	if byFilename && !named.Creator {
 		targetID = named.ID
@@ -478,8 +887,9 @@ func resolveOfficialScene(index sceneCatalog, byID map[string]Scene, fileName, d
 		if s.Creator {
 			continue
 		}
-		if !byFilename && s.Title == stem {
-			if targetID != "" {
+		if !byFilename && (strings.EqualFold(strings.TrimSpace(s.Title), strings.TrimSpace(stem)) ||
+			(stripped != "" && strings.EqualFold(strings.TrimSpace(s.Title), stripped))) {
+			if targetID != "" && targetID != s.ID {
 				return Scene{}, fmt.Errorf("多个官方场景名为「%s」，请使用场景 ID 作为文件名", stem)
 			}
 			targetID = s.ID
@@ -622,7 +1032,7 @@ func planAutoImports(index sceneCatalog, current []Scene, files []string, onSkip
 
 		if item.target.Creator {
 			prev, exists := byID[item.target.ID]
-			item.target.deviceFile, item.target.rootCopy = prev.deviceFile, prev.rootCopy
+			item.target.deviceFile, item.target.rootCopy, item.target.devicePath = prev.deviceFile, prev.rootCopy, prev.devicePath
 			if !exists {
 				creatorCount++
 				if creatorCount > maxCreatorScenes {
@@ -689,7 +1099,7 @@ func (st sceneStore) installCreator(item importPlanItem) error {
 	if err == nil {
 		_, err = st.shell("mv -f " + bundlePart + " " + bundleFinal + " && mv -f " + manifestPart + " " + manifestFinal)
 	}
-	if err == nil && item.target.deviceFile != "" {
+	if err == nil && (item.target.deviceFile != "" || (item.target.devicePath != "" && item.target.devicePath != bundleFinal)) {
 		_, err = st.shell("rm -f " + item.target.shellPath())
 	}
 	if err != nil {
@@ -777,6 +1187,20 @@ func (st sceneStore) manage(change SceneChange) ([]Scene, error) {
 		switch {
 		case change.Action == ImportScene && s.External && !s.Creator:
 			installedDigest, err = st.install(s, change.File)
+		case change.Action == RemoveScene && s.devicePath != "":
+			if s.Creator {
+				cmd := "rm -f " + s.shellPath()
+				if s.legacyPair {
+					jsonPath := s.devicePath[:len(s.devicePath)-len(".abscene")] + ".json"
+					cmd += " " + shellQuote("./"+jsonPath)
+				}
+				if s.devicePath == creatorFolder+"/"+s.ID+".abscene" {
+					cmd += " " + creatorFolder + "/" + s.ID + ".json " + creatorFolder + "/" + s.ID + ".part " + creatorFolder + "/" + s.ID + ".json.part"
+				}
+				_, err = st.shell(cmd)
+			} else {
+				_, err = st.shell("rm -f " + s.shellPath() + " " + s.ID + ".part")
+			}
 		case change.Action == RemoveScene && s.deviceFile != "":
 			_, err = st.shell("rm -f " + s.shellPath())
 		case change.Action == RemoveScene && s.Creator:

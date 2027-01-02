@@ -133,4 +133,19 @@ half3 ABPFilmSpill(float3 world)
     return ABPFilmSample(p.xy * reach, 3 - 2 * reach) * reach;
 }
 #endif
+
+// Opt-in per-renderer MaterialPropertyBlock inputs injected on fixed-screen venues
+// when the viewer unlocks the floating free screen (#define ABP_USE_SCREEN_HOUSING before including).
+#ifdef ABP_USE_SCREEN_HOUSING
+half _HideScreenHousing;
+float4 _ScreenHousingMin;
+float4 _ScreenHousingMax;
+
+bool ABPShouldHideScreenHousing(float3 localPos)
+{
+    return _HideScreenHousing > 0.5h &&
+           all(localPos >= _ScreenHousingMin.xyz) &&
+           all(localPos <= _ScreenHousingMax.xyz);
+}
+#endif
 #endif

@@ -69,7 +69,7 @@ func InspectPlayerAPK(path string) (PlayerAPK, error) {
 // ARM64 XR libraries identify the target, regardless of the download name.
 func (a apkInfo) checkPlatform(pico bool) error {
 	if pico && (a.pxr != 1 || a.ovr != 0) {
-		return errors.New("请选择 PICO Space Pro 专用 APK，当前安装包与头显不匹配")
+		return errors.New("请选择 PICO 专用 APK，当前安装包与头显不匹配")
 	}
 	if !pico && (a.ovr != 1 || a.pxr != 0) {
 		return errors.New("请选择 Quest 专用 APK，当前安装包与头显不匹配")

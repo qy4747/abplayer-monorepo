@@ -14,6 +14,8 @@ extern "C" UnityRenderingEventAndData GetUpdateTextureFunction();
 extern "C" int GetSurfaceEventBase();
 extern "C" int TryTakeSurfaceFrame(FrameView*);
 extern "C" jboolean Java_com_abplayer_xr_PlayerAPI_SendHardwareBufferToNative(JNIEnv*, jobject, jobject, jint);
+extern "C" jlong Java_com_abplayer_xr_PlayerAPI_BindHardwareBufferToOesTexture(JNIEnv*, jclass, jobject, jint);
+extern "C" void Java_com_abplayer_xr_PlayerAPI_DestroyHardwareBufferEglImage(JNIEnv*, jclass, jlong);
 
 template<typename T> static T handle(uintptr_t value) { return reinterpret_cast<T>(value); }
 static unsigned nextHandle = 100;
@@ -232,6 +234,12 @@ int main() {
     assert(submit(0,++id)); tick(1,0); assert(TryTakeSurfaceFrame(&frame));
     onDevice(kUnityGfxDeviceEventShutdown);
     UnityPluginUnload();
+    assert(Java_com_abplayer_xr_PlayerAPI_BindHardwareBufferToOesTexture(&env, nullptr, nullptr, 1) == 0);
+    assert(Java_com_abplayer_xr_PlayerAPI_BindHardwareBufferToOesTexture(&env, nullptr, reinterpret_cast<jobject>(&buffers[0]), 0) == 0);
+    jlong eglImg = Java_com_abplayer_xr_PlayerAPI_BindHardwareBufferToOesTexture(
+        &env, nullptr, reinterpret_cast<jobject>(&buffers[0]), 7);
+    assert(eglImg != 0 && buffers[0].references == 2);
+    Java_com_abplayer_xr_PlayerAPI_DestroyHardwareBufferEglImage(&env, nullptr, eglImg);
     for (auto& b : buffers) assert(b.references == 1);
     assert(acquires == releases && returned.size() == static_cast<size_t>(id));
     std::printf("PASS %zu leases, 600 frame rotations, 4 cached imports, 5 failure paths, scene drain and device restart\n", returned.size());

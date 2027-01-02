@@ -96,11 +96,14 @@ namespace ABPlayer.Editor
                 throw new InvalidDataException("Single-file hot reload failed: "+subtitle);
             }
             Poll(spec.subtitle);
-            File.Move(legacy,Path.Combine(root,"first.abscene"));
+            File.Move(legacy,Path.Combine(root,"first.abscene.bak"));
             spec.subtitle="改动副标题";
+            spec.roomRelight=true;
             legacy=Path.Combine(folder,"标准影厅 · 旧版.abscene");
             ScenePackage.Write(legacy,raw,spec);
             Poll(spec.subtitle);
+            if (!catalog.FindById(id).usesRoomWindows || catalog.FindById("user-standard").usesRoomWindows)
+                throw new InvalidDataException("Room passthrough opt-in leaked across creator scenes");
             // A corrupt embedded manifest must not fall back to the matching legacy JSON.
             using (var stream=File.Open(legacy,FileMode.Open,FileAccess.ReadWrite))
             {
@@ -192,11 +195,14 @@ namespace ABPlayer.Editor
         {
             var scratch=Environment.GetEnvironmentVariable("ABPLAYER_VERIFY_SCRATCH");
             if (string.IsNullOrEmpty(scratch)) throw new InvalidOperationException("Set ABPLAYER_VERIFY_SCRATCH");
-            foreach (string invalid in new [] {"English", "../越界", "含:冒号", "副本.abscene", " 影院"})
+            if (QuestSceneExporter.ExportFileName("English") != "English.abscene" ||
+                QuestSceneExporter.ExportFileName("翡翠画廊") != "翡翠画廊.abscene")
+                throw new InvalidDataException("Valid English or Chinese scene filename rejected");
+            foreach (string invalid in new [] {"", "   ", ".hidden", "../越界", "含:冒号", "副本.abscene", " 影院"})
             {
                 try { QuestSceneExporter.ExportFileName(invalid); }
                 catch (ArgumentException) { continue; }
-                throw new InvalidDataException("Invalid Chinese scene filename accepted");
+                throw new InvalidDataException("Invalid scene filename accepted");
             }
             Describe(scratch);
             AudienceChecks.Verify();
@@ -211,7 +217,8 @@ namespace ABPlayer.Editor
                 var sample = Environment.GetEnvironmentVariable("ABPLAYER_SCENE_KIT_SAMPLE_DIR");
                 if (string.IsNullOrEmpty(sample))
                 {
-                    sample = Path.Combine(testRoot,"Example");
+                    // Discovery now includes every subdirectory of the test library.
+                    sample = Path.Combine(scratch,name+"Example");
                     QuestSceneExporter.Export(sample, StarterGallery.Build(assetFolder), new SceneManifest {
                         id="user-gallery",title="翡翠画廊",filmLink=true,comments=CommentPlacement.Standard,
                         accent=new Color(.3f,.7f,.64f),reverbSeconds=.55f });
@@ -303,6 +310,13 @@ namespace ABPlayer.Editor
                     {
                         var p=bundle.LoadAsset<GameObject>(SceneManifest.Address);
                         spec.CheckPrefab(p);
+                        if (!seated)
+                        {
+                            exported.roomRelight=true;
+                            bool rejected=false;
+                            try { exported.CheckPrefab(p); } catch (InvalidDataException) { rejected=true; }
+                            if (!rejected) throw new InvalidDataException("Missing room light material accepted");
+                        }
                         if (placement == CommentPlacement.Comic)
                         {
                             var packed = bundle.LoadAsset<TextAsset>(SceneManifest.TuningAsset);

@@ -31,7 +31,7 @@ namespace ABPlayer.SceneKit
         {
             room = (GameObject)EditorGUILayout.ObjectField("Scene prefab",room,typeof(GameObject),false);
             sceneId = EditorGUILayout.TextField("ID",sceneId);
-            sceneTitle = EditorGUILayout.TextField("中文场景名",sceneTitle);
+            sceneTitle = EditorGUILayout.TextField("场景名",sceneTitle);
             subtitle = EditorGUILayout.TextField("Subtitle",subtitle);
             bool fixedScreen = room && room.transform.Find(SceneManifest.Screen);
             EditorGUILayout.LabelField("Presentation", fixedScreen ? "FixedScreen" : "Floating screen");
@@ -47,7 +47,7 @@ namespace ABPlayer.SceneKit
             foveation = (SceneFoveation)EditorGUILayout.EnumPopup("Foveated rendering", foveation);
             decay = EditorGUILayout.Slider("Reverb (s)",decay,0,3);
             accent = EditorGUILayout.ColorField("Accent",accent);
-            EditorGUILayout.HelpBox("导出为「中文场景名.abscene」。ID 用于更新同一场景。用新版桌面端导入，或直接复制到支持单文件的头显 Creators 目录。",MessageType.Info);
+            EditorGUILayout.HelpBox("导出为「场景名.abscene」（支持中英文）。ID 用于更新同一场景。用新版桌面端导入，或直接复制到头显 ABPlayerScenes 目录下的任意位置。",MessageType.Info);
             using (new EditorGUI.DisabledScope(!room))
             if (GUILayout.Button("Export for Android"))
             {
@@ -70,11 +70,11 @@ namespace ABPlayer.SceneKit
 
         public static string ExportFileName(string title)
         {
-            if (!ScenePackage.HasChineseTitle(title) || title.Length > 32 || title != title.Trim() ||
+            if (string.IsNullOrWhiteSpace(title) || title.Length > 32 || title != title.Trim() ||
                 title.StartsWith(".",StringComparison.Ordinal) || title.EndsWith(".",StringComparison.Ordinal) ||
                 title.EndsWith(".abscene",StringComparison.OrdinalIgnoreCase) ||
                 title.IndexOfAny("<>:\"/\\|?*".ToCharArray()) >= 0 || title.Any(char.IsControl))
-                throw new ArgumentException("请填写含中文的场景名，最多 32 字。不要包含路径、扩展名、文件名禁用字符或首尾空格。");
+                throw new ArgumentException("请填写场景名（支持中英文），最多 32 字。不要包含路径、扩展名、文件名禁用字符或首尾空格。");
             return title + ".abscene";
         }
 
@@ -98,6 +98,7 @@ namespace ABPlayer.SceneKit
             var addrList = new System.Collections.Generic.List<string> { SceneManifest.Address };
             if (loop)
             {
+                VerifyAmbienceClip(loop);
                 sourceList.Add(AssetDatabase.GetAssetPath(loop));
                 addrList.Add("ambience");
             }
@@ -111,6 +112,13 @@ namespace ABPlayer.SceneKit
             {
                 sourceList.Add(tuningPath);
                 addrList.Add(SceneManifest.TuningAsset);
+                SceneAudio.Read(prefab, AssetDatabase.LoadAssetAtPath<TextAsset>(tuningPath).text, key =>
+                {
+                    string clip = Path.GetDirectoryName(path).Replace('\\','/') + "/Sounds/" + key + ".wav";
+                    sourceList.Add(clip);
+                    addrList.Add("sfx/" + key);
+                    return AssetDatabase.LoadAssetAtPath<AudioClip>(clip);
+                });
             }
             var source = sourceList.ToArray();
             foreach (string dep in AssetDatabase.GetDependencies(source,true))
@@ -119,7 +127,7 @@ namespace ABPlayer.SceneKit
                     throw new InvalidDataException("Remove scripts and shared bundle labels from " + dep);
             string name = spec.id+".abscene";
             string file = Path.Combine(folder,ExportFileName(spec.title));
-            if (File.Exists(file)) throw new IOException("已有同名场景，请改用空目录或更换中文场景名。");
+            if (File.Exists(file)) throw new IOException("已有同名场景，请改用空目录或更换场景名。");
             var scratch = Path.Combine("Library","ABPlayerSceneKit",spec.id);
             Directory.CreateDirectory(scratch);
             var result = BuildPipeline.BuildAssetBundles(scratch,new[] {
@@ -129,12 +137,26 @@ namespace ABPlayer.SceneKit
             if (!result || result.GetAllDependencies(name).Length!=0 || !result.GetAllAssetBundles().Contains(name))
                 throw new InvalidDataException("Scene build failed or depends on another bundle");
             var built = Path.Combine(scratch,name);
-            VerifyStereoMultiview(built);
+            VerifyStereoMultiview(built, loop != null);
             Directory.CreateDirectory(folder);
             ScenePackage.Write(file,built,spec);
         }
 
-        static void VerifyStereoMultiview(string bundlePath)
+        static void VerifyAmbienceClip(AudioClip clip)
+        {
+            if (!clip) throw new InvalidDataException("Exported scene bundle is missing ambience AudioClip");
+            if (clip.loadType != AudioClipLoadType.CompressedInMemory)
+                throw new InvalidDataException(
+                    $"Ambience '{clip.name}' must use Load Type = CompressedInMemory (found {clip.loadType}) to prevent main-thread decode stalls.");
+            if (clip.preloadAudioData)
+                throw new InvalidDataException(
+                    $"Ambience '{clip.name}' must disable Preload Audio Data (preloadAudioData=false).");
+            if (!clip.loadInBackground)
+                throw new InvalidDataException(
+                    $"Ambience '{clip.name}' must enable Load In Background (loadInBackground=true).");
+        }
+
+        static void VerifyStereoMultiview(string bundlePath, bool expectAmbience)
         {
             var checkBundle = AssetBundle.LoadFromFile(bundlePath);
             if (!checkBundle) throw new InvalidDataException("Exported scene bundle could not be opened for verification");
@@ -142,6 +164,10 @@ namespace ABPlayer.SceneKit
             {
                 var builtPrefab = checkBundle.LoadAsset<GameObject>(SceneManifest.Address);
                 if (!builtPrefab) throw new InvalidDataException("Exported scene bundle is missing root environment prefab");
+                if (expectAmbience)
+                    VerifyAmbienceClip(checkBundle.LoadAsset<AudioClip>("ambience"));
+                var tuning = checkBundle.LoadAsset<TextAsset>(SceneManifest.TuningAsset);
+                if (tuning) SceneAudio.Read(builtPrefab, tuning.text, key => checkBundle.LoadAsset<AudioClip>("sfx/" + key));
                 var shaders = builtPrefab.GetComponentsInChildren<Renderer>(true)
                     .Where(r => r && r.enabled && r.gameObject.name != SceneManifest.Screen && r.sharedMaterials != null)
                     .SelectMany(r => r.sharedMaterials)

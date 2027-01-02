@@ -114,10 +114,10 @@ namespace ABPlayer
                 return;
             }
             layout.constraintCount = InFolderList ? 1 : ActiveColumns;
-            layout.spacing = InFolderList ? new Vector2(0f, 9f) : new Vector2(ActiveGutter, Style.rowGap);
+            layout.spacing = InFolderList ? new Vector2(0f, 9f) : new Vector2(ActiveGutter, ActiveRowGap);
             layout.cellSize = InFolderList
                 ? new Vector2(Style.panel.x - 2 * (Style.gridInset + Style.cellInset), FolderRowHeight)
-                : new Vector2(ActiveCellWidth, ActiveCoverHeight + Style.captionHeight);
+                : new Vector2(ActiveCellWidth, ActiveCellHeight);
         }
 
         void BackToParentFolder()
@@ -135,20 +135,27 @@ namespace ABPlayer
             float left = Style.inset, right = Style.panel.x - Style.inset - reserve;
             if (canPc)
             {
-                At(header, "视频查看", () => SwitchFolderTab(AvmFolderBrowser.Tab), left, y, 124, height, !InPhotos && !InPcRecent && !InDeviceFolders);
+                At(header, "视频查看", () => SwitchFolderTab(AvmFolderBrowser.Tab), left, y, 124, height, !InPhotos && !InPcRecent && !InDeviceFolders && !InSmbFolders);
                 At(header, "图片查看", () => SwitchFolderTab(AvmFolderBrowser.Photos), left + 136, y, 124, height, InPhotos);
                 At(header, "头显本地", () => SwitchFolderTab(DeviceFolderRules.Tab), left + 272, y, 124, height, InDeviceFolders);
-                At(header, "最近播放", () => SwitchFolderTab(AvmFolderBrowser.Recent), left + 408, y, 124, height, InPcRecent);
-                left += 546;
+                At(header, "局域网 SMB", () => SwitchFolderTab(SmbRules.Tab), left + 408, y, 138, height, InSmbFolders);
+                At(header, "最近播放", () => SwitchFolderTab(AvmFolderBrowser.Recent), left + 558, y, 124, height, InPcRecent);
+                left += 696;
             }
             else
             {
                 At(header, "头显本地", () => SwitchFolderTab(DeviceFolderRules.Tab), left, y, 132, height, InDeviceFolders);
-                At(header, "最近播放", () => SwitchFolderTab(AvmFolderBrowser.Recent), left + 146, y, 132, height, InPcRecent);
-                left += 292;
+                At(header, "局域网 SMB", () => SwitchFolderTab(SmbRules.Tab), left + 146, y, 148, height, InSmbFolders);
+                At(header, "最近播放", () => SwitchFolderTab(AvmFolderBrowser.Recent), left + 308, y, 132, height, InPcRecent);
+                left += 454;
             }
 
             float x = Style.gridInset + Style.cellInset, w = Style.panel.x - x * 2;
+            if (InSmbFolders)
+            {
+                BuildSmbToolbar(left, y, height, right, x, w);
+                return;
+            }
             if (InPcRecent)
             {
                 string recentCaption = canPc ? "文件夹  /  最近播放" : "头显本地  /  最近播放";
@@ -257,13 +264,14 @@ namespace ABPlayer
                     ? $"共 {deviceBrowser.Total} 项{(deviceBrowser.Truncated ? "（已达上限）" : "")}    ·    视频 / 图片 / 音乐 / 漫画"
                     : "头显本地影音";
                 if (PcFolderGridMode)
-                    Column("Name", devSummary, 0, w - 220);
+                    Column("Name", devSummary, 0, w - 380);
                 else
                 {
-                    Column("Name", $"名称    ·    {devSummary}", 100, w - 760);
+                    Column("Name", $"名称    ·    {devSummary}", 100, w - 920);
                     Column("Type", "类型", w - 620, 168);
                     Column("Size", "大小 / 内容", w - 420, 186);
                 }
+                At(header, "图片收藏", () => OpenPhotoFavorites(null), x + w - (PcFolderGridMode ? 352 : 784), 102, 142, height);
                 At(header, "封面", () => SetPcFolderGridMode(true), x + w - 186, 102, 88, height, PcFolderGridMode);
                 At(header, "列表", () => SetPcFolderGridMode(false), x + w - 90, 102, 88, height, !PcFolderGridMode);
                 return;
@@ -294,7 +302,11 @@ namespace ABPlayer
             string count = State.Loaded ? $"名称    ·    共 {folders.Total} 项" : "名称";
             if (State.Loaded && folders.Scanning) count += "    ·    正在扫描，稍后刷新";
             if (InPhotos)
-                Column("Photos", State.Loaded ? $"共 {folders.Total} 项    ·    打开图片后可切换电脑 3D / 端侧 3D" : "图片查看", 0, w);
+            {
+                Column("Photos", State.Loaded ? $"共 {folders.Total} 项    ·    打开图片后可切换电脑 3D / 端侧 3D" : "图片查看", 0, w - 160);
+                if (!string.IsNullOrEmpty(folders.LibraryId))
+                    At(header, "图片收藏", () => OpenPhotoFavorites(folders.LibraryId), x + w - 142, 102, 142, height);
+            }
             else
             {
                 if (PcFolderGridMode)
@@ -610,8 +622,9 @@ namespace ABPlayer
                 var item = row.Item = home.State.Items[index];
                 bool folder = item.Group == AvmFolderBrowser.Tab ||
                     item.Group == RemoteMediaRules.CloudDriveFolderGroup ||
-                    item.Group == DeviceFolderRules.FolderGroup;
-                string prefix = home.InCloudDrive ? "Cloud " : item.Source == DeviceFolderRules.SourceId ? "Device " : "PC ";
+                    item.Group == DeviceFolderRules.FolderGroup ||
+                    item.Group == SmbRules.FolderGroup;
+                string prefix = home.InCloudDrive ? "Cloud " : item.Source == SmbRules.SourceId ? "SMB " : item.Source == DeviceFolderRules.SourceId ? "Device " : "PC ";
                 cell.name = prefix + (folder ? "folder " : "file ") + index;
                 row.Folder.gameObject.SetActive(folder);
                 row.File.gameObject.SetActive(!folder);
@@ -622,7 +635,8 @@ namespace ABPlayer
                 bool isArchive = !folder && LoungeRules.IsArchive(item.Title);
                 bool isPic = !folder && LoungeRules.IsPicture(item.Title);
                 row.File.text = isMusic ? "♪" : isArchive ? "漫" : isPic ? "图" : item.Native ? "3D" : "▶";
-                string kindText = folder ? "文件夹" : isMusic ? $"音乐 · {ext}" : isArchive ? $"漫画 · {ext}" : isPic ? $"图片 · {ext}" : ext;
+                string kindText = folder ? (item.Group == SmbRules.FolderGroup && !string.IsNullOrEmpty(item.Author) ? item.Author : "文件夹")
+                    : isMusic ? $"音乐 · {ext}" : isArchive ? $"漫画 · {ext}" : isPic ? $"图片 · {ext}" : ext;
                 if (!folder && home.InPcRecent && item.Source == DeviceFolderRules.SourceId)
                     kindText = "头显 · " + kindText;
                 row.Kind.text = kindText;
@@ -737,8 +751,9 @@ namespace ABPlayer
                 var item = tile.Item = home.State.Items[index];
                 bool folder = item.Group == AvmFolderBrowser.Tab ||
                     item.Group == RemoteMediaRules.CloudDriveFolderGroup ||
-                    item.Group == DeviceFolderRules.FolderGroup;
-                string prefix = home.InCloudDrive ? "Cloud " : item.Source == DeviceFolderRules.SourceId ? "Device " : "PC ";
+                    item.Group == DeviceFolderRules.FolderGroup ||
+                    item.Group == SmbRules.FolderGroup;
+                string prefix = home.InCloudDrive ? "Cloud " : item.Source == SmbRules.SourceId ? "SMB " : item.Source == DeviceFolderRules.SourceId ? "Device " : "PC ";
                 cell.name = prefix + (folder ? "folder " : "file ") + index;
 
                 tile.Title.text = item.Title;
@@ -746,12 +761,13 @@ namespace ABPlayer
                 {
                     tile.Meta.text = item.FolderOffline
                         ? "磁盘离线"
-                        : (item.Group == DeviceFolderRules.FolderGroup && !string.IsNullOrEmpty(item.Author) ? item.Author : "文件夹");
+                        : ((item.Group == DeviceFolderRules.FolderGroup || item.Group == SmbRules.FolderGroup) && !string.IsNullOrEmpty(item.Author) ? item.Author : "文件夹");
                     tile.Folder.gameObject.SetActive(true);
                     tile.PlayBadge.gameObject.SetActive(false);
                     tile.Cover.gameObject.SetActive(false);
                     home.Network.Covers.Unbind(tile.Cover);
                     home.UnbindDeviceThumbnail(tile.Cover);
+                    home.UnbindSmbThumbnail(tile.Cover);
                     return;
                 }
 
@@ -773,11 +789,20 @@ namespace ABPlayer
                 if (item.Source == DeviceFolderRules.SourceId)
                 {
                     home.Network.Covers.Unbind(tile.Cover);
+                    home.UnbindSmbThumbnail(tile.Cover);
                     home.BindDeviceThumbnail(tile.Cover, item);
+                    return;
+                }
+                if (item.Source == SmbRules.SourceId)
+                {
+                    home.Network.Covers.Unbind(tile.Cover);
+                    home.UnbindDeviceThumbnail(tile.Cover);
+                    home.BindSmbThumbnail(tile.Cover, item);
                     return;
                 }
 
                 home.UnbindDeviceThumbnail(tile.Cover);
+                home.UnbindSmbThumbnail(tile.Cover);
                 string coverUrl = "";
                 if (home.InPcFolders && item.FileId >= AvmFolderBrowser.FirstFileId && !string.IsNullOrEmpty(item.LibraryId))
                     coverUrl = home.Repository.Avm.Asset(AvmFolderBrowser.VideoThumbPath(item));
@@ -803,6 +828,7 @@ namespace ABPlayer
                 tile.Item = null;
                 if (home.Network) home.Network.Covers.Unbind(tile.Cover);
                 home.UnbindDeviceThumbnail(tile.Cover);
+                home.UnbindSmbThumbnail(tile.Cover);
                 tile.Cover.texture = null;
                 base.ReturnObject(cell);
             }

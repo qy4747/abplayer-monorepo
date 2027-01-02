@@ -10,13 +10,16 @@ using static UnityEngine.Vector3;
 namespace ABPlayer.Editor
 {
     // One prefab, one opaque draw. Nothing is tessellated or ray traced on the headset.
-    [ScriptedImporter(2, "abcinema")]
+    [ScriptedImporter(3, "abcinema")]
     public sealed class ScreeningRoomImporter : ScriptedImporter
     {
         public override void OnImportAsset(AssetImportContext ctx)
         {
             const string shaderPath = "Assets/Environments/FixedVenues/ScreeningRoom.shader";
             ctx.DependsOnSourceAsset(shaderPath);
+            ctx.DependsOnSourceAsset("Assets/Environments/FixedVenues/Editor/ScreeningStage.cs");
+            ctx.DependsOnSourceAsset("Assets/Environments/FixedVenues/Editor/ScreeningBake.cs");
+            ctx.DependsOnSourceAsset("Assets/Environments/FixedVenues/Editor/ScreeningLounge.cs");
             var shader = AssetDatabase.LoadAssetAtPath<Shader>(shaderPath);
             if (!shader) throw new InvalidOperationException(shaderPath);
             var builder = new VenueGeometry.ScreeningMesh();
@@ -75,6 +78,7 @@ namespace ABPlayer.Editor
             readonly List<Vector4> coords = new();
             readonly List<Color32> paint = new();
             readonly List<int> index = new();
+            int housingIndexStart, housingIndexEnd;
             Matrix4x4 placement = Matrix4x4.identity;
             const float HalfWidth = 2.58f, FrontWall = 3.40f, BackWall = -2.12f, Ceiling = 2.78f;
             static readonly Surface Iron = new(0x29292b,0,.48f), Brass = new(0xc2a681,0,.83f),

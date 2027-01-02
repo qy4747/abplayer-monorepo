@@ -158,6 +158,9 @@ namespace ABPlayer
         internal int drawOffset;
         internal float curveRadius;
         internal OVROverlay.OverlayType placement = OVROverlay.OverlayType.Underlay;
+        // A window needs the whole premultiplied UI above the scene, including antialiased glyphs.
+        internal static OVROverlay.OverlayType PanelPlacement => VirtualEnvironmentManager.WindowOverScenery
+            ? OVROverlay.OverlayType.Overlay : OVROverlay.OverlayType.Underlay;
         internal OVROverlay Overlay => overlay;
         internal static bool XrActive
         {
@@ -523,9 +526,9 @@ namespace ABPlayer
             if (!composite) RestoreLayers();
             // Keep the SDK's dynamic RenderTexture submission. Only the camera and MSAA
             // resolve are conditional; the layer must submit the latest pose on every eye frame.
-            overlay.currentOverlayType = placement == OVROverlay.OverlayType.Underlay && hole == null
-                ? OVROverlay.OverlayType.Overlay : placement;
-            overlay.noDepthBufferTesting = overlay.currentOverlayType == OVROverlay.OverlayType.Underlay;
+            overlay.currentOverlayType = placement == OVROverlay.OverlayType.Underlay
+                ? (hole ? PanelPlacement : OVROverlay.OverlayType.Overlay) : placement;
+            overlay.noDepthBufferTesting = placement == OVROverlay.OverlayType.Underlay && hole;
             overlay.compositionDepth = compositionDepth;
             overlay.hidden = !composite || !IsViewerInFrontOfQuad();
             if (composite && !overlay.enabled) overlay.enabled = true;
@@ -951,7 +954,12 @@ namespace ABPlayer
 
         private bool ActivateEyeSurface(bool submitted)
         {
-            if (!hole || (submitted && overlay.currentOverlayType != OVROverlay.OverlayType.Underlay)) return false;
+            if (!hole) return false;
+            if (submitted && overlay.currentOverlayType != OVROverlay.OverlayType.Underlay)
+            {
+                hole.enabled = false;
+                return false;
+            }
             hole.sharedMaterial = VirtualEnvironmentManager.ProtectUIFromScenery && venueHole
                 ? (submitted ? venueHole : venueFallback)
                 : (submitted ? holeMaterial : fallbackMaterial);

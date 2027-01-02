@@ -23,6 +23,8 @@ namespace ABPlayer
         CloudDriveClient cloudClient;
         EmbyStore embyServers;
         EmbyClient embyClient;
+        SmbStore smbServers;
+        SmbClient smbClient;
         Coroutine spatialPoll;
         Coroutine avmProbe;
         string appliedAvmToken = "";
@@ -36,6 +38,9 @@ namespace ABPlayer
         public EmbyStore EmbyServers => embyServers ??= new EmbyStore(
             Connections.IsPreview ? new Dictionary<string, string>() : null);
         internal EmbyClient EmbyClient => embyClient ??= new EmbyClient(EmbyServers);
+        public SmbStore SmbServers => smbServers ??= new SmbStore(
+            Connections.IsPreview ? new Dictionary<string, string>() : null);
+        internal SmbClient SmbClient => smbClient ??= new SmbClient(SmbServers);
         public MediaCatalogRepository Catalog
         {
             get
@@ -270,6 +275,7 @@ namespace ABPlayer
             public string StateUrl;
             public string VersionKey;
             public string LibraryId;
+            public string FolderId;
             public string Error;
             public long HttpStatus;
             public string Filename;
@@ -318,6 +324,7 @@ namespace ABPlayer
                     StateUrl = MediaUrl(avmOrigin, (string)json["state_path"]),
                     VersionKey = (string)json["version_key"],
                     LibraryId = (string)json["library_id"],
+                    FolderId = (string)json["folder_id"] ?? "",
                     ResumeSeconds = Math.Max(0, (double?)json["position"] ?? 0),
                     Filename = (string)json["filename"] ?? "",
                     HasVrFlag = json["vr"] != null,
@@ -491,6 +498,7 @@ namespace ABPlayer
         void OnDestroy()
         {
             externalSources?.UnbindActiveLocal();
+            smbServers?.DisposeNativeConnections();
             if (ReferenceEquals(PlaybackSourceResolverRegistry.Current, repository))
                 PlaybackSourceResolverRegistry.Current = null;
             textures?.Clear();

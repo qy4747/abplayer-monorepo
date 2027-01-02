@@ -65,13 +65,18 @@ namespace ABPlayer
             var topBarRoot=Find<BrightnessController>().topBarBackGround;
             var convert=topBarRoot.GetComponentsInChildren<Button>(true).First(b=>b.name=="转 3D");
             yield return Click(convert,"enable-device-3d");
-            yield return Until("upgrade-pc-visible",()=>topBarRoot.GetComponentsInChildren<Button>(true).Any(b=>b.name=="升级 PC 3D" && b.gameObject.activeSelf && b.IsInteractable()));
-            var upgradePc=topBarRoot.GetComponentsInChildren<Button>(true).First(b=>b.name=="升级 PC 3D");
+            var format = Find<TopBarPanelView>().FormatPopup;
+            yield return Click(topBarRoot.GetComponentsInChildren<Button>().Single(b => b.name == "格式"), "open-format");
+            yield return Click(format.Front.GetComponentsInChildren<Button>().Single(b => b.name == "立体与 3D"), "open-stereo");
+            yield return Until("upgrade-pc-visible", () => format.Front.GetComponentsInChildren<Button>()
+                .Any(b => b.name == "PC 3D 转换" && b.IsInteractable()));
+            var upgradePc = format.Front.GetComponentsInChildren<Button>().Single(b => b.name == "PC 3D 转换");
             yield return Click(upgradePc,"prepare-3d");
             yield return Until("collect-job",()=>home.Repository.Find(original)?.Active==true);
             yield return ChangeFault(home.Network.spatialOrigin,"finish-queued");
             yield return Until("manual-change-ready",()=>player.SecondaryReady && player.StereoLayout==0,34);
             yield return Click(upgradePc,"commit-3d");
+            if (format.IsOpen) format.Close();
             yield return Until("stereo-active",()=>player.StereoLayout==1,12);
             if (Application.platform == RuntimePlatform.Android)
                 yield return Until("stereo-overlay-visible",()=>player.FlatOverlayVisible && player.HasFrame && player.PositionMs>0,12);

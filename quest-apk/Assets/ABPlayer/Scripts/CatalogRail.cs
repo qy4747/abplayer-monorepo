@@ -21,13 +21,14 @@ namespace ABPlayer
         static readonly RailEntry[] DefaultEntries =
         {
             new("bilibili", "B站", 0),
-            new("browser", "网页浏览器", -1),
             new(AvmFolderBrowser.Tab, "PC 文件夹", -1),
             new("local", "AVM 片匣", 2),
             new(RemoteMediaRules.CloudDriveSourceId, RemoteMediaRules.CloudDriveDisplayName, -1),
             new(RemoteMediaRules.EmbySourceId, RemoteMediaRules.EmbyDisplayName, -1),
             new(ExternalSourceRules.SourceId, ExternalSourceRules.DefaultDisplayName, -1),
+            new("browser", "网页浏览器", -1),
             new("lounge", "漫听空间", -1),
+            new("browser", "网页浏览器", -1),
             new("tasks", "任务", 3),
             new("settings", "设置", 4),
         };
@@ -41,7 +42,7 @@ namespace ABPlayer
         float[] currentCenters;
         bool[] entryVisible;
         TMP_Text tip, count;
-        RectTransform rail, tipRoot, badge;
+        RectTransform rail, tipRoot, badge, divider;
         Vector2 initialCanvasSize;
         bool hasInitialCanvasSize;
         int hovered = -1, tooltipShownFor = -1, tasksSlot = -1;
@@ -53,7 +54,10 @@ namespace ABPlayer
         {
             var style = home.Style;
             entries.Clear();
-            entries.AddRange(DefaultEntries);
+            var seenRoutes = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < DefaultEntries.Length; i++)
+                if (seenRoutes.Add(DefaultEntries[i].Route))
+                    entries.Add(DefaultEntries[i]);
             itemRects = new RectTransform[entries.Count];
             effects = new ButtonHoverAlphaEffect[entries.Count];
             stripes = new Image[entries.Count];
@@ -129,6 +133,11 @@ namespace ABPlayer
                     else if (hovered == index) ClearHover();
                 };
             }
+            divider = Rect(rail, "SectionDivider");
+            Box(divider, style.railWidth * 0.5f - 13f, 0f, 26f, 2f);
+            Surface(divider, new Color(1f, 1f, 1f, 0.22f), false);
+            divider.gameObject.SetActive(false);
+
             if (tasksSlot >= 0)
             {
                 badge = Rect(rail, "Active task count");
@@ -184,31 +193,36 @@ namespace ABPlayer
         {
             if (entries.Count == 0 || itemRects == null) return;
             var caps = home.Repository?.Capabilities;
-            // Folder hub hosts both PC folders and headset-local media, so keep it accessible offline too.
-            bool showPcFolders = true;
-            bool showAvmLibrary = caps != null && caps.CanShowAvmLibrary;
-            bool showCloudDrive = caps == null || caps.CanShowCloudDrive;
-            bool showEmby = caps == null || caps.CanShowEmby;
-            bool showExternal = home.Network?.ExternalSources?.HasAnyEndpoint == true;
-            bool showTasks = caps != null && caps.IsSpatialConfigured;
+            bool hasExternal = home.Network?.ExternalSources?.HasAnyEndpoint == true;
 
-            int visibleCount = 0;
+            var rawVisibleRoutes = caps != null
+                ? caps.VisibleRailRoutes(hasExternal)
+                : CatalogRailRules.ResolveVisibleRoutes(null, null, false, hasExternal, false);
+
+            // Never allocate layout slots for unknown routes without a matching RailEntry button.
+            var knownEntryRoutes = new HashSet<string>(entries.Count, StringComparer.Ordinal);
+            for (int i = 0; i < entries.Count; i++) knownEntryRoutes.Add(entries[i].Route);
+            var visibleRoutes = new List<string>(rawVisibleRoutes.Count);
+            for (int i = 0; i < rawVisibleRoutes.Count; i++)
+                if (knownEntryRoutes.Contains(rawVisibleRoutes[i]) && !visibleRoutes.Contains(rawVisibleRoutes[i]))
+                    visibleRoutes.Add(rawVisibleRoutes[i]);
+
+            CatalogRailRules.ComputeLayout(
+                visibleRoutes,
+                home.Style.railHeight,
+                out float targetH,
+                out float[] slotCenters,
+                out float dividerY);
+
+            var slotIndexByRoute = new Dictionary<string, int>(visibleRoutes.Count, StringComparer.Ordinal);
+            for (int i = 0; i < visibleRoutes.Count; i++)
+                slotIndexByRoute[visibleRoutes[i]] = i;
+
             for (int i = 0; i < entries.Count; i++)
-            {
-                string route = entries[i].Route;
-                bool vis = route == "local" ? showAvmLibrary
-                    : route == AvmFolderBrowser.Tab ? showPcFolders
-                    : route == RemoteMediaRules.CloudDriveSourceId ? showCloudDrive
-                    : route == RemoteMediaRules.EmbySourceId ? showEmby
-                    : route == ExternalSourceRules.SourceId ? showExternal
-                    : route == "tasks" ? showTasks : true;
-                entryVisible[i] = vis;
-                if (vis) visibleCount++;
-            }
+                entryVisible[i] = slotIndexByRoute.ContainsKey(entries[i].Route);
 
             if (rail)
             {
-                float targetH = visibleCount > 5 ? Mathf.Max(home.Style.railHeight, 56f + (visibleCount - 1) * 46f) : home.Style.railHeight;
                 if (!Mathf.Approximately(rail.sizeDelta.y, targetH))
                 {
                     rail.sizeDelta = new Vector2(home.Style.railWidth, targetH);
@@ -221,11 +235,19 @@ namespace ABPlayer
                 }
             }
 
+            if (divider)
+            {
+                bool showDivider = dividerY > 0f;
+                if (divider.gameObject.activeSelf != showDivider)
+                    divider.gameObject.SetActive(showDivider);
+                if (showDivider)
+                    Box(divider, home.Style.railWidth * 0.5f - 13f, dividerY - 1f, 26f, 2f);
+            }
+
             var type = PlayerApp.GetViewModel()?.CurrentView.Value?.ViewType;
             string selected = type == ViewModel.PlayerViewType.Settings
                 ? "settings" : home.BrowserOpen ? "browser" : home.InTasks ? "tasks" : home.Source;
 
-            int vIdx = 0;
             for (int i = 0; i < entries.Count; i++)
             {
                 bool vis = entryVisible[i];
@@ -233,9 +255,9 @@ namespace ABPlayer
                 {
                     if (itemRects[i].gameObject.activeSelf != vis)
                         itemRects[i].gameObject.SetActive(vis);
-                    if (vis)
+                    if (vis && slotIndexByRoute.TryGetValue(entries[i].Route, out int vSlot) && vSlot < slotCenters.Length)
                     {
-                        float center = CenterForSlot(vIdx++, visibleCount);
+                        float center = slotCenters[vSlot];
                         currentCenters[i] = center;
                         var position = new Vector2(0, -center);
                         if (itemRects[i].anchoredPosition != position) itemRects[i].anchoredPosition = position;
@@ -249,6 +271,7 @@ namespace ABPlayer
             if (hovered >= 0 && (hovered >= entryVisible.Length || !entryVisible[hovered]))
                 ClearHover();
 
+            bool showTasks = slotIndexByRoute.ContainsKey("tasks");
             if (badge && count)
             {
                 int jobs = showTasks && home.Repository != null ? home.Repository.ActiveCount : 0;

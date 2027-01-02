@@ -19,11 +19,34 @@ namespace ABPlayer
         private bool thermalThrottled;
         private int lastOsThermalStatus;
         private double nextThermalPollAt;
+        private bool fastRefreshSwitchPending;
+
+        public static bool TryMatchAvailableRate(float[] rates, float target, out float matched)
+        {
+            matched = target;
+            if (rates == null || rates.Length == 0 || target <= 0f || !float.IsFinite(target)) return false;
+            float bestDiff = 0.6f;
+            bool found = false;
+            for (int i = 0; i < rates.Length; i++)
+            {
+                float r = rates[i];
+                if (!float.IsFinite(r)) continue;
+                float diff = Mathf.Abs(r - target);
+                if (diff < bestDiff)
+                {
+                    bestDiff = diff;
+                    matched = r;
+                    found = true;
+                }
+            }
+            return found;
+        }
 
         public float TargetRefreshHz => targetRefreshHz;
         public float CurrentRefreshHz => currentRefreshHz > 1f ? currentRefreshHz : targetRefreshHz;
         public float[] AvailableRefreshRates => availableRefreshRates;
         public bool IsThermalThrottled => thermalThrottled;
+        public int OsThermalStatus => lastOsThermalStatus;
         private IDisposable _viewSub;
         private Coroutine displaySetup;
         private Camera eye;
@@ -34,6 +57,9 @@ namespace ABPlayer
         private bool hasPriorFoveation;
         private FoveationConfig? lastAppliedFoveation;
         private string lastFoveationSceneId;
+        private FoveationTier adaptiveTier;
+        private float missedSeconds, healthySeconds;
+        private bool adaptiveScene;
         private bool started;
 
         private void OnEnable()
@@ -140,8 +166,7 @@ namespace ABPlayer
         private void OnEnvironmentChanged(VirtualEnvironmentDescriptor _) => ApplyFoveation();
 
         // Apply per-scene FFR (descriptor/manifest -> tuning.json override -> host default).
-        // Strictly honors any explicit scene choice (e.g. Off for high-frequency line-art venues)
-        // while keeping static Medium as the default for existing 3D virtual environments.
+        // Adaptive tiers apply only to default scenes with UI or independent flat video.
         private void ApplyFoveation()
         {
             if (Application.platform != RuntimePlatform.Android || OVRManager.display == null || !isActiveAndEnabled) return;
@@ -164,7 +189,16 @@ namespace ABPlayer
                 var tuning = envDesc == active ? envMgr.ActiveTuning : null;
                 sceneFov = SceneFoveationRules.ResolveEffective(envDesc.EffectiveFoveation, tuning?.FoveationOverride);
             }
-            var resolved = SceneFoveationRules.Resolve(envActiveOrEntering, panelMode, sceneFov);
+            adaptiveScene = envActiveOrEntering && sceneFov == SceneFoveation.Default;
+            bool eligible = CanAdaptFoveation();
+            if (!eligible)
+            {
+                adaptiveTier = FoveationTier.Off;
+                missedSeconds = healthySeconds = 0f;
+            }
+            var resolved = eligible
+                ? new FoveationConfig(adaptiveTier, false)
+                : SceneFoveationRules.Resolve(envActiveOrEntering, panelMode, sceneFov);
             OVRManager.foveatedRenderingLevel = ToOvrFoveationLevel(resolved.Level);
             OVRManager.useDynamicFoveatedRendering = resolved.Dynamic;
             string sceneId = envDesc ? envDesc.id : VirtualEnvironmentDescriptor.PassthroughId;
@@ -197,6 +231,7 @@ namespace ABPlayer
             if (Mathf.Abs(next - targetRefreshHz) < 0.25f) return;
             targetRefreshHz = next;
             displayRateConfirmed = false;
+            fastRefreshSwitchPending = true;
             if (Application.platform == RuntimePlatform.Android && isActiveAndEnabled)
             {
                 if (displaySetup != null)
@@ -208,9 +243,43 @@ namespace ABPlayer
             }
         }
 
+        private bool CanAdaptFoveation()
+        {
+            if (!adaptiveScene) return false;
+            var player = MyVulkanSurfacePlugin.Instance;
+            return SceneFoveationRules.CanUseAdaptiveSceneFoveation(true,
+                VirtualEnvironmentManager.Instance?.IsHiddenForPano == true,
+                CatalogHomeView.Instance?.IsPhotoOpen == true, SceneFoveation.Default,
+                panelMode, player && player.FlatOverlayVisible,
+                player && player.UsingMeshVideoOutput, player && player.IsPanoMode.Value);
+        }
+
+        private void UpdateAdaptiveFoveation()
+        {
+            if (!adaptiveScene) return;
+            bool eligible = CanAdaptFoveation();
+            if (!eligible)
+            {
+                adaptiveTier = FoveationTier.Off;
+                missedSeconds = healthySeconds = 0f;
+            }
+            else if (SceneFoveationRules.StepAdaptiveFoveationBudget(ref missedSeconds,
+                         Time.unscaledDeltaTime, CurrentRefreshHz, panelMode, adaptiveTier))
+            {
+                adaptiveTier = SceneFoveationRules.NextAdaptiveFoveationTier(adaptiveTier);
+                healthySeconds = 0f;
+            }
+            else if (SceneFoveationRules.StepAdaptiveFoveationRelax(ref healthySeconds,
+                         Time.unscaledDeltaTime, CurrentRefreshHz, panelMode, true, adaptiveTier))
+                adaptiveTier = SceneFoveationRules.PreviousAdaptiveFoveationTier(adaptiveTier);
+            var desired = eligible ? adaptiveTier : SceneFoveationRules.DefaultVirtualEnvironment.Level;
+            if (lastAppliedFoveation?.Level != desired) ApplyFoveation();
+        }
+
         private void Update()
         {
             if (Application.platform != RuntimePlatform.Android) return;
+            UpdateAdaptiveFoveation();
             double now = Time.realtimeSinceStartupAsDouble;
             if (now < nextThermalPollAt) return;
             nextThermalPollAt = now + 2.0;
@@ -241,7 +310,7 @@ namespace ABPlayer
             // avoiding false positives during initial startup / wake-up while Horizon OS transitions from 72Hz to 90Hz.
             bool rateDropHot = displayRateConfirmed && targetRefreshHz >= 89f && current > 1f && current <= 75f;
             thermalThrottled = (lastOsThermalStatus >= 2) || rateDropHot;
-            MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming();
+            MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming(CurrentRefreshHz);
             DisplayRateChanged?.Invoke(CurrentRefreshHz, thermalThrottled);
             if (!rateDropHot && Mathf.Abs(current - targetRefreshHz) > .1f) ScheduleDisplayTiming();
         }
@@ -254,21 +323,28 @@ namespace ABPlayer
 
         private IEnumerator ApplyDisplayTiming()
         {
-            var interval = new WaitForSecondsRealtime(.5f);
+            bool fastSwitch = fastRefreshSwitchPending;
+            fastRefreshSwitchPending = false;
+            var interval = new WaitForSecondsRealtime(fastSwitch ? .08f : .5f);
+            int maxRequests = fastSwitch ? 6 : 3;
             int requests = 0;
+            bool skipInitialDelay = fastSwitch && OVRManager.hasVrFocus && OVRManager.display != null;
             // XR focus can arrive before the OpenXR session exposes its refresh rates.
             while (true)
             {
-                yield return interval;
+                if (!skipInitialDelay) yield return interval;
+                skipInitialDelay = false;
                 var display = OVRManager.display;
                 if (!OVRManager.hasVrFocus || display == null) continue;
                 var available = display.displayFrequenciesAvailable;
                 float current = display.displayFrequency;
-                if (available.Length == 0 || current <= 0f) continue;
+                if (available == null || available.Length == 0 || current <= 0f) continue;
                 availableRefreshRates = available;
                 currentRefreshHz = current;
-                if (Mathf.Abs(current - targetRefreshHz) < 0.6f) displayRateConfirmed = true;
-                if (requests == 0)
+                bool hasTargetRate = TryMatchAvailableRate(available, targetRefreshHz, out float matchedTarget);
+                float effectiveTarget = hasTargetRate ? matchedTarget : targetRefreshHz;
+                if (Mathf.Abs(current - effectiveTarget) < 0.6f) displayRateConfirmed = true;
+                if (requests == 0 && !fastSwitch)
                 {
                     ApplyResolution();
                     ApplyFoveation();
@@ -280,24 +356,24 @@ namespace ABPlayer
                     OVRManager.suggestedGpuPerfLevel = OVRManager.ProcessorPerformanceLevel.SustainedHigh;
                 }
                 // A new session can briefly report the previous application's refresh rate.
-                if (Array.IndexOf(available, targetRefreshHz) < 0 || requests >= 3 ||
-                    (requests > 0 && Mathf.Abs(current - targetRefreshHz) < .1f))
+                if (!hasTargetRate || requests >= maxRequests ||
+                    Mathf.Abs(current - effectiveTarget) < .2f)
                 {
                     var player = MyVulkanSurfacePlugin.Instance;
                     lastOsThermalStatus = player ? player.GetNativeThermalStatus() : 0;
                     // Only flag thermal throttle from display rate if OS refused an available >=90Hz rate after retries.
-                    bool osRefused90 = Array.IndexOf(available, targetRefreshHz) >= 0 && requests >= 3
-                        && targetRefreshHz >= 89f && current <= 75f && lastOsThermalStatus >= 1;
+                    bool osRefused90 = hasTargetRate && requests >= maxRequests
+                        && effectiveTarget >= 89f && current <= 75f && lastOsThermalStatus >= 1;
                     thermalThrottled = (lastOsThermalStatus >= 2) || osRefused90;
-                    MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming();
+                    MyVulkanSurfacePlugin.Instance?.RefreshNativeDisplayTiming(currentRefreshHz);
                     DisplayRateChanged?.Invoke(currentRefreshHz, thermalThrottled);
-                    Debug.Log($"[ABPlayerDisplay] OpenXR display {current:F0} Hz (target {targetRefreshHz:F0} Hz) after {requests} requests. " +
+                    Debug.Log($"[ABPlayerDisplay] OpenXR display {current:F0} Hz (target {effectiveTarget:F0} Hz, fast={fastSwitch}) after {requests} requests. " +
                         $"thermalStatus={lastOsThermalStatus} throttled={thermalThrottled} " +
                         $"SceneAA={SceneAntialiasing.EnabledAtStartup} qualityMSAA={QualitySettings.antiAliasing} " +
                         $"eyeSamples={XRSettings.eyeTextureDesc.msaaSamples}");
                     break;
                 }
-                display.displayFrequency = targetRefreshHz;
+                display.displayFrequency = effectiveTarget;
                 requests++;
             }
             displaySetup = null;

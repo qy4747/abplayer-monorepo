@@ -5,13 +5,12 @@ using UnityEngine;
 namespace ABPlayer
 {
     /// <summary>
-    /// Single 2-triangle world-space SDF focus ring rendered in the stereo eye buffer
-    /// (Default layer, Queue Transparent+5) coplanar with UIParent's alpha-hole cutout (Queue 3000)
-    /// and strictly before CursorUnderlayRenderer's cutout (Queue 3010).
+    /// A coplanar SDF focus ring between the panel and cursor, in the eye buffer
+    /// normally and on a small compositor quad when a passthrough window is open.
     /// Provides instant 90Hz hover & press highlights for catalog cards and author pills
     /// with zero 3072x2304 UIParent redraws, even during rapid head translation.
     /// </summary>
-    [DefaultExecutionOrder(115)]
+    [DefaultExecutionOrder(109)]
     public sealed class CardHoverHaloOverlay : MonoBehaviour
     {
         struct HoverEntry
@@ -44,6 +43,7 @@ namespace ABPlayer
         Mesh quadMesh;
         Material material;
         MeshRenderer meshRenderer;
+        SharedOVROverlayCanvas windowLayer;
         MaterialPropertyBlock props;
         readonly Vector3[] targetCorners = new Vector3[4];
         readonly Vector3[] clipCorners = new Vector3[4];
@@ -211,6 +211,7 @@ namespace ABPlayer
         void LateUpdate()
         {
             if (!meshRenderer) return;
+            if (windowLayer && !VirtualEnvironmentManager.WindowOverScenery) windowLayer.enabled = false;
 
             bool allowed = allowVisible == null || allowVisible();
             if (!allowed)
@@ -312,11 +313,31 @@ namespace ABPlayer
             }
 
             ResolveThemeColors(current, out Color rimColor, out Color haloColor, out float effectiveHaloAlpha);
+            var ring = new Vector4(current.rimWidthPx, current.rimAlpha, effectiveHaloAlpha, opacity);
+            var size = new Vector4(outerW, outerH, current.outerRadiusPx, 1.5f);
+            if (VirtualEnvironmentManager.WindowOverScenery)
+            {
+                // The panel would cover an eye-buffer highlight. Keep hover off the 3072x2304 redraw path.
+                if (!windowLayer)
+                {
+                    windowLayer = quadNode.AddComponent<SharedOVROverlayCanvas>();
+                    windowLayer.sourceRenderers = new Renderer[] { meshRenderer };
+                    windowLayer.captureLayer = OverlayCaptureLayers.CardHover;
+                    windowLayer.compositionDepth = -3;
+                    windowLayer.textureResolution = new Vector2Int(512, 384);
+                    windowLayer.boundsPadding = 0;
+                }
+                windowLayer.SetViewer(viewerCamera);
+                windowLayer.enabled = true;
+                if (props.GetVector(RingId) != ring || props.GetVector(ClipUvId) != clipUv ||
+                    props.GetVector(SizeId) != size || props.GetColor(ColorId) != rimColor)
+                    windowLayer.RequestImmediateRedraw();
+            }
             props.SetColor(ColorId, rimColor);
             props.SetColor(HaloColorId, haloColor);
-            props.SetVector(SizeId, new Vector4(outerW, outerH, current.outerRadiusPx, 1.5f));
+            props.SetVector(SizeId, size);
             props.SetVector(InnerId, new Vector4(rect.width, rect.height, current.innerRadiusPx, current.cutoutInner ? 1f : 0f));
-            props.SetVector(RingId, new Vector4(current.rimWidthPx, current.rimAlpha, effectiveHaloAlpha, opacity));
+            props.SetVector(RingId, ring);
             props.SetVector(ClipUvId, clipUv);
             meshRenderer.SetPropertyBlock(props);
             meshRenderer.enabled = true;

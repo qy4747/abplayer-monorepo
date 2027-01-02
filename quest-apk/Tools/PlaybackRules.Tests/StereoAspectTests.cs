@@ -4,6 +4,24 @@ using Xunit;
 public class StereoAspectTests
 {
     [Theory]
+    [InlineData(1, 3840, 1920, 3840)]
+    [InlineData(2, 1920, 3840, 3840)]
+    [InlineData(0, 1920, 1920, 3840)]
+    [InlineData(1, 3840, 2160, 4320)]
+    [InlineData(1, 4096, 2048, 4320)]
+    [InlineData(1, 3841, 1920, 4320)]
+    [InlineData(1, 7680, 3840, 7680)]
+    [InlineData(0, 3840, 1920, 7680)]
+    [InlineData(1, 0, 0, 7680)]
+    public void QuestVr180SizesTheSurfaceByTheLargerEyeDimension(int layout, int w, int h, int expected)
+    {
+        Assert.Equal(expected, StereoAspect.PanoSurfaceWidth(HeadsetPlatformId.Quest3, true, layout, w, h));
+        Assert.Equal(expected, StereoAspect.PanoSurfaceWidth(HeadsetPlatformId.Quest3S, true, layout, w, h));
+        Assert.Equal(7680, StereoAspect.PanoSurfaceWidth(HeadsetPlatformId.Quest3, false, layout, w, h));
+        Assert.Equal(7680, StereoAspect.PanoSurfaceWidth(HeadsetPlatformId.PicoSpacePro, true, layout, w, h));
+    }
+
+    [Theory]
     [InlineData(3840, 2160, 1)] // Unmarked Half-SBS, e.g. RESCENE With
     [InlineData(852, 480, 1)]
     [InlineData(3840, 1080, 1)]

@@ -16,7 +16,9 @@ namespace ABPlayer
     {
         const string PrefSrMode = "abp_enhance_sr_mode";
         const string PrefVfiModeLegacy = "abp_enhance_vfi_mode";
-        const string PrefVfiMode = "abp_enhance_vfi_mode_v2";
+        const string PrefVfiModeV2 = "abp_enhance_vfi_mode_v2";
+        const string PrefVfiModeV3 = "abp_enhance_vfi_mode_v3";
+        const string PrefVfiMode = "abp_enhance_vfi_mode_v4";
         const string PrefPcAuto = "abp_enhance_pc_auto";
         const string PrefCinemaRefresh = "abp_enhance_cinema_refresh";
 
@@ -35,16 +37,18 @@ namespace ABPlayer
         public bool CinemaRefreshMatchEnabled { get; private set; }
         public VideoEnhanceDecision CurrentDecision { get; private set; } = new();
         public bool IsPcEnhanceStreamActive => pcStreamCommitted;
+        internal bool SharpenPaused => sustainedFrameDrops;
 
         MyVulkanSurfacePlugin plugin;
         VideoPlayerManager manager;
         MediaCatalogRepository catalog;
+        IDisposable viewSub;
 
         string lastNativeConfigSig = "";
+        float lastPushedDisplayHz;
         string lastEmittedStateSig = "";
         string activePcSessionId = "";
-        string activePcContentId = "";
-        string activePcSourceUri = "";
+        PcEnhanceSource pcSource;
         string activePcPreparedTrack = "";
         string activePcKey = "";
         bool pcStreamCommitted;
@@ -53,17 +57,33 @@ namespace ABPlayer
         Coroutine pcRoutine;
         double pcUnstableUntil;
 
-        // Rolling frame-drop watchdog for graceful on-device degradation (active playback only)
+        // Rolling frame-drop watchdog for graceful on-device degradation (active playback only):
+        // Anime4K (M) -> Anime4K (S) -> SGSR -> Off.
         float slowFrameWindowSec;
         int slowFrameCount;
         int windowFrameCount;
         int consecutiveBadWindows;
+        bool animeTierDowngraded;
+        bool animeOverloaded;
         bool sustainedFrameDrops;
-        double dropResetAt;
         double nextPeriodicEvalAt;
-        string lastContentId = "";
+        string lastContentId = "", lastPlaySession = "";
+        double refreshRestoreAt;
         int lastSrcW, lastSrcH;
         float lastSrcFps;
+        int nativeVfiStepDown;
+        bool nativeVfiUnavailable;
+        int nativeVfiEffectiveMode;
+        bool nativeVfiRouteActive;
+        bool hasNativeVfiTelemetry;
+        double nextNativeTelemetryAt;
+
+        public bool IsNativeVfiRuntimeActive =>
+            CurrentDecision != null
+            && CurrentDecision.OnDeviceVfi != OnDeviceVfiMode.Off
+            && !nativeVfiUnavailable
+            && nativeVfiStepDown < 2
+            && (!hasNativeVfiTelemetry || (nativeVfiEffectiveMode > 0 && nativeVfiRouteActive));
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         static void AutoBootstrap()
@@ -125,6 +145,8 @@ namespace ABPlayer
             VirtualEnvironmentManager.EnvironmentChanged -= OnEnvironmentChanged;
             UnbindServices();
             TeardownPcSession(deleteRemote: true);
+            if (PlatformProfile != null)
+                ResolutionManager.Instance?.SetDesiredRefreshRate(PlatformProfile.DefaultDisplayRefreshHz);
         }
 
         void OnDestroy()
@@ -141,9 +163,20 @@ namespace ABPlayer
                 int vfi = PlayerPrefs.GetInt(PrefVfiMode, (int)VideoFrameInterpMode.Off);
                 VfiPreference = Enum.IsDefined(typeof(VideoFrameInterpMode), vfi) ? (VideoFrameInterpMode)vfi : VideoFrameInterpMode.Off;
             }
+            else if (PlayerPrefs.HasKey(PrefVfiModeV3))
+            {
+                int v3 = PlayerPrefs.GetInt(PrefVfiModeV3, 0);
+                VfiPreference = v3 is 1 or 2
+                    ? VideoFrameInterpMode.OnDevice
+                    : (v3 == 3 ? VideoFrameInterpMode.PcAi : VideoFrameInterpMode.Off);
+            }
+            else if (PlayerPrefs.HasKey(PrefVfiModeV2))
+            {
+                int v2 = PlayerPrefs.GetInt(PrefVfiModeV2, 0);
+                VfiPreference = v2 == 1 ? VideoFrameInterpMode.PcAi : VideoFrameInterpMode.Off;
+            }
             else
             {
-                // Migrate legacy 3-state pref (0=Off, 1=removed on-device Lightweight, 2=PcAi) cleanly.
                 int legacyVfi = PlayerPrefs.GetInt(PrefVfiModeLegacy, 0);
                 VfiPreference = legacyVfi == 2 ? VideoFrameInterpMode.PcAi : VideoFrameInterpMode.Off;
             }
@@ -155,14 +188,18 @@ namespace ABPlayer
         {
             if (SrPreference == mode) return;
             SrPreference = mode;
+            sustainedFrameDrops = animeTierDowngraded = animeOverloaded = false;
+            ResetFrameDropWatchdog();
             if (persist) SavePrefInt(PrefSrMode, (int)mode);
             Reevaluate(forceNative: true);
         }
 
         public void SetVfiPreference(VideoFrameInterpMode mode, bool persist = true)
         {
-            if (VfiPreference == mode) return;
+            if (VfiPreference == mode && nativeVfiStepDown == 0) return;
             VfiPreference = mode;
+            ResetFrameDropWatchdog();
+            nativeVfiStepDown = 0;
             if (persist) SavePrefInt(PrefVfiMode, (int)mode);
             Reevaluate(forceNative: true);
         }
@@ -200,6 +237,8 @@ namespace ABPlayer
                 if (plugin)
                 {
                     plugin.FormatChanged += OnMediaChanged;
+                    plugin.ChromaKeyChanged += OnMediaChanged;
+                    plugin.RvmMattingChanged += OnMediaChanged;
                     plugin.OnDevice3DStateChanged += OnMediaChanged;
                     plugin.TrackSwitchCommitted += OnTrackSwitchCommitted;
                     plugin.PrimarySeekRequested += OnPrimarySeekRequested;
@@ -211,6 +250,14 @@ namespace ABPlayer
                 catalog = PlayerApp.GetNetworkManager()?.Catalog;
                 if (catalog != null) catalog.CapabilitiesChanged += OnCapabilitiesChanged;
             }
+            if (viewSub == null)
+            {
+                var vm = PlayerApp.GetViewModel();
+                if (vm != null)
+                {
+                    viewSub = vm.CurrentView.ObserveOnCurrentSynchronizationContext().Subscribe(_ => Reevaluate(forceNative: true));
+                }
+            }
         }
 
         void UnbindServices()
@@ -218,11 +265,15 @@ namespace ABPlayer
             if (plugin)
             {
                 plugin.FormatChanged -= OnMediaChanged;
+                plugin.ChromaKeyChanged -= OnMediaChanged;
+                plugin.RvmMattingChanged -= OnMediaChanged;
                 plugin.OnDevice3DStateChanged -= OnMediaChanged;
                 plugin.TrackSwitchCommitted -= OnTrackSwitchCommitted;
                 plugin.PrimarySeekRequested -= OnPrimarySeekRequested;
             }
             if (catalog != null) catalog.CapabilitiesChanged -= OnCapabilitiesChanged;
+            viewSub?.Dispose();
+            viewSub = null;
         }
 
         void OnMediaChanged() => Reevaluate(forceNative: false);
@@ -236,6 +287,7 @@ namespace ABPlayer
             {
                 pcSwitching = false;
                 pcStreamCommitted = true;
+                Debug.Log("[ABPEnhance] pc=committed");
                 Reevaluate(forceNative: true);
             }
             else if (pcStreamCommitted && track != activePcPreparedTrack)
@@ -267,17 +319,33 @@ namespace ABPlayer
             double now = Time.realtimeSinceStartupAsDouble;
             if (!plugin) return;
 
-            bool contentChanged = (plugin.currentTrackedContentId ?? "") != lastContentId ||
+            if (pcSwitching && !string.IsNullOrEmpty(activePcPreparedTrack) &&
+                plugin.SecondaryTrackId != activePcPreparedTrack && plugin.CurrentTrackId != activePcPreparedTrack)
+            {
+                Debug.LogWarning("[ABPEnhance] pc=handoff_cancelled");
+                if (plugin.SecondaryError != null) pcUnstableUntil = now + PcUnstableCooldownSec;
+                TeardownPcSession(deleteRemote: true);
+            }
+
+            bool sessionChanged = (plugin.currentTrackedPlaySessionId ?? "") != lastPlaySession ||
+                                  (plugin.currentTrackedContentId ?? "") != lastContentId;
+            bool contentChanged = sessionChanged ||
                                   plugin.ActiveVideoWidth != lastSrcW ||
                                   plugin.ActiveVideoHeight != lastSrcH ||
                                   Mathf.Abs(plugin.ActiveVideoFrameRate - lastSrcFps) > 0.25f;
             if (contentChanged)
             {
-                if ((plugin.currentTrackedContentId ?? "") != lastContentId)
-                {
-                    TeardownPcSession(deleteRemote: true);
-                }
                 ResetFrameDropWatchdog();
+                // A seek or adaptive resolution switch must not re-arm a failed tier.
+                if (sessionChanged)
+                {
+                    lastPlaySession = plugin.currentTrackedPlaySessionId ?? "";
+                    sustainedFrameDrops = animeTierDowngraded = animeOverloaded = false;
+                    nativeVfiStepDown = 0;
+                }
+                nativeVfiEffectiveMode = 0;
+                nativeVfiRouteActive = false;
+                hasNativeVfiTelemetry = false;
                 lastContentId = plugin.currentTrackedContentId ?? "";
                 lastSrcW = plugin.ActiveVideoWidth;
                 lastSrcH = plugin.ActiveVideoHeight;
@@ -290,7 +358,57 @@ namespace ABPlayer
             if (now >= nextPeriodicEvalAt)
             {
                 nextPeriodicEvalAt = now + EvalIntervalSec;
+                PollNativeVfiStepDown(now);
                 Reevaluate(forceNative: false);
+            }
+        }
+
+        void PollNativeVfiStepDown(double now)
+        {
+            if (!plugin || now < nextNativeTelemetryAt) return;
+            if (VfiPreference != VideoFrameInterpMode.OnDevice)
+            {
+                nativeVfiEffectiveMode = 0;
+                nativeVfiRouteActive = false;
+                hasNativeVfiTelemetry = false;
+                return;
+            }
+            nextNativeTelemetryAt = now + 0.5;
+            string status = plugin.GetNativeVideoEnhanceStatus();
+            if (string.IsNullOrEmpty(status)) return;
+            int effIdx = status.IndexOf("eff=", StringComparison.Ordinal);
+            if (effIdx >= 0 && effIdx + 4 < status.Length)
+            {
+                char ec = status[effIdx + 4];
+                if (ec is >= '0' and <= '9')
+                {
+                    nativeVfiEffectiveMode = ec - '0';
+                    hasNativeVfiTelemetry = true;
+                }
+            }
+            int routeIdx = status.IndexOf("route=", StringComparison.Ordinal);
+            if (routeIdx >= 0 && routeIdx + 6 < status.Length)
+            {
+                nativeVfiRouteActive = status[routeIdx + 6] == '1';
+                hasNativeVfiTelemetry = true;
+            }
+            else
+            {
+                nativeVfiRouteActive = nativeVfiEffectiveMode > 0;
+            }
+            int idx = status.IndexOf("stepDown=", StringComparison.Ordinal);
+            if (idx >= 0 && idx + 9 < status.Length)
+            {
+                char c = status[idx + 9];
+                if (c is >= '0' and <= '2')
+                {
+                    int parsed = c - '0';
+                    if (parsed > nativeVfiStepDown) nativeVfiStepDown = parsed;
+                }
+            }
+            if (status.IndexOf("unavail=1", StringComparison.Ordinal) >= 0)
+            {
+                nativeVfiUnavailable = true;
             }
         }
 
@@ -304,20 +422,14 @@ namespace ABPlayer
 
         void UpdateFrameDropWatchdog()
         {
-            if (sustainedFrameDrops && Time.realtimeSinceStartupAsDouble >= dropResetAt)
-            {
-                sustainedFrameDrops = false;
-                ResetFrameDropWatchdog();
-                Reevaluate(forceNative: true);
-                return;
-            }
-
             // Monitor sustained drops while actively playing video with any on-device SR shader enabled;
             // never penalize menu browsing, UI switches, video loads, or sleep/wake stalls.
-            bool activelyEnhancing = plugin && plugin.HasFrame && plugin.IsPlaying.Value
+            bool activelyEnhancing = !pcStreamCommitted && plugin && plugin.HasFrame && plugin.IsPlaying.Value
                 && manager && !manager.IsSwitching && !manager.IsLoadingVisual
                 && CurrentDecision != null
-                && CurrentDecision.OnDeviceSrMode != OnDeviceSrShaderMode.Off;
+                && ((!pcStreamCommitted && (CurrentDecision.OnDeviceSrMode != OnDeviceSrShaderMode.Off
+                    || CurrentDecision.OnDeviceVfi != OnDeviceVfiMode.Off))
+                    || (plugin.PictureSharpen > 0 && !SharpenPaused && !plugin.IsPortraitPassthroughActive));
             if (!activelyEnhancing)
             {
                 ResetFrameDropWatchdog();
@@ -341,12 +453,32 @@ namespace ABPlayer
                 slowFrameCount = 0;
                 windowFrameCount = 0;
                 consecutiveBadWindows = bad ? consecutiveBadWindows + 1 : 0;
-                if (consecutiveBadWindows >= 3 && !sustainedFrameDrops)
+                if (consecutiveBadWindows >= 3)
                 {
-                    sustainedFrameDrops = true;
                     consecutiveBadWindows = 0;
-                    dropResetAt = Time.realtimeSinceStartupAsDouble + 15.0;
-                    Reevaluate(forceNative: true);
+                    if (CurrentDecision.OnDeviceVfi != OnDeviceVfiMode.Off)
+                    {
+                        nativeVfiStepDown = 2;
+                        Reevaluate(forceNative: true);
+                    }
+                    else if (CurrentDecision.OnDeviceSrMode == OnDeviceSrShaderMode.AnimeLumaCnn
+                        && CurrentDecision.OnDeviceAnimeTier == Anime4kTier.Medium
+                        && !animeTierDowngraded)
+                    {
+                        animeTierDowngraded = true;
+                        Reevaluate(forceNative: true);
+                    }
+                    else if (CurrentDecision.OnDeviceSrMode == OnDeviceSrShaderMode.AnimeLumaCnn
+                        && !animeOverloaded)
+                    {
+                        animeOverloaded = true;
+                        Reevaluate(forceNative: true);
+                    }
+                    else if (!sustainedFrameDrops)
+                    {
+                        sustainedFrameDrops = true;
+                        Reevaluate(forceNative: true);
+                    }
                 }
             }
         }
@@ -364,7 +496,17 @@ namespace ABPlayer
             string srcName = desc?.Source ?? feed?.catalogMedia?.Source ?? "";
             string rawUri = ResolvePcEnhanceSourceUri(feed, desc);
 
-            bool hasFrame = plugin && plugin.HasFrame && plugin.ActiveVideoWidth > 0 && plugin.ActiveVideoHeight > 0;
+            var vm = PlayerApp.GetViewModel();
+            bool inFeedView = vm == null || vm.CurrentView?.Value == null || vm.CurrentView.Value.IsFeedStream;
+            bool hasFrame = inFeedView && plugin && plugin.HasFrame && plugin.ActiveVideoWidth > 0 && plugin.ActiveVideoHeight > 0;
+            if ((pcSwitching || pcStreamCommitted) && (!plugin || !pcSource.Matches(
+                    plugin.currentTrackedContentId, plugin.currentTrackedPlaySessionId, rawUri)
+                    || (pcStreamCommitted && plugin.CurrentTrackId != activePcPreparedTrack)))
+            {
+                // A new part may keep the same feed ID. Never reopen the previous part on it.
+                Debug.Log("[ABPEnhance] pc=source_changed");
+                TeardownPcSession(deleteRemote: true);
+            }
             bool isPc3D = manager && manager.CurrentDisplayMode == PlaybackDisplayMode.PcRtx3D;
             bool isOnDevice3D = plugin && (plugin.IsOnDevice3DRequested || plugin.OnDevice3DActive || plugin.OnDevice3DOverlayActive);
             bool isPano = plugin && (plugin.IsPanoMode.Value || plugin.Projection != MyVulkanSurfacePlugin.VideoProjection.Flat);
@@ -399,11 +541,19 @@ namespace ABPlayer
                 CurrentDisplayHz = resMgr ? resMgr.CurrentRefreshHz : PlatformProfile.DefaultDisplayRefreshHz,
                 AvailableDisplayHz = resMgr ? resMgr.AvailableRefreshRates : Array.Empty<float>(),
                 ThermalThrottled = resMgr && resMgr.IsThermalThrottled,
+                RvmMattingActive = plugin && plugin.IsRvmMattingBusyOrActive,
                 SustainedFrameDrops = sustainedFrameDrops,
+                AnimeTierDowngraded = animeTierDowngraded,
+                AnimeOverloaded = animeOverloaded,
+                NativeVfiStepDown = nativeVfiStepDown,
+                NativeVfiUnavailable = nativeVfiUnavailable,
                 PcStreamUnstable = Time.realtimeSinceStartupAsDouble < pcUnstableUntil,
                 InHeavyVirtualEnvironment = heavyEnv,
                 IsFeedShortStream = feed?.catalogMedia?.Duration is > 0 and < 180
             };
+
+            if (inFeedView && (pcSwitching || pcStreamCommitted))
+                pcSource.ApplyFormat(evalInput);
 
             // When already displaying the PC enhanced stream, keep on-device SR off so we never double-process.
             var decision = VideoEnhanceRules.Evaluate(evalInput);
@@ -411,11 +561,24 @@ namespace ABPlayer
 
             OnDeviceSrShaderMode effectiveSr = pcStreamCommitted ? OnDeviceSrShaderMode.Off : decision.OnDeviceSrMode;
             float effectiveSrStrength = pcStreamCommitted ? 0f : decision.OnDeviceSrStrength;
+            Anime4kTier effectiveAnimeTier = pcStreamCommitted ? Anime4kTier.Off : decision.OnDeviceAnimeTier;
+            OnDeviceVfiMode effectiveVfi = pcStreamCommitted ? OnDeviceVfiMode.Off : decision.OnDeviceVfi;
 
-            PushNativeEnhanceConfig(effectiveSr, effectiveSrStrength, forceNative);
+            PushNativeEnhanceConfig(effectiveSr, effectiveSrStrength, effectiveAnimeTier, effectiveVfi, evalInput.CurrentDisplayHz, forceNative);
+            if (plugin) plugin.SyncNativePictureSharpen();
 
-            ApplyCinemaRefreshIfNeeded(decision);
-            DrivePcEnhanceLifecycle(decision, rawUri, hasFrame);
+            if (!VideoEnhanceRules.HoldRefresh(hasFrame, Time.realtimeSinceStartupAsDouble, ref refreshRestoreAt)
+                || evalInput.ThermalThrottled || !inFeedView)
+                ApplyDisplayRefreshIfNeeded(decision);
+            DrivePcEnhanceLifecycle(decision, rawUri, hasFrame, evalInput);
+
+            if (Application.platform == RuntimePlatform.Android && inFeedView && plugin &&
+                (decision.WantPcEnhanceSession || decision.OnDeviceSrMode != OnDeviceSrShaderMode.Off ||
+                 decision.OnDeviceVfi != OnDeviceVfiMode.Off || plugin.PictureSharpen > 0))
+            {
+                int rendered = hasFrame ? plugin.GetRenderedEnhancement() : -1;
+                VideoEnhanceRules.ApplyRenderedStatus(decision, rendered, pcStreamCommitted, evalInput.CurrentDisplayHz);
+            }
             string stateSig = VideoEnhanceRules.BuildStateSignature(
                 decision, pcStreamCommitted, SrPreference, VfiPreference, AllowPcAutoEnhance, CinemaRefreshMatchEnabled);
             if (forceNative || !string.Equals(stateSig, lastEmittedStateSig, StringComparison.Ordinal))
@@ -425,19 +588,35 @@ namespace ABPlayer
             }
         }
 
-        void PushNativeEnhanceConfig(OnDeviceSrShaderMode srMode, float srStrength, bool force)
+        void PushNativeEnhanceConfig(
+            OnDeviceSrShaderMode srMode,
+            float srStrength,
+            Anime4kTier animeTier,
+            OnDeviceVfiMode vfiMode,
+            float displayHz,
+            bool force)
         {
             if (!plugin) return;
-            string sig = $"{(int)srMode}|{srStrength:F2}";
+            if (displayHz >= 55f && (force || Mathf.Abs(displayHz - lastPushedDisplayHz) >= 0.25f))
+            {
+                lastPushedDisplayHz = displayHz;
+                plugin.RefreshNativeDisplayTiming(displayHz);
+            }
+            string sig = $"{(int)srMode}|{srStrength:F2}|{(int)animeTier}|{(int)vfiMode}";
             if (!force && sig == lastNativeConfigSig) return;
             lastNativeConfigSig = sig;
-            plugin.ApplyVideoEnhanceConfig(srMode, srStrength);
+            plugin.ApplyVideoEnhanceConfig(srMode, srStrength, animeTier, vfiMode);
         }
 
-        void ApplyCinemaRefreshIfNeeded(VideoEnhanceDecision decision)
+        void ApplyDisplayRefreshIfNeeded(VideoEnhanceDecision decision)
         {
             var resMgr = ResolutionManager.Instance;
             if (!resMgr) return;
+            if (resMgr.IsThermalThrottled && resMgr.CurrentRefreshHz > 1f && resMgr.CurrentRefreshHz <= 75f
+                && resMgr.TargetRefreshHz >= 89f && decision.RecommendedDisplayHz >= 70f && decision.RecommendedDisplayHz <= 75f)
+            {
+                return;
+            }
             if (decision.RecommendedDisplayHz > 50f)
                 resMgr.SetDesiredRefreshRate(decision.RecommendedDisplayHz);
             else if (Mathf.Abs(resMgr.TargetRefreshHz - PlatformProfile.DefaultDisplayRefreshHz) > 0.5f)
@@ -450,8 +629,10 @@ namespace ABPlayer
             {
                 if (feed.catalogMedia.MovieId > 0)
                 {
-                    int fid = feed.catalogMedia.FileId;
-                    return fid > 0 ? $"avm:{feed.catalogMedia.MovieId}:{fid}" : $"avm:{feed.catalogMedia.MovieId}";
+                    int movie = feed.catalogMedia.MovieId;
+                    if (desc != null && desc.AvmMovieId > 0 && desc.AvmMovieId != movie) return "";
+                    int fid = VideoEnhanceRules.AvmSourceFile(desc?.AvmFileId ?? 0, feed.avmFileId, feed.catalogMedia.FileId);
+                    return CatalogMedia.AvmPartUri(movie, fid);
                 }
                 if (!string.IsNullOrEmpty(feed.catalogMedia.Uri))
                     return feed.catalogMedia.Uri;
@@ -459,27 +640,37 @@ namespace ABPlayer
             return desc?.PrimaryVideoUrl ?? "";
         }
 
-        void DrivePcEnhanceLifecycle(VideoEnhanceDecision decision, string sourceUri, bool hasFrame)
+        void DrivePcEnhanceLifecycle(VideoEnhanceDecision decision, string sourceUri, bool hasFrame, VideoEnhanceEvalInput input)
         {
             if (!decision.WantPcEnhanceSession || !hasFrame || !plugin || !manager || manager.IsSwitching || manager.IsLoadingVisual)
             {
                 if (!decision.WantPcEnhanceSession && (pcStreamCommitted || pcSwitching || !string.IsNullOrEmpty(activePcSessionId)))
                 {
+                    Debug.Log($"[ABPEnhance] pc=fallback sr={decision.SrRoute} vfi={decision.VfiRoute}");
                     RevertPcEnhanceIfActive();
                 }
                 return;
             }
             if (Application.platform != RuntimePlatform.Android) return;
 
-            string contentId = plugin.currentTrackedContentId ?? "";
+            string contentId = plugin.currentTrackedContentId;
             string key = $"{contentId}|{sourceUri}|{decision.PcSrMode}|{decision.PcVfiMode}|{decision.PcRequestTargetHeight}|{decision.PcRequestTargetFps:0.#}";
             if ((pcStreamCommitted || pcSwitching) && key == activePcKey) return;
+            if (pcStreamCommitted)
+            {
+                RevertPcEnhanceIfActive();
+                return;
+            }
+            if (!string.IsNullOrEmpty(plugin.SecondaryTrackId) && plugin.SecondaryTrackId != activePcPreparedTrack) return;
 
             // Start seamless background PC enhancement session while original 2D plays uninterrupted
             TeardownPcSession(deleteRemote: true);
             activePcKey = key;
-            activePcContentId = contentId;
-            activePcSourceUri = sourceUri;
+            pcSource = new PcEnhanceSource(contentId, plugin.currentTrackedPlaySessionId, sourceUri, input);
+            CatalogMedia.TryParseAvmUri(sourceUri, out _, out int requestFile);
+            Debug.Log($"[ABPEnhance] pc=request src={input.SourceWidth}x{input.SourceHeight}@{input.SourceFps:0.##} " +
+                      $"sr={decision.PcSrMode} vfi={decision.PcVfiMode} file={manager.CurrentFileId} " +
+                      $"requestFile={requestFile}");
             pcSwitching = true;
             pcRoutine = StartCoroutine(StartAndHotSwitchPcRoutine(++pcEpoch, sourceUri, decision));
         }
@@ -503,13 +694,17 @@ namespace ABPlayer
                 leadSec,
                 (j, c) => { resp = j; code = c; });
 
-            if (epoch != pcEpoch || !plugin || (plugin.currentTrackedContentId ?? "") != activePcContentId)
-                yield break;
-
             string sid = resp?["session_id"]?.ToString() ?? "";
             string relUrl = resp?["stream_url"]?.ToString() ?? "";
+            if (epoch != pcEpoch || !CurrentPcSource())
+            {
+                if (!string.IsNullOrEmpty(sid)) yield return spatial.DeleteEnhanceSession(sid);
+                if (epoch == pcEpoch) TeardownPcSession(deleteRemote: true);
+                yield break;
+            }
             if (code != 200 || string.IsNullOrEmpty(sid) || string.IsNullOrEmpty(relUrl))
             {
+                Debug.LogWarning($"[ABPEnhance] pc=request_failed code={code}");
                 pcSwitching = false;
                 pcUnstableUntil = Time.realtimeSinceStartupAsDouble + PcUnstableCooldownSec;
                 Reevaluate(forceNative: true);
@@ -521,10 +716,12 @@ namespace ABPlayer
             var headers = net.Connections.MediaHeaders(net.avmOrigin, fullUrl, fullUrl);
 
             long targetPosMs = (long)Math.Round(leadSec * 1000d);
-            if (!plugin.PrepareSecondaryTrack(fullUrl, plugin.currentTrackedContentId, plugin.currentTrackedPlaySessionId,
+            if (!string.IsNullOrEmpty(plugin.SecondaryTrackId) ||
+                !plugin.PrepareSecondaryTrack(fullUrl, plugin.currentTrackedContentId, plugin.currentTrackedPlaySessionId,
                     targetPosMs, 0, headers))
             {
-                pcSwitching = false;
+                Debug.LogWarning("[ABPEnhance] pc=prepare_failed");
+                pcUnstableUntil = Time.realtimeSinceStartupAsDouble + PcUnstableCooldownSec;
                 TeardownPcSession(deleteRemote: true);
                 yield break;
             }
@@ -537,10 +734,10 @@ namespace ABPlayer
                 yield return null;
             }
 
-            if (epoch != pcEpoch || !plugin || plugin.SecondaryTrackId != activePcPreparedTrack || !plugin.SecondaryReady)
+            if (epoch != pcEpoch) yield break;
+            if (!CurrentPcSource() || plugin.SecondaryTrackId != activePcPreparedTrack || !plugin.SecondaryReady)
             {
-                pcSwitching = false;
-                plugin?.CancelSecondaryTrack();
+                Debug.LogWarning("[ABPEnhance] pc=prepare_interrupted");
                 pcUnstableUntil = Time.realtimeSinceStartupAsDouble + PcUnstableCooldownSec;
                 TeardownPcSession(deleteRemote: true);
                 Reevaluate(forceNative: true);
@@ -550,14 +747,18 @@ namespace ABPlayer
             // Seamless 45ms frame-aligned commit via VideoOutput.switchIfAligned()
             if (!plugin.CommitTrackSwitch(0f))
             {
-                pcSwitching = false;
+                Debug.LogWarning("[ABPEnhance] pc=commit_failed");
+                pcUnstableUntil = Time.realtimeSinceStartupAsDouble + PcUnstableCooldownSec;
                 TeardownPcSession(deleteRemote: true);
             }
         }
 
+        bool CurrentPcSource() => plugin && manager && pcSource.Matches(plugin.currentTrackedContentId,
+            plugin.currentTrackedPlaySessionId, ResolvePcEnhanceSourceUri(manager.CurrentPlayingFeed, manager.ActiveSourceDescriptor));
+
         void RevertPcEnhanceIfActive()
         {
-            bool wasCommitted = pcStreamCommitted;
+            bool wasCommitted = pcStreamCommitted && CurrentPcSource() && plugin.CurrentTrackId == activePcPreparedTrack;
             double resumeSec = plugin ? Math.Max(0d, plugin.EffectivePositionMs / 1000d) : 0d;
             TeardownPcSession(deleteRemote: true);
             if (wasCommitted && manager)
@@ -570,12 +771,16 @@ namespace ABPlayer
         void TeardownPcSession(bool deleteRemote)
         {
             pcEpoch++;
-            if (pcRoutine != null) { StopCoroutine(pcRoutine); pcRoutine = null; }
-            if (pcSwitching && plugin) plugin.CancelSecondaryTrack();
+            // Let an in-flight create return its session ID for cleanup under the stale epoch.
+            if (pcRoutine != null && !string.IsNullOrEmpty(activePcSessionId)) StopCoroutine(pcRoutine);
+            pcRoutine = null;
+            if (pcSwitching && plugin && !string.IsNullOrEmpty(activePcPreparedTrack) &&
+                plugin.SecondaryTrackId == activePcPreparedTrack) plugin.CancelSecondaryTrack();
             string sid = activePcSessionId;
             activePcSessionId = "";
             activePcPreparedTrack = "";
             activePcKey = "";
+            pcSource = default;
             pcSwitching = false;
             pcStreamCommitted = false;
             if (deleteRemote && !string.IsNullOrEmpty(sid))

@@ -1410,7 +1410,7 @@ func (a *App) downloadAndInstallReleaseAPK(expectedSerial string) {
 	}
 	if dev != nil && dev.IsPico() {
 		a.mu.Unlock()
-		a.setNotice("warn", "PICO Space Pro 请使用本地 PICO 安装包")
+		a.setNotice("warn", "PICO 头显请使用本地 PICO 安装包")
 		return
 	}
 	if rel == nil || rel.APKAsset == nil {

@@ -10,6 +10,9 @@ Shader "Canton/Salon"
         _Z ("Write depth", Float) = 1
         _Dst ("Destination", Float) = 0
         _Cull ("Faces", Float) = 2
+        _HideScreenHousing ("Hide fixed screen housing", Float) = 0
+        _ScreenHousingMin ("Housing min", Vector) = (-1.638,.592,3.005,0)
+        _ScreenHousingMax ("Housing max", Vector) = (1.638,2.468,3.083,0)
         _West ("Left slab", Vector) = (0,0,1,1)
         _East ("Right slab", Vector) = (0,0,1,1)
     }
@@ -31,6 +34,8 @@ Shader "Canton/Salon"
             sampler2D _Map, _Light;
             samplerCUBE _Room;
             float _Kind;
+            half _HideScreenHousing;
+            float4 _ScreenHousingMin, _ScreenHousingMax;
             float4 _West,_East;
             half _Probe;
             struct Input {
@@ -56,6 +61,12 @@ Shader "Canton/Salon"
                 UNITY_SETUP_INSTANCE_ID(v);
                 UNITY_INITIALIZE_OUTPUT(Interp,o);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+                // Collapse complete triangles before rasterization, including the legacy metal trim.
+                if(_HideScreenHousing>.5h && (_Kind==7 || (_Kind==0 && abs(v.baked.w+.73)<.002)) &&
+                   all(v.p.xyz>=_ScreenHousingMin.xyz) && all(v.p.xyz<=_ScreenHousingMax.xyz)){
+                    o.clip=float4(0,0,-2,1);
+                    return o;
+                }
                 o.clip=UnityObjectToClipPos(v.p);
                 o.maps=float4(v.uv,v.lm);
                 o.pos=v.p.xyz;

@@ -736,7 +736,7 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 
 	case obHeadset:
 		p.icon, p.title = iconQuest, "连接头显"
-		p.desc = "用数据线连接 Quest 或 PICO Space Pro，戴上头显允许 USB 调试。"
+		p.desc = "用数据线连接 Quest 或 PICO，戴上头显允许 USB 调试。"
 		p.primaryOK = v.dev != nil && !v.apkBusy
 		openInstaller := func(manual bool) {
 			a.mu.Lock()
@@ -825,7 +825,7 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 		platform := "Quest"
 		if v.pico {
 			platform = "PICO"
-			p.desc = "请选择 PICO Space Pro 主程序，或把 APK 放在桌面端同一目录。"
+			p.desc = "请选择 PICO 主程序，或把 APK 放在桌面端同一目录。"
 		}
 		switch {
 		case v.apkBusy:

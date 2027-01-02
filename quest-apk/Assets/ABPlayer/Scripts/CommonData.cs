@@ -46,6 +46,16 @@ namespace ABPlayer.Interaction
 
         public static bool IsPanelGrabActive => grabOwner != null;
 
+        public static bool IsTransformingPanel(Transform content)
+        {
+            // The panel can keep moving after release until the elastic return finishes.
+            var panel = grabOwner is PositionController move ? move.UIParent :
+                grabOwner is SizeController resize ? resize.UIParent : SizeController.ReturningPanel;
+            if (!panel && _instance && _instance.positionController && _instance.positionController.IsReturningPosition)
+                panel = _instance.positionController.UIParent;
+            return panel && content && content.IsChildOf(panel);
+        }
+
         public static CommonData Instance => EnsureInstance();
 
         public void SetRayOriginAndDirection(Vector3 origin, Vector3 direction)
@@ -156,6 +166,21 @@ namespace ABPlayer.Interaction
         {
             _instance = this;
         }
+
+        QuestHandRay leftGate, rightGate;
+
+        void Start()
+        {
+            leftGate = QuestHandRay.Bind(leftHand, leftHandRayInteractor);
+            rightGate = QuestHandRay.Bind(rightHand, rightHandRayInteractor);
+        }
+
+        internal bool HandAtEar(bool left) => (left ? leftGate : rightGate)?.Blocked == true;
+
+        // ISDK sends pointer-up synchronously when cancelling a selected canvas.
+        internal static bool IsRestingPointer(int id) => _instance &&
+            ((_instance.HandAtEar(true) && _instance.leftHandRayInteractor.Identifier == id) ||
+             (_instance.HandAtEar(false) && _instance.rightHandRayInteractor.Identifier == id));
 
         private static bool IsHandActive(Oculus.Interaction.HandActiveState state)
         {
@@ -290,12 +315,10 @@ namespace ABPlayer.Interaction
 
     public static class ScreenSpatialLimits
     {
-        public const float MinScale = 0.24f;
-        private const float FarMinScale = 1.44f;
-        private const float FarReferenceScale = 3.5f;
-        public const float MaxScaleFraction = 5.0f;
-        public const float MinDistance = 0.5f;
-        public const float MaxDistance = 5.0f;
+        public const float MinScale = ScreenCurvatureRules.MinPanelScale;
+        public const float MaxScaleFraction = ScreenCurvatureRules.MaxPanelScaleFraction;
+        public const float MinDistance = ScreenCurvatureRules.MinPanelDistance;
+        public const float MaxDistance = ScreenCurvatureRules.MaxPanelDistance;
         public const float DefaultDistance = 1.15f;
         public const float DefaultScale = 0.58f;
         public const float DefaultVerticalDrop = 0.06f;
@@ -327,39 +350,20 @@ namespace ABPlayer.Interaction
 
         public static float ClampDistance(float distance) => ClampDistance(distance, MaxDistance);
 
-        public static float ClampDistance(float distance, float maxDistance)
-        {
-            float hi = Mathf.Clamp(ABPlayer.Interaction.CommonMath.SafeNumber(maxDistance, MaxDistance), MinDistance, MaxDistance);
-            return Mathf.Clamp(ABPlayer.Interaction.CommonMath.SafeNumber(distance, DefaultDistance), MinDistance, hi);
-        }
+        public static float ClampDistance(float distance, float maxDistance) =>
+            ScreenCurvatureRules.ClampPanelDistance(distance, maxDistance, DefaultDistance);
 
-        public static void GetScaleRangeForDistance(float distance, out float minScale, out float referenceScale)
-        {
-            float t = Mathf.InverseLerp(MinDistance, MaxDistance, ClampDistance(distance));
-            minScale = Mathf.Lerp(MinScale, FarMinScale, t);
-            referenceScale = Mathf.Lerp(0.8f, FarReferenceScale, t);
-        }
+        public static void GetScaleRangeForDistance(float distance, out float minScale, out float referenceScale) =>
+            ScreenCurvatureRules.GetPanelScaleRange(distance, out minScale, out referenceScale);
 
-        public static float MaxScaleForDistance(float distance)
-        {
-            GetScaleRangeForDistance(distance, out float min, out float reference);
-            return Mathf.LerpUnclamped(min, reference, MaxScaleFraction);
-        }
+        public static float MaxScaleForDistance(float distance) =>
+            ScreenCurvatureRules.ComputeMaxPanelScale(distance);
 
-        public static float ScaleFraction(float distance, float scale)
-        {
-            GetScaleRangeForDistance(distance, out float min, out float reference);
-            float max = MaxScaleForDistance(distance);
-            float clamped = Mathf.Clamp(scale, min, max);
-            return Mathf.Max(0f, (clamped - min) / (reference - min));
-        }
+        public static float ScaleFraction(float distance, float scale) =>
+            ScreenCurvatureRules.ComputePanelScaleFraction(distance, scale);
 
-        public static float ScaleAtDistance(float distance, float fraction)
-        {
-            GetScaleRangeForDistance(distance, out float min, out float reference);
-            float max = MaxScaleForDistance(distance);
-            return Mathf.Clamp(Mathf.LerpUnclamped(min, reference, Mathf.Max(0f, fraction)), min, max);
-        }
+        public static float ScaleAtDistance(float distance, float fraction) =>
+            ScreenCurvatureRules.ComputePanelScaleAtDistance(distance, fraction);
     }
 }
 

@@ -92,6 +92,14 @@ namespace ABPlayer
             done(json, InteractionError(json, "B站未确认结果，请先刷新查看"));
         }
 
+        internal IEnumerator LikeVideo(long aid, Action<string, bool> done)
+        {
+            if (aid <= 0) { done("当前视频不支持点赞", false); yield break; }
+            yield return PostInteraction(AuthVersion, Mid, "/x/web-interface/archive/like",
+                new Dictionary<string, string> { ["aid"] = Number(aid), ["like"] = "1" },
+                (_, error) => done(error ?? "已点赞", error == null));
+        }
+
         internal IEnumerator ChangeAccountFavorite(long aid, AccountFavorite before, bool triple,
             Action<string, bool> done)
         {

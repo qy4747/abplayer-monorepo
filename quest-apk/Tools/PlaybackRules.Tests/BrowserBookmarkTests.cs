@@ -64,6 +64,18 @@ public sealed class BrowserBookmarkTests
     }
 
     [Fact]
+    public void FirstPageReturnsHomeAndEmptyViewCannotReceiveWebInput()
+    {
+        var first = BrowserBookmarkRules.ResolveNavControls(false, true, false, false);
+        Assert.Equal(BrowserBackAction.ShowHome, first.BackAction);
+        Assert.True(first.BackInteractable);
+        var empty = BrowserBookmarkRules.ResolveNavControls(false, false, false, false);
+        Assert.False(empty.WebInputEnabled);
+        Assert.False(empty.ShowBiliHandoff);
+        Assert.False(empty.BackInteractable);
+    }
+
+    [Fact]
     public void WelcomeHomeBlocksWebInputReloadAndRestoresPageOnHistoryNav()
     {
         // Fresh welcome home before any page is loaded: everything web-facing is disabled.

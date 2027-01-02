@@ -13,11 +13,25 @@ namespace ABPlayer
     public sealed class CatalogMedia
     {
         public string Source, Uri, Title, Author, Cover, Avatar, Layout, Projection, Group, Value;
-        internal string ExternalAuthorChannel;
-        internal string ExternalAuthorId;
-        internal string ExternalModeId;
-        internal string ExternalRawAuthor;
-        internal float ExternalCoverAspect;
+        [JsonProperty("extEp", NullValueHandling = NullValueHandling.Ignore)] public string ExternalEndpointId;
+        [JsonProperty("extEpName", NullValueHandling = NullValueHandling.Ignore)] public string ExternalEndpointName;
+        [JsonProperty("extAuthorCh", NullValueHandling = NullValueHandling.Ignore)] public string ExternalAuthorChannel;
+        [JsonProperty("extAuthorId", NullValueHandling = NullValueHandling.Ignore)] public string ExternalAuthorId;
+        [JsonProperty("extMode", NullValueHandling = NullValueHandling.Ignore)] public string ExternalModeId;
+        [JsonProperty("extRawAuthor", NullValueHandling = NullValueHandling.Ignore)] public string ExternalRawAuthor;
+        [JsonProperty("extExtra", NullValueHandling = NullValueHandling.Ignore)] public string ExternalExtraJson;
+        [JsonProperty("extCardExtra", NullValueHandling = NullValueHandling.Ignore)] public string ExternalCardExtraJson;
+        [JsonProperty("extEpId", NullValueHandling = NullValueHandling.Ignore)] public string ExternalEpisodeId;
+        [JsonProperty("extTotalEps", DefaultValueHandling = DefaultValueHandling.Ignore)] public int ExternalTotalEpisodes;
+        [JsonProperty("extAspect", DefaultValueHandling = DefaultValueHandling.Ignore)] public float ExternalCoverAspect;
+        [JsonProperty("favAt", DefaultValueHandling = DefaultValueHandling.Ignore)] public long FavoritedAtUtcMs;
+
+        internal CatalogMedia Clone()
+        {
+            var copy = (CatalogMedia)MemberwiseClone();
+            copy.cachedKey = copy.cachedSource = copy.cachedUri = null;
+            return copy;
+        }
         public int MovieId;
         public string LibraryId;
         public int FileId;
@@ -33,6 +47,7 @@ namespace ABPlayer
         [JsonIgnore] internal string DeviceFilePath;
         [JsonIgnore] internal string DeviceContentUri;
         [JsonIgnore] internal string DeviceLrcPath;
+        [JsonIgnore] internal string SmbPosterPath;
         [JsonIgnore] internal long RecentPlayedAtUtcMs;
         public float Duration;
         public bool Native;
@@ -131,7 +146,7 @@ namespace ABPlayer
             if (u.Length == 0) return s + "|";
             if (s == "local" && TryParseAvmUri(u, out int avmMovieId, out int avmFileId))
                 return "local|" + AvmPartUri(avmMovieId, avmFileId);
-            if (RemoteMediaRules.IsRemoteMediaSource(s))
+            if (RemoteMediaRules.IsRemoteMediaSource(s) || string.Equals(s, SmbRules.SourceId, StringComparison.Ordinal))
                 return s + "|" + u;
             if (s == "bilibili" || (s != "local" && u.IndexOf("bilibili.com", StringComparison.OrdinalIgnoreCase) >= 0))
             {
@@ -431,6 +446,11 @@ namespace ABPlayer
                 done(BuildDeviceLocalDescriptor(media));
                 yield break;
             }
+            if (media?.Source == SmbRules.SourceId)
+            {
+                yield return network.SmbClient.ResolvePlayback(media, done);
+                yield break;
+            }
             if (media?.Source == "local")
             {
                 string url = media.MovieId == 0 ? Spatial.Stream2DUrl("local", media.Uri) : "";
@@ -530,32 +550,41 @@ namespace ABPlayer
             catch { }
         }
 
-        ServiceCapabilitySnapshot BuildCapabilitySnapshot() => new()
+        ServiceCapabilitySnapshot BuildCapabilitySnapshot()
         {
-            AvmStatus = avmStatus,
-            SpatialStatus = spatialStatus,
-            IsAvmConfigured = !string.IsNullOrWhiteSpace(network.avmOrigin),
-            AvmEnabled = network.Connections.AvmEnabled,
-            CloudDriveEnabled = network.Connections.CloudDriveEnabled,
-            EmbyEnabled = network.Connections.EmbyEnabled,
-            IsSpatialConfigured = !string.IsNullOrWhiteSpace(network.spatialOrigin),
-            BilingualTranslate = bilingualTranslate,
-            TranslatorReason = translatorReason,
-            SpatialHealthKnown = spatialHealthKnown,
-            PhotoUploadRenderSupported = photoUploadRenderSupported,
-            Enhance = pcEnhance ?? PcEnhanceCapabilities.Unavailable(),
-            ConversionError = conversionError,
-            BilibiliLoggedIn = Bilibili.LoggedIn,
-            BilibiliUserName = Bilibili.UserName ?? "",
-            BilibiliMid = Bilibili.Mid
-        };
+            var disabledSet = network.Connections.GetDisabledRailRoutes();
+            var disabledArr = new string[disabledSet.Count];
+            disabledSet.CopyTo(disabledArr);
+            return new()
+            {
+                AvmStatus = avmStatus,
+                SpatialStatus = spatialStatus,
+                IsAvmConfigured = !string.IsNullOrWhiteSpace(network.avmOrigin),
+                AvmEnabled = network.Connections.AvmEnabled,
+                CloudDriveEnabled = network.Connections.CloudDriveEnabled,
+                EmbyEnabled = network.Connections.EmbyEnabled,
+                RailOrder = network.Connections.GetRailOrder(),
+                DisabledRailRoutes = disabledArr,
+                RailSignature = network.Connections.RailSignature,
+                IsSpatialConfigured = !string.IsNullOrWhiteSpace(network.spatialOrigin),
+                BilingualTranslate = bilingualTranslate,
+                TranslatorReason = translatorReason,
+                SpatialHealthKnown = spatialHealthKnown,
+                PhotoUploadRenderSupported = photoUploadRenderSupported,
+                Enhance = pcEnhance ?? PcEnhanceCapabilities.Unavailable(),
+                ConversionError = conversionError,
+                BilibiliLoggedIn = Bilibili.LoggedIn,
+                BilibiliUserName = Bilibili.UserName ?? "",
+                BilibiliMid = Bilibili.Mid
+            };
+        }
 
         void PublishCapabilitiesIfChanged(bool alsoNotifyCatalogChanged = false)
         {
             var snap = BuildCapabilitySnapshot();
             string enhSig = pcEnhance == null ? "0"
                 : $"{pcEnhance.Available}:{pcEnhance.GpuTier}:{pcEnhance.MaxTargetHeight}:{pcEnhance.MaxTargetFps:0.#}:{pcEnhance.SupportsSr}:{pcEnhance.SupportsVfi}";
-            string sig = $"{(int)snap.AvmStatus}|{(int)snap.SpatialStatus}|{snap.IsAvmConfigured}|{snap.AvmEnabled}|{snap.CloudDriveEnabled}|{snap.EmbyEnabled}|{snap.IsSpatialConfigured}|{snap.BilibiliLoggedIn}|{snap.BilibiliMid}|{snap.BilibiliUserName}|{bilingualTranslate}|{translatorReason}|{conversionError}|{spatialHealthKnown}|{photoUploadRenderSupported}|{enhSig}";
+            string sig = $"{(int)snap.AvmStatus}|{(int)snap.SpatialStatus}|{snap.IsAvmConfigured}|{snap.AvmEnabled}|{snap.CloudDriveEnabled}|{snap.EmbyEnabled}|{snap.RailSignature}|{snap.IsSpatialConfigured}|{snap.BilibiliLoggedIn}|{snap.BilibiliMid}|{snap.BilibiliUserName}|{bilingualTranslate}|{translatorReason}|{conversionError}|{spatialHealthKnown}|{photoUploadRenderSupported}|{enhSig}";
             if (sig == lastCapabilitySig) return;
             lastCapabilitySig = sig;
             capabilities = snap;
@@ -610,32 +639,29 @@ namespace ABPlayer
         CatalogMedia WithCurrentOrigins(CatalogMedia media)
         {
             if (media == null) return null;
-            string origin = media.Source == "local" ? network.avmOrigin : network.spatialOrigin;
-            string cover = CatalogFavorites.RewriteServiceUrl(media.Cover, origin);
-            string avatar = CatalogFavorites.RewriteServiceUrl(media.Avatar, origin);
+            string cover, avatar;
+            if (string.Equals(media.Source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase))
+            {
+                var extEp = !string.IsNullOrEmpty(media.ExternalEndpointId)
+                    ? network.ExternalSources.FindById(media.ExternalEndpointId)
+                    : network.ExternalSources.ActiveEndpoint;
+                cover = CatalogFavorites.RewriteExternalUrl(media.Cover, extEp?.Origin, extEp?.MediaOrigin);
+                avatar = CatalogFavorites.RewriteExternalUrl(media.Avatar, extEp?.Origin, null);
+            }
+            else
+            {
+                string origin = media.Source == "local" ? network.avmOrigin : network.spatialOrigin;
+                cover = CatalogFavorites.RewriteServiceUrl(media.Cover, origin);
+                avatar = CatalogFavorites.RewriteServiceUrl(media.Avatar, origin);
+            }
             if (string.Equals(cover, media.Cover, StringComparison.Ordinal) &&
                 string.Equals(avatar, media.Avatar, StringComparison.Ordinal))
                 return media;
             // Return a non-mutating copy so stored bookmark entries are never altered in-place.
-            return new CatalogMedia
-            {
-                Source = media.Source,
-                Uri = media.Uri,
-                Title = media.Title,
-                Author = media.Author,
-                Cover = cover,
-                Avatar = avatar,
-                Layout = media.Layout,
-                Projection = media.Projection,
-                Group = media.Group,
-                Value = media.Value,
-                MovieId = media.MovieId,
-                FileId = media.FileId,
-                LibraryId = media.LibraryId,
-                Duration = media.Duration,
-                Native = media.Native,
-                LibraryFavorite = media.LibraryFavorite
-            };
+            var copy = media.Clone();
+            copy.Cover = cover;
+            copy.Avatar = avatar;
+            return copy;
         }
 
         internal void SyncLocalFavorite(CatalogMedia media, bool? value)
@@ -1218,6 +1244,50 @@ namespace ABPlayer
             }
         }
 
+        CatalogMedia PrepareBookmarkMedia(CatalogMedia media)
+        {
+            var saved = media.Clone();
+            if (saved.FavoritedAtUtcMs <= 0L)
+                saved.FavoritedAtUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (!string.Equals(saved.Source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase))
+                return saved;
+
+            var ep = !string.IsNullOrEmpty(saved.ExternalEndpointId)
+                ? (network.ExternalSources.FindById(saved.ExternalEndpointId) ?? network.ExternalSources.ActiveEndpoint)
+                : network.ExternalSources.ActiveEndpoint;
+            if (ep != null)
+            {
+                if (string.IsNullOrEmpty(saved.ExternalEndpointId))
+                    saved.ExternalEndpointId = ep.Id;
+                if (string.IsNullOrEmpty(saved.ExternalEndpointName))
+                    saved.ExternalEndpointName = ep.Name;
+            }
+
+            var meta = network.ExternalClient?.GetMeta(media);
+            if (meta != null)
+            {
+                if (string.IsNullOrEmpty(saved.ExternalModeId) && !string.IsNullOrEmpty(meta.ModeId))
+                    saved.ExternalModeId = meta.ModeId;
+                if (string.IsNullOrEmpty(saved.ExternalEpisodeId) && !string.IsNullOrEmpty(meta.EpisodeId))
+                    saved.ExternalEpisodeId = meta.EpisodeId;
+                if (string.IsNullOrEmpty(saved.ExternalExtraJson) && !string.IsNullOrEmpty(meta.ExtraJson))
+                    saved.ExternalExtraJson = meta.ExtraJson;
+                if (saved.ExternalTotalEpisodes <= 0 && meta.TotalEpisodes > 0)
+                    saved.ExternalTotalEpisodes = meta.TotalEpisodes;
+                if (saved.ExternalCoverAspect <= 0f)
+                    saved.ExternalCoverAspect = ExternalSourceRules.CoverAspect(meta.Aspect, meta.IsVertical);
+                if (string.IsNullOrEmpty(saved.ExternalAuthorId) && !string.IsNullOrEmpty(meta.AuthorId))
+                    saved.ExternalAuthorId = meta.AuthorId;
+                if (string.IsNullOrEmpty(saved.ExternalRawAuthor) && !string.IsNullOrEmpty(meta.Artist))
+                    saved.ExternalRawAuthor = meta.Artist;
+            }
+
+            saved.Cover = ExternalSourceRules.DehydrateBookmarkMediaUrl(saved.Cover, ep?.Origin, ep?.MediaOrigin);
+            saved.Avatar = ExternalSourceRules.DehydrateBookmarkMediaUrl(saved.Avatar, ep?.Origin, null);
+            saved.FavoritedAtUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            return saved;
+        }
+
         public void Favorite(CatalogMedia media, bool value, Action<string> done)
         {
             if (media == null || Busy(media)) return;
@@ -1228,7 +1298,7 @@ namespace ABPlayer
                     : (media.IsDesktopLocalFile ? "电脑本地视频不支持收藏" : "PC 文件夹不支持收藏"));
                 return;
             }
-            Bookmarks.Set(media, value);
+            Bookmarks.Set(value ? PrepareBookmarkMedia(media) : media, value);
             bool isAvm = media.Source == "local" && media.MovieId > 0;
             done?.Invoke(isAvm
                 ? (value ? "已加入 AVM 片匣收藏" : "已取消 AVM 片匣收藏")

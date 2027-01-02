@@ -37,7 +37,7 @@
 - 点右上角唯一的「导入场景包」，可一次选择一个或多个 `.abscene` 场景包（如「对街巨幕」的 `rain-crossing.abscene`、「世界末日倒计时」的 `last-bell.abscene`、「漫画格世界」的 `ink-frame.abscene`、「弹幕观众席」的 `danmaku-audience.abscene`，或同目录带 `user-*.json` 的创作者场景），桌面端会自动识别对应场景并完成导入或热替换。头显「环境 → 可导入」里会显示缩略图和传输进度，校验通过后卡片回到固定银幕区。导入后可拔线离线使用。
 - 「世界末日倒计时」的电子钟显示当前视频的剩余时长，直播或时长未知时显示横线。播放器没有通用片尾字幕标记，暂以最后 4%（最多 150 秒）估计片尾起点。拖动进度可重看彗星裂解。风声和远处的警报受「环境声」开关控制，放映中减弱，裂解时淡出。
 - 「漫画格世界」保留黑白分镜和中央彩色银幕。开启弹幕后，支持的片源会在两侧各显示至多一条对话，离开场景后恢复原样。关闭「电影氛围联动」可单独关掉拟声字和集中线。响度突增触发「ドン」，持续约两秒的较强低频触发「ゴゴゴゴ」，剧烈切镜触发集中线。低频只能粗略估计紧张感。
-- 可直接把中文名的创作者单文件包放入头显 `Android/data/com.abplayer.vr/files/ABPlayerScenes/Creators/`。新版也识别上一级 `ABPlayerScenes/` 下的中文名单文件包和保留原中文名的官方外置包。每个 ID 只保留一份，创作者场景合计最多 32 个。旧版双文件请放在 `Creators/` 中。
+- 可直接把官方外置场景包或创作者单文件包（不限中英文文件名）放入头显 `Android/data/com.abplayer.vr/files/ABPlayerScenes/` 及其任意子目录（如 `Creators/`、`Creators/3期/`、解压目录等），无需手动平铺或区分目录；每个 ID 只保留一份，创作者场景合计最多 128 个。旧版双文件需把 `.abscene` 与同名 `.json` 放在同一目录下。
 - 「删除」会移除头显里的外置场景包，重新导入即可恢复。内置场景只能「隐藏」，会生成 0 字节的 `.hidden` 标记。删掉标记或点「恢复」都会让卡片重新出现。移除正在使用的场景会回到透视。
 - 场景目录由 APK 清单定义；只要 Unity 版本和场景协议未变，后续更新单个 `.abscene` 外置包可直接替换导入，无需重打 APK。当前 Quest 包不用于 PICO。
 
@@ -48,7 +48,7 @@
 - **制作与接口规范**：[ABPlayer 外置场景包接口与制作规范](quest-apk/Assets/ABPlayerSceneKit/AGENTS.md)（含空间布局、渲染队列/Alpha 红线、银幕面光源 `ABPScene.cginc`、Animator 联动、环境音/混响与 `tuning.json` 热调优说明）。
 - **Unity 打包工具源码**：[quest-apk/Assets/ABPlayerSceneKit/](quest-apk/Assets/ABPlayerSceneKit/)（内含单文件导出器 [QuestSceneExporter.cs](quest-apk/Assets/ABPlayerSceneKit/Editor/QuestSceneExporter.cs)、示例工程生成器 [StarterGallery.cs](quest-apk/Assets/ABPlayerSceneKit/Editor/StarterGallery.cs) 与着色器接口 [ABPScene.cginc](quest-apk/Assets/ABPlayerSceneKit/ABPScene.cginc)）。
 - **开箱即用工具包**：[ABPlayer-SceneKit.zip](https://github.com/qy4747/abplayer-monorepo/releases/latest/download/ABPlayer-SceneKit.zip)（包含规范文档、完整 `ABPlayerSceneKit`、官方参数参考 `scene-reference.json`、示例 Unity 工程与示例包 `翡翠画廊.abscene`）。
-- **导出与导入流程**：使用 Unity **6000.0.85f2**（Built-In + Linear + Android OpenXR Multi-view），通过菜单 `ABPlayer → Scene Kit → Export Quest scene` 导出单文件 `中文场景名.abscene`，再用桌面端「导入场景包」一键导入头显，后续修改可直接热替换。
+- **导出与导入流程**：使用 Unity **6000.0.85f2**（Built-In + Linear + Android OpenXR Multi-view），通过菜单 `ABPlayer → Scene Kit → Export Quest scene` 导出单文件 `场景名.abscene`（支持中英文），再用桌面端「导入场景包」一键导入头显，或直接复制到头显 `ABPlayerScenes/` 下的任意位置，后续修改可直接热替换。
 
 ## 目前还不完善的地方
 

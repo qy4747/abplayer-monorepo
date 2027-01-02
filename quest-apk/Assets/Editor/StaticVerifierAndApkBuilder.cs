@@ -77,6 +77,7 @@ namespace ABPlayer.Editor
                 }
             }
             AssetVerifier.Verify();
+            OceanWindowFit.CheckCreatorWindows();
             DanmakuController.CheckDanmakuClock();
             var preview = EditorSceneManager.OpenPreviewScene(ScenePath);
             try { InspectStatic(preview); }
@@ -424,6 +425,7 @@ namespace ABPlayer.Editor
                 }
                 if (envDesc.id == "starsea")
                 {
+                    StarseaShow.CheckSignals();
                     var arena = envPrefab.GetComponent<FixedVenueAdapter>();
                     if (!arena || !arena.panel || !arena.room || envDesc.requiresFilmMirrorTexture ||
                         Vector3.Distance(arena.panel.transform.localPosition, new Vector3(0,7.125f,18.8f)) > .001f ||
@@ -434,9 +436,11 @@ namespace ABPlayer.Editor
                     if (!mesh || mesh.subMeshCount != materials.Length || !mesh.HasVertexAttribute(UnityEngine.Rendering.VertexAttribute.TexCoord1) ||
                         materials.Any(m => !m || !m.shader || m.shader.name != "ABPlayer/Starsea" ||
                             m.renderQueue >= VirtualEnvironmentAdapter.ForbiddenQueueThreshold) ||
-                        !materials.Any(m => m.GetFloat("_Style")==3 && m.mainTexture && m.mainTexture.width==4096) ||
+                        !materials.Any(m => m.GetFloat("_Style")==3 && m.mainTexture && m.mainTexture.width==4096 &&
+                            m.IsKeywordEnabled("STARSEA_BOWL")) ||
                         !materials.Any(m => m.GetFloat("_Style")==6 && m.mainTexture) ||
-                        !materials.Any(m => m.GetFloat("_Style")==4 && m.GetFloat("_Write")==0))
+                        !materials.Any(m => m.GetFloat("_Style")==4 && m.GetFloat("_Write")==0 && m.GetTexture("_StarFlow")) ||
+                        materials.Count(m=>m.IsKeywordEnabled("STARSEA_RIG")) != 2)
                         throw new Exception("Invalid Starsea batches, light masks or seating maps");
                 }
                 if (envDesc == ktv)
@@ -1205,8 +1209,10 @@ namespace ABPlayer.Editor
             if (!text.Contains(minify)) text = text.TrimEnd() + "\n" + minify + "\n";
             const string noCompressTflite = "android.androidResources.noCompress += '.tflite'";
             if (!text.Contains(noCompressTflite)) text = text.TrimEnd() + "\n" + noCompressTflite + "\n";
-            const string keepPrestrippedDepth = "android.packaging.jniLibs.keepDebugSymbols.addAll(['**/libLiteRt.so', '**/libLiteRtClGlAccelerator.so', '**/libabplayer_depth.so'])";
+            const string keepPrestrippedDepth = "android.packaging.jniLibs.keepDebugSymbols.addAll(['**/libLiteRt.so', '**/libLiteRtClGlAccelerator.so', '**/libabplayer_depth.so', '**/libabplayer_rvm.so'])";
             if (!text.Contains(keepPrestrippedDepth)) text = text.TrimEnd() + "\n" + keepPrestrippedDepth + "\n";
+            const string keepPrestrippedAsrAndFfmpeg = "android.packaging.jniLibs.keepDebugSymbols.addAll(['**/libonnxruntime.so', '**/libsherpa-onnx-c-api.so', '**/libabplayer_asr.so', '**/libffmpegJNI.so'])";
+            if (!text.Contains(keepPrestrippedAsrAndFfmpeg)) text = text.TrimEnd() + "\n" + keepPrestrippedAsrAndFfmpeg + "\n";
             File.WriteAllText(launcher, text);
         }
     }

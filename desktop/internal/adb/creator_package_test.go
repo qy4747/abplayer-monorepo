@@ -374,3 +374,159 @@ func TestExportedSingleFiles(t *testing.T) {
 		t.Log(filepath.Base(i.bundlePath), i.target.ID, i.target.Title)
 	}
 }
+
+func TestFlexibleScenePathsTransfer(t *testing.T) {
+	for _, good := range []string{
+		"Creators/3期/春草放映室.abscene",
+		"MyCinema (1).abscene",
+		"user-room.abscene",
+		"ABPlayer-Official-Scenes/Last-Bell.ABSCENE",
+	} {
+		if got := decodeRelativeScenePath(base64.StdEncoding.EncodeToString([]byte(good))); got != good {
+			t.Fatalf("rejected valid relative path %q: got %q", good, got)
+		}
+	}
+	for _, bad := range []string{
+		"../春草.abscene",
+		"/abs/path.abscene",
+		"Creators\\春草.abscene",
+		"__MACOSX/._春草.abscene",
+		"Creators/.hidden.abscene",
+		"Creators/春草\n.abscene",
+		"Creators/春草.json",
+		"a:b.abscene",
+		"a/b/c/d/e/f/g/too-deep.abscene",
+	} {
+		if got := decodeRelativeScenePath(base64.StdEncoding.EncodeToString([]byte(bad))); got != "" {
+			t.Fatalf("accepted unsafe relative path %q -> %q", bad, got)
+		}
+	}
+
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("POSIX shell unavailable")
+	}
+
+	dir := t.TempDir()
+	writeRel := func(rel string, content []byte) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rainPayload := append([]byte("UnityFS\x00"), []byte("rain-renamed-by-hash")...)
+	rainDigest := fmt.Sprintf("%x", sha256.Sum256(rainPayload))
+	inkPayload := append([]byte("UnityFS\x00"), []byte("ink-chinese-in-creators")...)
+	creator1, _, _ := packTestScene(t, "user-gallery")
+	creator2, _, _ := packTestScene(t, "user-night-hall")
+
+	idx := sceneTestCatalog()
+	idx.CreatorPackageVersion = 1
+	idx.RootScenePackages = true
+	idx.FlexibleScenePaths = true
+	idx.Scenes[1].Bytes = int64(len(rainPayload))
+	idx.Scenes[1].SHA256 = rainDigest
+	catBytes, _ := json.Marshal(idx)
+	writeRel("catalog.json", catBytes)
+
+	// Place scenes in nested subfolders with mixed English/Chinese names plus junk that must be ignored.
+	writeRel("Creators/官方/漫画格世界.abscene", inkPayload)
+	writeRel("外置场景包/随便改的名.abscene", rainPayload)
+	writeRel("Creators/3期/MyNightHall (1).abscene", creator2)
+	writeRel("gallery-alias.abscene", creator1)
+	writeRel("__MACOSX/._ghost.abscene", creator1)
+	writeRel(".hidden.abscene", creator1)
+	writeRel("Creators/empty.abscene", nil)
+
+	store := sceneStore{
+		version: idx.AppVersion,
+		shell: func(script string) (string, error) {
+			cmd := exec.Command(sh, "-c", script)
+			cmd.Dir = dir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Errorf("device script %q: %s, %v", script, out, err)
+			}
+			return string(out), err
+		},
+		push: func(path, name string) error {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			full := filepath.Join(dir, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+				return err
+			}
+			return os.WriteFile(full, b, 0600)
+		},
+	}
+
+	listed, err := store.list()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]Scene{}
+	for _, s := range listed {
+		byID[s.ID] = s
+	}
+	if len(listed) != 5 {
+		t.Fatalf("expected 5 scenes (1 builtin + 2 official + 2 creators), got %d: %+v", len(listed), listed)
+	}
+	if !byID["ink-frame"].Installed || byID["ink-frame"].devicePath != "Creators/官方/漫画格世界.abscene" {
+		t.Fatalf("ink-frame mismatch: %+v", byID["ink-frame"])
+	}
+	if !byID["rain-crossing"].Installed || byID["rain-crossing"].devicePath != "外置场景包/随便改的名.abscene" {
+		t.Fatalf("rain-crossing mismatch: %+v", byID["rain-crossing"])
+	}
+	if !byID["user-night-hall"].Installed || byID["user-night-hall"].devicePath != "Creators/3期/MyNightHall (1).abscene" {
+		t.Fatalf("user-night-hall mismatch: %+v", byID["user-night-hall"])
+	}
+	if !byID["user-gallery"].Installed || byID["user-gallery"].devicePath != "gallery-alias.abscene" {
+		t.Fatalf("user-gallery mismatch: %+v", byID["user-gallery"])
+	}
+
+	// Updating an official scene (via copy-suffix filename) and a nested creator scene replaces them in place without duplicates.
+	srcDir := t.TempDir()
+	inkUpdate := filepath.Join(srcDir, "漫画格世界 (1).abscene")
+	if err := os.WriteFile(inkUpdate, append([]byte("UnityFS\x00"), []byte("ink-v2")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	creator2Update := filepath.Join(srcDir, "RenamedExport.abscene")
+	creator2New, _, _ := packTestScene(t, "user-night-hall")
+	if err := os.WriteFile(creator2Update, creator2New, 0600); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := store.manage(SceneChange{Action: ImportScene, Files: []string{inkUpdate, creator2Update}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updByID := map[string]Scene{}
+	for _, s := range updated {
+		updByID[s.ID] = s
+	}
+	if updByID["ink-frame"].devicePath != "Creators/官方/漫画格世界.abscene" ||
+		updByID["user-night-hall"].devicePath != "Creators/3期/MyNightHall (1).abscene" {
+		t.Fatalf("expected in-place update, got %+v", updated)
+	}
+	for _, dup := range []string{"ink-frame.abscene", "Creators/user-night-hall.abscene"} {
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(dup))); !os.IsNotExist(err) {
+			t.Fatalf("unexpected duplicate created at %s", dup)
+		}
+	}
+
+	// Removing both nested scenes removes the exact files cleanly.
+	after1, err := store.manage(SceneChange{Action: RemoveScene, Expected: updByID["user-night-hall"]})
+	if err != nil || len(after1) != 4 {
+		t.Fatalf("remove nested creator failed: %+v %v", after1, err)
+	}
+	after2, err := store.manage(SceneChange{Action: RemoveScene, Expected: updByID["ink-frame"]})
+	if err != nil || len(after2) != 4 || after2[2].Installed || after2[2].Damaged {
+		t.Fatalf("remove nested official failed: %+v %v", after2, err)
+	}
+}

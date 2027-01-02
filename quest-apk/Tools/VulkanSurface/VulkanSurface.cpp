@@ -3,8 +3,15 @@
 #include "VulkanFrames.h"
 #include <android/hardware_buffer_jni.h>
 #include <android/log.h>
+#ifdef __ANDROID__
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+#endif
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -216,4 +223,76 @@ extern "C" JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* unloading, void*) {
         env->DeleteGlobalRef(playerClass);
         playerClass = nullptr;
     }
+}
+
+#ifdef __ANDROID__
+namespace {
+std::once_flag eglOesOnce;
+PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC pfnGetNativeClientBuffer = nullptr;
+PFNEGLCREATEIMAGEKHRPROC pfnCreateImageKHR = nullptr;
+PFNEGLDESTROYIMAGEKHRPROC pfnDestroyImageKHR = nullptr;
+PFNGLEGLIMAGETARGETTEXTURE2DOESPROC pfnImageTargetTexture2DOES = nullptr;
+
+void initEglOesProcs() {
+    std::call_once(eglOesOnce, [] {
+        pfnGetNativeClientBuffer = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(
+            eglGetProcAddress("eglGetNativeClientBufferANDROID"));
+        pfnCreateImageKHR = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
+            eglGetProcAddress("eglCreateImageKHR"));
+        pfnDestroyImageKHR = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+            eglGetProcAddress("eglDestroyImageKHR"));
+        pfnImageTargetTexture2DOES = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+            eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+    });
+}
+} // namespace
+#endif
+
+extern "C" JNIEXPORT jlong JNICALL Java_com_abplayer_xr_PlayerAPI_BindHardwareBufferToOesTexture(
+    JNIEnv* env, jclass, jobject hardwareBuffer, jint oesTexId) {
+    if (!hardwareBuffer || oesTexId <= 0) return 0;
+    auto* buffer = AHardwareBuffer_fromHardwareBuffer(env, hardwareBuffer);
+    if (!buffer) return 0;
+#ifdef __ANDROID__
+    initEglOesProcs();
+    if (!pfnGetNativeClientBuffer || !pfnCreateImageKHR || !pfnDestroyImageKHR || !pfnImageTargetTexture2DOES) {
+        return 0;
+    }
+    EGLDisplay dpy = eglGetCurrentDisplay();
+    if (dpy == EGL_NO_DISPLAY) return 0;
+    EGLClientBuffer clientBuf = pfnGetNativeClientBuffer(buffer);
+    if (!clientBuf) return 0;
+    while (glGetError() != GL_NO_ERROR) {}
+    const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+    EGLImageKHR image = pfnCreateImageKHR(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, clientBuf, attrs);
+    if (image == EGL_NO_IMAGE_KHR) return 0;
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, static_cast<GLuint>(oesTexId));
+    pfnImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, static_cast<GLeglImageOES>(image));
+    if (glGetError() != GL_NO_ERROR) {
+        pfnDestroyImageKHR(dpy, image);
+        return 0;
+    }
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(image));
+#else
+    AHardwareBuffer_Desc desc{};
+    AHardwareBuffer_describe(buffer, &desc);
+    if (desc.width == 0 || desc.height == 0) return 0;
+    AHardwareBuffer_acquire(buffer);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(buffer));
+#endif
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_abplayer_xr_PlayerAPI_DestroyHardwareBufferEglImage(
+    JNIEnv*, jclass, jlong imageHandle) {
+    if (imageHandle == 0) return;
+#ifdef __ANDROID__
+    initEglOesProcs();
+    EGLDisplay dpy = eglGetCurrentDisplay();
+    if (dpy != EGL_NO_DISPLAY && pfnDestroyImageKHR) {
+        pfnDestroyImageKHR(dpy, reinterpret_cast<EGLImageKHR>(static_cast<uintptr_t>(imageHandle)));
+    }
+#else
+    auto* buffer = reinterpret_cast<AHardwareBuffer*>(static_cast<uintptr_t>(imageHandle));
+    AHardwareBuffer_release(buffer);
+#endif
 }

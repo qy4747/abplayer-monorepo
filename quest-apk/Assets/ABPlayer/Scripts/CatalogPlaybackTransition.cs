@@ -19,9 +19,11 @@ namespace ABPlayer
         internal float BrightnessBarHeight => playHeight;
         internal bool DrivesVideo => State==Phase.WaitingForFrame || State==Phase.Opening;
         internal bool DrivesBarSize => State!=Phase.Playing && State!=Phase.Other && !photoMode;
+        internal const string BottomProgressKey = "ABPlayer.BottomProgress";
+        bool bottomProgress;
 
         CatalogHomeView home;
-        RectTransform libraryCanvas, barCanvas, browse, cancelLayer, cancelBox;
+        RectTransform libraryCanvas, barCanvas, browse, cancelLayer, cancelBox, backingFace;
         RectTransform bilibiliRetry;
         string retryTrack;
         Transform searchPanel, backing, progress;
@@ -31,7 +33,7 @@ namespace ABPlayer
         RayInteractable libraryRay;
         MyVulkanSurfacePlugin decoder;
         VideoUIManager video;
-        float headerHeight, pixelRatio, playHeight, position, videoTop, photoTop, comicTop, waitingElapsed;
+        float pixelRatio, playHeight, position, videoTop, photoTop, comicTop, waitingElapsed;
         float waitStartAlpha = 1f, waitBrowseAlpha = 1f, waitCancelAlpha = 0f;
         float lastMorph = -1f, lastBarTargetH = -1f;
         int openReadyFrames;
@@ -49,6 +51,7 @@ namespace ABPlayer
             home=owner; libraryCanvas=canvas; searchPanel=canvas.parent;
             var space=searchPanel.parent;
             backing=space.Find("SharedBackgroundPanel");
+            backingFace=backing.GetComponentInChildren<Image>(true).rectTransform;
             libraryInk=Group(home.MainRoot); backingInk=Group(backing.Find("Canvas"));
             libraryRay=searchPanel.GetComponent<RayInteractable>();
             barCanvas=(RectTransform)space.Find("TopBar/Canvas");
@@ -60,6 +63,7 @@ namespace ABPlayer
                 canvas.GetComponent<Canvas>(),barCanvas.GetComponent<Canvas>(),progress.GetComponentInChildren<Canvas>(true));
             brightness=FindFirstObjectByType<BrightnessController>(FindObjectsInactive.Include);
             timeline=FindFirstObjectByType<VideoProgressController>(FindObjectsInactive.Include);
+            bottomProgress = PlayerPrefs.GetInt(BottomProgressKey, 0) == 1;
             decoder=FindFirstObjectByType<MyVulkanSurfacePlugin>(FindObjectsInactive.Include);
             video=PlayerApp.GetVideoUIManager();
             playHeight=Shell.sizeDelta.y;
@@ -95,12 +99,14 @@ namespace ABPlayer
             cancelBox.sizeDelta=new Vector2(288f,54f);
         }
 
-        internal void SetHeaderHeight(float height)
+        internal void SetHeaderHeight(float height, float width = 0)
         {
-            headerHeight=height;
-            var size=new Vector2(home.Style.panel.x,height);
+            var size=new Vector2(width > 0 ? width : home.Style.panel.x,height);
             browse.sizeDelta=cancelLayer.sizeDelta=size;
-            browse.localScale=cancelLayer.localScale=new Vector3(pixelRatio,pixelRatio,1);
+            SyncBackingVisibility();
+            // The reader uses the same native toolbar pixels as the photo viewer.
+            float scale=comicMode ? 1f : pixelRatio;
+            browse.localScale=cancelLayer.localScale=new Vector3(scale,scale,1);
             CenterCancelBox();
             lastMorph=-1f;
             if(DrivesBarSize) Layout(ShellMorph(position));
@@ -116,16 +122,30 @@ namespace ABPlayer
         void Layout(float morph)
         {
             float nativeWidth=brightness.brightnessMode ? BrightnessController.BrightnessModeTopBarWidth : brightness.GetExpandedTopBarWidth();
-            Shell.sizeDelta=Vector2.Lerp(new Vector2(home.Style.panel.x,headerHeight)*pixelRatio,new Vector2(nativeWidth,PlayerHeight),morph);
+            Shell.sizeDelta=Vector2.Lerp(browse.sizeDelta*browse.localScale.x,new Vector2(nativeWidth,PlayerHeight),morph);
             SyncGeometry();
         }
 
         float PlayerHeight => brightness.brightnessMode
             ? playHeight + (hasBrightnessStatus ? home.Style.playerStatusHeight : 0f)
-            : home.Style.playerBarHeight + (hasStatus ? home.Style.playerStatusHeight : 0f);
+            : bottomProgress ? 58f : home.Style.playerBarHeight + (hasStatus ? home.Style.playerStatusHeight : 0f);
         float PhotoHeight => (brightness && brightness.brightnessMode ? playHeight : PhotoToolbar.BarHeight)
             + (hasPhotoStatus ? home.Style.playerStatusHeight : 0f);
-        internal void ShowPlayerStatus(bool value) => hasStatus=value;
+        internal void ShowPlayerStatus(bool value)
+        {
+            if (hasStatus == value) return;
+            hasStatus = value;
+            if (bottomProgress) PlaceTimeline();
+        }
+
+        internal void SetBottomProgress(bool enabled)
+        {
+            if (bottomProgress == enabled) return;
+            timeline.CancelSliderInteraction();
+            bottomProgress = enabled;
+            lastMorph = -1f;
+            if (State == Phase.Playing) Layout(1f);
+        }
         internal void ShowBrightnessStatus(bool value) => hasBrightnessStatus=value;
         internal void ShowPhotoStatus(bool value) => hasPhotoStatus=value;
 
@@ -143,14 +163,28 @@ namespace ABPlayer
             PlaceBar();
             var hit=brightness.topbarBoxCollider;
             hit.size=new Vector3(barCanvas.rect.width,barCanvas.rect.height,hit.size.z);
-            if(!photoMode && progressInk.alpha>0 && !brightness.brightnessMode)
-                timeline.PlaceInToolbar(Shell,home.Style.playerTimelineInset,home.Style.playerBarHeight-19,timelineEndInset);
+            PlaceTimeline();
+        }
+
+        void PlaceTimeline()
+        {
+            if (photoMode || progressInk.alpha <= 0 || brightness.brightnessMode) return;
+            // Clear the corner grips (31 + 150 mm), including on narrow portrait screens.
+            float extra = hasStatus ? home.Style.playerStatusHeight : 0f;
+            Vector3? below = bottomProgress ? libraryCanvas.TransformPoint(new Vector3(0,
+                -(videoTop > 0 ? videoTop : libraryCanvas.rect.height * .5f) - 238f - extra * .5f / pixelRatio)) : null;
+            timeline.PlaceInToolbar(Shell, home.Style.playerTimelineInset, home.Style.playerBarHeight - 19,
+                timelineEndInset, below, extra);
         }
 
         internal void SetVideoHeight(float height)
         {
             videoTop=height*.5f/libraryCanvas.localScale.y;
-            if(State==Phase.Playing) PlaceBar();
+            if(State==Phase.Playing)
+            {
+                PlaceBar();
+                if (bottomProgress) PlaceTimeline();
+            }
         }
 
         internal void SetPhotoHeight(float height)
@@ -513,10 +547,16 @@ namespace ABPlayer
 
         bool settingsOverlay;
 
-        void SyncBackingVisibility()
+        internal void SyncBackingVisibility()
         {
             if (!backing) return;
-            bool visible = settingsOverlay || (State == Phase.Library && !photoMode && !comicMode) || HoldsLibrary;
+            bool catalog = (State == Phase.Library && !photoMode && !comicMode) || HoldsLibrary;
+            // A track change rebuilds the library toolbar even while the music stage hides it.
+            bool visible = (settingsOverlay || State == Phase.Other || catalog) &&
+                !LoungeMusicStage.IsActive && PlayerApp.GetUIController()?.SceneryOnly != true;
+            // The library and settings share a single glass face, including both ends of a handoff.
+            backingFace.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal,
+                catalog && !settingsOverlay ? home.PanelWidth : home.Style.panel.x);
             backing.gameObject.SetActive(visible);
             if (backingInk)
                 backingInk.alpha = settingsOverlay ? 1f : (State == Phase.Library && (photoMode || comicMode) ? 0f : libraryInk.alpha);

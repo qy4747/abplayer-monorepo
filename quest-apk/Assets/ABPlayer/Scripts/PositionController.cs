@@ -8,6 +8,7 @@ using ABPlayer.Interaction;
 
 namespace ABPlayer
 {
+    [DefaultExecutionOrder(50)]
     public class PositionController : UnityEngine.MonoBehaviour
     {
         public enum DraggingMode : int
@@ -32,6 +33,7 @@ namespace ABPlayer
         [System.NonSerialized] private float dragScaleFraction;
         [System.NonSerialized] private float distanceScaleMultiplier = 1f;
         [System.NonSerialized] private bool isReturningPosition;
+        internal bool IsReturningPosition => isReturningPosition;
         [System.NonSerialized] private float returnStartMultiplier = 1f;
         [System.NonSerialized] private float returnStartScale = 1f;
         [System.NonSerialized] private float returnTargetScale = 1f;
@@ -47,6 +49,10 @@ namespace ABPlayer
         [System.NonSerialized] private Vector3 worldTargetPosition;
         [System.NonSerialized] private Quaternion headRotationAtDragStart = Quaternion.identity;
         [System.NonSerialized] private Quaternion stablizedAxisRotation = Quaternion.identity;
+        [System.NonSerialized] private Quaternion grabRotationOffset = Quaternion.identity;
+        [System.NonSerialized] private float grabRotationBlend;
+        [System.NonSerialized] private Vector3 prevGrabPanelDir = Vector3.forward;
+        [System.NonSerialized] private float prevGrabPanelDist = 1f;
         [System.NonSerialized] private int fixedUpdateCount;
         [System.NonSerialized] private readonly List<Quaternion> headRotations = new List<Quaternion>(12);
         [System.NonSerialized] private bool headIsMoving;
@@ -64,7 +70,8 @@ namespace ABPlayer
 
         private const float RayInteractorGain = 3.5f;
         private const float MultiTouchGain = 7.0f;
-        private const float DepthLeverageMultiplier = 2.0f;
+        private const float RayDepthRate = 4.5f;
+        private const float MultiTouchDepthRate = 7.0f;
         private const float MinGainDistance = 0.6f;
         private const float HorizontalAlignedAngle = 6.0f;
         private const float HorizontalAlignmentBlendAngle = 14.0f;
@@ -229,24 +236,23 @@ namespace ABPlayer
             Vector3 eyeToPanel = panelPos - eyePos;
             Vector3 panelDir = eyeToPanel.sqrMagnitude > 1e-6f ? eyeToPanel : (eyeRot * Vector3.forward);
             Quaternion currentAxisRot = PlaceOnStart.FacingRotation(panelDir, eyeRot);
-            Vector3 localEyeToPanel = Quaternion.Inverse(currentAxisRot) * eyeToPanel;
             Vector3 localHandDelta = Quaternion.Inverse(stablizedAxisRotation) * relativeHandDelta;
 
             float maxDist = EffectiveMaxDistance;
             float baseGain = currentDraggingMode == DraggingMode.MultiTouch ? MultiTouchGain : RayInteractorGain;
-            float distFactor = Mathf.Clamp(localEyeToPanel.z, MinGainDistance, maxDist);
-            float depthLeverage = Mathf.Lerp(1.0f, DepthLeverageMultiplier, Mathf.InverseLerp(0.6f, 2.5f, distFactor));
-            Vector3 scaledLocalDelta = new Vector3(
-                localHandDelta.x * distFactor * baseGain,
-                localHandDelta.y * distFactor * baseGain,
-                localHandDelta.z * distFactor * baseGain * depthLeverage);
+            float depthRate = currentDraggingMode == DraggingMode.MultiTouch ? MultiTouchDepthRate : RayDepthRate;
 
             float minRawDist = Mathf.Max(0.2f, ScreenSpatialLimits.MinDistance - 3f * MinimumDistanceMargin);
             float maxRawDist = maxDist + 3f * MaximumDistanceMargin;
 
             Vector3 targetLocal = Quaternion.Inverse(currentAxisRot) * (worldTargetPosition - prevCenterEyePosition);
-            targetLocal += scaledLocalDelta;
-            if (targetLocal.z < minRawDist) targetLocal.z = minRawDist;
+            float prevZ = Mathf.Max(minRawDist, targetLocal.z);
+            float nextZ = ScreenCurvatureRules.ComputeExponentialDragDistance(prevZ, localHandDelta.z, depthRate, minRawDist, maxRawDist);
+            float radialRatio = nextZ / prevZ;
+            float lateralGain = Mathf.Clamp(nextZ, MinGainDistance, maxDist) * baseGain;
+            targetLocal.x = targetLocal.x * radialRatio + localHandDelta.x * lateralGain;
+            targetLocal.y = targetLocal.y * radialRatio + localHandDelta.y * lateralGain;
+            targetLocal.z = nextZ;
             worldTargetPosition = eyePos + currentAxisRot * targetLocal;
 
             float stickY = ReadThumbstickPushPullY();
@@ -256,8 +262,9 @@ namespace ABPlayer
                 Vector3 eyeToTarget = worldTargetPosition - eyePos;
                 float targetDist = eyeToTarget.magnitude;
                 Vector3 radialDir = targetDist > 1e-4f ? (eyeToTarget / targetDist) : (eyeRot * Vector3.forward);
-                float speed = Mathf.Clamp(targetDist * ThumbstickDistanceSpeedScale, ThumbstickMinSpeed, ThumbstickMaxSpeed);
-                float nextDist = Mathf.Clamp(targetDist + input * speed * dt, minRawDist, maxRawDist);
+                float logSpeed = Mathf.Max(0.5f, ThumbstickDistanceSpeedScale * 0.55f);
+                float nextDist = ScreenCurvatureRules.ComputeExponentialThumbstickDistance(
+                    targetDist, input, logSpeed, dt, minRawDist, maxRawDist);
                 worldTargetPosition = eyePos + radialDir * nextDist;
             }
 
@@ -266,7 +273,8 @@ namespace ABPlayer
 
             Vector3 elasticOffset = ApplyElasticDistance(rawOffset);
             float targetScaleMult = GetDistanceScaleMultiplier(elasticOffset.magnitude);
-            distanceScaleMultiplier = Mathf.Lerp(distanceScaleMultiplier, targetScaleMult, Mathf.Clamp01(dt * PositionLerpSpeed));
+            float posLerp = 1f - Mathf.Exp(-PositionLerpSpeed * dt);
+            distanceScaleMultiplier = Mathf.Lerp(distanceScaleMultiplier, targetScaleMult, posLerp);
 
             prevHandPosition = handPos;
             prevCenterEyePosition = eyePos;
@@ -275,7 +283,7 @@ namespace ABPlayer
             bool transitionDone = false;
             if (isGrabDistanceTransitionActive)
             {
-                float dur = Mathf.Max(0.01f, grabDistanceTransitionDuration);
+                float dur = grabDistanceTransitionDuration > 0.05f ? grabDistanceTransitionDuration : 0.22f;
                 grabDistanceTransitionElapsed += dt;
                 float t = Mathf.Clamp01(grabDistanceTransitionElapsed / dur);
                 float smooth = t * t * (3f - 2f * t);
@@ -286,7 +294,7 @@ namespace ABPlayer
             Vector3 clampedOffset = ClampDistance(rawOffset, ScreenSpatialLimits.MinDistance, maxDist);
             Vector3 targetPos = eyePos + clampedOffset + grabPositionCorrectionOffset * correctionWeight;
             UIParent.position = ABPlayer.Interaction.CommonMath.SafeVector3(
-                Vector3.Lerp(UIParent.position, targetPos, Mathf.Clamp01(dt * PositionLerpSpeed)));
+                Vector3.Lerp(UIParent.position, targetPos, posLerp));
 
             if (isGrabDistanceTransitionActive && transitionDone)
             {
@@ -303,7 +311,16 @@ namespace ABPlayer
             ApplyDragScaleRatio(correctionWeight, false);
 
             Vector3 updatedEyeToPanel = UIParent.position - eyePos;
-            Quaternion targetRot = GetDragRotation(updatedEyeToPanel);
+            float curPanelDist = Mathf.Max(0.2f, updatedEyeToPanel.magnitude);
+            Vector3 curPanelDir = updatedEyeToPanel.sqrMagnitude > 1e-6f ? (updatedEyeToPanel / curPanelDist) : prevGrabPanelDir;
+            float angularTravel = Vector3.Angle(prevGrabPanelDir, curPanelDir);
+            float radialTravel = Mathf.Abs(curPanelDist - prevGrabPanelDist) / Mathf.Max(0.5f, prevGrabPanelDist);
+            prevGrabPanelDir = curPanelDir;
+            prevGrabPanelDist = curPanelDist;
+            grabRotationBlend = Mathf.Clamp01(grabRotationBlend + angularTravel / 10f + radialTravel * 1.25f);
+            float rotBlendSmooth = grabRotationBlend * grabRotationBlend * (3f - 2f * grabRotationBlend);
+            Quaternion baseDragRot = GetDragRotation(updatedEyeToPanel);
+            Quaternion targetRot = Quaternion.Slerp(baseDragRot * grabRotationOffset, baseDragRot, rotBlendSmooth);
             float angle = Quaternion.Angle(UIParent.rotation, targetRot);
             float rotStep = Mathf.Clamp01((90f * dt) / Mathf.Max(angle, 10f));
             UIParent.rotation = ABPlayer.Interaction.CommonMath.SafeQuaternion(
@@ -482,6 +499,11 @@ namespace ABPlayer
             Vector3 axisDir = cameraToPanel.sqrMagnitude > 1e-6f ? cameraToPanel : (eyeRot * Vector3.forward);
             headRotationAtDragStart = eyeRot;
             stablizedAxisRotation = PlaceOnStart.FacingRotation(axisDir, eyeRot);
+            Quaternion startDragRot = GetDragRotation(cameraToPanel);
+            grabRotationOffset = Quaternion.Inverse(startDragRot) * UIParent.rotation;
+            grabRotationBlend = 0f;
+            prevGrabPanelDist = Mathf.Max(0.2f, cameraToPanel.magnitude);
+            prevGrabPanelDir = axisDir.normalized;
             headRotations.Clear();
             headIsMoving = false;
             fixedUpdateCount = 0;
@@ -562,13 +584,14 @@ namespace ABPlayer
 
         public void SetTargetDistanceWithTransition(float targetCenterEyeDistance, float transitionDuration)
         {
-            if (FixedVenueAdapter.IsSeated) return;
+            if (FixedVenueAdapter.IsSeated || isAdjustingSize) return;
             float maxDist = EffectiveMaxDistance;
             float clampedTarget = ScreenSpatialLimits.ClampDistance(targetCenterEyeDistance, maxDist);
             if (!isAdjustingPosition)
             {
                 if (UIParent != null && CenterEye != null)
                 {
+                    SizeController.CancelPendingReturn();
                     CancelDistanceReturn();
                     Vector3 dir = UIParent.position - CenterEye.position;
                     float fraction = ScreenSpatialLimits.ScaleFraction(dir.magnitude, UIParent.localScale.x);

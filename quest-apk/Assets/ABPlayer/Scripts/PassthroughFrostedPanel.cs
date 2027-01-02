@@ -119,8 +119,20 @@ namespace ABPlayer
         public bool IsSamplingPanoBackground => valid && sourceMode == SourcePano;
         internal bool highContrastBacking;
         bool hasCustomBackdrop;
+        bool liveGlassSuppressed;
         Vector4 customFillColor, customFallbackColor;
         public bool IsSamplingEnvironmentBackground => valid && sourceMode == SourceEnvironment;
+
+        internal void SetLiveGlassSuppressed(bool suppressed)
+        {
+            if (liveGlassSuppressed == suppressed) return;
+            liveGlassSuppressed = suppressed;
+            if (suppressed && (valid || sourceMode != SourceNone))
+            {
+                sourceMode = SourceNone;
+                ReleaseBuffers();
+            }
+        }
 
         internal void SetBackdropColors(Vector4 fillColor, Vector4 fallbackColor)
         {
@@ -686,6 +698,15 @@ namespace ABPlayer
             if (Application.isPlaying && background.canvasRenderer.GetInheritedAlpha() <= 0.01f) return;
             var rect = background.rectTransform;
             glass.SetVector("_PanelSize", rect.rect.size);
+            if (liveGlassSuppressed)
+            {
+                if (valid || sourceMode != SourceNone)
+                {
+                    sourceMode = SourceNone;
+                    ReleaseBuffers();
+                }
+                return;
+            }
             if (!Application.isPlaying || !gaussianBlurMaterialTemplate || !windowHistoryMaterialTemplate)
             {
                 if (Application.isPlaying && valid) ReleaseBuffers();
@@ -715,7 +736,8 @@ namespace ABPlayer
 
             // While a virtual environment has replaced passthrough and is warming its initial 6-face
             // cubemap (cold start or returning from VR180/360 pano), stay off the physical-room camera path.
-            if (VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible && !VirtualEnvironmentManager.KeepPassthroughVisible)
+            if (VirtualEnvironmentManager.WindowOverScenery ||
+                (VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible && !VirtualEnvironmentManager.KeepPassthroughVisible))
             {
                 if (sourceMode == SourceCamera) InvalidateStagedCameraRefresh(markFramesStale: true, resetHeadMotion: false);
                 if (valid && sourceMode != SourceEnvironment) ReleaseBuffers();
@@ -749,6 +771,8 @@ namespace ABPlayer
             if (eyes == 0) { if (valid) ReleaseBuffers(); return; }
             // Do not commit stale pre-switch camera frames before the first fresh post-switch capture lands.
             if (cameraFramesStale) return;
+            if (valid && !switchedToCamera && !awaitingFreshCameraFrame && eyes == availableEyes &&
+                Interaction.CommonData.IsTransformingPanel(rect)) return;
             if (!history) history = new Material(windowHistoryMaterialTemplate) { hideFlags = HideFlags.DontSave };
             bool fresh = appliedBlurVersion != sharedBlurVersion;
             bool geometryChanged = !valid ||
@@ -936,6 +960,8 @@ namespace ABPlayer
             bool envSwitched = appliedEnvEpoch != envEpoch;
             bool windowsLost = !windows[0] || !windows[0].IsCreated() || !windows[1] || !windows[1].IsCreated();
             bool buffersLost = windowsLost || !sharedEnvFrame || !sharedEnvFrame.IsCreated();
+            if (valid && !switchedSource && !envSwitched && !buffersLost &&
+                Interaction.CommonData.IsTransformingPanel(rect)) return;
 
             bool geometryChanged = !valid ||
                 Vector3.Distance(rect.position, panelPose.position) > .001f ||

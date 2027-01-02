@@ -100,7 +100,17 @@ namespace ABPlayer
         internal static float LastFrameUpdateWindowMs;
         internal static int LastFrameUpdateWindowId;
 
-        void UpdateWindow(bool force, bool refreshExisting = false)
+        internal static (int first, int end) CatalogRows(float y, float extent, float stride, int rows)
+        {
+            // Split the extra stride around the viewport so rounding the window
+            // start by half a stride cannot expose an unbound row at either edge.
+            int span = Mathf.Min(rows, Mathf.CeilToInt(extent / stride) + 1);
+            float spare = (span * stride - extent) * .5f;
+            int first = Mathf.Clamp(Mathf.RoundToInt((y - spare) / stride), 0, rows - span);
+            return (first, first + span);
+        }
+
+        void UpdateWindow(bool force, bool refreshExisting = false, bool deferLayout = false)
         {
             long sw0 = System.Diagnostics.Stopwatch.GetTimestamp();
             var cards = layout as CatalogGridLayout;
@@ -112,6 +122,11 @@ namespace ABPlayer
             float gap = visibleRowsOnly && layout is GridLayoutGroup grid ? grid.spacing.y : 0f;
             int firstRow = waterfall ? 0 : Mathf.Clamp(Mathf.FloorToInt((y + gap - extraTopVirtualizationExtent) / rowStride) - overscan, 0, Mathf.Max(0, rows - 1));
             int endRow = waterfall ? 0 : Mathf.Clamp(Mathf.CeilToInt((y + viewRect.rect.height + extraBottomVirtualizationExtent) / rowStride) + overscan, firstRow, rows);
+            if (!waterfall && !visibleRowsOnly && cards && CatalogHomeView.Instance?.Grid == this)
+            {
+                float extent = viewRect.rect.height + extraTopVirtualizationExtent + extraBottomVirtualizationExtent;
+                (firstRow, endRow) = CatalogRows(y - extraTopVirtualizationExtent, extent, rowStride, rows);
+            }
             int first = firstRow * columns;
             int end = Mathf.Min(totalCount, endRow * columns);
             if (waterfall)
@@ -123,6 +138,10 @@ namespace ABPlayer
 
             int existingStart = itemTypeStart;
             int existingEnd = itemTypeEnd;
+            int prefetchStart = first < existingStart && first >= columns ? first - columns : end;
+            if (cards && !waterfall && end > first && CatalogHomeView.Instance is { Source: "bilibili" } home && home.Grid == this)
+                SubtitleFont.PrepareCatalogGlyphs(home.State.Items, first, end,
+                    existingStart, refreshExisting ? existingStart : existingEnd);
             if (reuseSiblingsInPlace && m_Content.childCount > 0 && end > first)
             {
                 // Rotate existing children in-place without SetParent or SetActive toggles.
@@ -210,7 +229,7 @@ namespace ABPlayer
                 {
                     int dataIdx = itemTypeStart + i;
                     if (dataIdx >= existingStart && dataIdx < existingEnd && dataIdx < totalCount)
-                        dataSource.ProvideData(m_Content.GetChild(i), dataIdx);
+                        dataSource?.ProvideData(m_Content.GetChild(i), dataIdx);
                 }
             }
             if (!cards || !cards.Waterfall)
@@ -218,10 +237,16 @@ namespace ABPlayer
                 layout.padding.top = topPadding + Mathf.RoundToInt(firstRow * rowStride);
                 layout.padding.bottom = bottomPadding + Mathf.RoundToInt((rows - endRow) * rowStride);
             }
-            if (force || !avoidSynchronousCanvasRebuild)
+            if ((force && !deferLayout) || !avoidSynchronousCanvasRebuild)
                 LayoutRebuilder.ForceRebuildLayoutImmediate(m_Content);
             else
                 LayoutRebuilder.MarkLayoutForRebuild(m_Content);
+            if (cards && CatalogHomeView.Instance is { } catalog && catalog.Grid == this && catalog.Network)
+            {
+                bool browse = !waterfall && catalog.Source == "bilibili" && end > first &&
+                    catalog.Presentation && catalog.Presentation.State == CatalogPlaybackTransition.Phase.Library;
+                catalog.Network.Covers.PrefetchRow(browse ? catalog.State.Items : null, prefetchStart, columns);
+            }
             float elapsedMs = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - sw0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
             if (LastFrameUpdateWindowId != Time.frameCount) { LastFrameUpdateWindowId = Time.frameCount; LastFrameUpdateWindowMs = 0f; }
             LastFrameUpdateWindowMs += elapsedMs;
@@ -229,6 +254,8 @@ namespace ABPlayer
 
         public override void ClearCells()
         {
+            if (CatalogHomeView.Instance is { } home && home.Grid == this && home.Network)
+                home.Network.Covers.CancelPrefetch();
             if (windowed && layout)
             {
                 layout.padding.top = topPadding;
@@ -248,7 +275,12 @@ namespace ABPlayer
                 columns = cols;
                 rowStride = stride;
             }
-            UpdateWindow(true, refreshExisting: refreshExisting);
+            // Appending below the visible rows only changes virtual padding. Let
+            // UGUI combine the layout with the other changes before rendering.
+            bool deferLayout = false;
+            deferLayout = !refreshExisting && layout is CatalogGridLayout cards && !cards.Waterfall &&
+                CatalogHomeView.Instance?.Grid == this && itemTypeEnd > itemTypeStart;
+            UpdateWindow(true, refreshExisting: refreshExisting, deferLayout: deferLayout);
             if (!m_Dragging) ClampAndSetContentAnchoredPosition(m_Content.anchoredPosition);
         }
 

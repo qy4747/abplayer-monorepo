@@ -46,6 +46,9 @@ namespace ABPlayer
         GameObject mrukHost;
         MRUK mruk;
         EffectMesh effectMesh;
+        EffectMesh foreground;
+        MRUKRoom foregroundRoom;
+        bool sceneGranted;
         Material runtimeMaterial;
 
 #if UNITY_ANDROID && !UNITY_EDITOR
@@ -69,6 +72,63 @@ namespace ABPlayer
         // Share the permission prompt, provider and retry policy. Windows do not
         // turn on film relighting or change its saved preference.
         internal MRUKRoom WindowRoom => mruk ? mruk.GetCurrentRoom() : null;
+        internal bool HasForeground => sceneGranted && foregroundRoom && foreground && foreground.EffectMeshObjects.Count > 0;
+
+        internal void RequestOcclusionRoom()
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            permissionDeniedThisSession = false;
+            RequestWindowRoom();
+#endif
+        }
+
+        void UpdateForeground()
+        {
+            var room = WindowRoom;
+            if (room == foregroundRoom) return;
+            if (foreground) foreground.DestroyMesh();
+            foregroundRoom = room;
+            if (!room) return;
+            if (!foreground)
+            {
+                foreground = ConfigureEffectMesh(mrukHost);
+                // Walls and ceilings would cover the entire distant screen.
+                foreground.Labels = MRUKAnchor.SceneLabels.FLOOR | MRUKAnchor.SceneLabels.TABLE |
+                    MRUKAnchor.SceneLabels.COUCH | MRUKAnchor.SceneLabels.STORAGE;
+            }
+            foreground.CreateMesh(room);
+        }
+
+        internal void DrawForeground(RenderParams rp)
+        {
+            DrawRoomMesh(foreground, rp);
+        }
+
+        MaterialPropertyBlock creatorLight;
+        internal void DrawCreatorLight(MeshRenderer source)
+        {
+            if (!sceneGranted || !hasRoomMesh || !effectMesh || !WindowRoom || !source || !source.sharedMaterial) return;
+            // Only this draw uses the scan. Leave the film relight renderers and their material untouched.
+            creatorLight ??= new MaterialPropertyBlock();
+            creatorLight.Clear();
+            if (source.HasPropertyBlock()) source.GetPropertyBlock(creatorLight);
+            creatorLight.SetFloat("_ABPRoomSurface", 1f);
+            creatorLight.SetMatrix("_ABPRoomFromWorld", source.transform.parent.worldToLocalMatrix);
+            DrawRoomMesh(effectMesh, new RenderParams(source.sharedMaterial)
+            {
+                layer = source.gameObject.layer, matProps = creatorLight, shadowCastingMode = ShadowCastingMode.Off
+            });
+        }
+
+        static void DrawRoomMesh(EffectMesh mesh, RenderParams rp)
+        {
+            foreach (var pair in mesh.EffectMeshObjects)
+            {
+                var part = pair.Value;
+                if (part?.effectMeshGO && part.mesh)
+                    Graphics.RenderMesh(rp, part.mesh, 0, part.effectMeshGO.transform.localToWorldMatrix);
+            }
+        }
         internal bool WindowRequestPending
         {
             get
@@ -96,6 +156,9 @@ namespace ABPlayer
             scene = owner;
             passthroughRelight = owner.GetComponentInChildren<PassThroughRelight>(true);
             player = MyVulkanSurfacePlugin.Instance ?? FindFirstObjectByType<MyVulkanSurfacePlugin>();
+#if UNITY_ANDROID && !UNITY_EDITOR
+            sceneGranted = Permission.HasUserAuthorizedPermission(OVRPermissionsRequester.ScenePermission);
+#endif
             Relighted.OnImmersiveRelightModeChanged += OnImmersiveModeChanged;
             if (Relighted.GetImmersiveRelightMode())
                 TryActivateRoomMesh();
@@ -132,9 +195,12 @@ namespace ABPlayer
         void OnApplicationFocus(bool focused)
         {
             if (!focused || !isActiveAndEnabled) return;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            sceneGranted = Permission.HasUserAuthorizedPermission(OVRPermissionsRequester.ScenePermission);
+#endif
             bool windows = VirtualEnvironmentManager.RoomWindowsRequested;
             if (VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible && !windows) return;
-            if ((windows || Relighted.GetImmersiveRelightMode()) && !hasRoomMesh && !loadingRoom)
+            if ((windows || Relighted.GetImmersiveRelightMode() || EnvironmentScreenHole.OccludeRoom) && !hasRoomMesh && !loadingRoom)
             {
 #if UNITY_ANDROID && !UNITY_EDITOR
                 if (Permission.HasUserAuthorizedPermission(OVRPermissionsRequester.ScenePermission))
@@ -160,7 +226,8 @@ namespace ABPlayer
                 {
                     permissionRequested = false;
                     permissionDeniedThisSession = false;
-                    if (this && isActiveAndEnabled && (Relighted.GetImmersiveRelightMode() || VirtualEnvironmentManager.RoomWindowsRequested))
+                    sceneGranted = true;
+                    if (this && isActiveAndEnabled && (Relighted.GetImmersiveRelightMode() || VirtualEnvironmentManager.RoomWindowsRequested || EnvironmentScreenHole.OccludeRoom))
                         _ = LoadDeviceRoomAsync();
                 };
                 callbacks.PermissionDenied += permissionName =>
@@ -373,9 +440,11 @@ namespace ABPlayer
 
             bool suppressForVirtualEnv = VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible;
             bool immersiveMode = !suppressForVirtualEnv && Relighted.GetImmersiveRelightMode();
-            if ((immersiveMode || VirtualEnvironmentManager.RoomWindowsRequested) &&
+            bool needForeground = sceneGranted && EnvironmentScreenHole.OccludeRoom;
+            if ((immersiveMode || VirtualEnvironmentManager.RoomWindowsRequested || needForeground) &&
                 !hasRoomMesh && !loadingRoom && !loadAttempted && Time.unscaledTime >= nextRetryTime)
                 TryActivateRoomMesh();
+            if (needForeground && mrukHost && !loadingRoom) UpdateForeground();
 
             bool playing = player && player.HasFrame && player.VideoTexture &&
                 !player.IsPanoMode.Value && !suppressForVirtualEnv &&
@@ -436,6 +505,7 @@ namespace ABPlayer
             Relighted.OnImmersiveRelightModeChanged -= OnImmersiveModeChanged;
             SetMeshVisible(false);
             if (effectMesh) effectMesh.DestroyMesh();
+            if (foreground) foreground.DestroyMesh();
             if (mrukHost) Destroy(mrukHost);
             if (runtimeMaterial) Destroy(runtimeMaterial);
         }

@@ -167,7 +167,8 @@ namespace ABPlayer
                     float dt = Mathf.Min(Time.unscaledDeltaTime, 0.05f);
                     moveElapsed += dt;
                     stepTimer += dt;
-                    if (stepTimer + 0.0005f < StepInterval && offset + speed * moveElapsed < distance) continue;
+                    if ((stepTimer + 0.0005f < StepInterval || speed * moveElapsed < 1f) &&
+                        offset + speed * moveElapsed < distance) continue;
                     offset = Mathf.Min(distance, offset + speed * moveElapsed);
                     moveElapsed = 0f;
                     stepTimer = stepTimer >= StepInterval ? Mathf.Min(stepTimer - StepInterval, StepInterval * 0.5f) : 0f;

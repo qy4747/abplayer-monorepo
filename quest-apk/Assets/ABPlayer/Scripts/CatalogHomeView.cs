@@ -29,15 +29,97 @@ namespace ABPlayer
         bool UsesAvm => Source == "local" || (Source == AvmFolderBrowser.Tab && State.Tab is AvmFolderBrowser.Tab or AvmFolderBrowser.Photos);
         bool InFolderList => InPcFolders || InCloudDrive;
         public bool HasPopupOpen => popover != null;
-        public int ActiveColumns => IsShortFeed ? ShortColumns : (IsExternalPortraitGrid || IsEmbyPortraitGrid || InLounge) ? 5 : IsAvmGrid ? 4 : Style.columns;
-        public float ActiveGutter => (IsExternalPortraitGrid || IsEmbyPortraitGrid || InLounge) ? 24f : IsAvmGrid ? 30f : Style.gutter;
+        const int CompactCols = 5;
+        const int CompactRows = 4;
+        const int GridBottomInset = 20;
+        const float DouyinWidth = 744f, DouyinFooter = 86f;
+        internal bool DouyinLayout { get; private set; }
+        internal float PanelWidth => DouyinLayout ? DouyinWidth : Style.panel.x;
+        float GridWidth => DouyinLayout ? DouyinWidth : Style.panel.x - 2 * Style.gridInset;
+        float GridHeight => Style.panel.y - 24f - (DouyinLayout ? DouyinFooter : 0f);
+        const string CompactKey = "ABPlayer.HomeFiveByFour";
+        public bool FiveByFour { get; private set; }
+        bool CanUseCompactGrid => !InTasks && !DouyinLayout && (Source == "bilibili" ||
+            (InExternalSource && !IsExternalPortraitGrid && !IsShortFeed) || (InEmby && !IsEmbyPortraitGrid));
+        internal bool CompactGrid => FiveByFour && CanUseCompactGrid;
+
+        internal void SetFiveByFour(bool enabled)
+        {
+            if (FiveByFour == enabled) return;
+            FiveByFour = enabled;
+            PlayerPrefs.SetInt(CompactKey, enabled ? 1 : 0);
+            PlayerPrefs.Save();
+            if (!ready || !CanUseCompactGrid) return;
+            // Settings may cover the catalog or replace the search view entirely.
+            int anchor = State.Items.Count == 0 ? 0 :
+                layout.FirstVisible((visible ? Offset : State.Offset) - GridTopInset, State.Items.Count);
+            ConfigureBrowserCells();
+            State.Offset = layout.Top(anchor);
+            if (visible)
+            {
+                DrawGrid(true);
+                FillCompactGrid();
+            }
+        }
+        float ActiveRowGap => DouyinLayout ? 15f : CompactGrid ? 13f : Style.rowGap;
+        internal float ActiveCaptionHeight => CompactGrid ? 55f : Style.captionHeight;
+        float ActiveCellHeight => CompactGrid
+            ? (GridHeight - GridTopInset - GridBottomInset - (CompactRows - 1) * ActiveRowGap) / CompactRows
+            : ActiveCellWidth / ActiveCoverAspect + Style.captionHeight;
+        public int ActiveColumns => DouyinLayout ? 2 : IsShortFeed ? ShortColumns : (IsExternalPortraitGrid || IsEmbyPortraitGrid || InLounge || CompactGrid) ? CompactCols : IsAvmGrid ? 4 : Style.columns;
+        public float ActiveGutter => DouyinLayout ? 12f : CompactGrid ? 22f : (IsExternalPortraitGrid || IsEmbyPortraitGrid || InLounge) ? 24f : IsAvmGrid ? 30f : Style.gutter;
         // Center the two-column feed in 76% of the viewport. Leave both the caption and
         // the start of the next card visible even when all recommendations are portrait.
-        int ActiveCellInset => IsDoubleColumnFeed
-            ? Mathf.Max(Style.cellInset, Mathf.RoundToInt((Style.panel.x - 2 * Style.gridInset) * .12f)) : Style.cellInset;
-        public float ActiveCoverAspect => IsDoubleColumnFeed ? .82f : IsLoungeMusicGrid ? 1f : IsLoungeComicGrid ? .72f : IsEmbyPortraitGrid ? .67f : IsExternalPortraitGrid ? .72f : IsAvmGrid ? 1.488f : Style.coverAspect;
-        public float ActiveCellWidth => (Style.panel.x - 2*(Style.gridInset+ActiveCellInset) - (ActiveColumns-1)*ActiveGutter) / ActiveColumns;
-        public float ActiveCoverHeight => ActiveCellWidth / ActiveCoverAspect;
+        int ActiveCellInset => DouyinLayout ? 24 : IsDoubleColumnFeed
+            ? Mathf.Max(Style.cellInset, Mathf.RoundToInt((Style.panel.x - 2 * Style.gridInset) * .12f))
+            : CompactGrid ? 16 : Style.cellInset;
+        public float ActiveCoverAspect => DouyinLayout ? .68f : IsDoubleColumnFeed ? .82f : IsLoungeMusicGrid ? 1f : IsLoungeComicGrid ? .72f : IsEmbyPortraitGrid ? .67f : IsExternalPortraitGrid ? .72f : IsAvmGrid ? 1.488f : Style.coverAspect;
+        public float ActiveCellWidth => (GridWidth - 2*ActiveCellInset - (ActiveColumns-1)*ActiveGutter) / ActiveColumns;
+        public float ActiveCoverHeight => ActiveCellHeight - ActiveCaptionHeight;
+#if UNITY_EDITOR
+        public static void CheckHomeGrid()
+        {
+            var root = new GameObject("Quest home layout check", typeof(RectTransform), typeof(Canvas));
+            try
+            {
+                root.GetComponent<Canvas>().renderMode = RenderMode.WorldSpace;
+                SubtitleFont.CheckCatalogFallback();
+                var home = root.AddComponent<CatalogHomeView>();
+                home.appearance = CatalogAppearance.Active;
+                home.Source = "bilibili";
+                var card = CatalogCard.Create(root.transform, home);
+                foreach (bool compact in new[] { false, true, false })
+                {
+                    home.FiveByFour = compact;
+                    int cols = home.ActiveColumns;
+                    float height = home.GridHeight, stride = home.ActiveCellHeight + home.ActiveRowGap;
+                    if (cols != (compact ? CompactCols : 3) || home.MinimumPageItems != (compact ? 21 : 6) ||
+                        (compact && Mathf.Abs(GridTopInset + CompactRows * stride - home.ActiveRowGap + GridBottomInset - height) > .1f))
+                        throw new InvalidOperationException("Quest catalog layout or pagination mismatch");
+                    card.VerifyCompactCaptionFit();
+                    foreach (int count in new[] { 0, 14, 20, 21, 87, 173 })
+                    {
+                        int rows = (count + cols - 1) / cols;
+                        for (float y = -GridTopInset; y < rows * stride; y += 7.25f)
+                        {
+                            var (first, end) = OptimizedLoopVerticalScrollRect.CatalogRows(y, height, stride, rows);
+                            if (first < 0 || end > rows || end - first > (compact ? 6 : 4) ||
+                                (first > 0 && first * stride > y + .01f) ||
+                                (end < rows && end * stride < y + height - .01f))
+                                throw new InvalidOperationException($"Quest grid hole at {cols} columns, {count} items, offset {y}");
+                        }
+                    }
+                }
+                if (CoverTextureCache.ResizeBilibiliThumbnailUrl("https://i0.hdslb.com/bfs/archive/sample.jpg") != "https://i0.hdslb.com/bfs/archive/sample.jpg@960w.jpg" ||
+                    CoverTextureCache.ResizeBilibiliThumbnailUrl("https://i0.hdslb.com/bfs/face/avatar.jpg") != "https://i0.hdslb.com/bfs/face/avatar.jpg@160w.jpg")
+                    throw new InvalidOperationException("Quest Bilibili thumbnail resize rule mismatch");
+                home.CheckDouyin();
+                CheckPhotoFavorites();
+                Debug.Log("[ABPlayer] Home 3 / 5x4 / 3, CJK captions, cover thumbnail sizing, virtual rows and append thresholds verified");
+            }
+            finally { DestroyImmediate(root); }
+        }
+#endif
         public float FramePadding => Mathf.Max(18,Style.halo+6);
         public string Source { get; private set; }
         public CatalogBrowseState State => states[Source + "/" + tabs[Source]];
@@ -63,6 +145,10 @@ namespace ABPlayer
         CatalogGridLayout layout;
         TMP_InputField search;
         TMP_Text info, toast;
+        TMP_Text homeDate, homeClock, homeBattery;
+        Image batteryFill;
+        float nextStatusCheck;
+        (long minute, int percent, BatteryStatus state) lastHomeStatus;
         Button retryButton, serviceRetry;
         bool avmWasOffline;
         float toastUntil, lastGridScrollY;
@@ -85,6 +171,7 @@ namespace ABPlayer
 
         void Awake()
         {
+            FiveByFour = PlayerPrefs.GetInt(CompactKey, 0) == 1;
             Instance=this;
             if (!appearance) appearance=CatalogAppearance.Active;
             Network=PlayerApp.GetNetworkManager();
@@ -93,22 +180,17 @@ namespace ABPlayer
             _ = Network.Catalog;
             Source=PlayerPrefs.GetString("ABPlayer.Catalog.Source","bilibili");
             if(!tabs.ContainsKey(Source)) Source="bilibili";
-            if(Source=="local" && !Repository.Capabilities.CanShowAvmLibrary)
-                Source=Repository.Capabilities.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
-            else if(Source==AvmFolderBrowser.Tab && !Repository.Capabilities.CanBrowsePcFolders)
+            var initVisibleRoutes = Repository.Capabilities.VisibleRailRoutes(Network.ExternalSources.HasAnyEndpoint);
+            if (!initVisibleRoutes.Contains(Source))
+                Source = CatalogRailRules.ResolveFallbackContentRoute(initVisibleRoutes, Source, Repository.Capabilities.CanBrowsePcFolders);
+            if(Source==AvmFolderBrowser.Tab && !Repository.Capabilities.CanBrowsePcFolders)
                 tabs[AvmFolderBrowser.Tab]=DeviceFolderRules.Tab;
-            else if(Source==RemoteMediaRules.CloudDriveSourceId && !Repository.Capabilities.CanShowCloudDrive)
-                Source=Repository.Capabilities.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
-            else if(Source==RemoteMediaRules.EmbySourceId && !Repository.Capabilities.CanShowEmby)
-                Source=Repository.Capabilities.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
-            else if(Source==ExternalSourceRules.SourceId && !Network.ExternalSources.HasAnyEndpoint)
-                Source="bilibili";
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
             if (!string.IsNullOrEmpty(XrReplay.FixtureOrigin) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ABPLAYER_PREVIEW_ORIGIN"))) Source="bilibili";
 #endif
             EnsureState();
             var canvasRect=(RectTransform)mainCanvas.transform; canvasRect.sizeDelta=Style.panel;
-            var box=mainCanvas.transform.parent.GetComponentInChildren<BoxCollider>(true); if(box) box.size=new Vector3(Style.panel.x*.001f,Style.panel.y*.001f,.00001f);
+            SizeCatalogHitArea(Style.panel.x);
             main=Rect(mainCanvas.transform,"Catalog"); Stretch(main);
             body=Rect(main,"Main panel");
             Presentation=gameObject.AddComponent<CatalogPlaybackTransition>();
@@ -147,6 +229,7 @@ namespace ABPlayer
             Network.ExternalSources.Changed+=OnExternalSourcesChanged;
             Network.CloudDrives.Changed+=OnCloudDrivesChanged;
             Network.EmbyServers.Changed+=OnEmbyServersChanged;
+            Network.SmbServers.Changed+=OnSmbServersChanged;
             Repository.Changed+=JobsChanged;
             Repository.CapabilitiesChanged+=OnCapabilitiesChanged;
             Repository.Bilibili.AuthChanged+=OnBilibiliAuthChanged;
@@ -165,9 +248,11 @@ namespace ABPlayer
             CleanupExternalPopupState();
             CleanupCloudDrivePopupState();
             CleanupEmbyPopupState();
+            CleanupSmbPopupState();
             DisposeDeviceThumbnails();
+            DisposeSmbThumbnails();
             viewSubscription?.Dispose();
-            if(Network){Network.ServiceConnectionsChanged-=OnServiceConnectionsChanged; Network.ExternalSources.Changed-=OnExternalSourcesChanged; Network.CloudDrives.Changed-=OnCloudDrivesChanged; Network.EmbyServers.Changed-=OnEmbyServersChanged; Repository.Changed-=JobsChanged; Repository.CapabilitiesChanged-=OnCapabilitiesChanged; Repository.Bilibili.AuthChanged-=OnBilibiliAuthChanged;}
+            if(Network){Network.ServiceConnectionsChanged-=OnServiceConnectionsChanged; Network.ExternalSources.Changed-=OnExternalSourcesChanged; Network.CloudDrives.Changed-=OnCloudDrivesChanged; Network.EmbyServers.Changed-=OnEmbyServersChanged; Network.SmbServers.Changed-=OnSmbServersChanged; Repository.Changed-=JobsChanged; Repository.CapabilitiesChanged-=OnCapabilitiesChanged; Repository.Bilibili.AuthChanged-=OnBilibiliAuthChanged;}
             foreach(var m in frames) if(m) Destroy(m);
             foreach(var m in avmFrames) if(m) Destroy(m);
             foreach(var m in taskFrames) if(m) Destroy(m);
@@ -185,6 +270,12 @@ namespace ABPlayer
             if(!ready) return;
             if (visible)
             {
+                if (Time.unscaledTime >= nextStatusCheck && homeClock.isActiveAndEnabled && !BrowserOpen)
+                {
+                    var now = DateTime.Now;
+                    nextStatusCheck = Time.unscaledTime + Math.Min(5, 60 - now.Second);
+                    UpdateHomeStatus(now, SystemInfo.batteryLevel, SystemInfo.batteryStatus);
+                }
                 float frameMs = Time.unscaledDeltaTime * 1000f;
                 int gc0 = System.GC.CollectionCount(0);
                 int gcDelta = gc0 - lastGc0Count;
@@ -242,6 +333,7 @@ namespace ABPlayer
         }
         void OnApplicationFocus(bool hasFocus)
         {
+            if (hasFocus) nextStatusCheck = 0f;
             if (hasFocus && ready) OnFocusReturnedToDeviceFolders();
         }
         void EnsureState()
@@ -261,7 +353,7 @@ namespace ABPlayer
                 };
             }
         }
-        void Remember()
+        internal void Remember()
         {
             CloseSearchSuggestions();
             CloseComicReader(false);
@@ -285,6 +377,7 @@ namespace ABPlayer
             visible=next;
             if(visible)
             {
+                nextStatusCheck = 0f;
                 Network?.ExternalSources?.RefreshLocalProviders(notify: true);
                 if(header.childCount==0 || rebuildOnReturn) Show();
                 else if(InTasks) RefreshTasks();
@@ -292,6 +385,7 @@ namespace ABPlayer
                 {
                     if(IsCacheTab) UpdateCached();
                     DrawGrid(true);
+                    FillCompactGrid();
                     if(!IsCacheTab && !State.Loaded && !State.Loading) Fetch(false);
                 }
                 rebuildOnReturn=false;
@@ -301,6 +395,7 @@ namespace ABPlayer
         }
         public void Navigate(string route)
         {
+            if (route == "browser" && BrowserOpen) return;
             if (visible && route == "bilibili" && InUploaderSpace)
             {
                 ExitUploaderSpace();
@@ -316,24 +411,19 @@ namespace ABPlayer
             Remember();
             var vm=PlayerApp.GetViewModel();
             if(route=="settings"){ vm.SwitchToSettingsView(); return; }
-            if (route == "browser")
+            var caps = Repository.Capabilities;
+            var visibleRoutes = caps.VisibleRailRoutes(Network.ExternalSources.HasAnyEndpoint);
+            if (route == "browser" && visibleRoutes.Contains("browser"))
             {
                 if (!visible) vm.SwitchToSearchView();
                 OpenBrowser();
                 return;
             }
-            var caps = Repository.Capabilities;
-            if(route=="tasks" && !caps.CanShowTasks) route="bilibili";
-            if(route=="local" && !caps.CanShowAvmLibrary)
-                route=caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
+            if (!visibleRoutes.Contains(route))
+                route = CatalogRailRules.ResolveFallbackContentRoute(visibleRoutes, route, caps.CanBrowsePcFolders);
             if(route==AvmFolderBrowser.Tab && !caps.CanBrowsePcFolders &&
                 tabs[AvmFolderBrowser.Tab] is AvmFolderBrowser.Tab or AvmFolderBrowser.Photos)
                 tabs[AvmFolderBrowser.Tab]=DeviceFolderRules.Tab;
-            if(route==RemoteMediaRules.CloudDriveSourceId && !caps.CanShowCloudDrive)
-                route=caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
-            if(route==RemoteMediaRules.EmbySourceId && !caps.CanShowEmby)
-                route=caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
-            if(route==ExternalSourceRules.SourceId && !Network.ExternalSources.HasAnyEndpoint) route="bilibili";
             InTasks=route=="tasks";
             if(!InTasks)
             {
@@ -435,7 +525,7 @@ namespace ABPlayer
             {
                 LoungeAudioController.Instance?.OnBiliAccountChanged();
                 InvalidateBiliMusic();
-                if (Drawer && Drawer.CommentsOpen) Drawer.Close();
+                if (Drawer && Drawer.CommentsOpen && !Drawer.ExternalCommentsOpen) Drawer.Close();
                 InvalidateBilibiliStates(resetFavFolder: true);
             }
         }
@@ -490,25 +580,35 @@ namespace ABPlayer
         {
             if (caps == null) return;
             bool viewChanged = false;
+            var visibleRoutes = caps.VisibleRailRoutes(Network?.ExternalSources?.HasAnyEndpoint == true);
+            string fallbackRoute = CatalogRailRules.ResolveFallbackContentRoute(visibleRoutes, Source, caps.CanBrowsePcFolders);
+            rail?.Refresh();
+
+            if (BrowserOpen && !visibleRoutes.Contains("browser"))
+            {
+                CloseBrowser(refreshRail: true);
+                viewChanged = true;
+            }
             if (InTasks && !caps.CanShowTasks)
             {
                 InTasks = false;
-                if (Source == "local" && !caps.CanShowAvmLibrary)
-                    Source = caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
-                else if (Source == AvmFolderBrowser.Tab && !caps.CanBrowsePcFolders &&
+                if (!visibleRoutes.Contains(Source))
+                    Source = fallbackRoute;
+                if (Source == AvmFolderBrowser.Tab && !caps.CanBrowsePcFolders &&
                     tabs[AvmFolderBrowser.Tab] is AvmFolderBrowser.Tab or AvmFolderBrowser.Photos)
                     tabs[AvmFolderBrowser.Tab] = DeviceFolderRules.Tab;
-                else if (Source == RemoteMediaRules.CloudDriveSourceId && !caps.CanShowCloudDrive)
-                    Source = caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
-                else if (Source == RemoteMediaRules.EmbySourceId && !caps.CanShowEmby)
-                    Source = caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
                 EnsureState();
                 viewChanged = true;
             }
-            else if (!InTasks && Source == "local" && !caps.CanShowAvmLibrary)
+            else if (!InTasks && !visibleRoutes.Contains(Source))
             {
                 Drawer?.Close();
-                Source = caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
+                DismissEmbyOverlay();
+                DismissCloudDriveOverlay();
+                Source = fallbackRoute;
+                if (Source == AvmFolderBrowser.Tab && !caps.CanBrowsePcFolders &&
+                    tabs[AvmFolderBrowser.Tab] is AvmFolderBrowser.Tab or AvmFolderBrowser.Photos)
+                    tabs[AvmFolderBrowser.Tab] = DeviceFolderRules.Tab;
                 EnsureState();
                 viewChanged = true;
             }
@@ -517,15 +617,6 @@ namespace ABPlayer
             {
                 Drawer?.Close();
                 tabs[AvmFolderBrowser.Tab] = DeviceFolderRules.Tab;
-                EnsureState();
-                viewChanged = true;
-            }
-            else if (!InTasks && ((Source == RemoteMediaRules.CloudDriveSourceId && !caps.CanShowCloudDrive) ||
-                                  (Source == RemoteMediaRules.EmbySourceId && !caps.CanShowEmby)))
-            {
-                DismissEmbyOverlay();
-                DismissCloudDriveOverlay();
-                Source = caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
                 EnsureState();
                 viewChanged = true;
             }
@@ -564,6 +655,50 @@ namespace ABPlayer
             if (toolbarStale)
                 RebuildToolbarOrDefer();
         }
+        void BuildHomeStatus(RectTransform scroll, RectTransform viewport)
+        {
+            const float height = 32f;
+            viewport.offsetMax = new Vector2(0, -height);
+            var bar = Rect(scroll, "Home status");
+            bar.anchorMin = bar.anchorMax = bar.pivot = new Vector2(.5f, 1f);
+            bar.sizeDelta = new Vector2(480f, height);
+            homeDate = Text(bar, "Date", "", Style.labelSize, Style.muted);
+            homeDate.alignment = TextAlignmentOptions.Right;
+            Box(homeDate.rectTransform, 0, 0, 182, height);
+            homeClock = Text(bar, "Clock", "", 26f, Style.ink, true);
+            Box(homeClock.rectTransform, 195, 0, 90, height);
+
+            var battery = Rect(bar, "Headset battery");
+            Box(battery, 298, 7, 32, 18);
+            RoundedSurface(battery, new Color(1, 1, 1, .28f), 4, false);
+            var terminal = Rect(battery, "Terminal");
+            Box(terminal, 33, 5, 3, 8);
+            RoundedSurface(terminal, Style.muted, 1, false);
+            batteryFill = RoundedSurface(Rect(battery, "Level"), Style.ink, 2, false);
+            homeBattery = Text(bar, "Battery", "", Style.labelSize, Style.ink);
+            homeBattery.alignment = TextAlignmentOptions.Left;
+            Box(homeBattery.rectTransform, 342, 0, 138, height);
+        }
+
+        void UpdateHomeStatus(DateTime now, float level, BatteryStatus state)
+        {
+            int percent = level >= 0f && level <= 1f ? Mathf.RoundToInt(level * 100f) : -1;
+            // Unity can report Charging even when no battery is detected.
+            if (percent < 0) state = BatteryStatus.Unknown;
+            var status = (now.Ticks / TimeSpan.TicksPerMinute, percent, state);
+            if (status == lastHomeStatus) return;
+            lastHomeStatus = status;
+            homeDate.text = $"{now.Month}月{now.Day}日  周{"日一二三四五六"[(int)now.DayOfWeek]}";
+            homeClock.text = $"{now.Hour:00}:{now.Minute:00}";
+            bool charging = state == BatteryStatus.Charging;
+            bool low = percent >= 0 && percent <= 20;
+            homeBattery.text = (percent < 0 ? "--%" : $"{percent}%") +
+                (charging ? "  充电中" : state == BatteryStatus.Full ? "  已充满" : low ? "  低电量" : "");
+            homeBattery.color = batteryFill.color = charging || state == BatteryStatus.Full
+                ? Style.readyFrame : low ? new Color(1f, .68f, .3f) : Style.ink;
+            Box(batteryFill.rectTransform, 2, 2, Mathf.Max(0, percent) * .28f, 14);
+        }
+
         void BuildGrid()
         {
             var scroll=Rect(body,"Video grid"); Grid=scroll.gameObject.AddComponent<OptimizedLoopVerticalScrollRect>();
@@ -572,6 +707,7 @@ namespace ABPlayer
             Grid.recycleCellsInPlace=true; Grid.reuseSiblingsInPlace=true; Grid.avoidSynchronousCanvasRebuild=true; Grid.m_Horizontal=false;
             Grid.m_MovementType=LoopScrollRectBase.MovementType.Clamped; Grid.m_ScrollSensitivity=40;
             var area=Rect(scroll,"Viewport"); Stretch(area);
+            BuildHomeStatus(scroll, area);
             var areaClip=area.gameObject.AddComponent<RectMask2D>(); areaClip.softness=new Vector2Int(0,12);
             var content=Rect(area,"Cards"); content.anchorMin=new Vector2(0,1); content.anchorMax=content.pivot=new Vector2(1,1); content.sizeDelta=Vector2.zero;
             layout=content.gameObject.AddComponent<CatalogGridLayout>(); layout.constraint=GridLayoutGroup.Constraint.FixedColumnCount;
@@ -589,7 +725,8 @@ namespace ABPlayer
             });
             Grid.onScrollPastEnd=()=>{ if(!suppressingGridScrollTrigger) RequestMoreFromGrid(); };
             HoverHalo = CardHoverHaloOverlay.Create(() =>
-                visible && !InTasks && !IsPhotoOpen && !IsComicReaderOpen && !HasPopupOpen && !suggestBar && (Drawer == null || !Drawer.IsOpen));
+                visible && main.gameObject.activeInHierarchy && !InTasks && !IsPhotoOpen && !IsComicReaderOpen &&
+                !HasPopupOpen && !suggestBar && (Drawer == null || !Drawer.IsOpen));
         }
         sealed class Cells : BaseLoopScrollDataSource
         {
@@ -607,7 +744,7 @@ namespace ABPlayer
                         cardCache[cell] = card;
                     }
                     card.Bind(home.State.Items[index],
-                        home.layout.CellHeight(index) - home.Style.captionHeight);
+                        home.layout.CellHeight(index) - home.ActiveCaptionHeight);
                 }
             }
         }
@@ -683,10 +820,11 @@ namespace ABPlayer
             CloseComicReader(false);
             ClosePhoto(false);
             ClosePopup(); pendingToolbarRebuild=false; Clear(header);
+            ConfigureDouyinLayout();
             bool twoRowHeader = !InTasks && (UsesAvm || InPcFolders || InExternalSource || InCloudDrive || InEmby || InLounge || (Source == "bilibili" && State.Tab is "short" or "live"));
             Presentation.SetHeaderHeight(twoRowHeader ? Style.localHeader : Style.onlineHeader);
             Stretch(body);
-            Box((RectTransform)Grid.transform,Style.gridInset,12,Style.panel.x-2*Style.gridInset,Style.panel.y-24);
+            Box((RectTransform)Grid.transform,(Style.panel.x-GridWidth)*.5f,12,GridWidth,GridHeight);
             Grid.gameObject.SetActive(!InTasks); toastBox.SetAsLastSibling();
             if (tasksRoot)
             {
@@ -708,6 +846,7 @@ namespace ABPlayer
                     RequestSearchSuggestions(postSubmitSuggest, delaySeconds: 0f);
                 if(IsCacheTab) UpdateCached();
                 DrawGrid(true);
+                FillCompactGrid();
                 if(!IsCacheTab && !State.Loaded && !State.Loading) Fetch(false);
             }
             rail.Refresh();
@@ -733,10 +872,19 @@ namespace ABPlayer
             }
             var rows=State.Tab=="favorites" ? Repository.Favorites :
                 Repository.Jobs.Where(j=>State.Tab=="converted" ? j.Full : j.Full||j.HasOriginal).Select(j=>j.Media);
-            state.Items.Clear(); state.Items.AddRange(rows.Where(m=>m.Source==Source && !m.IsPcLocalSource && AvmClient.Contains(m.Title+" "+m.Author,State.Search)).OrderBy(m=>m.Title)); state.Loaded=true;
+            state.Items.Clear();
+            state.Items.AddRange(rows.Where(m =>
+                ExternalSourceRules.ShouldIncludeInCatalogTab(State.Tab, Source, m.Source) &&
+                !m.IsPcLocalSource &&
+                AvmClient.Contains(m.Title + " " + m.Author + " " + m.ExternalEndpointName, State.Search))
+                .OrderByDescending(m => State.Tab == "favorites" ? m.FavoritedAtUtcMs : 0L)
+                .ThenBy(m => m.Title));
+            state.Loaded=true;
             state.Message = State.Tab == "favorites" ? ""
                 : !string.IsNullOrEmpty(Repository.ConnectionMessage) ? Repository.ConnectionMessage
                 : (string.IsNullOrEmpty(Network.spatialOrigin) ? CatalogTransport.Error(-1) : "");
+            if (State.Tab == "favorites" && Source == "bilibili")
+                EnsureExternalFavoritesCoversReady();
         }
         void JobsChanged()
         {
@@ -745,15 +893,25 @@ namespace ABPlayer
             if(Drawer && Drawer.IsOpen) Drawer.RefreshLiveState();
             if(!visible) return;
             if(InTasks){RefreshTasks(); return;}
+            if(InExternalFavorites){SyncExternalFavoritesGridIfActive(redrawGrid: true, rebuildToolbar: true); return;}
             if(IsCacheTab){UpdateCached();DrawGrid(false);}
-            else if (!InFolderList) foreach(var card in VisibleCards) card.Refresh();
+            else if (!InFolderList)
+            {
+                if (InExternalSource && header && !popover && !IsSearchEditing)
+                {
+                    pendingToolbarRebuild = false;
+                    Clear(header);
+                    BuildToolbar();
+                }
+                foreach(var card in VisibleCards) card.Refresh();
+            }
         }
         void DrawGrid(bool restore, int anchor = -1, bool refreshExisting = true, bool reuseWindow = false)
         {
             if(!visible || InTasks) return;
-            bool waterfall = IsDoubleColumnFeed;
+            bool waterfall = DouyinLayout || IsDoubleColumnFeed;
             restore |= waterfall != layout.Waterfall;
-            layout.Arrange(waterfall, State.Items, Style.captionHeight, restore);
+            layout.Arrange(waterfall, State.Items, ActiveCaptionHeight, restore);
             if (anchor >= 0) State.Offset = layout.Top(anchor);
             Grid.totalCount=State.Items.Count;
             suppressingGridScrollTrigger=true;
@@ -777,6 +935,7 @@ namespace ABPlayer
             info.text=State.Loading ? "正在载入…" : !string.IsNullOrEmpty(State.Message) ? State.Message :
                 InPcRecent ? "暂无文件夹最近播放记录\n在「头显本地」或「视频查看」中播放视频后会自动记录在这里" :
                 InDeviceFolders ? deviceBrowser.EmptyMessage() :
+                InSmbFolders ? SmbEmptyMessage() :
                 InPcFolders ? State.Folders.EmptyMessage :
                 InCloudDrive ? CloudDriveEmptyMessage() :
                 InEmby ? EmbyEmptyMessage() :
@@ -818,6 +977,13 @@ namespace ABPlayer
             }
             Reload();
         }
+        // A 20-item grid also needs a partial fifth row to be scrollable.
+        int MinimumPageItems => CompactGrid ? CompactCols * CompactRows + 1 : ActiveColumns * 2;
+        void FillCompactGrid()
+        {
+            if (CompactGrid && !IsCacheTab && State.Loaded && State.Items.Count < MinimumPageItems)
+                RequestMoreFromGrid();
+        }
         bool IsNearScrollBottom(float curY, float prevY)
         {
             if (!Grid || !Grid.m_Content || !Grid.viewRect) return false;
@@ -855,6 +1021,7 @@ namespace ABPlayer
                 CatalogPage page=null;
                 string category=state.Tab;
                 if(source == AvmFolderBrowser.Tab && category == DeviceFolderRules.Tab) yield return BrowseDeviceFolders(state, p => page = p);
+                else if(source == AvmFolderBrowser.Tab && category == SmbRules.Tab) yield return BrowseSmbFolders(state, p => page = p);
                 else if(source=="local" || source == AvmFolderBrowser.Tab) yield return Repository.Avm.Browse(state,cursor,p=>page=p);
                 else if(source == ExternalSourceRules.SourceId) yield return BrowseExternal(state,cursor,p=>page=p);
                 else if(source == RemoteMediaRules.CloudDriveSourceId) yield return BrowseCloudDrive(state,cursor,p=>page=p);
@@ -888,7 +1055,7 @@ namespace ABPlayer
                 bool isShortFeed = source == "bilibili" && category == "short";
                 if (append)
                 {
-                    bool deferEmpty = state.Items.Count < ActiveColumns * 2 && !isShortFeed;
+                    bool deferEmpty = state.Items.Count < MinimumPageItems && !isShortFeed;
                     int maxSkips = isShortFeed ? 0 : CatalogPaginationRules.MaxSkippedEmptyPages;
                     var resolution = CatalogPaginationRules.ResolveAppend(
                         cursor, page.Next, page.Items.Count, added, skippedPages,
@@ -942,7 +1109,7 @@ namespace ABPlayer
                     {
                         int expectedCols = ActiveColumns;
                         float expectedW = ActiveCellWidth;
-                        float expectedH = ActiveCoverHeight + Style.captionHeight;
+                        float expectedH = ActiveCellHeight;
                         if (layout.constraintCount != expectedCols ||
                             Mathf.Abs(layout.cellSize.x - expectedW) > 0.5f ||
                             Mathf.Abs(layout.cellSize.y - expectedH) > 0.5f)
@@ -967,7 +1134,7 @@ namespace ABPlayer
                             pendingAutoStartShortRandom = false;
                     }
                     // Prevent client-side filter pagination deadlock when fewer than one viewport of matches fit page 1.
-                    if(!failed && !string.IsNullOrEmpty(state.Next) && state.Items.Count<ActiveColumns*2 && autoChainCount<3 &&
+                    if(!failed && !string.IsNullOrEmpty(state.Next) && state.Items.Count<MinimumPageItems && autoChainCount<3 &&
                         Time.unscaledTime >= state.NextAppendRetryAt)
                     {
                         autoChainCount++;
@@ -1145,6 +1312,11 @@ namespace ABPlayer
                 OpenDeviceFolderMedia(media);
                 return;
             }
+            if (media.Group == SmbRules.FolderGroup || media.Source == SmbRules.SourceId)
+            {
+                OpenSmbMedia(media);
+                return;
+            }
             if (media.Group == AvmFolderBrowser.Tab)
             {
                 if (InPcFolders && State.Folders.Enter(media, Offset)) Reload();
@@ -1262,11 +1434,12 @@ namespace ABPlayer
             if (IsComicReaderOpen) { CloseComicReader(true); return true; }
             if (photo != null) { ClosePhoto(true); return true; }
             if (suggestBar) { DismissSearchSuggestions(); return true; }
-            if (ExitBrowserHtml5Fullscreen()) return true;
+            if (BrowserOpen && browserBack?.Invoke() == true) return true;
             if(popover){ ClosePopup(); return true; }
             if (DismissLoungeOverlay()) return true;
             if (DismissEmbyOverlay()) return true;
             if (DismissCloudDriveOverlay()) return true;
+            if (DismissSmbOverlay()) return true;
             if(Drawer!=null && Drawer.DismissStep()) return true;
             if (visible && InDeviceFolders && !deviceBrowser.IsRoot)
             {
@@ -1307,17 +1480,25 @@ namespace ABPlayer
             }
             return false;
         }
+        void SizeCatalogHitArea(float width)
+        {
+            var box = mainCanvas.transform.parent.GetComponentInChildren<BoxCollider>(true);
+            if (box) box.size = new Vector3(width * .001f, Style.panel.y * .001f, .00001f);
+        }
+
         public void ClosePopup()
         {
             CloseBrowser();
             CleanupExternalPopupState();
             CleanupCloudDrivePopupState();
             CleanupEmbyPopupState();
+            CleanupSmbPopupState();
             CleanupLoungePopupState();
             popoverFade.Stop(this);
             if(popoverBackdrop){ popoverBackdrop.gameObject.SetActive(false); Destroy(popoverBackdrop.gameObject); popoverBackdrop=null; }
             if(!popover)return;
             popover.gameObject.SetActive(false); Destroy(popover.gameObject); popover=null;
+            if (DouyinLayout) SizeCatalogHitArea(PanelWidth);
         }
         internal void BlockGrid(bool block)
         {

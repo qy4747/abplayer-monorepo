@@ -65,13 +65,16 @@ namespace ABPlayer.Editor
 
             void Bake(out Vector4[] lights,out Vector4[] response)
             {
-                var faces=new Triangle[index.Count/3];
-                for(int k=0;k<faces.Length;k++)
+                int housingTris=(housingIndexEnd-housingIndexStart)/3;
+                var faces=new Triangle[index.Count/3-housingTris];
+                int cursor=0;
+                for(int k=0;k<index.Count;k+=3)
                 {
-                    var a=pos[index[k*3]]; var b=pos[index[k*3+1]]; var c=pos[index[k*3+2]];
-                    faces[k]=new Triangle { a=a,b=b-a,c=c-a,centroid=(a+b+c)/3 };
+                    if(k>=housingIndexStart && k<housingIndexEnd) continue;
+                    var a=pos[index[k]]; var b=pos[index[k+1]]; var c=pos[index[k+2]];
+                    faces[cursor++]=new Triangle { a=a,b=b-a,c=c-a,centroid=(a+b+c)/3 };
                 }
-                var tree=new Occluders(faces,0,faces.Length);
+                var tree=new Occluders(faces,0,cursor);
                 var sky=new Vector3[36];
                 for(int k=0;k<sky.Length;k++)
                 {

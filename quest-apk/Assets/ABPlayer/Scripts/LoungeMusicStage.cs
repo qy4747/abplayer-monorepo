@@ -90,6 +90,8 @@ namespace ABPlayer
         static readonly int PropDrums = Shader.PropertyToID("_Drums");
         static readonly int PropStageParams = Shader.PropertyToID("_StageParams");
         static readonly int PropParams = Shader.PropertyToID("_Params");
+        static readonly int PropMusicPassthrough = Shader.PropertyToID("_ABP_MusicPassthrough");
+        static readonly int PropStraightAlpha = Shader.PropertyToID("_ABP_StraightAlpha");
 
         internal static LoungeMusicStage Ensure()
         {
@@ -239,6 +241,7 @@ namespace ABPlayer
             activeSubPanel = StageSubPanel.None;
             ReleaseFlow();
             CloseWorld();
+            Shader.SetGlobalFloat(PropMusicPassthrough, 0f);
             if (stageRoot) stageRoot.gameObject.SetActive(false);
             RestoreMainPanelsAndEnvironment();
         }
@@ -560,7 +563,7 @@ namespace ABPlayer
             if (ButterflyRain) EnsureRain();
             if (rainRoot) rainRoot.gameObject.SetActive(ButterflyRain);
             if (World) EnsureWorld();
-            if (domeTr) domeTr.gameObject.SetActive(!mrPassthrough && !World);
+            if (domeTr) domeTr.gameObject.SetActive((!mrPassthrough || ButterflyRain) && !World);
             if (floorTr)
             {
                 bool showFloor = Liquid && !mrPassthrough;
@@ -688,6 +691,12 @@ namespace ABPlayer
 
             // Venue transitions may finish after entry. Suspend the new instance as well.
             if (VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible) SynchronizeEnvironment();
+            Shader.SetGlobalFloat(PropMusicPassthrough, mrPassthrough ? 1f : 0f);
+#if ABPLAYER_PICO
+            Shader.SetGlobalFloat(PropStraightAlpha, 1f);
+#else
+            Shader.SetGlobalFloat(PropStraightAlpha, 0f);
+#endif
             if (World)
             {
                 UpdateWorld(dt);
@@ -710,7 +719,7 @@ namespace ABPlayer
             Vector4 drumsVec = new(classicKickEnv, classicSnareEnv, classicHatEnv, classicChordEnv);
 
             // 4. Update Dome, Liquid (Ferrofluid / Ink), and Butterfly Rain shaders
-            if (domeMat && !mrPassthrough)
+            if (domeMat && (!mrPassthrough || ButterflyRain))
             {
                 domeMat.SetColor(PropColorA, curColorA);
                 domeMat.SetColor(PropColorB, curColorB);

@@ -7,6 +7,7 @@ using TMPro;
 
 namespace ABPlayer
 {
+    [DefaultExecutionOrder(50)]
     public class SizeController : UnityEngine.MonoBehaviour
     {
         public enum HorizontalSide : int
@@ -42,6 +43,7 @@ namespace ABPlayer
         [System.NonSerialized] private Vector3 clampedScale = Vector3.one;
         [System.NonSerialized] private Coroutine returnCoroutine;
         private static SizeController returningCorner;
+        internal static Transform ReturningPanel => returningCorner ? returningCorner.UIParent : null;
         [System.NonSerialized] private FillAnimationComponent fillAnimation;
         [System.NonSerialized] private LocalPositionAnimationComponent localPositionAnimation;
         [System.NonSerialized] private ScaleAnimationComponent scaleAnimation;
@@ -187,7 +189,8 @@ namespace ABPlayer
             }
 
             float baseScaleX = initialScale.x > 0.01f ? initialScale.x : 1f;
-            float rawScale = baseScaleX * (1f + moveContribution + rotContribution);
+            float scaleDelta = Mathf.Clamp(moveContribution + rotContribution, -4f, 4f);
+            float rawScale = baseScaleX * Mathf.Exp(scaleDelta * 1.1f);
 
             float dist = cameraTransform ? Vector3.Distance(cameraTransform.position, UIParent.position) : ABPlayer.Interaction.ScreenSpatialLimits.DefaultDistance;
             ABPlayer.Interaction.ScreenSpatialLimits.GetScaleRangeForDistance(dist, out float minScale, out _);
@@ -216,6 +219,7 @@ namespace ABPlayer
             if (!isActiveAndEnabled || isAdjustingSize || UIParent == null) return;
             if (positionController != null && positionController.isAdjustingPosition) return;
             if (!ABPlayer.Interaction.CommonData.TryBeginPanelGrab(this, sizeControllerInteractable, null, out Ray grabRay)) return;
+            if (positionController) positionController.CancelDistanceReturn();
             initialScale = UIParent.localScale;
             clampedScale = initialScale;
             initialHandPosition = grabRay.origin;

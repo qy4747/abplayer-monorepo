@@ -40,6 +40,11 @@ namespace ABPlayer
 
         public void OnPointerUp(UnityEngine.EventSystems.PointerEventData eventData)
         {
+            if (eventData != null && Interaction.CommonData.IsRestingPointer(eventData.pointerId))
+            {
+                if (videoProgressController) videoProgressController.CancelSliderInteraction();
+                return;
+            }
             if (videoProgressController != null) videoProgressController.OnSliderEndInteract();
         }
     }

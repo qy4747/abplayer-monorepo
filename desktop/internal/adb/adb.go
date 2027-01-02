@@ -91,9 +91,22 @@ func (d Device) physicalUSB() bool {
 		!virtualDevice.MatchString(d.Product+" "+d.Hardware+" "+d.Model)
 }
 
-func (d Device) swan() bool {
-	return strings.EqualFold(d.Product, "swan") && strings.EqualFold(d.Hardware, "swan") &&
-		strings.EqualFold(d.Model, "B3110")
+func (d Device) picoCodeModel() string {
+	switch strings.ToLower(d.Model) {
+	case "b3110":
+		if strings.EqualFold(d.Product, "swan") && strings.EqualFold(d.Hardware, "swan") {
+			return "PICO Space Pro"
+		}
+	case "a8110", "picoa8110":
+		if strings.EqualFold(d.Hardware, "PICOA8110") || strings.EqualFold(d.Hardware, "phoenix") {
+			return "PICO 4"
+		}
+	case "a9210", "picoa9210":
+		if strings.EqualFold(d.Hardware, "PICOA9210") || strings.EqualFold(d.Hardware, "sparrow") {
+			return "PICO 4 Ultra"
+		}
+	}
+	return ""
 }
 
 func (d Device) questHardware() bool {
@@ -101,19 +114,32 @@ func (d Device) questHardware() bool {
 		strings.EqualFold(d.Hardware, "eureka") || strings.EqualFold(d.Hardware, "panther")
 }
 
-// IsPico recognizes Space Pro only. The Swan codename alone is also used by the emulator.
-func (d Device) IsPico() bool {
-	if !d.physicalUSB() || d.questHardware() {
-		return false
+// PicoModel returns a name that remains identifiable in a saved pairing after USB disconnects.
+func (d Device) PicoModel() string {
+	if !d.physicalUSB() || d.questHardware() || (d.Brand != "" && !strings.EqualFold(d.Brand, "pico")) {
+		return ""
 	}
-	pico := strings.EqualFold(d.Brand, "pico")
-	return (d.swan() && pico) ||
-		((d.Brand == "" || pico) && modelNormalizer.Replace(strings.ToLower(d.Model)) == "picospacepro")
+	switch modelNormalizer.Replace(strings.ToLower(d.Model)) {
+	case "picospacepro":
+		return "PICO Space Pro"
+	case "pico4":
+		return "PICO 4"
+	case "pico4ultra", "pico4u":
+		return "PICO 4 Ultra"
+	}
+	if strings.EqualFold(d.Brand, "pico") {
+		return d.picoCodeModel()
+	}
+	return ""
+}
+
+func (d Device) IsPico() bool {
+	return d.PicoModel() != ""
 }
 
 func (d Device) DisplayModel() string {
-	if d.IsPico() {
-		return "PICO Space Pro"
+	if pico := d.PicoModel(); pico != "" {
+		return pico
 	}
 	return d.Model
 }
@@ -123,7 +149,7 @@ func (d Device) OnlineQuest() bool {
 		return false
 	}
 	model := modelNormalizer.Replace(strings.ToLower(d.Model))
-	if strings.HasPrefix(model, "pico") || model == "b3110" || strings.EqualFold(d.Brand, "pico") ||
+	if strings.HasPrefix(model, "pico") || model == "b3110" || model == "a8110" || model == "a9210" || strings.EqualFold(d.Brand, "pico") ||
 		strings.EqualFold(d.Product, "swan") || strings.EqualFold(d.Hardware, "swan") {
 		return false
 	}
@@ -169,7 +195,7 @@ func (c *Client) Devices(ctx context.Context, packageID string) ([]Device, error
 	devices := ParseDevices(out)
 	for i := range devices {
 		d := &devices[i]
-		if d.State == "device" && d.swan() && d.physicalUSB() {
+		if d.State == "device" && d.picoCodeModel() != "" && d.physicalUSB() {
 			brand, err := c.run(ctx, 3*time.Second, c.targetArgs(d.Serial, "shell", "getprop", "ro.product.brand")...)
 			if err == nil {
 				d.Brand = strings.TrimSpace(brand)

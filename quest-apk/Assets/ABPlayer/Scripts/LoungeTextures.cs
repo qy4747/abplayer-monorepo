@@ -11,8 +11,8 @@ namespace ABPlayer
     {
         readonly MonoBehaviour owner;
         readonly Dictionary<int, Slot> slots = new();
-        readonly Action changed;
-        readonly Func<int, bool> shouldDeferUpload;
+        Action changed;
+        Func<int, bool> shouldDeferUpload;
         internal int Count => slots.Count;
         static int lastUploadFrame = -10;
 
@@ -43,23 +43,52 @@ namespace ABPlayer
         internal byte[] GetRawBytes(int index) => slots.TryGetValue(index, out var slot) ? slot.RawBytes : null;
         internal string Error(int index) => slots.TryGetValue(index, out var slot) ? slot.Error : null;
 
-        internal void Window(List<LoungeFile> pages, int current)
+        internal void SetCallbacks(Action onChanged, Func<int, bool> defer)
         {
-            foreach (int index in slots.Keys.Where(i => !LoungeRules.InWindow(i, current)).ToArray())
+            changed = onChanged;
+            shouldDeferUpload = defer;
+        }
+
+        internal void PrefetchFirst(List<LoungeFile> pages, int count)
+        {
+            if (pages == null || count <= 0) return;
+            int limit = Math.Min(count, pages.Count);
+            for (int i = 0; i < limit; i++)
             {
-                slots[index].Dispose();
-                slots.Remove(index);
-            }
-            foreach (int delta in new[] { 0, 1, -1, 2, -2, 3 })
-            {
-                int index = current + delta;
-                if (index < 0 || index >= pages.Count || slots.ContainsKey(index)) continue;
-                var file = pages[index];
-                Load(index, file, LoungeRules.ComicMaxEdge, texture =>
+                if (slots.ContainsKey(i)) continue;
+                var file = pages[i];
+                Load(i, file, LoungeRules.ComicMaxEdge, texture =>
                 {
                     if (!texture) return;
                     file.Width = texture.width;
                     file.Height = texture.height;
+                });
+            }
+        }
+
+        internal void Window(List<LoungeFile> pages, int current, bool webtoon = false, Action<int, Texture2D> onLoaded = null)
+        {
+            foreach (int index in slots.Keys.Where(i => !LoungeRules.InComicWindow(i, current, webtoon)).ToArray())
+            {
+                slots[index].Dispose();
+                slots.Remove(index);
+            }
+            var offsets = webtoon ? LoungeRules.WebtoonPrefetchOffsets : LoungeRules.PagePrefetchOffsets;
+            foreach (int delta in offsets)
+            {
+                int index = current + delta;
+                if (index < 0 || index >= pages.Count || slots.ContainsKey(index)) continue;
+                var file = pages[index];
+                int capturedIndex = index;
+                Load(index, file, LoungeRules.ComicMaxEdge, texture =>
+                {
+                    if (!texture) return;
+                    if (onLoaded != null) onLoaded(capturedIndex, texture);
+                    else
+                    {
+                        file.Width = texture.width;
+                        file.Height = texture.height;
+                    }
                 });
             }
         }

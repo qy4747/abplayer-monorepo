@@ -185,6 +185,19 @@ namespace ABPlayer
 
         void OnDisable() => CancelTransition();
 
+        internal void SetSceneryOnly(bool hidden)
+        {
+            CancelTransition();
+            if (!hidden)
+            {
+                ShowView(visibleType, CatalogHomeView.Instance?.Presentation);
+                return;
+            }
+            SetNamedPanelActive("SearchPanel", false);
+            SetNamedPanelActive("SettingsPanel", false);
+            SetNamedPanelActive("SharedBackgroundPanel", false);
+        }
+
         private void ShowView(ViewModel.PlayerViewType targetType,CatalogPlaybackTransition presentation)
         {
             visibleType = targetType;
@@ -214,8 +227,8 @@ namespace ABPlayer
                 Transform mainContent = _uiParent.Find("MainContentRoot");
                 if (mainContent != null) mainContent.gameObject.SetActive(isFeedStream);
 
-                Transform sharedBg = _uiParent.Find("SharedBackgroundPanel");
-                if (sharedBg != null) sharedBg.gameObject.SetActive((!isFeedStream || keepLibrary) && !hideForPhoto);
+                if (presentation) presentation.SyncBackingVisibility();
+                else SetNamedPanelActive("SharedBackgroundPanel", !isFeedStream);
 
                 Transform topBar = _uiParent.Find("TopBar");
                 if (topBar != null) topBar.gameObject.SetActive(isFeedStream || (presentation && showLibrary));

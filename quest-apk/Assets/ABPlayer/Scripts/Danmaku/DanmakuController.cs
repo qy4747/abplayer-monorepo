@@ -458,6 +458,7 @@ namespace ABPlayer
             SavePreferences();
             if (!enabledPref)
             {
+                ActiveCrowdPulse = default;
                 if (liveRoom > 0)
                 {
                     CancelActiveRoutines();
@@ -611,6 +612,7 @@ namespace ABPlayer
             liveRoom = feed?.sourceDescriptor?.BilibiliLiveRoomId ?? 0;
             liveClock = nextLiveMessageMs = 0;
             currentAid = aid;
+            ActiveCrowdPulse = default;
             pageSizeMs = 360000L;
             knownSegmentCount = 0;
             loadedSegments.Clear();
@@ -1001,8 +1003,9 @@ namespace ABPlayer
                     player.PlaybackRequestedByUser && !player.resumeTransitionActive, playing, out playing);
             if (supportedFeed && !testOverrideActive)
                 EnsureSegmentsForPts(ptsMs);
-            ActiveCrowdPulse = FixedVenueAdapter.IsInkSeat && !IsPanoActive
-                ? layoutEngine.SampleCrowdPulse(ptsMs)
+            bool follow = FixedVenueAdapter.ActiveVenueId == "starsea" || VirtualEnvironmentManager.Instance?.UsesSceneMood == true;
+            ActiveCrowdPulse = (FixedVenueAdapter.IsInkSeat || follow) && !IsPanoActive
+                ? layoutEngine.SampleCrowdPulse(ptsMs, follow)
                 : default;
 
             ResolveEffectivePresentation(out var effectiveMode, out bool useComic, out bool useAudience);

@@ -481,6 +481,14 @@ namespace ABPlayer
 
         void OnGrabBarStateChanged(InteractableStateChangeArgs args)
         {
+            if (PlaybackControlsController.IsViewingInputLocked)
+            {
+                grabBarHovered = false;
+                grabBarDragging = false;
+                grabBarInteractor = null;
+                UpdateGrabBarVisual();
+                return;
+            }
             grabBarHovered = args.NewState == InteractableState.Hover || args.NewState == InteractableState.Select;
             if (args.NewState == InteractableState.Select && inPano)
             {
@@ -526,7 +534,7 @@ namespace ABPlayer
         void UpdateGrabBarDrag()
         {
             if (!grabBarDragging) return;
-            if (!inPano || !_vulkanPlugin || !grabBarInteractable || grabBarInteractor == null ||
+            if (PlaybackControlsController.IsViewingInputLocked || !inPano || !_vulkanPlugin || !grabBarInteractable || grabBarInteractor == null ||
                 !grabBarInteractable.HasSelectingInteractor(grabBarInteractor))
             {
                 grabBarDragging = false;
@@ -612,7 +620,7 @@ namespace ABPlayer
 
         void UpdateGripDrag()
         {
-            if (!inPano || !_vulkanPlugin || grabBarDragging || isDraggingSlider)
+            if (PlaybackControlsController.IsViewingInputLocked || !inPano || !_vulkanPlugin || grabBarDragging || isDraggingSlider)
             {
                 activeGripHand = 0;
                 return;
@@ -914,6 +922,7 @@ namespace ABPlayer
         {
             if (inPano || !centerEyeAnchor || !flatModeParentUI || !_vulkanPlugin) return;
             ResolveTopBar()?.CloseFlatOnlyAdjustments();
+            PlaybackControlsDockButton.Instance?.ClosePopup();
             preserveFreePose = FixedVenueAdapter.IsSeated;
             if (preserveFreePose) FixedVenueAdapter.Current.OnEnvironmentPausedForPano(true);
             var flat = flatModeParentUI.transform;
@@ -944,9 +953,10 @@ namespace ABPlayer
             var top = ResolveTopBar();
             top?.SubtitleController?.ResetPanoAnchor();
             top?.DanmakuController?.ResetPanoAnchor();
-            shown = true;
+            bool startVisible = !PlaybackControlsController.IsViewingInputLocked;
+            shown = startVisible;
             ApplyChromeTransform();
-            SetPanelVisible(true, .5f, keepCurrentChromeAnchor: true);
+            SetPanelVisible(startVisible, startVisible ? .5f : 0f, keepCurrentChromeAnchor: true);
             StartCoroutine(AlignOnEntry());
         }
 
@@ -1025,7 +1035,9 @@ namespace ABPlayer
                     (top.TonePopup && (top.TonePopup.IsOpen || top.TonePopup.IsHovered)) ||
                     (top.SubtitlePopup && (top.SubtitlePopup.IsOpen || top.SubtitlePopup.IsHovered)) ||
                     (top.DanmakuPopup && (top.DanmakuPopup.IsOpen || top.DanmakuPopup.IsHovered)) ||
-                    (top.PartsPopup && (top.PartsPopup.IsOpen || top.PartsPopup.IsHovered)));
+                    (top.PartsPopup && (top.PartsPopup.IsOpen || top.PartsPopup.IsHovered))) ||
+                    PlaybackControlsDockButton.Instance?.IsPopupOpen == true ||
+                    PlaybackControlsDockButton.Instance?.IsHovered == true;
             }
         }
         bool PointingAtPanel
@@ -1035,6 +1047,7 @@ namespace ABPlayer
                 var top = ResolveTopBar();
                 return (surface && (surface.State == InteractableState.Hover || surface.State == InteractableState.Select))
                     || grabBarHovered || grabBarDragging
+                    || PlaybackControlsDockButton.Instance?.IsHovered == true
                     || (top && ((top.FormatPopup && top.FormatPopup.IsHovered) ||
                                 (top.TonePopup && top.TonePopup.IsHovered) ||
                                 (top.SubtitlePopup && top.SubtitlePopup.IsHovered) ||
@@ -1057,16 +1070,36 @@ namespace ABPlayer
 
         void OnClickOutside()
         {
+            if (PlaybackControlsController.IsViewingInputLocked)
+            {
+                PlaybackControlsController.Instance?.NotifyLockedInputBlocked();
+                return;
+            }
             if (!inPano || pressedOnUI || GestureOverUI()) return;
             TogglePanoControls();
         }
 
         void TogglePanoControls()
         {
+            if (PlaybackControlsController.IsViewingInputLocked) return;
             if (!inPano || isDraggingSlider || grabBarDragging || (detector && detector.IsSelectingUI)) return;
             var top = ResolveTopBar();
             if (top && top.CloseAdjustment()) return;
             SetPanelVisible(!shown, .3f);
+        }
+
+        internal void OnHandLockChanged(bool locked)
+        {
+            if (!inPano) return;
+            if (locked)
+            {
+                activeGripHand = 0;
+                grabBarDragging = false;
+                grabBarInteractor = null;
+                grabBarHovered = false;
+                UpdateGrabBarVisual();
+                SetPanelVisible(false, 0.15f);
+            }
         }
 
         void SyncPlayButtonIcon()
@@ -1078,6 +1111,7 @@ namespace ABPlayer
 
         internal void SetPanelVisible(bool visible, float duration, bool keepCurrentChromeAnchor = false)
         {
+            if (PlaybackControlsController.IsViewingInputLocked) visible = false;
             bool wasShown = shown;
             shown = visible;
             if (!visible)
@@ -1159,9 +1193,9 @@ namespace ABPlayer
             if (flatModeParentUI && centerEyeAnchor && !preserveFreePose)
             {
                 var flat = flatModeParentUI.transform;
-                float dist = flatDistance >= ABPlayer.Interaction.ScreenSpatialLimits.MinDistance &&
-                             flatDistance <= ABPlayer.Interaction.ScreenSpatialLimits.MaxDistance
-                    ? flatDistance
+                // Head motion can put a valid maximum-distance screen just beyond the limit.
+                float dist = flatDistance >= ABPlayer.Interaction.ScreenSpatialLimits.MinDistance
+                    ? ABPlayer.Interaction.ScreenSpatialLimits.ClampDistance(flatDistance, FixedVenueAdapter.EffectiveFreeScreenMaxDistance)
                     : ABPlayer.Interaction.ScreenSpatialLimits.DefaultDistance;
                 var pos = ABPlayer.Interaction.ScreenSpatialLimits.ComputePlacementPosition(centerEyeAnchor, dist);
                 flat.SetPositionAndRotation(pos, PlaceOnStart.FacingRotation(centerEyeAnchor, pos));

@@ -25,6 +25,7 @@ namespace ABPlayer
         readonly Stack<Location> parents = new();
         Location here = new();
         string libraryId;
+        internal string LibraryId => libraryId;
         public int Total { get; private set; }
         public bool Scanning { get; private set; }
         public bool IsRoot => parents.Count == 0;
@@ -45,9 +46,15 @@ namespace ABPlayer
             "?limit=" + PageSize + "&offset=" + here.Start +
             (IsRoot ? "" : "&folder_id=" + CatalogTransport.Q(here.Id));
 
-        public static string PhotoPath(CatalogMedia item, bool stereo) =>
-            (stereo ? "/api/spatial/photos/" : "/api/quest/photos/") + item.PhotoId + "?library=" +
-            CatalogTransport.Q(item.LibraryId);
+        public static string PhotoPath(CatalogMedia item, bool stereo, bool thumbnail = false)
+        {
+            string path = (stereo ? "/api/spatial/photos/" : "/api/quest/photos/") + item.PhotoId +
+                "?library=" + CatalogTransport.Q(item.LibraryId);
+            if (thumbnail) return path + "&thumb=true";
+            int limit = System.Math.Min(UnityEngine.SystemInfo.maxTextureSize, 8192);
+            if (limit > 0) path += "&max_edge=" + (stereo ? limit / 2 : limit);
+            return path;
+        }
 
         public static string VideoThumbPath(CatalogMedia item) =>
             "/api/quest/folder-thumb/" + item.FileId + "?library=" + CatalogTransport.Q(item.LibraryId);
@@ -144,7 +151,7 @@ namespace ABPlayer
                         if ((string)row["kind"] != "file" || id < FirstFileId || (int?)row["movie_id"] != id || IsRoot)
                             throw new FormatException();
                         page.Items.Add(new CatalogMedia { Source = "local", LibraryId = library, MovieId = id, FileId = id,
-                            Title = name, Uri = CatalogMedia.AvmPartUri(id, id), FileBytes = (long?)row["size"] ?? 0 });
+                            Value = here.Id, Title = name, Uri = CatalogMedia.AvmPartUri(id, id), FileBytes = (long?)row["size"] ?? 0 });
                     }
                 }
                 Total = (int)json["total"];

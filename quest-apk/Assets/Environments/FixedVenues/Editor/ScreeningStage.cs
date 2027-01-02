@@ -117,6 +117,8 @@ namespace ABPlayer.Editor
                 float w=FixedVenueAdapter.Width*ScreeningRoom.Scale;
                 float h=FixedVenueAdapter.Height*ScreeningRoom.Scale;
                 var p=ScreeningRoom.Centre;
+                int housingVertexStart=pos.Count;
+                housingIndexStart=index.Count;
                 // Stretch frame set back from the exact video aperture with black velvet masking.
                 Block(0,p.y,p.z+.089f,w+.179f,h+.179f,.15f,Trim,.026f,.165f);
                 Block(0,p.y,p.z+.016f,w+.024f,h+.024f,.022f,new Surface(0xe9e8e5,.19f),.006f,.09f);
@@ -124,6 +126,12 @@ namespace ABPlayer.Editor
                 {
                     Block(0,p.y+side*(h*.5f+.036f),p.z+.014f,w+.144f,.072f,.036f,Trim,.008f,.15f);
                     Block(side*(w*.5f+.036f),p.y,p.z+.014f,.072f,h,.036f,Trim,.008f,.15f);
+                }
+                housingIndexEnd=index.Count;
+                for(int v=housingVertexStart;v<pos.Count;v++)
+                {
+                    var c=paint[v];
+                    paint[v]=new Color32(c.r,c.g,c.b,0);
                 }
                 Block(0,2.568f,3.282f,5.05f,.147f,.396f,Ash,.015f,.32f);
                 Block(0,2.55f,3.056f,3.52f,.011f,.041f,Cove);

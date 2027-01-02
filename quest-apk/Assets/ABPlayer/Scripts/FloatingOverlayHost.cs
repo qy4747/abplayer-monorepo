@@ -29,6 +29,8 @@ namespace ABPlayer
         public const int LoungeComic = 22;
         public const int MusicLyrics = 23;
         public const int MusicControls = 24;
+        public const int Douyin = 25;
+        public const int CardHover = 26;
     }
 
     /// <summary>
@@ -272,6 +274,27 @@ namespace ABPlayer
             if (!anchor) return;
 
             float scale = inPano ? 1f : (uiParent ? Mathf.Max(.2f, uiParent.lossyScale.x) : 1f);
+            var eye = !inPano ? ScreenCurvature.ResolveEyeTransform() : null;
+            if (eye)
+            {
+                Vector3 toAnchor = anchor.position - eye.position;
+                float anchorDist = toAnchor.magnitude;
+                if (ScreenCurvatureRules.ResolveFarPopupPlacement(anchorDist, scale, out float popupDist, out float popupScale))
+                {
+                    Vector3 dir = anchorDist > 1e-4f ? toAnchor / anchorDist : eye.forward;
+                    Vector3 pos = eye.position + dir * popupDist;
+                    Root.SetPositionAndRotation(pos, PlaceOnStart.FacingRotation(eye, pos));
+                    Root.localScale = Vector3.one * popupScale;
+                    if (Front)
+                    {
+                        Front.localPosition = Vector3.zero;
+                        Front.localRotation = Quaternion.identity;
+                        Front.localScale = Vector3.one * .001f;
+                    }
+                    return;
+                }
+            }
+
             Root.localScale = Vector3.one * scale;
             float popupHalfH = panelSize.y * .0005f * scale;
             float gapMetres = 0.024f * scale;

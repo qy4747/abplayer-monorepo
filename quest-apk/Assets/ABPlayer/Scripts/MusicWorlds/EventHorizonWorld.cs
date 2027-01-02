@@ -18,10 +18,14 @@ namespace ABPlayer
         static readonly int Bend = Shader.PropertyToID("_Bend");
         static readonly int Orbits = Shader.PropertyToID("_Orbits");
         static readonly int Escapes = Shader.PropertyToID("_Escapes");
+        static readonly int Nebula = Shader.PropertyToID("_Nebula");
+        static readonly int DiskNoise = Shader.PropertyToID("_DiskNoise");
 
-        Material sky, dust, arcMat;
+        Material sky, dust, arcMat, bakeMat;
         Mesh dome, grains, arcMesh;
         Texture2D orbits, escapes;
+        RenderTexture nebula, diskNoise;
+        bool baked;
         readonly ushort[] orbitTexels = new ushort[Rays * Steps];
         readonly ushort[] escapeTexels = new ushort[Rays];
         float solvedDistance = -1, approach;
@@ -30,9 +34,16 @@ namespace ABPlayer
         {
             orbits = Table(Steps, Rays);
             escapes = Table(Rays, 1);
+            bakeMat = Load("EventHorizonNebulaBake");
+            nebula = BakeTarget(512, 256, TextureWrapMode.Repeat, TextureWrapMode.Clamp);
+            diskNoise = BakeTarget(256, 256, TextureWrapMode.Repeat, TextureWrapMode.Repeat);
+            BakeStaticTextures();
+
             sky = Load("EventHorizon");
             sky.SetTexture(Orbits, orbits);
             sky.SetTexture(Escapes, escapes);
+            sky.SetTexture(Nebula, nebula);
+            sky.SetTexture(DiskNoise, diskNoise);
             dome = Shell(30);
             Attach("Curved sky", dome, sky);
 
@@ -81,8 +92,27 @@ namespace ABPlayer
             filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave
         };
 
+        static RenderTexture BakeTarget(int width, int height, TextureWrapMode wrapU, TextureWrapMode wrapV) =>
+            new(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear)
+            {
+                filterMode = FilterMode.Bilinear, wrapModeU = wrapU, wrapModeV = wrapV,
+                vrUsage = VRTextureUsage.None, hideFlags = HideFlags.HideAndDontSave
+            };
+
+        void BakeStaticTextures()
+        {
+            if (!bakeMat || !nebula || !diskNoise) return;
+            var saved = RenderTexture.active;
+            Graphics.Blit(null, nebula, bakeMat, 0);
+            Graphics.Blit(null, diskNoise, bakeMat, 1);
+            RenderTexture.active = saved;
+            baked = true;
+        }
+
         public override void Tick(in MusicFrame frame, MusicDirector director, float time)
         {
+            if (!baked || (nebula && !nebula.IsCreated()) || (diskNoise && !diskNoise.IsCreated()))
+                BakeStaticTextures();
             // Hold back while the chorus gathers (or during a hush break), then fall towards the hole and drift out again.
             float buildPull = frame.moment.Valid ? .30f : .22f;
             float hush = frame.moment.Valid && frame.moment.Section.Kind == ScoreSectionKind.Break ? .16f : 0f;
@@ -91,7 +121,7 @@ namespace ABPlayer
             float eased = approach * approach * (3 - 2 * approach);
             float distance = frame.passthrough ? 24 : Mathf.Lerp(23, 12, eased);
             float metres = frame.passthrough ? .105f : Metres;
-            if (Mathf.Abs(distance - solvedDistance) > .004f) Solve(distance);
+            if (Mathf.Abs(distance - solvedDistance) > .15f) Solve(distance);
 
             float lift = (frame.passthrough ? 2 : Mathf.Lerp(7, 1, eased)) * Mathf.Deg2Rad;
             var towards = new Vector3(0, Mathf.Sin(lift), Mathf.Cos(lift));
@@ -133,7 +163,7 @@ namespace ABPlayer
                     orbitTexels[y * Steps + x] = Mathf.FloatToHalf(Mathf.Clamp(u, -.5f, 1.4f));
                     if (!free) { u += v * h; continue; }
                     // Steep paths next to the hole need finer steps than the table keeps.
-                    int fine = Mathf.Abs(v) > .4f ? 16 : 4;
+                    int fine = Mathf.Abs(v) > .4f ? 12 : 3;
                     float step = h / fine;
                     for (int k = 0; k < fine && free; k++)
                     {
@@ -161,9 +191,15 @@ namespace ABPlayer
         public override void Release()
         {
             base.Release();
-            Discard(sky); Discard(dust); Discard(arcMat);
+            Discard(sky); Discard(dust); Discard(arcMat); Discard(bakeMat);
             Discard(dome); Discard(grains); Discard(arcMesh);
             Discard(orbits); Discard(escapes);
+            foreach (var rt in new[] { nebula, diskNoise })
+            {
+                if (!rt) continue;
+                rt.Release();
+                Discard(rt);
+            }
         }
     }
 }

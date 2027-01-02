@@ -14,11 +14,21 @@ namespace ABPlayer
         float commentsButtonWidth = 64f;
         string lastCommentsLabel = "评论";
         int observedStatsRevision = -1;
+        bool lastCommentsSelected;
         void SetCommentsVisible(bool visible)
         {
             if (!commentsButton || commentsButton.gameObject.activeSelf == visible) return;
             commentsButton.gameObject.SetActive(visible);
             ApplyTitleAndTooltipLayout(lastTipVisible, lastTipText, true);
+        }
+
+        void RefreshCommentsButtonSelection()
+        {
+            if (!commentsButton) return;
+            bool open = home && home.Drawer && home.Drawer.CommentsOpen;
+            if (open == lastCommentsSelected) return;
+            lastCommentsSelected = open;
+            SetPillSelected(commentsButton, open);
         }
 
         void RefreshCommentsButtonLabel()
@@ -44,8 +54,15 @@ namespace ABPlayer
         {
             if (!SocialCurrent(socialVersion) || socialAid <= 0 || !home || !home.Drawer) return;
             heartPress.Cancel();
+            if (home.Drawer.CommentsOpen)
+            {
+                home.Drawer.CloseByUser();
+                RefreshCommentsButtonSelection();
+                return;
+            }
             view.CloseAllAdjustments();
             home.Drawer.OpenComments(feed.catalogMedia, socialAid);
+            RefreshCommentsButtonSelection();
         }
         BilibiliClient.AccountFavorite accountFavorite;
         bool readingHeart, writingHeart, resolvedHeart, checkedFolder, verified;
@@ -59,10 +76,16 @@ namespace ABPlayer
             ReferenceEquals(manager.CurrentPlayingFeed, feed) && Bili.AuthVersion == authVersion &&
             Bili.Mid == account && boundAid == feed.bilibiliAid;
 
-        void ResetSocial()
+        bool FollowingRecommendations => home && home.Drawer && home.Drawer.ShowingRecommendations;
+
+        void ResetSocial(bool followVideo = false)
         {
             SetCommentsVisible(false);
-            if (home && home.Drawer && home.Drawer.CommentsOpen) home.Drawer.Close();
+            if (followVideo && FollowingRecommendations && feed.sourceDescriptor?.IsBilibiliLive != true &&
+                BilibiliClient.LiveRoomId(feed.catalogMedia.Uri) <= 0)
+                home.Drawer.FollowRecommendations(feed.catalogMedia, feed.bilibiliAid);
+            else if (home && home.Drawer && home.Drawer.CommentsOpen && !home.Drawer.ExternalCommentsOpen)
+                home.Drawer.Close();
             socialVersion++;
             if (heartPress) heartPress.Cancel();
             accountFavorite = default;
@@ -74,6 +97,7 @@ namespace ABPlayer
             socialAid = 0;
             observedStatsRevision = -1;
             RefreshCommentsButtonLabel();
+            RefreshCommentsButtonSelection();
             checkAt = Time.unscaledTime + .2f;
         }
 
@@ -83,7 +107,7 @@ namespace ABPlayer
             if (authVersion != Bili.AuthVersion || account != Bili.Mid || boundAid != feed.bilibiliAid ||
                 verified != Bili.SessionVerified)
             {
-                ResetSocial();
+                ResetSocial(followVideo: true);
                 authVersion = Bili.AuthVersion;
                 verified = Bili.SessionVerified;
                 account = Bili.Mid;
@@ -99,7 +123,14 @@ namespace ABPlayer
                 observedStatsRevision = currentStatsRevision;
                 RefreshCommentsButtonLabel();
             }
-            if (!player.HasFrame || !view.topbarCanvasGroup || view.topbarCanvasGroup.alpha < .1f ||
+            bool restore = home && home.Drawer && home.Drawer.WantsComments(false) && player.HasFrame &&
+                !player.IsPanoMode.Value && !manager.IsSwitching && !manager.HasTerminalPlaybackError &&
+                feed.sourceDescriptor?.IsBilibiliLive != true && BilibiliClient.LiveRoomId(feed.catalogMedia.Uri) <= 0;
+            if (restore && socialAid > 0) home.Drawer.OpenComments(feed.catalogMedia, socialAid);
+            RefreshCommentsButtonSelection();
+            if (FollowingRecommendations && manager.HasTerminalPlaybackError) home.Drawer.Close();
+            if (!player.HasFrame || ((resolvedHeart || (!FollowingRecommendations && !restore)) &&
+                (!view.topbarCanvasGroup || view.topbarCanvasGroup.alpha < .1f)) ||
                 Time.unscaledTime < checkAt || readingHeart || writingHeart) return;
             int version = socialVersion;
             if (!resolvedHeart)
@@ -111,6 +142,11 @@ namespace ABPlayer
                     if (!SocialCurrent(version)) return;
                     readingHeart = false;
                     socialAid = aid;
+                    if (FollowingRecommendations)
+                    {
+                        if (aid > 0) home.Drawer.FollowRecommendations(feed.catalogMedia, aid);
+                        else home.Drawer.Close();
+                    }
                     RefreshBiliHeart();
                 }));
             }
@@ -118,7 +154,7 @@ namespace ABPlayer
                 ReadHeart(version, false);
         }
 
-        void ReadHeart(int version, bool report)
+        void ReadHeart(int version, bool report, Action<string> afterRead = null)
         {
             checkedFolder = readingHeart = true;
             RefreshBiliHeart();
@@ -130,12 +166,14 @@ namespace ABPlayer
                 heartError = error;
                 RefreshBiliHeart();
                 if (report) Feedback(error ?? (result.Selected ? "已在 B站默认收藏夹" : "尚未加入 B站默认收藏夹"), 2.5f);
+                afterRead?.Invoke(error);
             }));
         }
 
         void RefreshBiliHeart()
         {
             RefreshCommentsButtonLabel();
+            RefreshCommentsButtonSelection();
             SetCommentsVisible(home && socialAid > 0 && player && !player.IsPanoMode.Value);
             bool ready = home && socialAid > 0 && !writingHeart && !readingHeart;
             favorite.interactable = ready;
@@ -169,7 +207,11 @@ namespace ABPlayer
             if (action == BilibiliHeartPress.Choice.Cancel) return;
             bool triple = action == BilibiliHeartPress.Choice.Triple;
             if (!triple && accountFavorite.Folder == 0) { ReadHeart(version, true); return; }
+            SubmitHeart(version, triple);
+        }
 
+        void SubmitHeart(int version, bool triple, Action<string, bool> result = null)
+        {
             writingHeart = true;
             RefreshBiliHeart();
             Feedback(triple ? "正在提交三连…" : "正在同步 B站收藏…", 3f);
@@ -180,7 +222,8 @@ namespace ABPlayer
                 if (home && mid == Bili.Mid && auth == Bili.AuthVersion) home.InvalidateAccountFavorites();
                 if (!SocialCurrent(version)) return;
                 writingHeart = false;
-                Feedback(message, 3.5f);
+                if (result == null) Feedback(message, 3.5f);
+                else result(message, confirmed);
                 if (!confirmed || triple)
                 {
                     ReadHeart(version, false);

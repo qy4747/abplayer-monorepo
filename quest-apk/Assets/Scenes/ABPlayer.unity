@@ -763,7 +763,7 @@ MonoBehaviour:
   _data: {fileID: 0}
   _selector: {fileID: 286498417}
   _rayOrigin: {fileID: 600272304}
-  _maxRayLength: 100
+  _maxRayLength: 1000
   _equalDistanceThreshold: 0.001
 --- !u!114 &40431052
 MonoBehaviour:
@@ -10879,7 +10879,7 @@ MonoBehaviour:
   _data: {fileID: 0}
   _selector: {fileID: 946331335}
   _rayOrigin: {fileID: 722694973}
-  _maxRayLength: 100
+  _maxRayLength: 1000
   _equalDistanceThreshold: 0.001
 --- !u!114 &659881611
 MonoBehaviour:

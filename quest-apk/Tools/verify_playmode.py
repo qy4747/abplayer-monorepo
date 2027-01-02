@@ -82,6 +82,8 @@ def make_media(root, run=None, preset=None, cover_pattern="lines"):
                         "-g", "30", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(root / (letter + ".mp4"))], check=True)
         subprocess.run([ffmpeg, "-v", "error", "-y", "-ss", "0.5", "-i", str(root / (letter + ".mp4")),
                         "-vf", "crop=iw/2:ih:0:0,scale=320:180", "-frames:v", "1", str(root / (letter + ".jpg"))], check=True)
+    subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(root / "a.mp4"), "-vn", "-ac", "6",
+                    "-c:a", "aac", "-movflags", "+faststart", str(root / "surround.mp4")], check=True)
     if preset == "wave2-long":
         for name in ("a", "mono"):
             subprocess.run([ffmpeg, "-v", "error", "-y", "-stream_loop", "17", "-i", str(root / (name + ".mp4")),
@@ -275,7 +277,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            if self.path in ("/x/v3/fav/resource/deal", "/x/web-interface/archive/like/triple", "/x/v2/reply/add"):
+            if self.path in ("/x/v3/fav/resource/deal", "/x/web-interface/archive/like/triple", "/x/web-interface/archive/like", "/x/v2/reply/add"):
                 form = parse_qs(body.decode("utf-8"))
                 if form.get("csrf") != ["fixture_csrf"] or "bili_jct=fixture_csrf" not in self.headers.get("Cookie", ""):
                     return self.json({"code": -111})
@@ -287,6 +289,11 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     if form.get(field) != ["101"] or len(form) != 4:
                         return self.json({"code": -400})
                     counts[key] = int(field == "add_media_ids")
+                    return self.json({"code": 0})
+                if self.path.endswith("/like"):
+                    if not form.get("aid") or form.get("like") != ["1"] or len(form) != 3:
+                        return self.json({"code": -400})
+                    counts["like:" + form["aid"][0]] += 1
                     return self.json({"code": 0})
                 if self.path.endswith("/triple"):
                     counts["triple"] += 1
@@ -763,7 +770,11 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     return self.send_error(401)
                 thumb = query.get("thumb") == ["true"]
                 counts["photoThumb" if thumb else "photoStereo" if stereo else "photoMono"] += 1
-                if stereo and (set(query) != {"library"} or photo[2] == "1" and counts["photoStereo"] != 1):
+                expected = {"library", "thumb" if thumb else "max_edge"}
+                if set(query) != expected or (not thumb and query.get("max_edge") != ["4096" if stereo else "8192"]):
+                    counts["wrongPhotoSize"] += 1
+                    return self.send_error(400)
+                if stereo and (thumb or photo[2] == "1" and counts["photoStereo"] != 1):
                     return self.send_error(400)
                 if stereo and photo[2] == "2":
                     counts["photoStereoBusy"] += 1
@@ -1077,6 +1088,12 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     counts["bili_wbi_signed"] += 1
                 counts["bili_rcmd"] += 1
                 return self.json({"code": 0, "data": {"item": bili_archive_rows()}})
+
+            if parsed.path == "/x/web-interface/archive/related":
+                if not query.get("aid", [""])[0].isdigit():
+                    return self.json({"code": -400})
+                rows = bili_archive_rows()
+                return self.json({"code": 0, "data": [rows[0], {}, rows[0]] + rows[1:]})
             if parsed.path == "/x/web-interface/popular":
                 counts["bili_popular"] += 1
                 return self.json({"code": 0, "data": {"list": bili_archive_rows(), "no_more": True}})
@@ -1159,8 +1176,21 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if parsed.path == "/x/player/pagelist":
+                counts["bili_pagelist"] += 1
+                if query.get("bvid") == ["BV1fav000101"]:
+                    return self.json({"code": -404, "message": "视频已失效"})
+                if query.get("bvid") == ["BV1fav000102"]:
+                    return self.json({"code": 0, "data": [
+                        {"page": p, "cid": 4000000000 + p, "part": f"曲目 {p}", "duration": 240}
+                        for p in range(1, 181)]})
+                return self.send_error(503)
             if parsed.path == "/x/web-interface/view":
                 counts["bili_view"] += 1
+                if query.get("bvid") == ["BV1fav000100"]:
+                    counts["bili_fav_retry"] += 1
+                    if counts["bili_fav_retry"] == 1:
+                        return self.send_error(503)
                 bvid = query.get("bvid", ["BV1p1a1n0001"])[0]
                 name = bvid_to_name.get(bvid, "plain")
                 idx = bili_names.index(name) if name in bili_names else 0
@@ -1271,8 +1301,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                             {"id": 64, "width": 1280, "height": 720, "frameRate": "30", "bandwidth": 2500000, "codecid": 7, "codecs": "avc1.64001f", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/64.mp4"},
                         ],
                         "audio": [
-                            # Surround and an unspecified AAC both have higher bitrates.
-                            # Prefer the explicit stereo stream for the headset spatial mix.
+                            # Multichannel AAC wins. Explicit stereo outranks unspecified as fallback.
                             {"id": 30281, "bandwidth": 512000, "channel_count": 6, "codecs": "mp4a.40.2", "baseUrl": f"{origin}/media/surround.mp4"},
                             {"id": 30282, "bandwidth": 256000, "codecs": "mp4a.40.2", "baseUrl": f"{origin}/media/unspecified.mp4"},
                             {"id": 30280, "bandwidth": 192000, "channelCount": 2, "codecid": 0, "codecs": "mp4a.40.2", "mimeType": "audio/mp4", "baseUrl": f"{origin}/media/a.mp4"},
@@ -1496,7 +1525,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                         return self.json({"code": 0, "data": {
                             "count": 2,
                             "has_more": True,
-                            "list": [{"id": 952700101, "title": "默认收藏夹", "media_count": 1}],
+                            "list": [{"id": 952700101, "title": "默认收藏夹", "media_count": 201}],
                         }})
                     return self.json({"code": 0, "data": {
                         "count": 2,
@@ -1506,7 +1535,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 return self.json({"code": 0, "data": {
                     "count": 2,
                     "list": [
-                        {"id": 952700101, "title": "默认收藏夹", "media_count": 1},
+                        {"id": 952700101, "title": "默认收藏夹", "media_count": 201},
                         {"id": 952700102, "title": "VR精选", "media_count": 3},
                     ],
                 }})
@@ -1516,6 +1545,12 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 if query.get("order") != ["mtime"] or query.get("platform") != ["web"]:
                     return self.send_error(400, "Missing PiliPlus fav resource params")
                 counts["bili_fav_resources"] += 1
+                if query.get("media_id") == ["952700101"]:
+                    start = (int(query["pn"][0]) - 1) * 20
+                    part_counts = {100: 2, 101: 2, 102: 180}
+                    rows = [{"bvid": f"BV1fav{i:06d}", "title": f"收藏 {i}", "page": part_counts.get(i, 1)}
+                            for i in range(start, min(start + 20, 201))]
+                    return self.json({"code": 0, "data": {"has_more": start + 20 < 201, "medias": rows}})
                 origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
                 if query.get("media_id") == ["952700102"] and query.get("pn") == ["1"]:
                     return self.json({"code": 0, "data": {"has_more": True, "medias": [
@@ -1714,7 +1749,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 self.end_headers()
                 if self.command != "HEAD": self.wfile.write(data)
                 return
-            match = re.fullmatch(r"/(?:media|event)/(a\.m3u8|a\.jpg|[ab]\.mp4|segment-[0-9]+\.ts)", parsed.path)
+            match = re.fullmatch(r"/(?:media|event)/(a\.m3u8|a\.jpg|[ab]\.mp4|surround\.mp4|segment-[0-9]+\.ts)", parsed.path)
             if preset == "wave2-seek" and parsed.path.startswith("/api/spatial/media/seek/realtime/"):
                 if role != "spatial" or self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
                     return self.send_error(401)
@@ -1840,7 +1875,7 @@ def main():
     parser.add_argument("--unity", required=True, type=Path)
     parser.add_argument("--scratch", required=True, type=Path, help="dedicated disposable directory for media and logs")
     parser.add_argument("--suite", choices=("all", "catalog", "appearance", "lounge"), default="all")
-    parser.add_argument("--xr", choices=["stage3", "tour", "left", "hand", "motion", "presentation", "relight", "formats", "avm-only", "blocked-ray", "panel-sweep", "player-contract", "ui-audit", "guided-audit"])
+    parser.add_argument("--xr", choices=["stage3", "tour", "left", "hand", "ear-rest", "motion", "presentation", "relight", "formats", "avm-only", "blocked-ray", "panel-sweep", "player-contract", "ui-audit", "guided-audit"])
     args = parser.parse_args()
     project = Path(__file__).resolve().parents[1]
     root = args.scratch.resolve()
@@ -1893,7 +1928,7 @@ def main():
         print(result["preset"], result["stage"], result["error"], str(result_path), flush=True)
         if args.xr == "blocked-ray":
             return 0 if code and not result["passed"] and result["stage"] == "open-discovery-hover" else 1
-        fetched = args.xr == "motion" or (counts[".m3u8"] and counts[".ts"])
+        fetched = args.xr in ("motion", "ear-rest") or (counts[".m3u8"] and counts[".ts"])
         if args.xr == "avm-only": fetched = counts["avmCatalogs"] > 0 and counts["avmTickets"] == 0
         if args.xr == "panel-sweep": fetched = counts[".png"] >= 12 and counts["avmTickets"] == 0
         if args.xr == "player-contract":
@@ -1924,6 +1959,7 @@ def main():
               "bili_uploader_card", "bili_uploader_arc", "bili_uploader_order_pubdate", "bili_uploader_order_click", "bili_uploader_order_stow",
               "partition", "rotationClean")) and counts["queuePosts"] == 1 and counts["lock"] == counts["unlock"] == 0 and counts["bili_playurl_try_look_violation"] == 0 and counts["bili_dup_cookie"] == 0 and counts["bili_token_cookie_leak"] == 0 and counts["bili_fav_list"] >= 2
         ok = ok and not counts["separateMetrics"] and not counts["extraFocus"] and not counts["pcFolderLeak"] and counts["realtimeFocus"] == 2
+        ok = ok and not counts["wrongPhotoSize"]
         ok = ok and counts["photoStereo"] - counts["photoStereoBusy"] == 2 and counts["photoStereoBusy"] == 31
         result["loopbackRequests"] = dict(counts)
         result["passed"] = bool(result["passed"] and ok)

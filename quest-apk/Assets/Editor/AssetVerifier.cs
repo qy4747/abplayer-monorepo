@@ -139,6 +139,7 @@ internal static class AssetVerifier
         }
         CheckArt();
         CheckFonts();
+        ABPlayer.Editor.UiCheck.Run();
         CheckResourceKeys();
         foreach (string p in paths.Where(p => p.EndsWith(".asset") || p.EndsWith(".mat")))
             foreach (var asset in AssetDatabase.LoadAllAssetsAtPath(p))

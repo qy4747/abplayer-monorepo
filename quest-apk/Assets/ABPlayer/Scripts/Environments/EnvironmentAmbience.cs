@@ -12,6 +12,7 @@ namespace ABPlayer
 
         AudioSource source;
         AudioClip current;
+        AudioClip warnedSyncClip;
         float envelope;
         float lastVolume;
         float lastGain = -1f;
@@ -37,7 +38,16 @@ namespace ABPlayer
             if (!current)
             {
                 current = requested;
-                if (current.loadState == AudioDataLoadState.Unloaded) current.LoadAudioData();
+                if (current.loadState == AudioDataLoadState.Unloaded)
+                {
+                    if (!current.loadInBackground && current.loadType == AudioClipLoadType.DecompressOnLoad &&
+                        current != warnedSyncClip)
+                    {
+                        warnedSyncClip = current;
+                        Debug.LogWarning($"[ABPlayerEnv] Ambience '{current.name}' ({current.length:F1}s) uses synchronous DecompressOnLoad; re-export with CompressedInMemory + loadInBackground to avoid main-thread stalls.");
+                    }
+                    current.LoadAudioData();
+                }
             }
             if (envelope == 0f)
             {
@@ -52,7 +62,11 @@ namespace ABPlayer
                     source.bypassReverbZones = true;
                 }
                 source.volume = 0f;
-                if (source.clip == current) source.UnPause();
+                if (source.clip == current)
+                {
+                    source.UnPause();
+                    if (!source.isPlaying) source.Play();
+                }
                 else
                 {
                     source.clip = current;
@@ -70,6 +84,20 @@ namespace ABPlayer
             lastGain = listeningGain;
             // A squared ramp drops 12 dB in the first half of the duck.
             source.volume = Mathf.Clamp01(listeningGain * volume * level * level);
+        }
+
+        // Pause silently without unloading decoded PCM when the headset sleeps or volume is muted,
+        // so wake/resume does not force a repeat main-thread decode on legacy DecompressOnLoad clips.
+        internal void Suspend(AudioClip keep = null)
+        {
+            if (!current) return;
+            if (current != keep) { Stop(); return; }
+            if (source)
+            {
+                source.Pause();
+                source.volume = 0f;
+            }
+            envelope = 0f;
         }
 
         internal void Stop()

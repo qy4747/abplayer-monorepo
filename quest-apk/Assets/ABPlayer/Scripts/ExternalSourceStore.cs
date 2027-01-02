@@ -48,6 +48,9 @@ namespace ABPlayer
         const string EndpointOrderPrefsKey = "ABPlayer.ExternalSource.Order.v1";
         const string ActiveModePrefsKey = "ABPlayer.ExternalSource.ActiveModeByEndpoint.v1";
         const string ModeOrderPrefsKey = "ABPlayer.ExternalSource.ModeOrderByEndpoint.v1";
+        const string HiddenModesPrefsKey = "ABPlayer.ExternalSource.HiddenModesByEndpoint.v1";
+        const string ScopedOrderPrefsKey = "ABPlayer.ExternalSource.ScopedOrder.v1";
+        const string ScopedSelectionPrefsKey = "ABPlayer.ExternalSource.ScopedSelection.v1";
         const string PreviewCredentialKey = "fixture.ext.credential";
 
         readonly Dictionary<string, string> preview;
@@ -239,6 +242,149 @@ namespace ABPlayer
                     arr.Add(orderedIds[i]);
             map[endpointId] = arr;
             SetPref(ModeOrderPrefsKey, map.ToString(Formatting.None));
+            FlushPrefs();
+        }
+
+        internal void SaveExplicitModeOrder(string endpointId, IReadOnlyList<ExternalModeInfo> modes)
+        {
+            if (string.IsNullOrEmpty(endpointId) || modes == null || modes.Count == 0) return;
+            var ids = new List<string>(modes.Count);
+            for (int i = 0; i < modes.Count; i++)
+                if (modes[i] != null && !string.IsNullOrEmpty(modes[i].Id) && !ids.Contains(modes[i].Id))
+                    ids.Add(modes[i].Id);
+            SaveModeOrder(endpointId, ids);
+        }
+
+        public bool HasHiddenModes(string endpointId) => GetHiddenModes(endpointId).Count > 0;
+
+        public HashSet<string> GetHiddenModes(string endpointId)
+        {
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            if (string.IsNullOrEmpty(endpointId)) return set;
+            var map = ReadPrefObject(HiddenModesPrefsKey);
+            if (map[endpointId] is JArray arr)
+            {
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    string id = ((string)arr[i] ?? "").Trim();
+                    if (id.Length > 0) set.Add(id);
+                }
+            }
+            return set;
+        }
+
+        public bool SetModeHidden(string endpointId, string modeId, bool hidden)
+        {
+            if (string.IsNullOrEmpty(endpointId) || string.IsNullOrEmpty(modeId)) return false;
+            var set = GetHiddenModes(endpointId);
+            bool changed = hidden ? set.Add(modeId) : set.Remove(modeId);
+            if (!changed) return false;
+            var map = ReadPrefObject(HiddenModesPrefsKey);
+            if (set.Count == 0) map.Remove(endpointId);
+            else
+            {
+                var arr = new JArray();
+                foreach (var id in set) arr.Add(id);
+                map[endpointId] = arr;
+            }
+            SetPref(HiddenModesPrefsKey, map.ToString(Formatting.None));
+            FlushPrefs();
+            return true;
+        }
+
+        public void ClearHiddenModes(string endpointId)
+        {
+            if (string.IsNullOrEmpty(endpointId)) return;
+            var map = ReadPrefObject(HiddenModesPrefsKey);
+            if (!map.Remove(endpointId)) return;
+            SetPref(HiddenModesPrefsKey, map.ToString(Formatting.None));
+            FlushPrefs();
+        }
+
+        public bool HasSavedScopedOrder(string scopeKey)
+        {
+            if (string.IsNullOrEmpty(scopeKey)) return false;
+            var map = ReadPrefObject(ScopedOrderPrefsKey);
+            return map[scopeKey] is JArray arr && arr.Count > 0;
+        }
+
+        public List<string> GetSavedScopedOrder(string scopeKey)
+        {
+            var list = new List<string>();
+            if (string.IsNullOrEmpty(scopeKey)) return list;
+            var map = ReadPrefObject(ScopedOrderPrefsKey);
+            if (map[scopeKey] is JArray arr)
+            {
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    string id = ((string)arr[i] ?? "").Trim();
+                    if (id.Length > 0 && !list.Contains(id)) list.Add(id);
+                }
+            }
+            return list;
+        }
+
+        public List<string> OrderScopedIds(string scopeKey, IReadOnlyList<string> currentIds)
+        {
+            if (currentIds == null || currentIds.Count == 0) return new List<string>();
+            if (string.IsNullOrEmpty(scopeKey)) return ExternalSourceRules.ApplySavedOrder(currentIds, null);
+            return ExternalSourceRules.ApplySavedOrder(currentIds, GetSavedScopedOrder(scopeKey));
+        }
+
+        public bool MoveScopedId(string scopeKey, IReadOnlyList<string> currentIds, string targetId, int targetIndex, out List<string> reordered)
+        {
+            reordered = OrderScopedIds(scopeKey, currentIds);
+            if (string.IsNullOrEmpty(scopeKey) || reordered.Count <= 1 || string.IsNullOrEmpty(targetId))
+                return false;
+            var next = ExternalSourceRules.ReorderId(reordered, targetId, targetIndex);
+            bool changed = next.Count == reordered.Count;
+            if (changed)
+            {
+                changed = false;
+                for (int i = 0; i < next.Count; i++)
+                {
+                    if (!string.Equals(next[i], reordered[i], StringComparison.Ordinal))
+                    {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (!changed) return false;
+            reordered = next;
+            var map = ReadPrefObject(ScopedOrderPrefsKey);
+            var arr = new JArray();
+            for (int i = 0; i < next.Count; i++)
+                if (!string.IsNullOrEmpty(next[i])) arr.Add(next[i]);
+            map[scopeKey] = arr;
+            SetPref(ScopedOrderPrefsKey, map.ToString(Formatting.None));
+            FlushPrefs();
+            return true;
+        }
+
+        public void ClearScopedOrder(string scopeKey)
+        {
+            if (string.IsNullOrEmpty(scopeKey)) return;
+            var map = ReadPrefObject(ScopedOrderPrefsKey);
+            if (!map.Remove(scopeKey)) return;
+            SetPref(ScopedOrderPrefsKey, map.ToString(Formatting.None));
+            FlushPrefs();
+        }
+
+        public string GetSavedScopedSelection(string scopeKey)
+        {
+            if (string.IsNullOrEmpty(scopeKey)) return "";
+            var map = ReadPrefObject(ScopedSelectionPrefsKey);
+            return ((string)map[scopeKey] ?? "").Trim();
+        }
+
+        public void SetSavedScopedSelection(string scopeKey, string selectedId)
+        {
+            if (string.IsNullOrEmpty(scopeKey) || string.IsNullOrEmpty(selectedId)) return;
+            var map = ReadPrefObject(ScopedSelectionPrefsKey);
+            if (string.Equals((string)map[scopeKey], selectedId, StringComparison.Ordinal)) return;
+            map[scopeKey] = selectedId;
+            SetPref(ScopedSelectionPrefsKey, map.ToString(Formatting.None));
             FlushPrefs();
         }
 

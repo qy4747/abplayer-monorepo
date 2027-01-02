@@ -11,6 +11,7 @@ namespace ABPlayer
 {
     public sealed partial class CatalogHomeView
     {
+        readonly List<ExternalModeInfo> extAllModes = new();
         readonly List<ExternalModeInfo> extModes = new();
         readonly List<ExternalChannelTab> extChannels = new();
         string extModeId = "";
@@ -27,6 +28,8 @@ namespace ABPlayer
         readonly List<CatalogMedia> extAuthorReturnItems = new();
         bool extModesLoaded;
         bool extChannelsLoaded;
+        bool extFavMode;
+        bool extFavBindingActiveLocal;
         int extEndpointVersion = -1;
         bool extPendingAuthRefresh;
         Coroutine extQrCoroutine;
@@ -39,12 +42,13 @@ namespace ABPlayer
         int ShortColumns => shortColumns ??= !Network.ExternalSources.IsPreview &&
             PlayerPrefs.GetInt(ShortColumnsKey, 2) == 5 ? 5 : 2;
 
-        bool IsShortFeed => InExternalSource && string.IsNullOrEmpty(State.Search) && extAuthorChannel.Length == 0 &&
+        bool IsShortFeed => InExternalSource && !extFavMode && string.IsNullOrEmpty(State.Search) && extAuthorChannel.Length == 0 &&
             string.Equals(CurrentExternalChannel()?.Kind, "short_feed", StringComparison.OrdinalIgnoreCase);
         bool IsDoubleColumnFeed => IsShortFeed && ShortColumns == 2;
 
         public bool InExternalSource => Source == ExternalSourceRules.SourceId && !InTasks;
-        public bool InExternalAuthorSpace => InExternalSource && extAuthorChannel.Length > 0;
+        public bool InExternalFavorites => InExternalSource && extFavMode;
+        public bool InExternalAuthorSpace => InExternalSource && !extFavMode && extAuthorChannel.Length > 0;
         public string ActiveExternalAuthorChannel => InExternalAuthorSpace ? extAuthorChannel : "";
 
         public bool IsExternalPortraitGrid
@@ -52,23 +56,30 @@ namespace ABPlayer
             get
             {
                 if (!InExternalSource) return false;
-                var mode = CurrentExternalMode();
-                if (mode != null && (mode.IsVertical || mode.HasCapability("short_drama")))
-                    return true;
-                var ch = CurrentExternalChannel();
-                if (ch != null && string.Equals(ch.Kind, "short_feed", StringComparison.OrdinalIgnoreCase))
-                    return true;
+                if (!extFavMode)
+                {
+                    var mode = CurrentExternalMode();
+                    if (mode != null && (mode.IsVertical || mode.HasCapability("short_drama")))
+                        return true;
+                    var ch = CurrentExternalChannel();
+                    if (ch != null && string.Equals(ch.Kind, "short_feed", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
                 if (State?.Items != null && State.Items.Count > 0)
                 {
                     int sample = Mathf.Min(6, State.Items.Count);
                     int portrait = 0;
                     for (int i = 0; i < sample; i++)
                     {
-                        var meta = Network?.ExternalClient?.GetMeta(State.Items[i]);
-                        if (meta != null && ExternalSourceRules.IsPortraitAspect(meta.Aspect, meta.IsVertical))
+                        var item = State.Items[i];
+                        var meta = Network?.ExternalClient?.GetMeta(item);
+                        bool itemPortrait = meta != null
+                            ? ExternalSourceRules.IsPortraitAspect(meta.Aspect, meta.IsVertical)
+                            : (item != null && item.ExternalCoverAspect > 0f && item.ExternalCoverAspect < 0.95f);
+                        if (itemPortrait)
                             portrait++;
                     }
-                    return portrait * 2 >= sample;
+                    return portrait * 2 > sample;
                 }
                 return false;
             }
@@ -86,7 +97,69 @@ namespace ABPlayer
             if (string.IsNullOrEmpty(modeId)) return CurrentExternalMode();
             for (int i = 0; i < extModes.Count; i++)
                 if (extModes[i].Id == modeId) return extModes[i];
+            for (int i = 0; i < extAllModes.Count; i++)
+                if (extAllModes[i].Id == modeId) return extAllModes[i];
             return null;
+        }
+
+        void SyncVisibleExternalModes(string epId)
+        {
+            extModes.Clear();
+            if (extAllModes.Count == 0) return;
+            var hidden = Network?.ExternalSources?.GetHiddenModes(epId);
+            var visibleIds = ExternalSourceRules.FilterVisibleIds(
+                extAllModes.Select(m => m.Id).ToList(),
+                hidden);
+            var byId = new Dictionary<string, ExternalModeInfo>(extAllModes.Count, StringComparer.Ordinal);
+            for (int i = 0; i < extAllModes.Count; i++)
+            {
+                var m = extAllModes[i];
+                if (m != null && !string.IsNullOrEmpty(m.Id) && !byId.ContainsKey(m.Id))
+                    byId[m.Id] = m;
+            }
+            for (int i = 0; i < visibleIds.Count; i++)
+                if (byId.TryGetValue(visibleIds[i], out var item))
+                    extModes.Add(item);
+        }
+
+        static string ExternalSiteScopeKey(string epId, string modeId) =>
+            string.IsNullOrEmpty(epId) || string.IsNullOrEmpty(modeId) ? "" : $"{epId}::site:{modeId}";
+
+        void ApplyExternalSiteOrder(string epId, string modeId, ExternalFilterGroup siteGroup)
+        {
+            if (siteGroup == null || siteGroup.Options.Count <= 1) return;
+            string scope = ExternalSiteScopeKey(epId, modeId);
+            if (string.IsNullOrEmpty(scope)) return;
+            var currentIds = siteGroup.Options.Select(o => o.id).ToList();
+            var orderedIds = Network.ExternalSources.OrderScopedIds(scope, currentIds);
+            var byId = new Dictionary<string, (string id, string label)>(siteGroup.Options.Count, StringComparer.Ordinal);
+            for (int i = 0; i < siteGroup.Options.Count; i++)
+            {
+                var opt = siteGroup.Options[i];
+                if (!byId.ContainsKey(opt.id)) byId[opt.id] = opt;
+            }
+            siteGroup.Options.Clear();
+            for (int i = 0; i < orderedIds.Count; i++)
+                if (byId.TryGetValue(orderedIds[i], out var opt))
+                    siteGroup.Options.Add(opt);
+        }
+
+        ExternalFilterGroup CurrentExternalSiteFilterGroup()
+        {
+            for (int i = 0; i < extFilters.Count; i++)
+                if (string.Equals(extFilters[i].Key, "site", StringComparison.OrdinalIgnoreCase) &&
+                    extFilters[i].Options.Count > 0)
+                    return extFilters[i];
+            return null;
+        }
+
+        bool HasRow3ExternalFilters()
+        {
+            for (int i = 0; i < extFilters.Count; i++)
+                if (!string.Equals(extFilters[i].Key, "site", StringComparison.OrdinalIgnoreCase) &&
+                    extFilters[i].Options.Count > 0)
+                    return true;
+            return false;
         }
 
         string ResolveExternalModeId(CatalogMedia media)
@@ -143,7 +216,8 @@ namespace ABPlayer
                 ? (!string.IsNullOrEmpty(media.Cover) ? media.Cover : (media.Avatar ?? ""))
                 : (media.Avatar ?? "");
 
-            bool enteringFromBrowse = !InExternalAuthorSpace && Source == ExternalSourceRules.SourceId && !InTasks;
+            bool enteringFromBrowse = !InExternalAuthorSpace && !extFavMode && Source == ExternalSourceRules.SourceId && !InTasks;
+            extFavMode = false;
             if (enteringFromBrowse && State != null)
             {
                 extAuthorReturnEndpointVersion = Network.ExternalSources.StateVersion;
@@ -231,7 +305,8 @@ namespace ABPlayer
             if (!store.HasAnyEndpoint && Source == ExternalSourceRules.SourceId)
             {
                 ClosePopup();
-                Source = "bilibili";
+                var vis = Repository.Capabilities.VisibleRailRoutes(false);
+                Source = CatalogRailRules.ResolveFallbackContentRoute(vis);
                 EnsureState();
                 rail?.Refresh();
                 if (visible) Show();
@@ -251,6 +326,7 @@ namespace ABPlayer
             ResetExternalFilters();
             StopExternalQrLogin();
             extDetailRequestVersion++;
+            extAllModes.Clear();
             extModes.Clear();
             extChannels.Clear();
             extModeId = "";
@@ -350,6 +426,15 @@ namespace ABPlayer
         void SelectExternalFilter(string key, string id)
         {
             ClosePopup();
+            if (string.Equals(key, "site", StringComparison.OrdinalIgnoreCase))
+            {
+                string epId = Network?.ExternalSources?.ActiveEndpoint?.Id ?? "";
+                string scope = ExternalSiteScopeKey(epId, extModeId);
+                if (!string.IsNullOrEmpty(scope))
+                    Network.ExternalSources.SetSavedScopedSelection(scope, id);
+                // Switching TVBox sub-site invalidates site-specific category/folder selections.
+                extSelections.Clear();
+            }
             extSelections[key] = id;
             State.Invalidate();
             Show();
@@ -357,35 +442,92 @@ namespace ABPlayer
 
         void BuildExternalFilters(float y, float height, float right)
         {
+            ExternalSourceRules.SplitFilterHierarchy(
+                extFilters.Where(g => g.Options.Count > 0).Select(g => g.Key).ToList(),
+                out _,
+                out string primaryKey,
+                out var secondaryKeys);
+
             float x = Style.inset;
-            foreach (var group in extFilters)
+            ExternalFilterGroup primaryGroup = !string.IsNullOrEmpty(primaryKey)
+                ? extFilters.Find(g => g.Key == primaryKey)
+                : null;
+            var secondaryGroups = new List<ExternalFilterGroup>(secondaryKeys.Count);
+            for (int i = 0; i < secondaryKeys.Count; i++)
             {
-                string selected = extSelections.TryGetValue(group.Key, out string value) ? value : group.Options[0].id;
-                var options = group.Options;
+                var sg = extFilters.Find(g => g.Key == secondaryKeys[i]);
+                if (sg != null && sg.Options.Count > 0) secondaryGroups.Add(sg);
+            }
+
+            // Render secondary filters anchored on the right of Row 3 so primary category pills expand cleanly on the left.
+            float secRight = right;
+            const int maxInlineSecondary = 3;
+            int secCount = Mathf.Min(maxInlineSecondary, secondaryGroups.Count);
+            for (int i = secCount - 1; i >= 0; i--)
+            {
+                var sg = secondaryGroups[i];
+                string sel = extSelections.TryGetValue(sg.Key, out string v) && sg.Options.Exists(o => o.id == v)
+                    ? v : sg.Options[0].id;
+                string activeLabel = sg.Options.Find(o => o.id == sel).label ?? sg.Label ?? sg.Key;
+                bool isDefault = sel == sg.Options[0].id;
+                string btnText = isDefault && !string.IsNullOrEmpty(sg.Label) ? $"{sg.Label}·{activeLabel}" : activeLabel;
+                float bw = Mathf.Clamp(btnText.Length * Style.labelSize * 0.9f + 42f, 108f, 176f);
+                if (secRight - bw < Style.inset + 320f) break;
+                var sgCaptured = sg;
+                string selCaptured = sel;
+                var filterBtn = At(header, btnText, () => Choose(sgCaptured.Label ?? sgCaptured.Key, sgCaptured.Options.ToArray(), selCaptured,
+                    id => SelectExternalFilter(sgCaptured.Key, id)), secRight - bw, y, bw, height, !isDefault);
+                if (Style.dropdownChevron) AddDropdownChevron(filterBtn, bw);
+                secRight -= bw + 12f;
+            }
+
+            float primaryRight = secRight;
+            if (primaryGroup != null && primaryGroup.Options.Count > 0)
+            {
+                string selected = extSelections.TryGetValue(primaryGroup.Key, out string value) &&
+                                  primaryGroup.Options.Exists(o => o.id == value)
+                    ? value : primaryGroup.Options[0].id;
+                var options = primaryGroup.Options;
+                if (CurrentExternalChannel()?.Kind == "mine")
+                    options = options.OrderBy(o => o.id == "likes" ? 0 : o.id == "collect" ? 1 : 2).ToList();
                 bool selectedVisible = false;
-                if (extFilters.Count == 1)
+                int shown = 0;
+                foreach (var option in options)
                 {
-                    // Keep the provider's default selection even when promoting personal video tabs.
-                    if (CurrentExternalChannel()?.Kind == "mine")
-                        options = options.OrderBy(o => o.id == "likes" ? 0 : o.id == "collect" ? 1 : 2).ToList();
-                    int shown = 0;
-                    foreach (var option in options)
-                    {
-                        float width = Mathf.Clamp(option.label.Length * Style.labelSize + 36f, 90f, 208f);
-                        if (x + width + (shown + 1 < options.Count ? 180f : 0f) > right) break;
-                        At(header, option.label, () => SelectExternalFilter(group.Key, option.id),
-                            x, y, width, height, selected == option.id);
-                        selectedVisible |= selected == option.id;
-                        x += width + 12f;
-                        shown++;
-                    }
-                    if (shown == options.Count) return;
+                    float width = Mathf.Clamp(option.label.Length * Style.labelSize + 34f, 88f, 204f);
+                    bool needMoreReserve = shown + 1 < options.Count;
+                    if (x + width + (needMoreReserve ? 120f : 0f) > primaryRight) break;
+                    string optId = option.id;
+                    At(header, option.label, () => SelectExternalFilter(primaryGroup.Key, optId),
+                        x, y, width, height, selected == optId);
+                    selectedVisible |= selected == optId;
+                    x += width + 12f;
+                    shown++;
                 }
-                string label = selectedVisible ? "更多" : options.Find(o => o.id == selected).label ?? group.Label ?? group.Key;
-                float w = Mathf.Min(168f, right - x);
+                if (shown < options.Count)
+                {
+                    string moreLbl = selectedVisible ? "更多" : (options.Find(o => o.id == selected).label ?? primaryGroup.Label ?? "分类");
+                    float w = Mathf.Clamp(moreLbl.Length * Style.labelSize + 44f, 102f, Mathf.Max(102f, primaryRight - x));
+                    if (w >= 72f && x + w <= primaryRight + 4f)
+                    {
+                        var moreBtn = At(header, moreLbl, () => Choose(primaryGroup.Label ?? primaryGroup.Key, options.ToArray(), selected,
+                            id => SelectExternalFilter(primaryGroup.Key, id)), x, y, w, height, !selectedVisible);
+                        if (Style.dropdownChevron) AddDropdownChevron(moreBtn, w);
+                    }
+                }
+                return;
+            }
+
+            // Fallback when all non-site groups are secondary dropdowns without a primary category key.
+            for (int i = secCount; i < secondaryGroups.Count; i++)
+            {
+                var group = secondaryGroups[i];
+                string selected = extSelections.TryGetValue(group.Key, out string value) ? value : group.Options[0].id;
+                string label = group.Options.Find(o => o.id == selected).label ?? group.Label ?? group.Key;
+                float w = Mathf.Min(168f, primaryRight - x);
                 if (w < 64f) break;
-                var filterBtn = At(header, label, () => Choose(group.Label ?? group.Key, options.ToArray(), selected,
-                    id => SelectExternalFilter(group.Key, id)), x, y, w, height, extFilters.Count == 1 && !selectedVisible);
+                var filterBtn = At(header, label, () => Choose(group.Label ?? group.Key, group.Options.ToArray(), selected,
+                    id => SelectExternalFilter(group.Key, id)), x, y, w, height, selected != group.Options[0].id);
                 if (Style.dropdownChevron) AddDropdownChevron(filterBtn, w);
                 x += w + 12f;
             }
@@ -424,11 +566,127 @@ namespace ABPlayer
 
         string ExternalEmptyMessage()
         {
+            if (extFavMode)
+                return string.IsNullOrEmpty(State.Search)
+                    ? "暂无收藏的第三方源视频\n可在视频播放控制栏或选集弹窗中点击「收藏 / 机内收藏」添加"
+                    : "机内收藏中没有匹配的视频";
             if (extAuthorChannel.Length > 0) return "该作者暂无可见作品";
             foreach (var group in extFilters)
                 if (extSelections.TryGetValue(group.Key, out string id) && !string.IsNullOrEmpty(id))
                     return $"「{group.Options.Find(o => o.id == id).label}」暂无可见内容";
             return "没有匹配内容";
+        }
+
+        int CountExternalFavorites()
+        {
+            int count = 0;
+            foreach (var m in Repository.Favorites)
+                if (m != null && string.Equals(m.Source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase))
+                    count++;
+            return count;
+        }
+
+        List<CatalogMedia> CollectExternalFavorites(string searchQuery)
+        {
+            var raw = new List<CatalogMedia>();
+            foreach (var m in Repository.Favorites)
+            {
+                if (m == null || !string.Equals(m.Source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!ExternalSourceRules.MatchesVideoFavoriteSearch(
+                        m.Title, m.Author, m.ExternalRawAuthor, m.ExternalEndpointName, searchQuery))
+                    continue;
+                raw.Add(m);
+            }
+            return raw
+                .Select((item, idx) => (item, idx))
+                .OrderByDescending(x => x.item.FavoritedAtUtcMs)
+                .ThenBy(x => x.item.FavoritedAtUtcMs > 0L ? 0 : -x.idx)
+                .Select(x => x.item)
+                .ToList();
+        }
+
+        bool NeedsActiveLocalEndpointBindForFavorites(IReadOnlyList<CatalogMedia> items)
+        {
+            var activeEp = Network?.ExternalSources?.ActiveEndpoint;
+            if (activeEp == null || activeEp.Kind != ExternalEndpointKind.LocalBoundService || !string.IsNullOrEmpty(activeEp.Origin))
+                return false;
+            if (items == null) return false;
+            for (int i = 0; i < items.Count; i++)
+            {
+                var m = items[i];
+                if (m == null || !string.Equals(m.Source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (string.IsNullOrEmpty(m.ExternalEndpointId) || string.Equals(m.ExternalEndpointId, activeEp.Id, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+
+        internal void EnsureExternalFavoritesCoversReady()
+        {
+            if (extFavBindingActiveLocal || Network?.ExternalClient == null) return;
+            if (!NeedsActiveLocalEndpointBindForFavorites(State?.Items)) return;
+            extFavBindingActiveLocal = true;
+            StartCoroutine(BindActiveLocalForFavoriteCoversRoutine());
+        }
+
+        IEnumerator BindActiveLocalForFavoriteCoversRoutine()
+        {
+            try
+            {
+                yield return Network.ExternalClient.EnsureReady((_, _) => { });
+            }
+            finally
+            {
+                extFavBindingActiveLocal = false;
+            }
+            if (!visible) yield break;
+            if (Source == "bilibili" && State?.Tab == "favorites")
+            {
+                UpdateCached();
+                DrawGrid(false);
+            }
+            else if (InExternalFavorites)
+            {
+                SyncExternalFavoritesGridIfActive(redrawGrid: true, rebuildToolbar: false);
+            }
+        }
+
+        internal void SyncExternalFavoritesGridIfActive(bool redrawGrid, bool rebuildToolbar)
+        {
+            if (InExternalFavorites &&
+                states.TryGetValue(ExternalSourceRules.SourceId + "/" + ExternalSourceRules.SourceId, out var extState))
+            {
+                extState.Items.Clear();
+                extState.Items.AddRange(CollectExternalFavorites((extState.Search ?? "").Trim()));
+                extState.Next = "";
+                extState.Message = "";
+                extState.Loaded = true;
+                extState.Loading = false;
+                if (redrawGrid && visible && ReferenceEquals(State, extState))
+                {
+                    ConfigureBrowserCells();
+                    DrawGrid(false);
+                }
+            }
+            if (rebuildToolbar && visible && InExternalSource && header && !popover && !IsSearchEditing)
+            {
+                pendingToolbarRebuild = false;
+                Clear(header);
+                BuildToolbar();
+            }
+        }
+
+        void ToggleExternalFavoritesMode()
+        {
+            extFavMode = !extFavMode;
+            if (extFavMode)
+                ClearExternalAuthorState(clearReturnSnapshot: true);
+            State.Search = "";
+            State.Invalidate();
+            ConfigureBrowserCells();
+            Show();
         }
 
         void BuildExternalToolbar(float y, float height, float reserve)
@@ -437,15 +695,20 @@ namespace ABPlayer
             extAuthorHeaderTitle = null;
             var store = Network.ExternalSources;
             var ep = store.ActiveEndpoint;
+            if (DouyinLayout)
+            {
+                BuildDouyinToolbar();
+                return;
+            }
             float left = Style.inset;
             float right = Style.panel.x - Style.inset - reserve;
             float gap = 14f;
             float row2Y = 105f;
-            bool showFilters = extFilters.Count > 0 && extAuthorChannel.Length == 0 && string.IsNullOrEmpty(State.Search);
+            bool showFilters = !extFavMode && HasRow3ExternalFilters() && extAuthorChannel.Length == 0 && string.IsNullOrEmpty(State.Search);
             Presentation.SetHeaderHeight(Style.localHeader + (showFilters ? height + 14f : 0f));
             if (showFilters) BuildExternalFilters(row2Y + height + 14f, height, right);
 
-            // Row 1: Endpoint selector / badge + mode tabs + search box.
+            // Row 1: Endpoint selector / badge + mode tabs + on-device favorites shortcut + search box.
             string epLabel = ep != null ? ep.Name : ExternalSourceRules.DefaultDisplayName;
             bool multiEp = store.Endpoints.Count > 1;
             float epW = Mathf.Clamp(epLabel.Length * Style.labelSize * 0.9f + (multiEp ? 52f : 36f), 118f, 220f);
@@ -455,7 +718,7 @@ namespace ABPlayer
 
             float searchW = Mathf.Min(420f, Style.searchSize.x * 0.78f);
             float searchX = right - searchW;
-            search = Input(header, State.Search, "搜索当前第三方源", Style, OnSearchSubmitted);
+            search = Input(header, State.Search, extFavMode ? "搜索机内收藏视频" : "搜索当前第三方源", Style, OnSearchSubmitted);
             Box((RectTransform)search.transform, searchX, Style.toolbarCenterY - Style.searchSize.y * 0.5f, searchW, Style.searchSize.y);
             if (search.targetGraphic) search.targetGraphic.raycastPadding = new Vector4(0f, -6f, 0f, -6f);
             if (!string.IsNullOrEmpty(State.Search))
@@ -470,10 +733,17 @@ namespace ABPlayer
             }
             Presentation.SetCancelPosition((RectTransform)search.transform);
 
-            float modeRight = searchX - gap;
+            int extFavCount = CountExternalFavorites();
+            string extFavLabel = ComicFavoriteRules.FormatToolbarBadge(extFavCount);
+            float extFavW = Mathf.Clamp(extFavLabel.Length * Style.labelSize * 0.92f + 34f, 118f, 174f);
+            float extFavX = searchX - gap - extFavW;
+            At(header, extFavLabel, ToggleExternalFavoritesMode, extFavX, y, extFavW, height, extFavMode);
+
+            float modeRight = extFavX - gap;
             if (extModes.Count > 0)
             {
-                float actionReserve = extModes.Count > 1 ? 108f + gap : 0f;
+                bool canManageModes = extAllModes.Count > 1;
+                float actionReserve = canManageModes ? 108f + gap : 0f;
                 int shown = 0;
                 for (int i = 0; i < extModes.Count; i++)
                 {
@@ -482,14 +752,14 @@ namespace ABPlayer
                     float w = Mathf.Clamp(lbl.Length * Style.labelSize + 30f, 82f, 168f);
                     if (left + w + actionReserve > modeRight) break;
                     string captured = m.Id;
-                    At(header, lbl, () => SelectExternalMode(captured), left, y, w, height, captured == extModeId);
+                    At(header, lbl, () => SelectExternalMode(captured), left, y, w, height, !extFavMode && captured == extModeId);
                     left += w + gap;
                     shown++;
                 }
-                if (extModes.Count > 1)
+                if (canManageModes)
                 {
                     bool overflow = shown < extModes.Count;
-                    bool selectedHidden = overflow && extModes.FindIndex(m => m.Id == extModeId) >= shown;
+                    bool selectedHidden = !extFavMode && overflow && extModes.FindIndex(m => m.Id == extModeId) >= shown;
                     string actionLbl = overflow
                         ? (selectedHidden ? (CurrentExternalMode()?.DisplayName ?? "更多") : "更多")
                         : "排序";
@@ -498,17 +768,43 @@ namespace ABPlayer
                     modeBtn.name = overflow ? "更多来源模式" : "排序子源";
                 }
             }
-            else if (State.Loading)
+            else if (State.Loading && !extFavMode)
             {
                 var loadingTxt = PanelText(header, "ExtLoading", "正在读取模式列表…", Style.labelSize, Style.muted);
                 Box(loadingTxt.rectTransform, left, y, Mathf.Max(120f, modeRight - left), height);
             }
 
-            // Row 2: Channel tabs (or search indicator) + right-side login / refresh buttons.
+            // Row 2: Channel tabs (or favorites / search indicator) + right-side login / refresh buttons.
             float r2Right = right;
-            var extRefreshBtn = At(header, "刷新", () => RefreshExternal(forceMetadata: extAuthorChannel.Length == 0), r2Right - 96f, row2Y, 96f, height);
+            var extRefreshBtn = At(header, "刷新", () => RefreshExternal(forceMetadata: !extFavMode && extAuthorChannel.Length == 0), r2Right - 96f, row2Y, 96f, height);
             extRefreshBtn.name = "刷新";
             r2Right -= 108f;
+            if (CanShowDouyin)
+            {
+                At(header, "手机版", ToggleDouyinLayout, r2Right - 112f, row2Y, 112f, height);
+                r2Right -= 124f;
+            }
+
+            if (extFavMode)
+            {
+                float r2FavLeft = Style.inset;
+                if (!string.IsNullOrEmpty(State.Search))
+                {
+                    At(header, "← 清除搜索", () => { State.Search = ""; Reload(); }, r2FavLeft, row2Y, 146f, height, true);
+                    r2FavLeft += 160f;
+                    var favSearchTxt = PanelText(header, "ExtFavSearchLabel", $"搜索收藏：{State.Search}", Style.labelSize, Style.ink);
+                    Box(favSearchTxt.rectTransform, r2FavLeft, row2Y, Mathf.Max(100f, r2Right - r2FavLeft), height);
+                    return;
+                }
+                var favCaption = PanelText(
+                    header,
+                    "ExtFavCaption",
+                    $"机内收藏  ·  共 {extFavCount} 个第三方源视频（保存在头显本机，也可在「B站 → 我的 → 头显本地收藏」查看）",
+                    Style.labelSize,
+                    Style.muted);
+                Box(favCaption.rectTransform, r2FavLeft, row2Y, Mathf.Max(140f, r2Right - r2FavLeft), height);
+                return;
+            }
 
             var activeMode = CurrentExternalMode();
             bool canProviderAuth = CanUseProviderAuth(ep, activeMode);
@@ -516,10 +812,27 @@ namespace ABPlayer
                     activeMode.SignedIn, activeMode.NeedsLogin, activeMode.CanQr,
                     activeMode.HasCapability("qr_login"), canProviderAuth))
             {
-                string authLbl = activeMode.SignedIn ? "已登录" : (canProviderAuth ? "登录" : "扫码登录");
-                float authW = activeMode.SignedIn ? 106f : (canProviderAuth ? 96f : 124f);
+                string authLbl = ExternalSourceRules.ResolveModeActionLabel(activeMode.Id, activeMode.SignedIn, canProviderAuth);
+                float authW = Mathf.Clamp(authLbl.Length * Style.labelSize + 36f, 96f, 136f);
                 At(header, authLbl, () => OpenExternalAuthPopup(activeMode), r2Right - authW, row2Y, authW, height, activeMode.SignedIn);
                 r2Right -= authW + 12f;
+            }
+
+            var siteFilterGroup = string.IsNullOrEmpty(State.Search) && extAuthorChannel.Length == 0
+                ? CurrentExternalSiteFilterGroup()
+                : null;
+            if (siteFilterGroup != null)
+            {
+                string activeSiteId = extSelections.TryGetValue(siteFilterGroup.Key, out string sid) &&
+                                      siteFilterGroup.Options.Exists(o => o.id == sid)
+                    ? sid : siteFilterGroup.Options[0].id;
+                string activeSiteName = siteFilterGroup.Options.Find(o => o.id == activeSiteId).label ?? activeSiteId;
+                string siteCaption = $"站点：{activeSiteName}";
+                float siteW = Mathf.Clamp(siteCaption.Length * Style.labelSize * 0.92f + 48f, 148f, 248f);
+                var siteBtn = At(header, siteCaption, () => OpenExternalSubSiteMenu(), r2Right - siteW, row2Y, siteW, height, true);
+                siteBtn.name = "切换与排序子站点";
+                if (Style.dropdownChevron) AddDropdownChevron(siteBtn, siteW);
+                r2Right -= siteW + 12f;
             }
 
             float r2Left = Style.inset;
@@ -613,7 +926,7 @@ namespace ABPlayer
 
         void PlayVisibleShort()
         {
-            if (!IsShortFeed) return;
+            if (!IsShortFeed && !DouyinLayout) return;
             for (int i = FirstVisibleShort(); i < State.Items.Count; i++)
             {
                 var card = State.Items[i];
@@ -630,7 +943,8 @@ namespace ABPlayer
             string epId = Network.ExternalSources.ActiveEndpoint?.Id ?? "";
             if (!string.IsNullOrEmpty(epId))
                 Network.ExternalSources.SetSavedMode(epId, modeId);
-            if (modeId == extModeId) return;
+            if (!extFavMode && modeId == extModeId) return;
+            extFavMode = false;
             ResetExternalFilters();
             extModeId = modeId;
             extChannelId = "";
@@ -643,12 +957,13 @@ namespace ABPlayer
 
         void SelectExternalChannel(string channelId)
         {
-            if (channelId == extChannelId)
+            if (!extFavMode && channelId == extChannelId)
             {
                 if (!State.Loading && extAuthorChannel.Length == 0)
                     RefreshExternal(forceMetadata: false);
                 return;
             }
+            extFavMode = false;
             ResetExternalFilters();
             extChannelId = channelId ?? "";
             State.Invalidate();
@@ -657,7 +972,7 @@ namespace ABPlayer
 
         void RefreshExternal(bool forceMetadata)
         {
-            if (forceMetadata)
+            if (forceMetadata && !extFavMode)
             {
                 Network.ExternalSources.RefreshLocalProviders(notify: false);
                 extModesLoaded = false;
@@ -727,29 +1042,43 @@ namespace ABPlayer
                 }, 250f, footY, 176f, 48f);
             }
 
-            if (extModes.Count > 1)
+            if (extAllModes.Count > 1)
             {
                 float modeBtnX = store.HasRemoteEndpoint ? 442f : 250f;
-                At(panel, "排序当前子源", () => OpenExternalModeMenu(), modeBtnX, footY, 176f, 48f);
+                At(panel, "排序与显隐子源", () => OpenExternalModeMenu(), modeBtnX, footY, 190f, 48f);
             }
         }
 
         void OpenExternalModeMenu(float scrollY = 0f)
         {
-            if (extModes.Count == 0) return;
+            if (extAllModes.Count == 0) return;
             var store = Network.ExternalSources;
             string epId = store.ActiveEndpoint?.Id ?? "";
+            var hiddenSet = store.GetHiddenModes(epId);
             bool hasCustomOrder = !string.IsNullOrEmpty(epId) && store.HasSavedModeOrder(epId);
+            bool hasHidden = hiddenSet.Count > 0;
+            bool hasCustom = hasCustomOrder || hasHidden;
             float panelW = Style.panel.x - 2f * Style.inset;
             const float rowPitch = 62f;
-            float contentH = Mathf.Max(1, extModes.Count) * rowPitch;
-            float footH = hasCustomOrder ? 74f : 20f;
+
+            var visibleList = new List<ExternalModeInfo>(extModes);
+            var hiddenList = new List<ExternalModeInfo>();
+            for (int i = 0; i < extAllModes.Count; i++)
+            {
+                var m = extAllModes[i];
+                if (m != null && !visibleList.Exists(v => v.Id == m.Id))
+                    hiddenList.Add(m);
+            }
+
+            int totalRows = Mathf.Max(1, visibleList.Count + hiddenList.Count);
+            float contentH = totalRows * rowPitch;
+            float footH = hasCustom ? 74f : 20f;
             float maxH = Mathf.Max(260f, Style.panel.y - 36f);
             float h = Mathf.Min(maxH, 92f + contentH + footH);
             float vpH = Mathf.Max(rowPitch, h - 84f - footH);
 
-            var panel = Popup("选择与排序子源", h);
-            var title = PanelText(panel, "Title", "选择来源模式（支持本地置顶、上移、下移并记住上次选择）", Style.labelSize, Style.ink);
+            var panel = Popup("选择、排序与显隐子源", h);
+            var title = PanelText(panel, "Title", "选择来源（支持置顶、上移、下移、隐藏不常用子源并记住上次选择）", Style.labelSize, Style.ink);
             Box(title.rectTransform, 24f, 14f, panelW - 180f, 48f);
 
             var vp = Rect(panel, "ModeListViewport");
@@ -769,14 +1098,24 @@ namespace ABPlayer
             scroll.content = content;
 
             float rowW = panelW - 48f;
-            bool multi = extModes.Count > 1;
-            float labelW = multi ? Mathf.Max(220f, rowW - 316f) : rowW;
+            bool multiAll = extAllModes.Count > 1;
+            float labelW = multiAll ? Mathf.Max(220f, rowW - 416f) : rowW;
 
-            void Move(string modeId, int targetIndex)
+            void MoveVisible(string modeId, int targetVisIdx)
             {
-                if (string.IsNullOrEmpty(epId)) return;
+                if (string.IsNullOrEmpty(epId) || visibleList.Count <= 1) return;
                 float currentScroll = scroll && scroll.content ? scroll.content.anchoredPosition.y : 0f;
-                if (!store.MoveMode(epId, extModes, modeId, targetIndex)) return;
+                int from = visibleList.FindIndex(m => m.Id == modeId);
+                int to = Mathf.Clamp(targetVisIdx, 0, visibleList.Count - 1);
+                if (from < 0 || from == to) return;
+                var moved = visibleList[from];
+                visibleList.RemoveAt(from);
+                visibleList.Insert(to, moved);
+                extAllModes.Clear();
+                extAllModes.AddRange(visibleList);
+                extAllModes.AddRange(hiddenList);
+                store.SaveExplicitModeOrder(epId, extAllModes);
+                SyncVisibleExternalModes(epId);
                 if (visible && InExternalSource && header)
                 {
                     Clear(header);
@@ -785,11 +1124,45 @@ namespace ABPlayer
                 OpenExternalModeMenu(currentScroll);
             }
 
-            for (int i = 0; i < extModes.Count; i++)
+            void ToggleHide(string modeId, bool hide)
             {
-                var m = extModes[i];
+                if (string.IsNullOrEmpty(epId)) return;
+                if (hide && visibleList.Count <= 1)
+                {
+                    Feedback("至少需要保留 1 个显示的子源");
+                    return;
+                }
+                float currentScroll = scroll && scroll.content ? scroll.content.anchoredPosition.y : 0f;
+                if (!store.SetModeHidden(epId, modeId, hide)) return;
+                SyncVisibleExternalModes(epId);
+                bool switchedActive = false;
+                if (hide && modeId == extModeId && extModes.Count > 0)
+                {
+                    extModeId = extModes[0].Id;
+                    store.SetSavedMode(epId, extModeId);
+                    ResetExternalFilters();
+                    extChannelId = "";
+                    extChannels.Clear();
+                    extChannelsLoaded = false;
+                    State.Search = "";
+                    State.Invalidate();
+                    switchedActive = true;
+                }
+                if (visible && InExternalSource)
+                {
+                    if (switchedActive) Show();
+                    else if (header) { Clear(header); BuildToolbar(); }
+                }
+                OpenExternalModeMenu(currentScroll);
+            }
+
+            int rowIdx = 0;
+            for (int i = 0; i < visibleList.Count; i++)
+            {
+                var m = visibleList[i];
                 bool isCur = m.Id == extModeId;
-                float y = i * rowPitch;
+                float y = rowIdx * rowPitch;
+                rowIdx++;
                 string capturedId = m.Id;
                 int capturedIdx = i;
                 var btn = At(content, m.DisplayName, () =>
@@ -799,19 +1172,146 @@ namespace ABPlayer
                 }, 0f, y, labelW, 52f, isCur);
                 var lbl = btn.GetComponentInChildren<TMP_Text>(true);
                 if (lbl) lbl.alignment = TextAlignmentOptions.MidlineLeft;
+                if (multiAll)
+                {
+                    if (i > 0)
+                    {
+                        var topBtn = At(content, "置顶", () => MoveVisible(capturedId, 0), rowW - 404f, y, 90f, 52f);
+                        topBtn.name = "置顶_" + capturedId;
+                        var upBtn = At(content, "上移", () => MoveVisible(capturedId, capturedIdx - 1), rowW - 304f, y, 90f, 52f);
+                        upBtn.name = "上移_" + capturedId;
+                    }
+                    if (i + 1 < visibleList.Count)
+                    {
+                        var downBtn = At(content, "下移", () => MoveVisible(capturedId, capturedIdx + 1), rowW - 204f, y, 90f, 52f);
+                        downBtn.name = "下移_" + capturedId;
+                    }
+                    if (visibleList.Count > 1)
+                    {
+                        var hideBtn = At(content, "隐藏", () => ToggleHide(capturedId, true), rowW - 100f, y, 96f, 52f);
+                        hideBtn.name = "隐藏_" + capturedId;
+                    }
+                }
+            }
+
+            for (int i = 0; i < hiddenList.Count; i++)
+            {
+                var m = hiddenList[i];
+                float y = rowIdx * rowPitch;
+                rowIdx++;
+                string capturedId = m.Id;
+                var btn = At(content, $"{m.DisplayName}  （已隐藏）", () =>
+                {
+                    store.SetModeHidden(epId, capturedId, false);
+                    SyncVisibleExternalModes(epId);
+                    ClosePopup();
+                    SelectExternalMode(capturedId);
+                }, 0f, y, labelW, 52f, false);
+                var lbl = btn.GetComponentInChildren<TMP_Text>(true);
+                if (lbl)
+                {
+                    lbl.alignment = TextAlignmentOptions.MidlineLeft;
+                    lbl.color = Style.muted;
+                }
+                var showBtn = At(content, "显示", () => ToggleHide(capturedId, false), rowW - 100f, y, 96f, 52f, true);
+                showBtn.name = "显示_" + capturedId;
+            }
+
+            float maxScroll = Mathf.Max(0f, contentH - vpH);
+            content.anchoredPosition = new Vector2(0f, Mathf.Clamp(scrollY, 0f, maxScroll));
+
+            if (hasCustom)
+            {
+                At(panel, "恢复默认顺序与显示", () =>
+                {
+                    store.ClearModeOrder(epId);
+                    store.ClearHiddenModes(epId);
+                    ClosePopup();
+                    RefreshExternal(forceMetadata: true);
+                    Feedback("已恢复该插件默认子源顺序与显示");
+                }, 24f, h - 62f, 224f, 48f);
+            }
+        }
+
+        void OpenExternalSubSiteMenu(float scrollY = 0f)
+        {
+            var siteGroup = CurrentExternalSiteFilterGroup();
+            if (siteGroup == null || siteGroup.Options.Count == 0) return;
+            var store = Network.ExternalSources;
+            string epId = store.ActiveEndpoint?.Id ?? "";
+            string scope = ExternalSiteScopeKey(epId, extModeId);
+            bool hasCustomOrder = !string.IsNullOrEmpty(scope) && store.HasSavedScopedOrder(scope);
+
+            float panelW = Style.panel.x - 2f * Style.inset;
+            const float rowPitch = 62f;
+            float contentH = Mathf.Max(1, siteGroup.Options.Count) * rowPitch;
+            float footH = hasCustomOrder ? 74f : 20f;
+            float maxH = Mathf.Max(260f, Style.panel.y - 36f);
+            float h = Mathf.Min(maxH, 92f + contentH + footH);
+            float vpH = Mathf.Max(rowPitch, h - 84f - footH);
+
+            var panel = Popup("选择与排序子站点", h);
+            var title = PanelText(panel, "Title", "选择片库子站点（支持本地置顶、上移、下移并记住上次选择）", Style.labelSize, Style.ink);
+            Box(title.rectTransform, 24f, 14f, panelW - 180f, 48f);
+
+            var vp = Rect(panel, "SiteListViewport");
+            Box(vp, 24f, 76f, panelW - 48f, vpH);
+            Surface(vp, Color.clear, true);
+            vp.gameObject.AddComponent<RectMask2D>().softness = new Vector2Int(0, 8);
+            var scroll = vp.gameObject.AddComponent<ScrollRect>();
+            scroll.horizontal = false;
+            scroll.viewport = vp;
+            scroll.movementType = ScrollRect.MovementType.Clamped;
+            scroll.scrollSensitivity = 36f;
+
+            var content = Rect(vp, "SiteListContent");
+            content.anchorMin = new Vector2(0f, 1f);
+            content.anchorMax = content.pivot = new Vector2(1f, 1f);
+            content.sizeDelta = new Vector2(0f, contentH);
+            scroll.content = content;
+
+            float rowW = panelW - 48f;
+            bool multi = siteGroup.Options.Count > 1;
+            float labelW = multi ? Mathf.Max(220f, rowW - 316f) : rowW;
+            string activeSiteId = extSelections.TryGetValue(siteGroup.Key, out string sid) &&
+                                  siteGroup.Options.Exists(o => o.id == sid)
+                ? sid : siteGroup.Options[0].id;
+
+            void MoveSite(string siteId, int targetIdx)
+            {
+                if (string.IsNullOrEmpty(scope)) return;
+                float currentScroll = scroll && scroll.content ? scroll.content.anchoredPosition.y : 0f;
+                var currentIds = siteGroup.Options.Select(o => o.id).ToList();
+                if (!store.MoveScopedId(scope, currentIds, siteId, targetIdx, out _)) return;
+                ApplyExternalSiteOrder(epId, extModeId, siteGroup);
+                if (visible && InExternalSource && header)
+                {
+                    Clear(header);
+                    BuildToolbar();
+                }
+                OpenExternalSubSiteMenu(currentScroll);
+            }
+
+            for (int i = 0; i < siteGroup.Options.Count; i++)
+            {
+                var opt = siteGroup.Options[i];
+                bool isCur = opt.id == activeSiteId;
+                float y = i * rowPitch;
+                string capturedId = opt.id;
+                int capturedIdx = i;
+                var btn = At(content, opt.label, () => SelectExternalFilter(siteGroup.Key, capturedId), 0f, y, labelW, 52f, isCur);
+                var lbl = btn.GetComponentInChildren<TMP_Text>(true);
+                if (lbl) lbl.alignment = TextAlignmentOptions.MidlineLeft;
                 if (multi)
                 {
                     if (i > 0)
                     {
-                        var topBtn = At(content, "置顶", () => Move(capturedId, 0), rowW - 304f, y, 92f, 52f);
-                        topBtn.name = "置顶_" + capturedId;
-                        var upBtn = At(content, "上移", () => Move(capturedId, capturedIdx - 1), rowW - 200f, y, 92f, 52f);
-                        upBtn.name = "上移_" + capturedId;
+                        At(content, "置顶", () => MoveSite(capturedId, 0), rowW - 304f, y, 92f, 52f).name = "置顶站点_" + capturedId;
+                        At(content, "上移", () => MoveSite(capturedId, capturedIdx - 1), rowW - 200f, y, 92f, 52f).name = "上移站点_" + capturedId;
                     }
-                    if (i + 1 < extModes.Count)
+                    if (i + 1 < siteGroup.Options.Count)
                     {
-                        var downBtn = At(content, "下移", () => Move(capturedId, capturedIdx + 1), rowW - 96f, y, 92f, 52f);
-                        downBtn.name = "下移_" + capturedId;
+                        At(content, "下移", () => MoveSite(capturedId, capturedIdx + 1), rowW - 96f, y, 92f, 52f).name = "下移站点_" + capturedId;
                     }
                 }
             }
@@ -823,10 +1323,11 @@ namespace ABPlayer
             {
                 At(panel, "恢复默认顺序", () =>
                 {
-                    store.ClearModeOrder(epId);
+                    store.ClearScopedOrder(scope);
                     ClosePopup();
-                    RefreshExternal(forceMetadata: true);
-                    Feedback("已恢复该插件默认子源顺序");
+                    State.Invalidate();
+                    Show();
+                    Feedback("已恢复默认子站点顺序");
                 }, 24f, h - 62f, 196f, 48f);
             }
         }
@@ -838,6 +1339,23 @@ namespace ABPlayer
             bool appending = !string.IsNullOrEmpty(cursor);
             bool needToolbarRebuild = false;
 
+            if (extFavMode)
+            {
+                string favQuery = (state.Search ?? "").Trim();
+                var previewItems = CollectExternalFavorites(favQuery);
+                if (NeedsActiveLocalEndpointBindForFavorites(previewItems))
+                {
+                    yield return client.EnsureReady((_, _) => { });
+                    if (state.Version != version) yield break;
+                    previewItems = CollectExternalFavorites(favQuery);
+                }
+                var favPage = new CatalogPage();
+                if (previewItems != null) favPage.Items.AddRange(previewItems);
+                done?.Invoke(favPage);
+                yield break;
+            }
+
+            Func<bool> isCancelled = () => state.Version != version;
             if (!extModesLoaded)
             {
                 List<ExternalModeInfo> modes = null;
@@ -849,10 +1367,11 @@ namespace ABPlayer
                     done?.Invoke(new CatalogPage { Message = mErr });
                     yield break;
                 }
-                extModes.Clear();
-                if (modes != null) extModes.AddRange(modes);
+                extAllModes.Clear();
+                if (modes != null) extAllModes.AddRange(modes);
                 string epId = Network.ExternalSources.ActiveEndpoint?.Id ?? "";
-                Network.ExternalSources.ApplyModeOrder(epId, extModes);
+                Network.ExternalSources.ApplyModeOrder(epId, extAllModes);
+                SyncVisibleExternalModes(epId);
                 extModesLoaded = true;
                 if (extModes.Count == 0)
                 {
@@ -871,15 +1390,21 @@ namespace ABPlayer
                     extChannelsLoaded = false;
                 }
                 needToolbarRebuild = true;
+                if (visible && InExternalSource && !appending && header && !popover)
+                {
+                    ConfigureBrowserCells();
+                    RebuildToolbarOrDefer();
+                    needToolbarRebuild = false;
+                }
             }
 
             string query = (state.Search ?? "").Trim();
             if (!string.IsNullOrEmpty(query))
             {
                 CatalogPage sp = null;
-                yield return client.Search(extModeId, query, cursor, p => sp = p);
+                yield return client.Search(extModeId, query, cursor, p => sp = p, isCancelled: isCancelled);
                 if (state.Version != version) yield break;
-                if (needToolbarRebuild && visible && InExternalSource && header)
+                if (needToolbarRebuild && visible && InExternalSource && header && !popover)
                 {
                     ConfigureBrowserCells();
                     RebuildToolbarOrDefer();
@@ -892,7 +1417,7 @@ namespace ABPlayer
             {
                 List<ExternalChannelTab> chs = null;
                 string cErr = "";
-                yield return client.FetchChannels(extModeId, forceRefresh: false, (list, e) => { chs = list; cErr = e; });
+                yield return client.FetchChannels(extModeId, forceRefresh: false, (list, e) => { chs = list; cErr = e; }, isCancelled: isCancelled);
                 if (state.Version != version) yield break;
                 if (!string.IsNullOrEmpty(cErr))
                 {
@@ -912,6 +1437,12 @@ namespace ABPlayer
                 }
                 extChannelsLoaded = true;
                 needToolbarRebuild = true;
+                if (visible && InExternalSource && header && !popover)
+                {
+                    if (ConfigureDouyinLayout()) ConfigureBrowserCells();
+                    RebuildToolbarOrDefer();
+                    needToolbarRebuild = false;
+                }
             }
 
             CatalogPage fp = null;
@@ -920,7 +1451,8 @@ namespace ABPlayer
             bool author = extAuthorChannel.Length > 0;
             yield return client.FetchFeed(extModeId, author ? extAuthorChannel : extChannelId, cursor,
                 author ? null : extSelections, (p, groups) => { fp = p; filters = groups; },
-                author ? (Action<ExternalAuthorProfile>)(prof => authorProfile = prof) : null);
+                author ? (Action<ExternalAuthorProfile>)(prof => authorProfile = prof) : null,
+                isCancelled: isCancelled);
             if (state.Version != version) yield break;
             if (author && authorProfile != null)
             {
@@ -939,6 +1471,18 @@ namespace ABPlayer
             }
             if (!appending && !author && filters != null)
             {
+                string epId = Network.ExternalSources.ActiveEndpoint?.Id ?? "";
+                var siteGrp = filters.Find(g => string.Equals(g.Key, "site", StringComparison.OrdinalIgnoreCase));
+                if (siteGrp != null)
+                {
+                    ApplyExternalSiteOrder(epId, extModeId, siteGrp);
+                    if (!extSelections.ContainsKey("site"))
+                    {
+                        string savedSite = Network.ExternalSources.GetSavedScopedSelection(ExternalSiteScopeKey(epId, extModeId));
+                        if (!string.IsNullOrEmpty(savedSite) && siteGrp.Options.Exists(o => o.id == savedSite))
+                            extSelections["site"] = savedSite;
+                    }
+                }
                 needToolbarRebuild |= filters.Count > 0 || extFilters.Count > 0;
                 extFilters = filters;
                 foreach (string key in extSelections.Keys.ToArray())
@@ -967,32 +1511,97 @@ namespace ABPlayer
             return true;
         }
 
+        void ShowUnavailableExternalFavoritePopup(CatalogMedia media, string reason)
+        {
+            if (media == null) return;
+            string title = string.IsNullOrWhiteSpace(media.Title) ? "第三方源视频" : media.Title;
+            var panel = Popup(title, 224f);
+            float innerW = panel.rect.width - 48f;
+            var heading = PanelText(panel, "Title", title, Style.headingSize, Style.ink);
+            heading.font = Style.cardTemplate.Title.font;
+            Box(heading.rectTransform, 24f, 14f, innerW - 140f, 48f);
+
+            string detailMsg = string.IsNullOrWhiteSpace(reason) ? "当前无法打开该第三方源视频。" : $"无法打开该视频：{reason}";
+            var tip = PanelText(panel, "Reason", detailMsg, Style.labelSize, Style.muted);
+            tip.textWrappingMode = TextWrappingModes.Normal;
+            Box(tip.rectTransform, 24f, 70f, innerW, 64f);
+
+            At(panel, "重试", () =>
+            {
+                ClosePopup();
+                OpenExternalMedia(media);
+            }, 24f, 152f, 132f, 48f, true);
+
+            if (Repository.IsFavorite(media))
+            {
+                At(panel, "移除本地收藏", () =>
+                {
+                    Repository.Favorite(media, false, Feedback);
+                    ClosePopup();
+                }, 170f, 152f, 176f, 48f);
+            }
+        }
+
         void OpenExternalMedia(CatalogMedia media, bool hideControls = false)
         {
             if (media == null) return;
+            var store = Network.ExternalSources;
+            if (!store.HasAnyEndpoint)
+            {
+                if (Repository.IsFavorite(media))
+                    ShowUnavailableExternalFavoritePopup(media, "未检测到已安装或已配置的第三方媒体源插件");
+                else
+                    Feedback("未配置或未发现外部媒体源");
+                return;
+            }
+            if (!string.IsNullOrEmpty(media.ExternalEndpointId))
+            {
+                var targetEp = store.FindById(media.ExternalEndpointId);
+                if (targetEp == null)
+                {
+                    string epTitle = string.IsNullOrEmpty(media.ExternalEndpointName) ? media.ExternalEndpointId : media.ExternalEndpointName;
+                    ShowUnavailableExternalFavoritePopup(media, $"未找到所属插件「{epTitle}」（可能已卸载或移除）");
+                    return;
+                }
+                if (store.ActiveEndpoint != targetEp)
+                    store.SelectEndpoint(targetEp.Id);
+            }
             if (!string.IsNullOrEmpty(media.ExternalAuthorChannel))
             {
                 OpenExternalAuthor(media);
                 return;
             }
             var meta = Network.ExternalClient.GetMeta(media);
-            var mode = CurrentExternalMode();
-            var ch = CurrentExternalChannel();
+            bool parsedOk = ExternalSourceRules.TryParseItemUri(media.Uri, out var parsedMode, out var parsedItem, out _, out int parsedEpIdx);
+            if (meta == null && parsedOk && parsedEpIdx < 0 && media.ExternalTotalEpisodes > 1)
+            {
+                meta = new ExternalItemMeta
+                {
+                    ModeId = parsedMode,
+                    ItemId = parsedItem,
+                    ExtraJson = !string.IsNullOrEmpty(media.ExternalCardExtraJson)
+                        ? media.ExternalCardExtraJson
+                        : (media.ExternalExtraJson ?? ""),
+                    TotalEpisodes = media.ExternalTotalEpisodes
+                };
+            }
+            var mode = InExternalSource && !extFavMode ? CurrentExternalMode() : FindExternalMode(parsedOk ? parsedMode : media.ExternalModeId);
+            var ch = InExternalSource && !extFavMode ? CurrentExternalChannel() : null;
             bool isShortFeed = IsShortFeed;
-            bool openDetail = meta != null && !meta.IsLive && !isShortFeed &&
+            bool openDetail = meta != null && !meta.IsLive && !isShortFeed && parsedEpIdx < 0 &&
                               (meta.TotalEpisodes > 1 || meta.Episode > 0 ||
                                (mode != null && mode.HasCapability("short_drama")) ||
                                (mode != null && mode.Group == "vod_drama"));
             if (!openDetail)
             {
-                bool liveChannel = string.IsNullOrEmpty(State.Search) &&
+                bool liveChannel = InExternalSource && !extFavMode && string.IsNullOrEmpty(State.Search) &&
                     string.Equals(ch?.Kind, "live", StringComparison.OrdinalIgnoreCase);
-                bool canAppend = InExternalSource && !liveChannel && meta?.IsLive != true &&
+                bool canAppend = InExternalSource && !extFavMode && !liveChannel && meta?.IsLive != true &&
                     !string.IsNullOrEmpty(State.Next);
                 PlayerApp.GetVideoPlayerManager().PlaySingleMedia(
-                    media, null, force2D: false, part: -1, playlist: State.Items,
+                    media, null, force2D: false, part: -1, playlist: State?.Items,
                     browseState: canAppend ? State : null,
-                    hideControls: hideControls);
+                    hideControls: hideControls || (DouyinLayout && meta?.IsLive != true && !liveChannel));
                 return;
             }
             var panel = Popup(media.Title, 140f);
@@ -1011,6 +1620,11 @@ namespace ABPlayer
             if (ver != extDetailRequestVersion) yield break;
             if (!string.IsNullOrEmpty(err) || detail == null || detail.Routes.Count == 0)
             {
+                if (Repository.IsFavorite(media))
+                {
+                    ShowUnavailableExternalFavoritePopup(media, string.IsNullOrEmpty(err) ? "选集列表为空或加载失败" : err);
+                    yield break;
+                }
                 ClosePopup();
                 if (!string.IsNullOrEmpty(err)) Feedback(err);
                 PlayerApp.GetVideoPlayerManager().PlaySingleMedia(media, null, force2D: false, part: -1, playlist: State?.Items);
@@ -1023,10 +1637,10 @@ namespace ABPlayer
                 if (ri >= 0) extDetailRouteIndex = ri;
             }
             extDetailPage = Mathf.Max(0, detail.ResumeEpisodeIndex / 32);
-            RenderExternalDetailPopup(detail, media.Title);
+            RenderExternalDetailPopup(detail, media.Title, media);
         }
 
-        void RenderExternalDetailPopup(ExternalDetailInfo detail, string fallbackTitle)
+        void RenderExternalDetailPopup(ExternalDetailInfo detail, string fallbackTitle, CatalogMedia sourceMedia = null)
         {
             const int perPage = 32;
             const int cols = 8;
@@ -1076,7 +1690,7 @@ namespace ABPlayer
                     string rName = detail.Routes[r].Name;
                     float rw = Mathf.Clamp(rName.Length * Style.smallSize + 28f, 84f, 180f);
                     if (rx + rw > panel.rect.width - 24f) break;
-                    At(panel, rName, () => { extDetailRouteIndex = idx; extDetailPage = 0; RenderExternalDetailPopup(detail, fallbackTitle); }, rx, y, rw, 42f, r == extDetailRouteIndex);
+                    At(panel, rName, () => { extDetailRouteIndex = idx; extDetailPage = 0; RenderExternalDetailPopup(detail, fallbackTitle, sourceMedia); }, rx, y, rw, 42f, r == extDetailRouteIndex);
                     rx += rw + 10f;
                 }
                 y += routeH;
@@ -1092,26 +1706,66 @@ namespace ABPlayer
                 string lbl = ep.DisplayName;
                 if (lbl.Length > 10) lbl = lbl.Substring(0, 10);
                 int capturedIdx = epIdx;
-                At(panel, lbl, () => PlayExternalEpisode(detail, route, capturedIdx),
+                At(panel, lbl, () => PlayExternalEpisode(detail, route, capturedIdx, sourceMedia),
                     24f + (i % cols) * cellPitch, y + (i / cols) * 56f, cellW, 44f, epIdx == resumeIdx);
             }
 
             float footY = totalH - 66f;
             string playLbl = resumeIdx > 0 ? $"续播 {route.Episodes[resumeIdx].DisplayName}" : "从第 1 集播放";
-            At(panel, playLbl, () => PlayExternalEpisode(detail, route, resumeIdx), 24f, footY, 200f, 48f, true);
+            At(panel, playLbl, () => PlayExternalEpisode(detail, route, resumeIdx, sourceMedia), 24f, footY, 200f, 48f, true);
+
+            var activeEp = Network.ExternalSources.ActiveEndpoint;
+            string seriesExtra = !string.IsNullOrEmpty(detail.ExtraJson)
+                ? detail.ExtraJson
+                : (!string.IsNullOrEmpty(sourceMedia?.ExternalCardExtraJson)
+                    ? sourceMedia.ExternalCardExtraJson
+                    : (sourceMedia?.ExternalExtraJson ?? ""));
+            var seriesFavMedia = new CatalogMedia
+            {
+                Source = ExternalSourceRules.SourceId,
+                Uri = ExternalSourceRules.BuildItemUri(detail.ModeId, detail.ItemId),
+                ExternalEndpointId = sourceMedia?.ExternalEndpointId ?? activeEp?.Id,
+                ExternalEndpointName = sourceMedia?.ExternalEndpointName ?? activeEp?.Name,
+                ExternalModeId = detail.ModeId,
+                ExternalCardExtraJson = seriesExtra,
+                ExternalExtraJson = seriesExtra,
+                ExternalTotalEpisodes = totalEps,
+                ExternalCoverAspect = sourceMedia?.ExternalCoverAspect ?? 0f,
+                ExternalAuthorId = sourceMedia?.ExternalAuthorId,
+                ExternalRawAuthor = !string.IsNullOrEmpty(detail.Author) ? detail.Author : sourceMedia?.ExternalRawAuthor,
+                Title = heading,
+                Author = !string.IsNullOrEmpty(detail.Author) ? $"{detail.Author} · {totalEps}集" : $"共 {totalEps} 集",
+                Cover = !string.IsNullOrEmpty(detail.Cover) ? detail.Cover : (sourceMedia?.Cover ?? ""),
+                Avatar = sourceMedia?.Avatar ?? "",
+                Layout = "mono",
+                Projection = "flat"
+            };
+            bool seriesIsFav = Repository.IsFavorite(seriesFavMedia);
+            At(panel, seriesIsFav ? "已机内收藏" : "机内收藏", () =>
+            {
+                ToggleFavorite(seriesFavMedia, Feedback);
+                RenderExternalDetailPopup(detail, fallbackTitle, sourceMedia ?? seriesFavMedia);
+            }, 236f, footY, 148f, 48f, seriesIsFav);
+
             if (totalPages > 1)
             {
                 if (extDetailPage > 0)
-                    At(panel, "上一批", () => { extDetailPage--; RenderExternalDetailPopup(detail, fallbackTitle); }, panel.rect.width - 372f, footY, 112f, 48f);
+                    At(panel, "上一批", () => { extDetailPage--; RenderExternalDetailPopup(detail, fallbackTitle, sourceMedia); }, panel.rect.width - 372f, footY, 112f, 48f);
                 var pg = PanelText(panel, "EpPage", $"{start + 1}-{start + count} / {totalEps}", Style.smallSize, Style.muted, true);
                 Box(pg.rectTransform, panel.rect.width - 256f, footY, 116f, 48f);
                 if (extDetailPage + 1 < totalPages)
-                    At(panel, "下一批", () => { extDetailPage++; RenderExternalDetailPopup(detail, fallbackTitle); }, panel.rect.width - 136f, footY, 112f, 48f);
+                    At(panel, "下一批", () => { extDetailPage++; RenderExternalDetailPopup(detail, fallbackTitle, sourceMedia); }, panel.rect.width - 136f, footY, 112f, 48f);
             }
         }
 
-        void PlayExternalEpisode(ExternalDetailInfo detail, ExternalRouteInfo route, int startIndex)
+        void PlayExternalEpisode(ExternalDetailInfo detail, ExternalRouteInfo route, int startIndex, CatalogMedia sourceMedia = null)
         {
+            var activeEp = Network.ExternalSources.ActiveEndpoint;
+            string cardExtra = !string.IsNullOrEmpty(detail.ExtraJson)
+                ? detail.ExtraJson
+                : (!string.IsNullOrEmpty(sourceMedia?.ExternalCardExtraJson)
+                    ? sourceMedia.ExternalCardExtraJson
+                    : (sourceMedia?.ExternalExtraJson ?? ""));
             var playlist = new List<CatalogMedia>(route.Episodes.Count);
             for (int i = 0; i < route.Episodes.Count; i++)
             {
@@ -1120,9 +1774,19 @@ namespace ABPlayer
                 {
                     Source = ExternalSourceRules.SourceId,
                     Uri = ExternalSourceRules.BuildItemUri(detail.ModeId, detail.ItemId, route.Id, ep.Index),
+                    ExternalEndpointId = sourceMedia?.ExternalEndpointId ?? activeEp?.Id,
+                    ExternalEndpointName = sourceMedia?.ExternalEndpointName ?? activeEp?.Name,
+                    ExternalModeId = detail.ModeId,
+                    ExternalEpisodeId = ep.Id,
+                    ExternalExtraJson = ep.ExtraJson,
+                    ExternalCardExtraJson = cardExtra,
+                    ExternalTotalEpisodes = route.Episodes.Count,
+                    ExternalCoverAspect = sourceMedia?.ExternalCoverAspect ?? 0f,
+                    ExternalAuthorId = sourceMedia?.ExternalAuthorId,
+                    ExternalRawAuthor = !string.IsNullOrEmpty(detail.Author) ? detail.Author : sourceMedia?.ExternalRawAuthor,
                     Title = $"{detail.Title} · {ep.DisplayName}",
                     Author = detail.Author,
-                    Cover = detail.Cover,
+                    Cover = !string.IsNullOrEmpty(detail.Cover) ? detail.Cover : (sourceMedia?.Cover ?? ""),
                     Duration = ep.DurationSec,
                     Native = false,
                     Layout = "mono",
@@ -1151,7 +1815,9 @@ namespace ABPlayer
             if (Network?.ExternalSources == null || ep == null || mode == null) return false;
             if (!Network.ExternalSources.LaunchLocalAuth(ep, mode.Id)) return false;
             extPendingAuthRefresh = true;
-            Feedback($"正在打开「{mode.DisplayName}」登录页，完成后将自动刷新…");
+            string actionLbl = ExternalSourceRules.ResolveModeActionLabel(mode.Id, false, true);
+            string suffix = actionLbl == "登录" ? "登录页" : actionLbl;
+            Feedback($"正在打开「{mode.DisplayName}」{suffix}，完成后将自动刷新…");
             return true;
         }
 

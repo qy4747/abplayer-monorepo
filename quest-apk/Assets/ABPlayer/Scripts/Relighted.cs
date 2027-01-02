@@ -41,10 +41,15 @@ namespace ABPlayer
         public static event Action<bool> OnImmersiveRelightModeChanged;
         public static event Action<bool> OnOutwardFeatherModeChanged;
         public static event Action<bool> OnFeatherLink3DChanged;
+        public static event Action<float> OnBrowsingEnvironmentLightChanged;
         public const string IMMERSIVE_RELIGHT_PREFS_KEY = "ABPlayer.ImmersiveRelightMode";
         public const string IMMERSIVE_HALO_PREFS_KEY = "ABPlayer.ImmersiveHaloMode";
         public const string OUTWARD_FEATHER_PREFS_KEY = "ABPlayer.OutwardFeatherMode";
         public const string FEATHER_LINK_3D_PREFS_KEY = "ABPlayer.FeatherLink3D";
+        public const string BROWSING_LIGHT_PREFS_KEY = "ABPlayer.BrowsingEnvironmentLight";
+        public const float MIN_BROWSING_LIGHT = 0.20f;
+        public const float DEFAULT_BROWSING_LIGHT = 1.00f;
+        private static float _browsingEnvironmentLight = DEFAULT_BROWSING_LIGHT;
         public const float OutwardMeanCornerMetres = 0.022f;
         public const float OutwardMeanInwardMetres = 0.022f;
         public const float CleanCornerMetres = 0.022f;
@@ -112,6 +117,9 @@ namespace ABPlayer
         {
             _instance = this;
             _externalIntensity = PlayerPrefs.GetFloat(BrightnessController.BRIGHTNESS_PREFS_KEY, BrightnessController.DEFAULT_BRIGHTNESS);
+            _browsingEnvironmentLight = Mathf.Clamp(
+                PlayerPrefs.GetFloat(BROWSING_LIGHT_PREFS_KEY, DEFAULT_BROWSING_LIGHT),
+                MIN_BROWSING_LIGHT, 1f);
             _immersiveRelightMode = PlayerPrefs.GetInt(IMMERSIVE_RELIGHT_PREFS_KEY, 0) != 0;
             _immersiveHaloMode = PlayerPrefs.GetInt(IMMERSIVE_HALO_PREFS_KEY, 0) != 0;
             _outwardFeatherMode = PlayerPrefs.GetInt(OUTWARD_FEATHER_PREFS_KEY, 0) != 0;
@@ -413,6 +421,26 @@ namespace ABPlayer
             return Instance != null ? Instance._externalIntensity : 0.4f;
         }
 
+        public static float GetBrowsingEnvironmentLight() =>
+            Mathf.Clamp(_browsingEnvironmentLight, MIN_BROWSING_LIGHT, 1f);
+
+        public static void SetBrowsingEnvironmentLight(float level, bool persist = false)
+        {
+            float clamped = Mathf.Clamp(level, MIN_BROWSING_LIGHT, 1f);
+            bool changed = !Mathf.Approximately(_browsingEnvironmentLight, clamped);
+            _browsingEnvironmentLight = clamped;
+            if (persist && Application.isPlaying)
+            {
+                var net = ABPlayer.PlayerApp.GetNetworkManager();
+                if (net == null || !net.Connections.IsPreview)
+                {
+                    PlayerPrefs.SetFloat(BROWSING_LIGHT_PREFS_KEY, clamped);
+                    PlayerPrefs.Save();
+                }
+            }
+            if (changed) OnBrowsingEnvironmentLightChanged?.Invoke(clamped);
+        }
+
         public static bool GetImmersiveRelightMode()
         {
             return Instance != null && Instance._immersiveRelightMode;
@@ -561,6 +589,7 @@ namespace ABPlayer
             {
                 mode = GetImmersiveRelightMode(),
                 brightness = Math.Round(GetExternalIntensity(), 3),
+                browsingLight = Math.Round(GetBrowsingEnvironmentLight(), 3),
                 lutWeight = ptr ? Math.Round(ptr.CurrentLutWeight, 3) : 0.0,
                 usingLut = ptr && ptr.UsingDarkAlbedoLut,
                 roomMeshActive = HasActiveRoomRelightMesh,

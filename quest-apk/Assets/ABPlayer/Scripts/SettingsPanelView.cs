@@ -7,7 +7,7 @@ using TMPro;
 
 namespace ABPlayer
 {
-    public class SettingsPanelView : MonoBehaviour
+    public partial class SettingsPanelView : MonoBehaviour
     {
         public Button settingsButton;
         public Button backButton;
@@ -18,7 +18,9 @@ namespace ABPlayer
         RawImage loginCode, webLoginImage;
         Texture2D webLoginTexture;
         RectTransform loginPanel, loginBackdrop, webLoginHost, qrLoginHost;
-        Button webModeTabButton, qrModeTabButton, webReloadButton;
+        RectTransform sidebarPanel, sidebarBackdrop, sidebarListRoot;
+        CanvasGroup sidebarGroup;
+        Button webModeTabButton, qrModeTabButton, webReloadButton, manageSidebarButton;
         CanvasGroup loginGroup;
         TMP_Text loginHint;
         Coroutine login;
@@ -28,13 +30,15 @@ namespace ABPlayer
         AndroidJavaClass biliWebBridgeClass;
 #endif
         readonly Tween loginFade = new();
+        readonly Tween sidebarFade = new();
         IDisposable viewChanges, overlayChanges;
         Button[] audioModeButtons, audioPresetButtons, depthPresetButtons;
         Button followSceneReverbButton, spatialEnvironmentButton, cameraPermissionButton, showAvmLibraryButton, showCloudDriveButton, showEmbyButton, loginBilibiliButton, logoutBilibiliButton;
-        Button bilibiliOverseasButton;
+        Button homeGridButton, bilibiliOverseasButton;
         Button sceneAntialiasingButton, ambienceButton, globalGesturesButton;
         Button pcAutoEnhanceButton, cinemaRefreshMatchButton;
         Button openDepthCalibrationButton, resetDepthCalibrationButton;
+        Button preferPartSwitchButton;
         OnDeviceDepthController subscribedDepth;
 
         public static SettingsPanelView Instance { get; private set; }
@@ -74,6 +78,8 @@ namespace ABPlayer
             VirtualEnvironmentManager.EnvironmentChanged += OnVirtualEnvironmentChanged;
             PassthroughCameraCaptureManager.PermissionChanged -= RefreshPermissionControl;
             PassthroughCameraCaptureManager.PermissionChanged += RefreshPermissionControl;
+            VideoPlayerManager.PreferPartSwitchChanged -= RefreshPreferPartSwitchToggle;
+            VideoPlayerManager.PreferPartSwitchChanged += RefreshPreferPartSwitchToggle;
             var repo = PlayerApp.GetNetworkManager()?.Catalog;
             if (repo != null)
             {
@@ -92,6 +98,7 @@ namespace ABPlayer
             if (view?.ViewType != ViewModel.PlayerViewType.Settings)
             {
                 CloseLogin();
+                CloseSidebarManager();
                 if (avm && avm.isFocused) avm.DeactivateInputField();
                 if (spatial && spatial.isFocused) spatial.DeactivateInputField();
                 if (accessToken)
@@ -120,6 +127,7 @@ namespace ABPlayer
             RefreshSceneAntialiasing();
             RefreshGlobalGesturesToggle();
             RefreshEnhanceToggles();
+            RefreshPreferPartSwitchToggle();
             RefreshPermissionControl();
         }
 
@@ -152,17 +160,22 @@ namespace ABPlayer
             showAvmLibraryButton = CatalogWidgets.PillButton(root, "显示 AVM 片匣：开",
                 ToggleAvmLibrary, appearance, Store == null || Store.AvmEnabled, false, ControlFontSize);
             showAvmLibraryButton.name = "ToggleAvmLibrary";
-            Place((RectTransform)showAvmLibraryButton.transform, -216f, 32f, 268f, 44f);
+            Place((RectTransform)showAvmLibraryButton.transform, -456f, 32f, 252f, 44f);
 
             showCloudDriveButton = CatalogWidgets.PillButton(root, "显示网盘：开",
                 ToggleCloudDrive, appearance, Store == null || Store.CloudDriveEnabled, false, ControlFontSize);
             showCloudDriveButton.name = "ToggleCloudDrive";
-            Place((RectTransform)showCloudDriveButton.transform, 58f, 32f, 240f, 44f);
+            Place((RectTransform)showCloudDriveButton.transform, -204f, 32f, 224f, 44f);
 
             showEmbyButton = CatalogWidgets.PillButton(root, "显示 Emby：开",
                 ToggleEmby, appearance, Store == null || Store.EmbyEnabled, false, ControlFontSize);
             showEmbyButton.name = "ToggleEmby";
-            Place((RectTransform)showEmbyButton.transform, 318f, 32f, 240f, 44f);
+            Place((RectTransform)showEmbyButton.transform, 34f, 32f, 224f, 44f);
+
+            manageSidebarButton = CatalogWidgets.PillButton(root, "自定义侧栏 ›",
+                OpenSidebarManager, appearance, false, false, ControlFontSize);
+            manageSidebarButton.name = "ManageSidebarButton";
+            Place((RectTransform)manageSidebarButton.transform, 272f, 32f, 220f, 44f);
 
             if (GlobalHandGestures.Available)
             {
@@ -175,9 +188,15 @@ namespace ABPlayer
 
             RefreshAvmToggle();
 
-            ActionButton("SaveConnections", "保存连接设置", -130f, 152f, SaveConnections);
-            ActionButton("ClearToken", "清除令牌", 42f, 152f, ClearToken);
-            bilibiliOverseasButton = ActionButton("ToggleBilibiliOverseasCompatibility", "B站海外兼容模式", 278f, 280f, ToggleBilibiliOverseas);
+            homeGridButton = CatalogWidgets.PillButton(root, "主页 5×4：关", ToggleHomeGrid,
+                appearance, false, false, ControlFontSize);
+            homeGridButton.name = "ToggleHomeGrid";
+            Place((RectTransform)homeGridButton.transform, -620f, 32f, 224f, 44f);
+            RefreshHomeGrid();
+
+            var save = ActionButton("SaveConnections", "保存连接设置", -124f, 152f, SaveConnections);
+            var clear = ActionButton("ClearToken", "清除令牌", 48f, 152f, ClearToken);
+            bilibiliOverseasButton = ActionButton("ToggleBilibiliOverseasCompatibility", "B站海外兼容模式", 281f, 274f, ToggleBilibiliOverseas);
             RefreshBilibiliOverseasToggle();
             loginBilibiliButton = ActionButton("LoginBilibili", "B站登录", 548f, 220f, StartLogin);
             logoutBilibiliButton = ActionButton("LogoutBilibili", "退出 B站", 752f, 150f, LogoutBilibili);
@@ -278,6 +297,12 @@ namespace ABPlayer
             Place((RectTransform)cinemaRefreshMatchButton.transform, 294f, -316f, 356f, 44f);
             RefreshEnhanceToggles();
 
+            preferPartSwitchButton = CatalogWidgets.PillButton(root, "多集切分集：开",
+                TogglePreferPartSwitch, appearance, VideoPlayerManager.PreferPartSwitch, false, ControlFontSize);
+            preferPartSwitchButton.name = "TogglePreferPartSwitch";
+            Place((RectTransform)preferPartSwitchButton.transform, 660f, -316f, 328f, 44f);
+            RefreshPreferPartSwitchToggle();
+
             // On-Device 2D->3D visual calibration section (presets + live big-screen demo entry)
             var depthDivider = CatalogWidgets.Rect(root, "DepthCalibrationDivider");
             Place(depthDivider, 0f, -352f, 1800f, 2f);
@@ -316,6 +341,7 @@ namespace ABPlayer
             depthCalibrationSummary = CatalogWidgets.PanelText(root, "DepthCalibrationSummary", "", 17f, new Color(1f, 1f, 1f, 0.85f));
             Place(depthCalibrationSummary.rectTransform, 0f, -436f, 1780f, 30f);
 
+            BuildSettingsPages(root, appearance, save, clear);
             loginBackdrop = CatalogWidgets.Rect(root, "扫码遮罩");
             CatalogWidgets.Stretch(loginBackdrop);
             var backdropImg = CatalogWidgets.Surface(loginBackdrop, new Color(0f, 0f, 0f, 0.48f), true, null);
@@ -389,6 +415,29 @@ namespace ABPlayer
 
             loginPanel.SetAsLastSibling();
             loginPanel.gameObject.SetActive(false);
+
+            sidebarBackdrop = CatalogWidgets.Rect(root, "侧栏管理遮罩");
+            CatalogWidgets.Stretch(sidebarBackdrop);
+            var sbBackdropImg = CatalogWidgets.Surface(sidebarBackdrop, new Color(0f, 0f, 0f, 0.48f), true, null);
+            var sbBackdropBtn = CatalogWidgets.AttachButton(sidebarBackdrop, sbBackdropImg);
+            sbBackdropBtn.onClick.AddListener(CloseSidebarManager);
+            sidebarBackdrop.SetAsLastSibling();
+            sidebarBackdrop.gameObject.SetActive(false);
+
+            sidebarPanel = CatalogWidgets.Rect(root, "自定义侧栏面板");
+            Place(sidebarPanel, 0f, 4f, 980f, 790f);
+            CatalogWidgets.MenuSurface(sidebarPanel, appearance);
+            sidebarGroup = sidebarPanel.gameObject.AddComponent<CanvasGroup>();
+            var sbHeading = CatalogWidgets.PanelText(sidebarPanel, "SidebarTitle",
+                "自定义左侧导航栏（内容源与工具系统分区显示，支持调序与显隐）", 20f, appearance.ink);
+            Place(sbHeading.rectTransform, -70f, 354f, 780f, 42f);
+            var sbClose = CatalogWidgets.PillButton(sidebarPanel, "关闭", CloseSidebarManager, appearance, false, false, 18f);
+            sbClose.name = "CloseSidebarManager";
+            Place((RectTransform)sbClose.transform, 412f, 354f, 116f, 44f);
+            sidebarListRoot = CatalogWidgets.Rect(sidebarPanel, "SidebarRows");
+            CatalogWidgets.Stretch(sidebarListRoot);
+            sidebarPanel.SetAsLastSibling();
+            sidebarPanel.gameObject.SetActive(false);
 
             TMP_Text Label(string id, string caption, float x, float y, float width)
             {
@@ -544,8 +593,239 @@ namespace ABPlayer
                 var lbl = showEmbyButton.GetComponentInChildren<TMP_Text>(true);
                 if (lbl) lbl.text = on ? "显示 Emby：开" : "显示 Emby：关";
             }
+            if (manageSidebarButton)
+            {
+                bool customized = Store != null && Store.HasCustomRailConfig;
+                CatalogWidgets.SetPillSelected(manageSidebarButton, customized);
+            }
+            if (sidebarPanel && sidebarPanel.gameObject.activeSelf)
+                RebuildSidebarManagerRows();
         }
 
+        static string RailRouteLabel(string route) => route switch
+        {
+            "bilibili" => "B站",
+            "folders" or "pc_folder" => "PC 文件夹 / 头显本地",
+            "local" => "AVM 片匣",
+            "cloud_drive" => "网盘",
+            "emby" => "Emby",
+            "ext_source" => "第三方源",
+            "lounge" => "漫听空间",
+            "browser" => "网页浏览器",
+            "tasks" => "任务（连接 PC 3D 时）",
+            "settings" => "设置（固定常驻）",
+            _ => route
+        };
+
+        void OpenSidebarManager()
+        {
+            CloseLogin();
+            Haptics.Click();
+            if (!sidebarPanel || !sidebarBackdrop) return;
+            RebuildSidebarManagerRows();
+            sidebarBackdrop.gameObject.SetActive(true);
+            bool wasActive = sidebarPanel.gameObject.activeSelf;
+            sidebarPanel.gameObject.SetActive(true);
+            if (!wasActive && sidebarGroup)
+            {
+                sidebarGroup.alpha = 0f;
+                sidebarFade.PlaySmooth(this, 0.14f, t => { if (sidebarGroup) sidebarGroup.alpha = t; });
+            }
+        }
+
+        void CloseSidebarManager()
+        {
+            if (sidebarBackdrop) sidebarBackdrop.gameObject.SetActive(false);
+            if (sidebarPanel) sidebarPanel.gameObject.SetActive(false);
+        }
+
+        void RebuildSidebarManagerRows()
+        {
+            if (!sidebarListRoot) return;
+            CatalogWidgets.Clear(sidebarListRoot);
+            var net = PlayerApp.GetNetworkManager();
+            var store = Store;
+            if (!net || store == null) return;
+            var appearance = CatalogAppearance.Active;
+
+            var ordered = CatalogRailRules.ResolveOrderedRoutes(store.GetRailOrder());
+            var contentRoutes = new System.Collections.Generic.List<string>();
+            var systemRoutes = new System.Collections.Generic.List<string>();
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                if (CatalogRailRules.IsContentRoute(ordered[i])) contentRoutes.Add(ordered[i]);
+                else systemRoutes.Add(ordered[i]);
+            }
+
+            int enabledContentCount = 0;
+            for (int i = 0; i < contentRoutes.Count; i++)
+                if (store.IsRailRouteEnabled(contentRoutes[i])) enabledContentCount++;
+
+            float y = 294f;
+            const float rowStep = 54f;
+
+            var sec1 = CatalogWidgets.PanelText(sidebarListRoot, "SecContent", "内容源分区（上半区）", 17.5f, appearance.muted);
+            Place(sec1.rectTransform, -310f, y, 300f, 30f);
+            y -= 38f;
+
+            void RenderRow(string route, int idxInGroup, int groupMovableCount)
+            {
+                bool canHide = CatalogRailRules.CanHideRoute(route);
+                bool enabled = store.IsRailRouteEnabled(route);
+                string title = RailRouteLabel(route) + (enabled ? "" : "  （已隐藏）");
+                var nameTxt = CatalogWidgets.PanelText(sidebarListRoot, "Lbl_" + route, title, 18.5f,
+                    enabled ? appearance.ink : appearance.muted);
+                Place(nameTxt.rectTransform, -240f, y, 420f, 42f);
+
+                if (canHide)
+                {
+                    if (idxInGroup > 0)
+                    {
+                        if (groupMovableCount > 2)
+                        {
+                            var topBtn = CatalogWidgets.PillButton(sidebarListRoot, "置顶", () =>
+                            {
+                                Haptics.Click();
+                                net.SetRailOrder(CatalogRailRules.MoveRouteInGroup(store.GetRailOrder(), route, 0));
+                                RefreshAvmToggle();
+                            }, appearance, false, false, 17f);
+                            Place((RectTransform)topBtn.transform, 52f, y, 86f, 42f);
+                        }
+                        var upBtn = CatalogWidgets.PillButton(sidebarListRoot, "上移", () =>
+                        {
+                            Haptics.Click();
+                            net.SetRailOrder(CatalogRailRules.MoveRouteInGroup(store.GetRailOrder(), route, idxInGroup - 1));
+                            RefreshAvmToggle();
+                        }, appearance, false, false, 17f);
+                        Place((RectTransform)upBtn.transform, 148f, y, 86f, 42f);
+                    }
+                    if (idxInGroup + 1 < groupMovableCount)
+                    {
+                        var downBtn = CatalogWidgets.PillButton(sidebarListRoot, "下移", () =>
+                        {
+                            Haptics.Click();
+                            net.SetRailOrder(CatalogRailRules.MoveRouteInGroup(store.GetRailOrder(), route, idxInGroup + 1));
+                            RefreshAvmToggle();
+                        }, appearance, false, false, 17f);
+                        Place((RectTransform)downBtn.transform, 244f, y, 86f, 42f);
+                    }
+
+                    var toggleBtn = CatalogWidgets.PillButton(sidebarListRoot, enabled ? "显示：开" : "已隐藏", () =>
+                    {
+                        Haptics.Click();
+                        if (enabled && CatalogRailRules.IsContentRoute(route) && enabledContentCount <= 1)
+                        {
+                            if (status) status.text = "至少需要保留 1 个开启的内容源入口";
+                            return;
+                        }
+                        net.SetRailRouteEnabled(route, !enabled);
+                        RefreshAvmToggle();
+                    }, appearance, enabled, false, 17f);
+                    Place((RectTransform)toggleBtn.transform, 376f, y, 148f, 42f);
+                }
+                y -= rowStep;
+            }
+
+            for (int i = 0; i < contentRoutes.Count; i++)
+                RenderRow(contentRoutes[i], i, contentRoutes.Count);
+
+            var div = CatalogWidgets.Rect(sidebarListRoot, "SidebarPopupDivider");
+            Place(div, 0f, y + 18f, 900f, 2f);
+            var divImg = div.gameObject.AddComponent<Image>();
+            divImg.color = new Color(1f, 1f, 1f, 0.16f);
+            divImg.raycastTarget = false;
+
+            var sec2 = CatalogWidgets.PanelText(sidebarListRoot, "SecSystem", "工具与系统分区（分隔线下方）", 17.5f, appearance.muted);
+            Place(sec2.rectTransform, -310f, y - 4f, 320f, 30f);
+            y -= 42f;
+
+            int movableSystemCount = 0;
+            for (int i = 0; i < systemRoutes.Count; i++)
+                if (CatalogRailRules.CanHideRoute(systemRoutes[i])) movableSystemCount++;
+
+            for (int i = 0; i < systemRoutes.Count; i++)
+                RenderRow(systemRoutes[i], i, movableSystemCount);
+
+            if (store.HasCustomRailConfig)
+            {
+                var resetBtn = CatalogWidgets.PillButton(sidebarListRoot, "恢复默认侧栏", () =>
+                {
+                    Haptics.Click();
+                    net.ResetRailCustomization();
+                    RefreshAvmToggle();
+                    if (status) status.text = "已恢复默认左侧导航栏顺序与显示";
+                }, appearance, false, false, 18f);
+                resetBtn.name = "ResetSidebarDefaults";
+                Place((RectTransform)resetBtn.transform, -338f, -346f, 210f, 44f);
+            }
+        }
+
+        string ResolveSettingsPartSwitchScope()
+        {
+            var mgr = PlayerApp.GetVideoPlayerManager();
+            if (mgr && mgr.CurrentPlayingFeed != null)
+                return mgr.CurrentPartSwitchScope;
+            return TaskPlaylistRules.GlobalPartSwitchScope;
+        }
+        void ToggleHomeGrid()
+        {
+            var home = CatalogHomeView.Instance;
+            if (!home) return;
+            Haptics.Click();
+            home.SetFiveByFour(!home.FiveByFour);
+            RefreshHomeGrid();
+            if (status) status.text = home.FiveByFour
+                ? "主页横版视频每屏显示 5 列 4 行（20 张）。竖版、文件夹和专用片库保持原布局。"
+                : "已恢复主页默认三列布局。";
+        }
+
+        void RefreshHomeGrid()
+        {
+            if (!homeGridButton) return;
+            bool compact = CatalogHomeView.Instance && CatalogHomeView.Instance.FiveByFour;
+            CatalogWidgets.SetPillSelected(homeGridButton, compact);
+            var label = homeGridButton.GetComponentInChildren<TMP_Text>(true);
+            if (label) label.text = compact ? "主页 5×4：开" : "主页 5×4：关";
+        }
+        void TogglePreferPartSwitch()
+        {
+            Haptics.Click();
+            string scope = ResolveSettingsPartSwitchScope();
+            bool next = !VideoPlayerManager.GetPreferPartSwitchForScope(scope);
+            VideoPlayerManager.SetPreferPartSwitchForScope(scope, next);
+            RefreshPreferPartSwitchToggle();
+            if (!status) return;
+            if (scope == TaskPlaylistRules.GlobalPartSwitchScope)
+            {
+                status.text = next
+                    ? "默认多集切集：优先分集内（各分区可在播放页选集弹窗单独记忆）。"
+                    : "默认多集切集：直接切列表下一部（各分区可在播放页选集弹窗单独记忆）。";
+            }
+            else
+            {
+                string scopeLabel = TaskPlaylistRules.ResolvePartSwitchScopeLabel(scope);
+                status.text = next
+                    ? $"已为「{scopeLabel}」记住：多集滑动/下一个优先在分集内切换。"
+                    : $"已为「{scopeLabel}」记住：多集滑动/下一个直接切列表下一部。";
+            }
+        }
+
+        void RefreshPreferPartSwitchToggle()
+        {
+            if (!preferPartSwitchButton) return;
+            string scope = ResolveSettingsPartSwitchScope();
+            bool enabled = VideoPlayerManager.GetPreferPartSwitchForScope(scope);
+            CatalogWidgets.SetPillSelected(preferPartSwitchButton, enabled);
+            var label = preferPartSwitchButton.GetComponentInChildren<TMP_Text>(true);
+            if (!label) return;
+            if (scope == TaskPlaylistRules.GlobalPartSwitchScope)
+                label.text = enabled ? "多集切分集：开" : "多集切分集：关";
+            else
+            {
+                string scopeLabel = TaskPlaylistRules.ResolvePartSwitchScopeLabel(scope);
+                label.text = enabled ? $"{scopeLabel}切分集：开" : $"{scopeLabel}切分集：关";
+            }
+        }
         void ToggleBilibiliOverseas()
         {
             Haptics.Click();
@@ -594,7 +874,7 @@ namespace ABPlayer
             if (!next) ABPlayer.Interaction.CommonData.GetInputDetector()?.ResetGlobalGestures();
             RefreshGlobalGesturesToggle();
             if (status) status.text = next
-                ? "已开启全局手势：立掌左右挥手全局返回；播放时捏拳左右移快退/快进（松拳跳转），上下移微调机内音量。"
+                ? "已开启全局手势。挥手返回，握拳调进度和音量。播放时竖拇指点赞，比 V 收藏，可在「手势练习」试做。"
                 : "已关闭全局手势，恢复仅播放页与漫画页挥手返回。";
         }
 
@@ -695,6 +975,11 @@ namespace ABPlayer
 
         public bool DismissModal()
         {
+            if (sidebarPanel && sidebarPanel.gameObject.activeSelf)
+            {
+                CloseSidebarManager();
+                return true;
+            }
             if (!loginPanel || !loginPanel.gameObject.activeSelf) return false;
             CloseLogin();
             return true;
@@ -1077,6 +1362,7 @@ namespace ABPlayer
             public void OnPointerUp(PointerEventData e)
             {
                 if (pointer != e.pointerId) return;
+                if (Interaction.CommonData.IsRestingPointer(e.pointerId)) { Cancel(); return; }
                 pointer = null;
                 Touch?.Invoke(WebTouch.Up, e);
             }
@@ -1250,12 +1536,14 @@ namespace ABPlayer
         {
             if (Instance == this) Instance = null;
             CloseLogin();
+            CloseSidebarManager();
             viewChanges?.Dispose();
             overlayChanges?.Dispose();
             if (subscribedDepth) subscribedDepth.StateChanged -= RefreshDepthCalibrationControls;
             SpatialAudioBridge.Changed -= RefreshAudioControls;
             VirtualEnvironmentManager.EnvironmentChanged -= OnVirtualEnvironmentChanged;
             PassthroughCameraCaptureManager.PermissionChanged -= RefreshPermissionControl;
+            VideoPlayerManager.PreferPartSwitchChanged -= RefreshPreferPartSwitchToggle;
             var repo = PlayerApp.GetNetworkManager()?.Catalog;
             if (repo != null) repo.CapabilitiesChanged -= OnCapabilitiesChanged;
             if (settingsButton) settingsButton.onClick.RemoveListener(OpenSettings);

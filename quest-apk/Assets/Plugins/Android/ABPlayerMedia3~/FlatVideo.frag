@@ -5,7 +5,15 @@ precision highp float;
 precision mediump float;
 #endif
 
+#ifdef ABPLAYER_ENABLE_DV5
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+uniform highp samplerExternalOES uTexture;
+#else
 uniform samplerExternalOES uTexture;
+#endif
+#else
+uniform samplerExternalOES uTexture;
+#endif
 varying vec2 vTexCoord;
 uniform float uAspectRatio;
 uniform float uCornerRNorm;
@@ -13,6 +21,8 @@ uniform float uFeatherWidth;
 uniform float uCrop;
 uniform float uPanoDisparity;
 uniform float uPanoZoom;
+uniform float uPanoVerticalOffset;
+uniform float uEyeSwap;
 uniform float uLayout;
 uniform vec2 uTexel;
 uniform mat4 uTransform;
@@ -57,7 +67,15 @@ uniform float uMonoHalf;
 // with Quest uMonoHalf and future PICO Space Pro uSharedMono / 4K layers.
 uniform float uSrMode;
 uniform float uSrStrength;
+#ifdef ABPLAYER_ENABLE_DV5
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+uniform highp sampler2D uSrLumaTex;
+#else
 uniform sampler2D uSrLumaTex;
+#endif
+#else
+uniform sampler2D uSrLumaTex;
+#endif
 // BT.709 display-domain saturation multiplier (1.0 = exact neutral pass-through).
 uniform float uSaturation;
 
@@ -236,6 +254,59 @@ vec3 toSdr(vec3 code) {
 }
 // END_HDR_TO_SDR
 
+#ifdef ABPLAYER_ENABLE_DV5
+// Dolby Vision Profile 5 (ICtCp PQ) -> 8-bit SDR BT.709 restoration strictly isolated from base/SGSR paths.
+// uDv5InputMode: 0 = direct (I, Ct+0.5, Cp+0.5), 1 = undo BT.2020 NCL OES YCbCr, 2 = undo BT.709 OES YCbCr.
+uniform float uDv5InputMode;
+
+vec3 dv5PqEotf(vec3 v) {
+    vec3 c = clamp(v, 0.0, 1.0);
+    vec3 p = pow(c, vec3(32.0 / 2523.0));
+    vec3 n = max(p - 0.8359375, vec3(0.0)) / max(18.8515625 - 18.6875 * p, vec3(1e-6));
+    return pow(n, vec3(16384.0 / 2610.0));
+}
+
+vec3 dv5IctcpToSdr(vec3 sampleRgb) {
+    float iVal;
+    float ctVal;
+    float cpVal;
+    if (uDv5InputMode < 0.5) {
+        iVal = sampleRgb.r;
+        ctVal = sampleRgb.g - 0.5;
+        cpVal = sampleRgb.b - 0.5;
+    } else if (uDv5InputMode > 1.5) {
+        iVal = dot(sampleRgb, vec3(0.2126, 0.7152, 0.0722));
+        ctVal = (sampleRgb.b - iVal) * (1.0 / 1.8556);
+        cpVal = (sampleRgb.r - iVal) * (1.0 / 1.5748);
+    } else {
+        iVal = dot(sampleRgb, vec3(0.2627, 0.6780, 0.0593));
+        ctVal = (sampleRgb.b - iVal) * (1.0 / 1.8814);
+        cpVal = (sampleRgb.r - iVal) * (1.0 / 1.4746);
+    }
+    // ITU-R BT.2100-2 Table 7 inverse ICtCp -> PQ L'M'S' (GLSL mat3 is column-major).
+    vec3 lmsPq = mat3(
+        1.0,           1.0,           1.0,
+        0.0086090370, -0.0086090370,  0.5600313357,
+        0.1110296250, -0.1110296250, -0.3206271750
+    ) * vec3(iVal, ctVal, cpVal);
+    vec3 lmsLin = dv5PqEotf(lmsPq);
+    // Exact inverse ITU-R BT.2100-2 Table 7 linear LMS -> linear BT.2020 RGB (column-major).
+    vec3 lin2020 = max(mat3(
+        3.4366066943, -0.7913295556, -0.0259498997,
+       -2.5064521187,  1.9836004518, -0.0989137147,
+        0.0698454243, -0.1922708962,  1.1248636144
+    ) * lmsLin, vec3(0.0));
+    vec3 linear2020Ref = lin2020 * (10000.0 / 203.0);
+    vec3 rgb = mat3(1.660491, -0.124550, -0.018151,
+                   -0.587641,  1.132900, -0.100579,
+                   -0.072850, -0.008350,  1.118730) * linear2020Ref;
+    float y = dot(linear2020Ref, vec3(0.2627, 0.6780, 0.0593));
+    float mapped = y < 0.6 ? y : 1.0 - 0.16 / (y - 0.2);
+    rgb = clamp(rgb * (mapped / max(y, 0.000001)), 0.0, 1.0);
+    return mix(12.92 * rgb, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), rgb));
+}
+#endif
+
 vec3 applySaturation(vec3 rgb, float sat) {
     if (abs(sat - 1.0) <= 0.001) return rgb;
     float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -253,9 +324,175 @@ vec3 heldRgb(vec2 p) {
 
 vec3 tap(vec2 uv, vec2 eyeMin, vec2 eyeMax) {
     vec2 p = clamp(uv, eyeMin, eyeMax);
+    if (uHeldFrame > 1.5) return texture2D(uSrLumaTex, p).rgb;
     if (uHeldFrame > 0.5) return heldRgb(p);
+#ifdef ABPLAYER_ENABLE_DV5
+    return dv5IctcpToSdr(texture2D(uTexture, (uTransform * vec4(p.x, 1.0-p.y, 0.0, 1.0)).xy).rgb);
+#else
     return texture2D(uTexture, (uTransform * vec4(p.x, 1.0-p.y, 0.0, 1.0)).xy).rgb;
+#endif
 }
+
+float pictureLuma(vec2 uv, vec2 eyeMin, vec2 eyeMax) {
+    vec2 p = clamp(uv, eyeMin, eyeMax);
+    if (uSrMode > 2.5 || uHeldFrame > 1.5)
+        return dot(texture2D(uSrLumaTex, p).rgb, vec3(0.2126, 0.7152, 0.0722));
+    if (uHeldFrame > 0.5) return texture2D(uHeldY, p).r;
+    return dot(tap(p, eyeMin, eyeMax), vec3(0.2126, 0.7152, 0.0722));
+}
+
+// BEGIN_PICTURE_SHARPEN
+uniform float uPictureSharpen;
+float sharpenDelta(float yc, float n, float s, float w, float e, float span) {
+    // A low floor protects flat areas. Ease off at subtitles and other hard edges.
+    float gain = smoothstep(0.014, 0.050, span) * (1.0 - 0.86 * smoothstep(0.31, 0.67, span));
+    // One-sided steps have little detail on their flat side. Limit the halo there.
+    vec4 d = abs(vec4(n, s, w, e) - yc);
+    float support = max(min(d.x, d.y), min(d.z, d.w));
+    float limit = min(min(0.145, span * 0.60), 0.016 + 0.90 * support);
+    float detail = yc - 0.25 * (n + s + w + e);
+    return clamp(2.75 * detail, -limit, limit) * gain * uPictureSharpen;
+}
+vec3 sharpenPicture(vec3 rgb, vec2 uv, vec2 eyeMin, vec2 eyeMax) {
+    // Keep detail visible after the compositor filters the screen into each eye.
+    vec2 dx = vec2(1.8 * uTexel.x, 0.0), dy = vec2(0.0, 1.8 * uTexel.y);
+    float yc = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    float n = pictureLuma(uv - dy, eyeMin, eyeMax);
+    float s = pictureLuma(uv + dy, eyeMin, eyeMax);
+    float w = pictureLuma(uv - dx, eyeMin, eyeMax);
+    float e = pictureLuma(uv + dx, eyeMin, eyeMax);
+    float lo = min(yc, min(min(n, s), min(w, e)));
+    float hi = max(yc, max(max(n, s), max(w, e)));
+    return clamp(rgb + vec3(sharpenDelta(yc, n, s, w, e, hi - lo)), 0.0, 1.0);
+}
+// END_PICTURE_SHARPEN
+
+#ifdef ABPLAYER_ENABLE_CHROMA_KEY
+uniform float uChromaMode;
+uniform vec4 uChromaParams;
+
+float tapAlpha(vec2 uv, vec2 eyeMin, vec2 eyeMax) {
+    vec2 p = clamp(uv, eyeMin, eyeMax);
+    if (uHeldFrame > 1.5) return texture2D(uSrLumaTex, p).a;
+    if (uHeldFrame > 0.5) return 1.0;
+    return texture2D(uTexture, (uTransform * vec4(p.x, 1.0-p.y, 0.0, 1.0)).xy).a;
+}
+
+vec4 applyChromaKey(vec3 keyRgb, vec3 outRgb, float srcAlpha) {
+    if (uChromaMode < 0.5) return vec4(outRgb, 1.0);
+    if (uChromaMode > 2.5) return vec4(outRgb, clamp(srcAlpha, 0.0, 1.0));
+    float y = dot(keyRgb, vec3(0.2126, 0.7152, 0.0722));
+    vec2 cbcr = vec2((keyRgb.b - y) * 0.53890925, (keyRgb.r - y) * 0.63500127);
+    bool isBlue = uChromaMode > 1.5;
+    vec2 target = isBlue ? vec2(0.5000000, -0.0458471) : vec2(-0.3854279, -0.4541529);
+    float dist = length(cbcr - target);
+    float tol = clamp(uChromaParams.x, 0.05, 0.60);
+    // Allow shaded backing only when the key channel is more than triple both others.
+    float key = isBlue ? keyRgb.b : keyRgb.g;
+    float other = max(keyRgb.r, isBlue ? keyRgb.g : keyRgb.b);
+    tol += min(0.06, 0.25 * tol) * smoothstep(0.0, 0.25, key - 3.0 * other);
+    float sm = clamp(uChromaParams.y, 0.01, 0.30);
+    float spill = clamp(uChromaParams.z, 0.0, 1.0);
+    float keyAlpha = smoothstep(tol, tol + sm, dist);
+    float spillMask = 1.0 - smoothstep(tol, tol + sm + 0.06, dist);
+    float spillAmt = spill * spillMask;
+    if (isBlue) {
+        float excess = max(outRgb.b - max(outRgb.r, outRgb.g), 0.0);
+        outRgb.b = clamp(outRgb.b - excess * spillAmt, 0.0, 1.0);
+    } else {
+        float excess = max(outRgb.g - max(outRgb.r, outRgb.b), 0.0);
+        outRgb.g = clamp(outRgb.g - excess * spillAmt, 0.0, 1.0);
+    }
+    return vec4(outRgb, keyAlpha);
+}
+#endif
+
+#ifdef ABPLAYER_ENABLE_RVM
+uniform sampler2D uRvmMaskTex;
+// x = threshold [0.05..0.85], y = edgeSoftness [0.02..0.45], z = foregroundBoost [0..1], w = mix [0..1]
+uniform vec4 uRvmParams;
+// 1.0 / maskWidth, 1.0 / maskHeight (prevents cross-eye bilinear bleed on SBS/OU VR180)
+uniform vec2 uRvmMaskTexel;
+
+float sampleRvmRawMask(vec2 uv, vec2 eyeMin, vec2 eyeMax) {
+    vec2 extraInset = max(vec2(0.0), 0.5 * (uRvmMaskTexel - uTexel));
+    vec2 mMin = eyeMin + extraInset;
+    vec2 mMax = max(mMin, eyeMax - extraInset);
+    return clamp(texture2D(uRvmMaskTex, clamp(uv, mMin, mMax)).r, 0.0, 1.0);
+}
+
+float evalRvmMatteCurve(float rawM) {
+    float thr = clamp(uRvmParams.x, 0.05, 0.85);
+    float soft = clamp(uRvmParams.y, 0.02, 0.45);
+    float boost = clamp(uRvmParams.z, 0.0, 1.0);
+    float lo = clamp(thr - soft, 0.0, 0.98);
+    float hi = clamp(thr + soft, lo + 0.01, 1.0);
+    float matte = smoothstep(lo, hi, rawM);
+    if (boost > 0.001) {
+        float p = 1.0 - 0.55 * boost;
+        matte = matte <= 0.0 ? 0.0 : (matte >= 1.0 ? 1.0 : pow(matte, p));
+    }
+    return matte;
+}
+
+float applyRvmMattingAlpha(vec2 uv, vec2 eyeMin, vec2 eyeMax) {
+    float mixW = clamp(uRvmParams.w, 0.0, 1.0);
+    if (mixW <= 0.0005) return 1.0;
+    float matte = evalRvmMatteCurve(sampleRvmRawMask(uv, eyeMin, eyeMax));
+    return clamp(mix(1.0, matte, mixW), 0.0, 1.0);
+}
+
+// RGB-guided joint bilateral silhouette snapping on the ~8-12% edge band only;
+// solid interior/exterior pixels take the 1-tap fast path for minimal Adreno GPU cost.
+float sampleRvmGuidedRawMask(vec3 guideRgb, vec2 uv, vec2 eyeMin, vec2 eyeMax, out vec3 bestFgRgb, out float bestFgM) {
+    float rawM = sampleRvmRawMask(uv, eyeMin, eyeMax);
+    bestFgRgb = guideRgb;
+    bestFgM = rawM;
+    if (rawM <= 0.01 || rawM >= 0.99) {
+        return rawM;
+    }
+    vec2 stepUv = max(uRvmMaskTexel * 0.75, uTexel * 2.0);
+    vec2 offs[4];
+    offs[0] = vec2(-stepUv.x, 0.0);
+    offs[1] = vec2( stepUv.x, 0.0);
+    offs[2] = vec2(0.0, -stepUv.y);
+    offs[3] = vec2(0.0,  stepUv.y);
+    float wSum = 1.0;
+    float mSum = rawM;
+    for (int i = 0; i < 4; i++) {
+        vec2 q = clamp(uv + offs[i], eyeMin, eyeMax);
+        vec3 cq = toSdr(tap(q, eyeMin, eyeMax));
+        float mq = sampleRvmRawMask(q, eyeMin, eyeMax);
+        vec3 dc = cq - guideRgb;
+        float w = 1.35 * exp(-dot(dc, dc) * 36.0);
+        mSum += mq * w;
+        wSum += w;
+        if (mq > bestFgM) {
+            bestFgM = mq;
+            bestFgRgb = cq;
+        }
+    }
+    return clamp(mSum / max(wSum, 0.001), 0.0, 1.0);
+}
+
+vec4 applyRvmMattingComposite(vec3 preSatRgb, vec3 satRgb, vec2 uv, vec2 eyeMin, vec2 eyeMax) {
+    float mixW = clamp(uRvmParams.w, 0.0, 1.0);
+    if (mixW <= 0.0005) return vec4(satRgb, 1.0);
+    vec3 bestFgRgb;
+    float bestFgM;
+    float guidedM = sampleRvmGuidedRawMask(preSatRgb, uv, eyeMin, eyeMax, bestFgRgb, bestFgM);
+    float matte = evalRvmMatteCurve(guidedM);
+    vec3 outRgb = satRgb;
+    // Gently pull semi-transparent edge colors toward the strongest foreground neighbor to remove background halo.
+    if (matte > 0.02 && matte < 0.96 && bestFgM > guidedM + 0.10) {
+        float deconAmt = clamp((1.0 - matte) * smoothstep(0.10, 0.45, bestFgM - guidedM), 0.0, 0.65) * mixW;
+        if (deconAmt > 0.005) {
+            outRgb = mix(satRgb, applySaturation(bestFgRgb, uSaturation), deconAmt);
+        }
+    }
+    return vec4(outRgb, clamp(mix(1.0, matte, mixW), 0.0, 1.0));
+}
+#endif
 
 #ifdef ABPLAYER_ENABLE_SGSR
 float tapLuma(vec2 uv, vec2 eyeMin, vec2 eyeMax) {
@@ -371,6 +608,7 @@ vec3 sampleSgsr(vec2 baseUV, vec2 eyeMin, vec2 eyeMax) {
     float wRcas = rcasLobe * sharpGain * noiseGate;
     float ySharp = (yRecon + wRcas * (yN + yS + yW + yE)) / max(1.0 + 4.0 * wRcas, 0.25);
     float yFinal = clamp(ySharp, max(0.0, mn5 - 0.045), min(1.0, mx5 + 0.045));
+    yFinal += sharpenDelta(yRecon, yN, yS, yW, yE, localRange);
 
     vec3 bilinearRgb = mix(mix(rgb00, rgb10, f.x), mix(rgb01, rgb11, f.x), f.y);
     float yBil = dot(bilinearRgb, vec3(0.2126, 0.7152, 0.0722));
@@ -443,11 +681,13 @@ void main() {
     float eye = monoFullRgb || monoHalf ? 0.0 :
                 lighting ? (uLayout < 1.5 ? step(0.5, uv.x) : step(0.5, uv.y))
                          : step(0.5, vTexCoord.x);
-    vec2 eyeMin = (1.0-eyeSize) * eye;
+    vec2 dstEyeMin = (1.0-eyeSize) * eye;
     vec2 eyeUV = monoFullRgb || monoHalf ? uv :
-                 lighting ? (uv-eyeMin)/eyeSize : vec2(fract(vTexCoord.x*2.0), vTexCoord.y);
+                 lighting ? (uv-dstEyeMin)/eyeSize : vec2(fract(vTexCoord.x*2.0), vTexCoord.y);
     bool singleEye = uFlatten >= 1.0 && uLayout > 0.5;
-    if (singleEye) { eye = FX_MONO_EYE; eyeMin = (1.0-eyeSize) * eye; }
+    if (singleEye) eye = FX_MONO_EYE;
+    float srcEye = (uLayout > 0.5 && uEyeSwap > 0.5) ? (1.0 - eye) : eye;
+    vec2 eyeMin = (1.0-eyeSize) * srcEye;
     bool isPanoOutput = uOutput > 0.5 && uOutput < 1.5;
     float crop = singleEye ? 0.0 : (isPanoOutput ? uPanoDisparity : (uOutput > 0.5 ? 0.0 : uCrop));
     bool outwardMean = uOutput < 0.5 && uOutwardPad > 0.5 && uFeatherWidth > 0.002;
@@ -488,6 +728,8 @@ void main() {
     vec2 radialDir = vec2(0.0);
     if (wave) sampleUV -= depthWave(eyeUV, depth, blend, aura, crest, radialDir);
     if (uLayout > 0.5 && !monoFullRgb) sampleUV.x += (0.5-eye)*crop*depth;
+    if ((isPanoOutput || (uPreviewMode > 0.5 && uOutput < 0.5)) && uLayout > 0.5 && !singleEye)
+        sampleUV.y += (0.5 - eye) * uPanoVerticalOffset;
     bool hasEdgeSafeRgb = false;
     vec3 edgeSafeRgb = vec3(0.0);
     if (uOnDevice3D > 0.5 && uOutput < 0.5 && uLayout < 0.5) {
@@ -552,7 +794,7 @@ void main() {
     vec2 eyeMax = eyeMin + eyeSize;
     eyeMin += 0.5 * uTexel;
     eyeMax -= 0.5 * uTexel;
-    bool usePrepassRgb = uSrMode > 2.5 && uHeldFrame < 0.5;
+    bool usePrepassRgb = uSrMode > 2.5 && (uHeldFrame < 0.5 || uHeldFrame > 1.5);
     bool useSrPass = uOutput < 0.5 && uSrMode > 0.5 && radius <= 0.0001 && !wave && !hasEdgeSafeRgb;
 #ifdef ABPLAYER_ENABLE_SGSR
     vec3 rgb = hasEdgeSafeRgb ? edgeSafeRgb :
@@ -564,10 +806,29 @@ void main() {
                (useSrPass && usePrepassRgb) ? texture2D(uSrLumaTex, clamp(baseUV, eyeMin, eyeMax)).rgb :
                tap(baseUV, eyeMin, eyeMax);
 #endif
+    if (uPictureSharpen > 0.0 && !hasEdgeSafeRgb && !wave && (!useSrPass || usePrepassRgb))
+        rgb = sharpenPicture(rgb, baseUV, eyeMin, eyeMax);
     if (uOutput > 0.5) {
+#ifndef ABPLAYER_ENABLE_DV5
         rgb = toSdr(rgb);
+#endif
         if (lighting) { gl_FragColor = vec4(rgb, 1.0); return; }
+#ifdef ABPLAYER_ENABLE_CHROMA_KEY
+        vec3 preSatRgb = rgb;
         rgb = applySaturation(rgb, uSaturation);
+        float srcA = uChromaMode > 2.5 ? tapAlpha(baseUV, eyeMin, eyeMax) : 1.0;
+        vec4 ck = applyChromaKey(preSatRgb, rgb, srcA);
+        rgb = ck.rgb;
+        panoEdgeAlpha *= ck.a;
+#elif defined(ABPLAYER_ENABLE_RVM)
+        vec3 preSatRgb = rgb;
+        rgb = applySaturation(rgb, uSaturation);
+        vec4 rvm = applyRvmMattingComposite(preSatRgb, rgb, baseUV, eyeMin, eyeMax);
+        rgb = rvm.rgb;
+        panoEdgeAlpha *= rvm.a;
+#else
+        rgb = applySaturation(rgb, uSaturation);
+#endif
         gl_FragColor = vec4(panoEdgeAlpha > 0.001 ? rgb : vec3(0.0), panoEdgeAlpha);
         return;
     }
@@ -585,7 +846,8 @@ void main() {
         }
         // Skip redundant mono sampling on the eye that IS FX_MONO_EYE (saves 50% bandwidth + 7-tap blur).
         if (abs(FX_MONO_EYE - eye) > 0.5 && blend < 0.999) {
-            vec2 toMono = (1.0 - eyeSize) * (FX_MONO_EYE - eye);
+            float monoSrcEye = (uLayout > 0.5 && uEyeSwap > 0.5) ? (1.0 - FX_MONO_EYE) : FX_MONO_EYE;
+            vec2 toMono = (1.0 - eyeSize) * (monoSrcEye - srcEye);
             vec2 monoUV = baseUV + toMono;
             vec2 monoMin = eyeMin + toMono;
             vec2 monoMax = eyeMax + toMono;
@@ -599,8 +861,13 @@ void main() {
         }
     }
     // Map once after the blur/eye taps and before adding display-space effects.
-    // Held Y/UV frames were already mapped when captured.
+    // Held Y/UV frames and ABPLAYER_ENABLE_DV5 taps are already in BT.709 sRGB.
+#ifndef ABPLAYER_ENABLE_DV5
     rgb = toSdr(rgb);
+#endif
+#if defined(ABPLAYER_ENABLE_CHROMA_KEY) || defined(ABPLAYER_ENABLE_RVM)
+    vec3 preSatRgb = rgb;
+#endif
     rgb = applySaturation(rgb, uSaturation);
     if (wave) {
         // Translucent screen-blended optical caustic: delicate glass filament + cool prism aura, never chalky white.
@@ -623,5 +890,16 @@ void main() {
     float outA = uFeatherWidth <= 0.0
         ? (uCornerRNorm > 0.001 ? cleanRoundedCornerAlpha(eyeUV, uLayout > 0.5 ? crop : 0.0) : 1.0)
         : (outwardMean ? outwardMeanVideoAlpha(eyeUV, crop) : videoAlpha(eyeUV, crop));
+#ifdef ABPLAYER_ENABLE_CHROMA_KEY
+    vec3 finalRgb = mix(rgb, vec3(1.0), 0.075 * band);
+    float srcA = uChromaMode > 2.5 ? tapAlpha(baseUV, eyeMin, eyeMax) : 1.0;
+    vec4 ck = applyChromaKey(preSatRgb, finalRgb, srcA);
+    gl_FragColor = vec4(ck.rgb, outA * ck.a);
+#elif defined(ABPLAYER_ENABLE_RVM)
+    vec3 finalRgb = mix(rgb, vec3(1.0), 0.075 * band);
+    vec4 rvm = applyRvmMattingComposite(preSatRgb, finalRgb, baseUV, eyeMin, eyeMax);
+    gl_FragColor = vec4(rvm.rgb, outA * rvm.a);
+#else
     gl_FragColor = vec4(mix(rgb, vec3(1.0), 0.075 * band), outA);
+#endif
 }

@@ -41,6 +41,8 @@ namespace ABPlayer
         float smoothVelocity;
         float lastCapFeedbackAt = -10f;
         TMP_Text elapsedClock, durationClock;
+        RectTransform bottomPill, clockRow;
+        Transform clockHome;
         RawImage scrubPreview;
         GameObject scrubPreviewCard;
         Canvas scrubPreviewCanvas;
@@ -65,25 +67,62 @@ namespace ABPlayer
         {
             elapsedClock = elapsed;
             durationClock = duration;
+            clockRow = (RectTransform)elapsed.transform.parent;
+            clockHome = clockRow.parent;
             playbackTimeCanvasGroup.gameObject.SetActive(false);
             DisplayTime(_vulkanPlugin ? _vulkanPlugin.PositionMs : 0);
         }
 
-        internal void PlaceInToolbar(RectTransform shell, float inset, float row, float endInset)
+        internal void PlaceInToolbar(RectTransform shell, float inset, float row, float endInset,
+            Vector3? below, float statusHeight)
         {
             var host = videoProgressSliderTransform;
-            var center = host.parent.InverseTransformPoint(shell.TransformPoint(new Vector3(shell.rect.center.x - endInset * .5f,shell.rect.yMax-row)));
+            bool bottom = below.HasValue && clockRow;
+            var center = host.parent.InverseTransformPoint(bottom ? below.Value :
+                shell.TransformPoint(new Vector3(shell.rect.center.x - endInset * .5f,shell.rect.yMax-row)));
             center.z = host.localPosition.z;
             host.localPosition = center;
             var slider = (RectTransform)videoProgressSlider.transform;
-            var span = shell.TransformVector(Vector3.right * (shell.rect.width-2*inset-endInset));
+            var canvas = videoProgressSliderCanvas;
+            var hit = videoProgressSliderBoxCollider;
+            float barWidth = bottom ? BrightnessController.StandardTopBarWidth : shell.rect.width;
+            var span = shell.TransformVector(Vector3.right * (barWidth-2*inset-endInset));
             float width = slider.InverseTransformVector(span).magnitude;
             slider.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal,width);
             BackgroundImage.rectTransform.parent.GetComponent<RectTransform>().SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal,width);
             videoProgressSlider.fillRect.parent.GetComponent<RectTransform>().SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal,width);
-            videoProgressSliderCanvas.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal,videoProgressSliderCanvas.InverseTransformVector(span).magnitude);
-            var hit=videoProgressSliderBoxCollider;
-            hit.size = new Vector3(hit.transform.InverseTransformVector(span).magnitude,hit.size.y,hit.size.z);
+            // Both positions use the existing shared seek canvas, slider and PointableCanvas.
+            if (bottom && !bottomPill)
+            {
+                bottomPill = CatalogWidgets.Rect(canvas, "Bottom progress");
+                bottomPill.SetAsFirstSibling();
+                var plate = shell.GetComponent<Image>();
+                CatalogWidgets.Surface(bottomPill, plate.color, false, plate.sprite);
+            }
+            if (bottomPill)
+            {
+                bottomPill.gameObject.SetActive(bottom);
+                var parent = bottom ? bottomPill : clockHome;
+                if (clockRow.parent != parent)
+                {
+                    clockRow.SetParent(parent, false);
+                    CatalogWidgets.Stretch(clockRow);
+                    if (bottom) clockRow.offsetMax = new Vector2(0, row - 25f);
+                }
+                bottomPill.localScale = shell.localScale;
+                bottomPill.sizeDelta = new Vector2(barWidth, 50f + statusHeight);
+                slider.localPosition = bottom ? canvas.InverseTransformVector(shell.TransformVector(
+                    new Vector3(-endInset * .5f, statusHeight * .5f))) : Vector3.zero;
+                var area = (RectTransform)BackgroundImage.rectTransform.parent;
+                area.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, bottom ? 56f : 20f);
+                slider.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, bottom ? 56f : 20f);
+            }
+            if (bottom) span = shell.TransformVector(Vector3.right * barWidth);
+            canvas.SetSizeWithCurrentAnchors(RectTransform.Axis.Horizontal, canvas.InverseTransformVector(span).magnitude);
+            if (bottomPill) canvas.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical,
+                bottom ? bottomPill.rect.height * bottomPill.localScale.y : .02f);
+            hit.size = new Vector3(hit.transform.InverseTransformVector(span).magnitude,
+                bottomPill ? canvas.rect.height : hit.size.y, hit.size.z);
         }
 
         bool IsSliderVisuallyHidden()
@@ -299,6 +338,8 @@ namespace ABPlayer
                     float halfCard = cardRect.rect.width * .5f * scaleX + 4f * scaleX;
                     float half = Mathf.Max(0f, parent.rect.width * .5f - halfCard);
                     float y = aboveBar ? 10f * scaleY : -2f;
+                    if (aboveBar && bottomPill && bottomPill.gameObject.activeSelf)
+                        y += parent.InverseTransformPoint(bottomPill.TransformPoint(Vector3.up * bottomPill.rect.yMax)).y - parent.rect.yMax;
                     cardRect.anchoredPosition = new Vector2(Mathf.Clamp(x, -half, half), y);
                 }
             }
@@ -343,6 +384,16 @@ namespace ABPlayer
             if (scrubPreviewCard) scrubPreviewCard.SetActive(false);
         }
 
+        void SetSeekFeedback(bool active)
+        {
+            // The slider stretches the fill inside its parent. Keep the 20-unit hit area fixed.
+            float height = active ? 10f : 8f;
+            if (BackgroundImage) BackgroundImage.rectTransform.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, height);
+            if (FillImage && FillImage.rectTransform.parent is RectTransform fillArea)
+                fillArea.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, height);
+            if (handle && handle.activeSelf != active) handle.SetActive(active);
+        }
+
         void SetHoverVisual(bool hovered, float duration)
         {
             static void Alpha(Image image, float a)
@@ -356,8 +407,7 @@ namespace ABPlayer
             Alpha(FillImage, hovered ? 1f : .9f);
             Alpha(BackgroundImage, hovered ? .72f : .55f);
             bool canSeek = _vulkanPlugin == null || _vulkanPlugin.CanSeek;
-            bool showHandle = canSeek && (hovered || isDraggingSlider || gestureSeekPreview);
-            if (handle && handle.activeSelf != showHandle) handle.SetActive(showHandle);
+            SetSeekFeedback(canSeek && (hovered || isDraggingSlider || gestureSeekPreview));
             if (playbackTimeCanvasGroup && !elapsedClock)
             {
                 float from = playbackTimeCanvasGroup.alpha;
@@ -489,7 +539,7 @@ namespace ABPlayer
             smoothVelocity = 0f;
             _vulkanPlugin?.StopSendingProgress();
             _vulkanPlugin?.StopSendingTimeUpdate();
-            if (handle != null) handle.SetActive(true);
+            SetSeekFeedback(true);
             ResolveTopBar()?.RefreshHoverState();
         }
 
@@ -499,7 +549,7 @@ namespace ABPlayer
             if (!_vulkanPlugin || dragTrack != _vulkanPlugin.CurrentTrackId) { CancelSliderInteraction(); return; }
             ClearScrubPreview();
             isDraggingSlider = false;
-            if (!hoveringOnVideoProgressSlider && handle != null) handle.SetActive(false);
+            if (!hoveringOnVideoProgressSlider) SetSeekFeedback(false);
             if (videoProgressSlider != null)
             {
                 float val = videoProgressSlider.value;
@@ -526,7 +576,7 @@ namespace ABPlayer
             if (!isDraggingSlider) return;
             ClearScrubPreview();
             isDraggingSlider = false;
-            if (handle) handle.SetActive(false);
+            SetSeekFeedback(false);
             if (_vulkanPlugin) { _vulkanPlugin.StartSendingProgress(); _vulkanPlugin.StartSendingTimeUpdate(); }
             ResolveTopBar()?.RefreshHoverState();
         }
@@ -537,7 +587,7 @@ namespace ABPlayer
             {
                 EndGestureSeekPreview(false);
                 CancelSliderInteraction();
-                if (handle) handle.SetActive(false);
+                SetSeekFeedback(false);
             }
             if (videoProgressSlider) videoProgressSlider.interactable = available;
         }

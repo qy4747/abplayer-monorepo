@@ -18,6 +18,8 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.SeekParameters;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.source.ConcatenatingMediaSource2;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.FilteringMediaSource;
@@ -45,6 +47,8 @@ import org.json.JSONObject;
 public final class PlayerAPI implements VideoOutput.Events {
     static { System.loadLibrary("vulkansurface"); }
     private native boolean SendHardwareBufferToNative(HardwareBuffer buffer, int resourceId);
+    static native long BindHardwareBufferToOesTexture(HardwareBuffer buffer, int oesTexId);
+    static native void DestroyHardwareBufferEglImage(long eglImageHandle);
     private volatile boolean disposed;
 
     private static final class Lease {
@@ -220,6 +224,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
         String trimmed = rawUrl.trim();
         if (trimmed.regionMatches(true, 0, "file://", 0, 7)) return true;
+        if (SmbDataSource.isSmbUri(trimmed)) return true;
         HttpUrl url = HttpUrl.parse(trimmed);
         if (url == null) return false;
         String host = url.host().toLowerCase(Locale.ROOT);
@@ -258,7 +263,8 @@ public final class PlayerAPI implements VideoOutput.Events {
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build();
         }
-        if (d != null && VodLoadControl.applies(d.primaryUrl(), d.live, d.seekable)) {
+        if (d != null && (VodLoadControl.applies(d.primaryUrl(), d.live, d.seekable)
+                || SmbDataSource.appliesVodLoadControl(d.primaryUrl(), d.live, d.seekable))) {
             long audio = d.hasAudioTrack() ? Math.max(0L, d.audioTrack.bandwidth) : 0;
             long total = bw <= 0 ? 0 : Math.min(bw, Integer.MAX_VALUE) + Math.min(audio, Integer.MAX_VALUE);
             Log.i("PlayerAPI", "buffer_profile bw=" + total + " local=" + isLocal
@@ -357,6 +363,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         String activeQuality = "";
         TrackSpec videoTrack;
         TrackSpec audioTrack;
+        TrackSpec fallbackAudioTrack;
         final List<TrackSpec> durlSegments = new ArrayList<>();
         final List<SubtitleSpec> subtitles = new ArrayList<>();
 
@@ -368,6 +375,13 @@ public final class PlayerAPI implements VideoOutput.Events {
 
         boolean hasAudioTrack() {
             return audioTrack != null && !audioTrack.urls.isEmpty();
+        }
+
+        TrackSpec activeAudioTrack(Slot s) {
+            if (s != null && s.usingFallbackAudio && fallbackAudioTrack != null && !fallbackAudioTrack.urls.isEmpty()) {
+                return fallbackAudioTrack;
+            }
+            return audioTrack;
         }
 
         boolean isDurl() {
@@ -438,6 +452,11 @@ public final class PlayerAPI implements VideoOutput.Events {
             if (audioObj != null) {
                 TrackSpec a = parseTrack(audioObj, d.bypassCache, "");
                 if (!a.urls.isEmpty()) d.audioTrack = a;
+            }
+            JSONObject fallbackAudioObj = root.optJSONObject("fallbackAudioTrack");
+            if (fallbackAudioObj != null) {
+                TrackSpec fa = parseTrack(fallbackAudioObj, d.bypassCache, "");
+                if (!fa.urls.isEmpty()) d.fallbackAudioTrack = fa;
             }
             JSONArray durlArr = root.optJSONArray("durlSegments");
             if (durlArr != null) {
@@ -528,6 +547,10 @@ public final class PlayerAPI implements VideoOutput.Events {
         Slot slot = active;
         return slot == null ? 0 : slot.dynamics.poll(System.nanoTime());
     }
+    public long pollSceneDynamics() {
+        Slot slot = active;
+        return slot == null ? 0L : slot.dynamics.pollScene(System.nanoTime());
+    }
     private float playbackVolume = 1f;
     private float playbackSpeed = 1f;
     private volatile boolean wantPlay;
@@ -537,6 +560,8 @@ public final class PlayerAPI implements VideoOutput.Events {
 
     static final class Slot {
         final FilmDynamics dynamics = new FilmDynamics();
+        final VodLoadControl.MediaTransferMeter transferMeter = new VodLoadControl.MediaTransferMeter();
+        final VodLoadControl.LoadingState loading = new VodLoadControl.LoadingState();
         final VideoOutput.Input input;
         final String url, headers;
         final Descriptor descriptor;
@@ -546,17 +571,24 @@ public final class PlayerAPI implements VideoOutput.Events {
         final List<OkHttpClient> clients = new ArrayList<>();
         VodLoadControl vod;
         final List<BilibiliMirror> mirrors = new ArrayList<>();
+        final SmbDataSource.SlotTracker smbTracker = new SmbDataSource.SlotTracker();
         OkHttpClient client;
         ExoPlayer player;
         volatile Format frameFormat;
+        volatile Format playingAudio;
         int reportedWidth, reportedHeight;
         float reportedFps;
-        boolean ready, firstFlat, firstPano, firstUnityRgb, five, minute, exposedToSwitch, forceCommitted, holdingRendezvous;
+        volatile float measuredFps;
+        long lastMetaPtsUs = Long.MIN_VALUE;
+        final long[] ptsDeltaSamples = new long[5];
+        int ptsDeltaCount;
+        boolean ready, reportedDv5, firstFlat, firstPano, firstUnityRgb, five, minute, exposedToSwitch, forceCommitted, holdingRendezvous;
         boolean endedSent;
         Boolean lastReportedSeekable;
         String lastCueText = "";
         int videoUrlIndex;
         int audioUrlIndex;
+        boolean usingFallbackAudio;
         final int[] durlUrlIndices;
         int failoverAttempts;
         volatile String lastFailedTrackRole;
@@ -652,6 +684,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         if (slot == null) return;
         for (BilibiliMirror mirror : slot.mirrors) mirror.cancel();
         slot.mirrors.clear();
+        slot.smbTracker.cancelAll();
         for (OkHttpClient c : slot.clients) {
             if (c == null) continue;
             for (Call call : c.dispatcher().queuedCalls())
@@ -684,6 +717,7 @@ public final class PlayerAPI implements VideoOutput.Events {
     public void SetPlaybackSpeed(float speed) {
         float clamped = clampSpeed(speed);
         SpatialAudio.setSyncSpeed(clamped);
+        output.setPlaybackSpeed(clamped);
         main.post(() -> {
             playbackSpeed = clamped;
             if (active != null) setSpeed(active, playbackSpeed);
@@ -719,9 +753,55 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     private Runnable createStopTask() {
         return () -> {
+            if (active != null && !VodLoadControl.LoadingState.STAGE_ERROR.equals(active.loading.stage)) {
+                active.loading.onIdle();
+                emitLoadingTelemetry(active, true);
+            }
             wantPlay = false; clearActive(); clearSpare(); pano = false; flat = true; routeVersion++;
             output.setOnDevice3D(false, true, 0f, NativeDepthPipeline.DEFAULT_CONVERGENCE);
             output.modes(false, true); output.bind(null, true);
+        };
+    }
+
+    private void emitLoadingTelemetry(Slot s, boolean force) {
+        if (s == null || s != active) return;
+        long nowMs = SystemClock.elapsedRealtime();
+        if (!s.loading.shouldEmit(nowMs, force)) return;
+        send(s, "OnNativeLoadingTelemetry", s.loading.buildTelemetryJson(nowMs, s.transferMeter.snapshot(nowMs)));
+    }
+
+    private void tickLoadingTelemetry(Slot s) {
+        if (s == null || s != active) return;
+        int playerState = s.player != null ? s.player.getPlaybackState() : Player.STATE_IDLE;
+        if (!s.loading.waiting && playerState != Player.STATE_BUFFERING
+                && !s.loading.shouldEmit(SystemClock.elapsedRealtime(), false)) {
+            return;
+        }
+        long nowMs = SystemClock.elapsedRealtime();
+        VodLoadControl.TransferSnapshot xfer = s.transferMeter.snapshot(nowMs);
+        long bufferedMs = s.player != null ? Math.max(0L, s.player.getTotalBufferedDuration()) : 0L;
+        boolean hasVideoFormat = s.frameFormat != null || (s.player != null && s.player.getVideoFormat() != null);
+        boolean timedOut = s.loading.evaluateAndUpdate(nowMs, xfer, playerState, bufferedMs, hasVideoFormat, !wantPlay);
+        if (s.loading.shouldEmit(nowMs, timedOut)) {
+            send(s, "OnNativeLoadingTelemetry", s.loading.buildTelemetryJson(nowMs, xfer));
+        }
+        if (timedOut) {
+            Log.w("PlayerAPI", "loading_stall_timeout code=" + s.loading.errorCode
+                + " elapsedMs=" + Math.max(0L, nowMs - s.loading.waitStartMs)
+                + " totalBytes=" + xfer.totalBytes);
+            failSlot(s, s.loading.errorCode);
+        }
+    }
+
+    private static DataSource.Factory attachTransferMeter(DataSource.Factory base, Slot s, String trackRole) {
+        if (base == null || s == null || s.transferMeter == null || trackRole == null || trackRole.isEmpty()) {
+            return base;
+        }
+        final TransferListener meter = s.transferMeter;
+        return () -> {
+            DataSource ds = base.createDataSource();
+            ds.addTransferListener(meter);
+            return ds;
         };
     }
     public void StopSession() {
@@ -736,7 +816,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         main.post(() -> { try { stop.run(); } finally { stopped.countDown(); } });
         try { stopped.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
     }
-    public void Dispose() { disposed = true; stopSessionSync(); output.dispose(); }
+    public void Dispose() { disposed = true; SmbConnectionPool.getInstance().closeIdle(); stopSessionSync(); output.dispose(); }
 
     public void PlayItem(String url, String content, String session, String track, String headers, int layout) {
         PlayItemAt(url, content, session, track, headers, layout, 0L);
@@ -789,13 +869,27 @@ public final class PlayerAPI implements VideoOutput.Events {
                     reportSize(active);
                     reportSeekableIfKnown(active);
                     reportTextTrackAvailability(active, active.player.getCurrentTracks());
+                    if (active.ready && active.player.getPlaybackState() == Player.STATE_READY) {
+                        active.loading.markPromotedReady(SystemClock.elapsedRealtime());
+                    } else {
+                        active.loading.beginInitialOpen(SystemClock.elapsedRealtime(),
+                            active.transferMeter.getTotalMediaBytes(), !wantPlay);
+                    }
+                } else {
+                    active.loading.beginInitialOpen(SystemClock.elapsedRealtime(),
+                        active.transferMeter.getTotalMediaBytes(), !wantPlay);
                 }
             } else {
                 clearSpare();
                 active = new Slot(descriptor, content, session, track, clampedStart, layout, headers, false);
+                active.loading.beginInitialOpen(SystemClock.elapsedRealtime(), 0L, !wantPlay);
                 output.open(active.input, true);
             }
-            Log.i("PlayerAPI", "playback_request content_id=" + content
+            emitLoadingTelemetry(active, true);
+            String loggedContent = "smb".equalsIgnoreCase(descriptor.source)
+                ? (!descriptor.contentKey.isEmpty() ? descriptor.contentKey : "smb:redacted")
+                : content;
+            Log.i("PlayerAPI", "playback_request content_id=" + loggedContent
                 + " start_ms=" + clampedStart
                 + " dual=" + descriptor.hasAudioTrack()
                 + " durl=" + descriptor.durlSegments.size()
@@ -826,7 +920,8 @@ public final class PlayerAPI implements VideoOutput.Events {
         main.post(() -> {
             if (active == null || (!adjacent && (!active.input.content.equals(content) || !active.input.session.equals(session)))) return;
             if (adjacent && (fading != null || (spare != null && !spare.adjacent) ||
-                    !VodLoadControl.applies(descriptor.primaryUrl(), descriptor.live, descriptor.seekable))) return;
+                    (!VodLoadControl.applies(descriptor.primaryUrl(), descriptor.live, descriptor.seekable)
+                            && !SmbDataSource.appliesVodLoadControl(descriptor.primaryUrl(), descriptor.live, descriptor.seekable)))) return;
             clearSpare(); clearFading();
             spare = new Slot(descriptor, content, session, track, clampedAt, layout, headers, adjacent);
             if (adjacent) updateAdjacent();
@@ -858,6 +953,15 @@ public final class PlayerAPI implements VideoOutput.Events {
             spare = new Slot(planned.descriptor, input.content, input.session, input.track,
                     input.requestedMs, input.layout, planned.headers, true);
         }
+    }
+
+    /** 0 = inactive/cancelled, 1 = GL already switched (awaiting main-thread commit), 2 = main thread already committed. */
+    public int QueryTrackSwitchState(String candidateTrack) {
+        if (disposed || candidateTrack == null || candidateTrack.isEmpty()) return 0;
+        Slot a = active;
+        if (a != null && a.input != null && candidateTrack.equals(a.input.track)) return 2;
+        if (candidateTrack.equals(output.glActiveTrackId())) return 1;
+        return 0;
     }
 
     public void CancelSecondaryTrack() {
@@ -968,6 +1072,12 @@ public final class PlayerAPI implements VideoOutput.Events {
             String headerScopeOrigin,
             String explicitCacheKey) {
         final Map<String, String> sanitized = ExternalLaunchParser.sanitizeHeaders(rawHeaders);
+        if (SmbDataSource.isSmbUri(activeUrl)) {
+            if (!"smb".equals(s.descriptor.source)) {
+                throw new SecurityException("Blocked cross-source SMB URI");
+            }
+            return attachTransferMeter(SmbDataSource.createFactory(s.smbTracker, sanitized), s, trackRole);
+        }
         final boolean effectiveStrict = strictOriginHeaders || ExternalLaunchParser.containsSensitiveAuthHeader(sanitized);
         final String allowedOrigin = (headerScopeOrigin != null && !headerScopeOrigin.trim().isEmpty())
             ? ExternalLaunchParser.extractOrigin(headerScopeOrigin)
@@ -991,7 +1101,7 @@ public final class PlayerAPI implements VideoOutput.Events {
             });
         Descriptor d = s.descriptor;
         boolean audio = "audio".equals(trackRole);
-        TrackSpec track = audio ? d.audioTrack : d.videoTrack;
+        TrackSpec track = audio ? d.activeAudioTrack(s) : d.videoTrack;
         int index = audio ? s.audioUrlIndex : s.videoUrlIndex;
         BilibiliMirror mirror = null;
         if (s.vod != null && ("video".equals(trackRole) || audio) && "bilibili".equals(d.source)
@@ -1033,23 +1143,26 @@ public final class PlayerAPI implements VideoOutput.Events {
             trackClient.newCall(request.newBuilder().tag(Slot.class, s).build());
         OkHttpDataSource.Factory http = new OkHttpDataSource.Factory(taggedFactory);
         // Web manifests may reference arbitrary child URIs. Keep local files, assets and content providers out.
-        if ("web".equals(d.source)) return http;
+        if ("web".equals(d.source)) return attachTransferMeter(http, s, trackRole);
         DefaultDataSource.Factory upstream = new DefaultDataSource.Factory(context, http);
 
         HttpUrl parsed = activeUrl == null ? null : HttpUrl.parse(activeUrl);
         if (bypassCache || parsed == null || isLoopbackHost(parsed)) {
-            return upstream;
+            return attachTransferMeter(upstream, s, trackRole);
         }
         // Non-blocking read on Main Looper: if SimpleCache is still warming on ABPlayerCacheWarm,
         // start playback immediately over direct network rather than stalling UI / frame submission.
         SimpleCache cache = getVideoCacheIfReady(context);
-        if (cache == null) return upstream;
+        if (cache == null) return attachTransferMeter(upstream, s, trackRole);
 
+        // Attach transferMeter ONLY to the upstream network factory so CacheDataSource local .exo
+        // cache reads never pollute network throughput or refresh the active-flow stall watchdog.
+        DataSource.Factory meteredUpstream = attachTransferMeter(upstream, s, trackRole);
         final String authScope = authCacheScope(allowedOrigin, sanitized);
         final String pinnedKey = explicitCacheKey == null ? "" : explicitCacheKey.trim();
         CacheDataSource.Factory cachedFactory = new CacheDataSource.Factory()
             .setCache(cache)
-            .setUpstreamDataSourceFactory(upstream)
+            .setUpstreamDataSourceFactory(meteredUpstream)
             .setCacheKeyFactory(spec -> {
                 String specId = spec.key != null ? spec.key : (spec.uri != null ? spec.uri.toString() : "");
                 String base;
@@ -1073,7 +1186,7 @@ public final class PlayerAPI implements VideoOutput.Events {
             private DataSource getOrCreate(boolean bypass) {
                 DataSource ds = bypass ? direct : cached;
                 if (ds == null) {
-                    ds = bypass ? upstream.createDataSource() : cachedFactory.createDataSource();
+                    ds = bypass ? meteredUpstream.createDataSource() : cachedFactory.createDataSource();
                     for (int i = 0; i < listeners.size(); i++) {
                         ds.addTransferListener(listeners.get(i));
                     }
@@ -1170,7 +1283,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         return false;
     }
 
-    private void requireSafePlayableUri(String rawUrl) {
+    private void requireSafePlayableUri(String rawUrl, String source) {
         if (rawUrl == null || rawUrl.trim().isEmpty()) {
             throw new IllegalArgumentException("Empty media URL");
         }
@@ -1181,6 +1294,11 @@ public final class PlayerAPI implements VideoOutput.Events {
         }
         if ("file".equalsIgnoreCase(scheme) && isPrivateAppFile(uri)) {
             throw new SecurityException("Blocked private file URI");
+        }
+        if (SmbDataSource.isSmbUri(uri)) {
+            if (!"smb".equals(source) || !SmbDataSource.isValidPlayableSmbUri(uri)) {
+                throw new SecurityException("Blocked invalid or cross-source SMB URI");
+            }
         }
     }
 
@@ -1209,7 +1327,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         if (resetEpoch) s.periodResetEpoch++;
     }
 
-    private boolean isSubtitleUriReadable(Uri uri) {
+    private boolean isSubtitleUriReadable(Uri uri, String source) {
         if (uri == null) return false;
         String scheme = uri.getScheme();
         if (scheme == null || scheme.isEmpty()) return false;
@@ -1224,6 +1342,9 @@ public final class PlayerAPI implements VideoOutput.Events {
         if ("content".equalsIgnoreCase(scheme)) {
             String authority = uri.getAuthority();
             return authority != null && !authority.isEmpty();
+        }
+        if (SmbDataSource.isSmbUri(uri)) {
+            return "smb".equals(source) && SmbDataSource.isValidPlayableSmbUri(uri);
         }
         return false;
     }
@@ -1263,7 +1384,7 @@ public final class PlayerAPI implements VideoOutput.Events {
                 int idx = i < s.durlUrlIndices.length ? s.durlUrlIndices[i] : 0;
                 String segUrl = seg.urlAt(idx);
                 if (segUrl.isEmpty()) continue;
-                requireSafePlayableUri(segUrl);
+                requireSafePlayableUri(segUrl, d.source);
                 DataSource.Factory segFactory = buildTrackDataSourceFactory(
                     s, "durl:" + i, segUrl, seg.headers,
                     d.bypassCache || seg.bypassCache,
@@ -1290,7 +1411,7 @@ public final class PlayerAPI implements VideoOutput.Events {
                 throw new IllegalArgumentException("No playable video URL");
             }
             String videoUrl = d.videoTrack.urlAt(s.videoUrlIndex);
-            requireSafePlayableUri(videoUrl);
+            requireSafePlayableUri(videoUrl, d.source);
             DataSource.Factory videoFactory = buildTrackDataSourceFactory(
                 s, "video", videoUrl, d.videoTrack.headers,
                 d.bypassCache || d.videoTrack.bypassCache,
@@ -1299,16 +1420,17 @@ public final class PlayerAPI implements VideoOutput.Events {
                 .setLoadErrorHandlingPolicy(FAST_FAILOVER_POLICY)
                 .createMediaSource(buildMediaItem(videoUrl, d.videoTrack.mimeType));
 
-            if (d.hasAudioTrack()) {
-                String audioUrl = d.audioTrack.urlAt(s.audioUrlIndex);
-                requireSafePlayableUri(audioUrl);
+            TrackSpec audioTrack = d.activeAudioTrack(s);
+            if (audioTrack != null && !audioTrack.urls.isEmpty()) {
+                String audioUrl = audioTrack.urlAt(s.audioUrlIndex);
+                requireSafePlayableUri(audioUrl, d.source);
                 DataSource.Factory audioFactory = buildTrackDataSourceFactory(
-                    s, "audio", audioUrl, d.audioTrack.headers,
-                    d.bypassCache || d.audioTrack.bypassCache,
-                    d.audioTrack.strictOriginHeaders, d.audioTrack.headerScopeOrigin, d.audioTrack.cacheKey);
+                    s, "audio", audioUrl, audioTrack.headers,
+                    d.bypassCache || audioTrack.bypassCache,
+                    audioTrack.strictOriginHeaders, audioTrack.headerScopeOrigin, audioTrack.cacheKey);
                 MediaSource audioSource = new DefaultMediaSourceFactory(audioFactory)
                     .setLoadErrorHandlingPolicy(FAST_FAILOVER_POLICY)
-                    .createMediaSource(buildMediaItem(audioUrl, d.audioTrack.mimeType));
+                    .createMediaSource(buildMediaItem(audioUrl, audioTrack.mimeType));
 
                 // Strip any embedded audio from the primary file so explicit dual-track audio never doubles up.
                 Set<Integer> allowedVideoTypes = new HashSet<>();
@@ -1334,7 +1456,7 @@ public final class PlayerAPI implements VideoOutput.Events {
                 if (sub == null || sub.uri == null || sub.uri.isEmpty()) continue;
                 try {
                     Uri subUri = Uri.parse(sub.uri);
-                    if (!isSubtitleUriReadable(subUri)) continue;
+                    if (!isSubtitleUriReadable(subUri, d.source)) continue;
                     String subMime = resolveSubtitleMimeType(sub, subUri);
                     boolean inheritedVideoHeaders = sub.headers.isEmpty() && d.videoTrack != null;
                     Map<String, String> subHeaders = inheritedVideoHeaders
@@ -1417,10 +1539,25 @@ public final class PlayerAPI implements VideoOutput.Events {
         if (!ioOrHttp && code >= PlaybackException.ERROR_CODE_IO_UNSPECIFIED && code < 3000) {
             ioOrHttp = true;
         }
-        if (!ioOrHttp) return false;
+        boolean audioCodecFailure = false;
+        if (!d.isDurl() && !s.usingFallbackAudio && d.fallbackAudioTrack != null && !d.fallbackAudioTrack.urls.isEmpty()) {
+            if (code >= 5000 && code < 6000) {
+                audioCodecFailure = true;
+            } else if (error instanceof androidx.media3.exoplayer.ExoPlaybackException) {
+                androidx.media3.exoplayer.ExoPlaybackException exoErr = (androidx.media3.exoplayer.ExoPlaybackException) error;
+                if (exoErr.type == androidx.media3.exoplayer.ExoPlaybackException.TYPE_RENDERER
+                        && exoErr.rendererFormat != null
+                        && exoErr.rendererFormat.sampleMimeType != null
+                        && exoErr.rendererFormat.sampleMimeType.startsWith("audio/")) {
+                    audioCodecFailure = true;
+                }
+            }
+        }
+        if (!ioOrHttp && !audioCodecFailure) return false;
 
-        String failedRole = null;
-        if (failedUrl != null) {
+        TrackSpec currentAudio = d.activeAudioTrack(s);
+        String failedRole = audioCodecFailure ? "audio" : null;
+        if (failedRole == null && failedUrl != null) {
             if (d.isDurl()) {
                 for (int i = 0; i < d.durlSegments.size(); i++) {
                     int idx = i < s.durlUrlIndices.length ? s.durlUrlIndices[i] : 0;
@@ -1430,7 +1567,7 @@ public final class PlayerAPI implements VideoOutput.Events {
                     }
                 }
             } else {
-                if (d.audioTrack != null && failedUrl.equals(d.audioTrack.urlAt(s.audioUrlIndex))) {
+                if (currentAudio != null && failedUrl.equals(currentAudio.urlAt(s.audioUrlIndex))) {
                     failedRole = "audio";
                 } else if (d.videoTrack != null && failedUrl.equals(d.videoTrack.urlAt(s.videoUrlIndex))) {
                     failedRole = "video";
@@ -1470,9 +1607,17 @@ public final class PlayerAPI implements VideoOutput.Events {
                 }
             }
         } else {
-            if ("audio".equals(failedRole)) {
-                if (d.audioTrack != null && s.audioUrlIndex + 1 < d.audioTrack.urls.size()) {
+            if (audioCodecFailure) {
+                s.usingFallbackAudio = true;
+                s.audioUrlIndex = 0;
+                advanced = true;
+            } else if ("audio".equals(failedRole)) {
+                if (currentAudio != null && s.audioUrlIndex + 1 < currentAudio.urls.size()) {
                     s.audioUrlIndex++;
+                    advanced = true;
+                } else if (!s.usingFallbackAudio && d.fallbackAudioTrack != null && !d.fallbackAudioTrack.urls.isEmpty()) {
+                    s.usingFallbackAudio = true;
+                    s.audioUrlIndex = 0;
                     advanced = true;
                 } else {
                     return false;
@@ -1487,14 +1632,19 @@ public final class PlayerAPI implements VideoOutput.Events {
             } else if (d.videoTrack != null && s.videoUrlIndex + 1 < d.videoTrack.urls.size()) {
                 s.videoUrlIndex++;
                 advanced = true;
-            } else if (d.audioTrack != null && s.audioUrlIndex + 1 < d.audioTrack.urls.size()) {
+            } else if (currentAudio != null && s.audioUrlIndex + 1 < currentAudio.urls.size()) {
                 s.audioUrlIndex++;
+                advanced = true;
+            } else if (!s.usingFallbackAudio && d.fallbackAudioTrack != null && !d.fallbackAudioTrack.urls.isEmpty()) {
+                s.usingFallbackAudio = true;
+                s.audioUrlIndex = 0;
                 advanced = true;
             }
         }
         if (!advanced) return false;
 
         s.failoverAttempts++;
+        s.playingAudio = null;
         s.endedSent = false;
         long resumeAt = Math.max(0L, s.player.getCurrentPosition() > 0 ? s.player.getCurrentPosition() : s.initialSeekMs);
         try {
@@ -1502,12 +1652,14 @@ public final class PlayerAPI implements VideoOutput.Events {
             Log.w("PlayerAPI", "backup_url_failover attempt=" + s.failoverAttempts
                 + " role=" + failedRole
                 + " videoIdx=" + s.videoUrlIndex + " audioIdx=" + s.audioUrlIndex
+                + " fallbackAudio=" + s.usingFallbackAudio
                 + " err=" + error.getErrorCodeName());
             if (s.descriptor.live) s.player.setMediaSource(nextSource);
             else s.player.setMediaSource(nextSource, resumeAt);
             s.player.prepare();
             syncSlotPeriodMapping(s, true);
             s.player.setPlayWhenReady(s == active && wantPlay);
+            s.loading.onFailoverRestart(SystemClock.elapsedRealtime());
             return true;
         } catch (Exception e) {
             Log.e("PlayerAPI", "backup_url_failover rebuild failed", e);
@@ -1560,19 +1712,105 @@ public final class PlayerAPI implements VideoOutput.Events {
                     .setLoadControl(load)
                     .setRenderersFactory(SpatialAudio.renderersFactory(context, s.dynamics))
                     .build();
+                // Our binaural SpatialAudioProcessor downmixes 5.1/7.1 to stereo so multichannel tracks
+                // must not be penalized by the headset's 2ch AudioTrack capability.
+                TrackSelectionParameters currentTrackParams = s.player.getTrackSelectionParameters();
+                if (currentTrackParams instanceof DefaultTrackSelector.Parameters) {
+                    s.player.setTrackSelectionParameters(((DefaultTrackSelector.Parameters) currentTrackParams)
+                        .buildUpon()
+                        .setConstrainAudioChannelCountToDeviceCapabilities(false)
+                        .build());
+                }
                 s.player.setSeekParameters(SeekParameters.DEFAULT);
                 s.player.setVideoSurface(surface);
+                s.player.addAnalyticsListener(new AnalyticsListener() {
+                    @Override public void onVideoDecoderInitialized(EventTime time, String name, long startedMs, long elapsedMs) {
+                        input.currentDecoderName = name != null ? name : "";
+                    }
+                    @Override public void onVideoDecoderReleased(EventTime time, String name) {
+                        if (name != null && name.equals(input.currentDecoderName)) {
+                            input.currentDecoderName = "pending";
+                        }
+                    }
+                });
                 s.player.setVideoFrameMetadataListener((pts, release, format, codec) -> {
+                    Format prevFmt = s.frameFormat;
+                    boolean sizeChanged = prevFmt != null && format.width > 0 && format.height > 0
+                            && (prevFmt.width != format.width || prevFmt.height != format.height);
+                    boolean formatFpsChanged = prevFmt != null && Float.compare(prevFmt.frameRate, format.frameRate) != 0;
                     if (format.width > 0 && format.height > 0) {
                         input.width = format.width; input.height = format.height; input.pixelRatio = format.pixelWidthHeightRatio;
                     }
                     s.frameFormat = format;
-                    int transfer = format.colorInfo == null ? -1 : format.colorInfo.colorTransfer;
-                    if (codec != null && codec.containsKey(android.media.MediaFormat.KEY_COLOR_TRANSFER)) {
-                        int output = codec.getInteger(android.media.MediaFormat.KEY_COLOR_TRANSFER);
-                        if (output > 0) transfer = output;
+                    if (sizeChanged || formatFpsChanged) {
+                        s.measuredFps = 0f;
+                        s.ptsDeltaCount = 0;
+                        s.lastMetaPtsUs = Long.MIN_VALUE;
                     }
-                    input.metadata(release, s.toWindowPtsUs(pts), transfer);
+                    if (isTrustedHeaderFrameRate(format.frameRate)) {
+                        if (s.reportedFps != format.frameRate) {
+                            main.post(() -> { if (s == active) reportDimensions(s); });
+                        }
+                    } else if (s.measuredFps <= 0f) {
+                        float codecFps = 0f;
+                        if (codec != null && codec.containsKey(android.media.MediaFormat.KEY_FRAME_RATE)) {
+                            try {
+                                codecFps = codec.getFloat(android.media.MediaFormat.KEY_FRAME_RATE);
+                            } catch (ClassCastException ignored) {
+                                try {
+                                    codecFps = codec.getInteger(android.media.MediaFormat.KEY_FRAME_RATE);
+                                } catch (RuntimeException ignored2) {}
+                            } catch (RuntimeException ignored) {}
+                        }
+                        if (isTrustedHeaderFrameRate(codecFps)) {
+                            s.measuredFps = codecFps;
+                            main.post(() -> { if (s == active) reportDimensions(s); });
+                        } else if (pts >= 0L) {
+                            // Measure exact stream FPS from media PTS deltas (immune to pause, speed, and display drops).
+                            if (s.lastMetaPtsUs != Long.MIN_VALUE && s.ptsDeltaCount < s.ptsDeltaSamples.length) {
+                                long dtUs = pts - s.lastMetaPtsUs;
+                                if (dtUs >= 4_200L && dtUs <= 125_000L) {
+                                    s.ptsDeltaSamples[s.ptsDeltaCount++] = dtUs;
+                                    if (s.ptsDeltaCount >= s.ptsDeltaSamples.length) {
+                                        for (int a = 1; a < s.ptsDeltaSamples.length; a++) {
+                                            long key = s.ptsDeltaSamples[a];
+                                            int b = a - 1;
+                                            while (b >= 0 && s.ptsDeltaSamples[b] > key) {
+                                                s.ptsDeltaSamples[b + 1] = s.ptsDeltaSamples[b];
+                                                b--;
+                                            }
+                                            s.ptsDeltaSamples[b + 1] = key;
+                                        }
+                                        long medianUs = s.ptsDeltaSamples[s.ptsDeltaSamples.length / 2];
+                                        float est = Math.round((1_000_000.0 / medianUs) * 100.0) / 100.0f;
+                                        if (est > 0.5f && est <= 240f && Float.isFinite(est)) {
+                                            s.measuredFps = est;
+                                            main.post(() -> { if (s == active) reportDimensions(s); });
+                                        } else {
+                                            s.ptsDeltaCount = 0;
+                                        }
+                                    }
+                                }
+                            }
+                            s.lastMetaPtsUs = pts;
+                        }
+                    }
+                    int sourceTransfer = format.colorInfo == null ? -1 : format.colorInfo.colorTransfer;
+                    int colorSpace = format.colorInfo == null ? -1 : format.colorInfo.colorSpace;
+                    int codecTransfer = -1;
+                    int codecColorStandard = -1;
+                    if (codec != null) {
+                        if (codec.containsKey(android.media.MediaFormat.KEY_COLOR_TRANSFER)) {
+                            int output = codec.getInteger(android.media.MediaFormat.KEY_COLOR_TRANSFER);
+                            if (output > 0) codecTransfer = output;
+                        }
+                        if (codec.containsKey(android.media.MediaFormat.KEY_COLOR_STANDARD)) {
+                            int std = codec.getInteger(android.media.MediaFormat.KEY_COLOR_STANDARD);
+                            if (std > 0) codecColorStandard = std;
+                        }
+                    }
+                    input.metadata(release, s.toWindowPtsUs(pts), sourceTransfer, codecTransfer,
+                        format.sampleMimeType, format.codecs, colorSpace, codecColorStandard, input.currentDecoderName);
                 });
                 s.player.addListener(new Player.Listener() {
                     @Override public void onPlayerError(PlaybackException e) {
@@ -1598,7 +1836,24 @@ public final class PlayerAPI implements VideoOutput.Events {
                             + " fmt=[" + fmtInfo + "]"
                             + " causes=[" + causes + "]");
                         if (!tryBackupUrlFailover(s, e)) {
-                            failSlot(s, formatPlaybackErrorReason(s, e));
+                            String reason = formatPlaybackErrorReason(s, e);
+                            if (s == active) {
+                                int httpCode = 0;
+                                for (Throwable t = e; t != null; t = t.getCause()) {
+                                    if (t instanceof HttpDataSource.InvalidResponseCodeException) {
+                                        httpCode = ((HttpDataSource.InvalidResponseCodeException) t).responseCode;
+                                        break;
+                                    }
+                                }
+                                if (httpCode <= 0 && s.lastFailedHttpCode >= 400
+                                        && e.errorCode >= PlaybackException.ERROR_CODE_IO_UNSPECIFIED && e.errorCode < 3000) {
+                                    httpCode = s.lastFailedHttpCode;
+                                }
+                                String[] classified = VodLoadControl.LoadingState.classifyError(e, e.errorCode, httpCode);
+                                s.loading.onError(reason, classified[0], classified[1]);
+                                emitLoadingTelemetry(s, true);
+                            }
+                            failSlot(s, reason);
                         }
                     }
                     @Override public void onVideoSizeChanged(VideoSize size) {
@@ -1654,10 +1909,18 @@ public final class PlayerAPI implements VideoOutput.Events {
                         }
                         if (s != active) return;
                         send(s, "IsLoadingStatusChangedByNative", Boolean.toString(state == Player.STATE_BUFFERING));
-                        if (state == Player.STATE_READY) {
+                        long nowMs = SystemClock.elapsedRealtime();
+                        if (state == Player.STATE_BUFFERING) {
+                            s.loading.onBuffering(nowMs, s.transferMeter.getTotalMediaBytes(), !wantPlay);
+                            emitLoadingTelemetry(s, false);
+                        } else if (state == Player.STATE_READY) {
                             s.endedSent = false;
                             reportSeekableIfKnown(s);
+                            s.loading.onPlayerReady(nowMs);
+                            emitLoadingTelemetry(s, false);
                         } else if (state == Player.STATE_ENDED) {
+                            s.loading.onIdle();
+                            emitLoadingTelemetry(s, false);
                             if (!s.endedSent) {
                                 s.endedSent = true;
                                 send(s, "OnPlaybackEnded", "");
@@ -1704,7 +1967,15 @@ public final class PlayerAPI implements VideoOutput.Events {
         if (s == spare) {
             if (!s.adjacent) send(s, "OnSecondaryTrackFailed", reason);
             clearSpare();
-        } else if (s == active) { clearFading(); send(s, "OnTrackedPlaybackError", reason); }
+        } else if (s == active) {
+            if (!VodLoadControl.LoadingState.STAGE_ERROR.equals(s.loading.stage)) {
+                String[] classified = VodLoadControl.LoadingState.classifyReasonCode(reason);
+                s.loading.onError(reason, classified[0], classified[1]);
+                emitLoadingTelemetry(s, true);
+            }
+            clearFading();
+            send(s, "OnTrackedPlaybackError", reason);
+        }
     }
     @Override public void failed(VideoOutput.Input i, String reason) { main.post(() -> failSlot(find(i), reason)); }
     @Override public void prepared(VideoOutput.Input i) {
@@ -1720,6 +1991,46 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     @Override public void presentedUnityRgb(VideoOutput.Input i, long pts, boolean switched) {
         main.post(() -> handlePresented(i, false, true, pts, switched));
+    }
+    @Override public void swapVideoSurface(VideoOutput.Input input, Surface surface, boolean customSurface) {
+        main.post(() -> {
+            Slot s = find(input);
+            if (s == null || !input.live) return;
+            if (s.player == null || surface == null || !surface.isValid()) {
+                output.onSurfaceSwapFailed(input, surface);
+                failSlot(s, "SURFACE_SWAP_INVALID");
+                return;
+            }
+            try {
+                s.player.setVideoSurface(surface);
+                if (!s.player.isPlaying() && s.player.getPlaybackState() == Player.STATE_READY
+                        && s.descriptor.seekable && s.player.isCurrentMediaItemSeekable()) {
+                    long pos = s.player.getCurrentPosition();
+                    if (pos >= 0L) {
+                        s.player.seekTo(pos);
+                    }
+                }
+            } catch (RuntimeException e) {
+                Log.e("PlayerAPI", "swapVideoSurface failed", e);
+                output.onSurfaceSwapFailed(input, surface);
+                failSlot(s, "SURFACE_SWAP_FAILED");
+            }
+        });
+    }
+    @Override public void nudgeSurfaceRestore(VideoOutput.Input input) {
+        main.post(() -> {
+            Slot s = find(input);
+            if (s == null || s.player == null || !input.live) return;
+            try {
+                if (!s.player.isPlaying() && s.player.getPlaybackState() == Player.STATE_READY
+                        && s.descriptor.seekable && s.player.isCurrentMediaItemSeekable()) {
+                    long pos = s.player.getCurrentPosition();
+                    if (pos >= 0L) s.player.seekTo(pos);
+                }
+            } catch (RuntimeException e) {
+                Log.w("PlayerAPI", "nudgeSurfaceRestore failed", e);
+            }
+        });
     }
     @Override public void depthStateChanged(VideoOutput.Input owner, String state, String backend, String profile, String detail) {
         main.post(() -> {
@@ -1737,6 +2048,42 @@ public final class PlayerAPI implements VideoOutput.Events {
         main.post(() -> {
             if (receiver == null || receiver.isEmpty()) return;
             UnityPlayer.UnitySendMessage(receiver, "OnFlatStereoPackingReady", Integer.toString(epoch));
+        });
+    }
+    private int chromaConfigEpoch = 0;
+    private int latestChromaMode = 0;
+    private int rvmConfigEpoch = 0;
+    private boolean latestRvmEnabled = false;
+
+    @Override public void chromaKeyFailed(String reason, int epoch) {
+        main.post(() -> {
+            if (disposed || epoch != chromaConfigEpoch || latestChromaMode == 0
+                    || receiver == null || receiver.isEmpty()) return;
+            latestChromaMode = 0;
+            UnityPlayer.UnitySendMessage(receiver, "OnChromaKeyShaderFailed", reason == null ? "" : reason);
+        });
+    }
+    @Override public void rvmStateChanged(int epoch, String state, int tier, float progress,
+                                          String backend, float inferMs, int audioDelayMs, String detail) {
+        boolean maskReady = output.hasRvmMaskOnGl();
+        main.post(() -> {
+            if (disposed || epoch != rvmConfigEpoch || receiver == null || receiver.isEmpty()) return;
+            if ("off".equals(state) || "error".equals(state)) {
+                latestRvmEnabled = false;
+            }
+            String safeBackend = backend != null ? backend.replace('|', '_') : "None";
+            String safeDetail = detail != null ? detail.replace('|', '_') : "";
+            String payload = String.format(java.util.Locale.US, "%s|%d|%.3f|%s|%.2f|%d|%s|%d|%d",
+                state != null ? state : "off", tier, progress, safeBackend, inferMs, audioDelayMs, safeDetail, epoch, maskReady ? 1 : 0);
+            UnityPlayer.UnitySendMessage(receiver, "OnNativeRvmStateChanged", payload);
+        });
+    }
+    @Override public void rvmShaderFailed(String reason, int epoch) {
+        main.post(() -> {
+            if (disposed || epoch != rvmConfigEpoch || !latestRvmEnabled
+                    || receiver == null || receiver.isEmpty()) return;
+            latestRvmEnabled = false;
+            UnityPlayer.UnitySendMessage(receiver, "OnRvmShaderFailed", reason == null ? "" : reason);
         });
     }
     private void handlePresented(VideoOutput.Input i, boolean spherical, boolean unityOnly, long pts, boolean switched) {
@@ -1760,9 +2107,23 @@ public final class PlayerAPI implements VideoOutput.Events {
                     boolean playingNow = active.player.isPlaying();
                     output.setPlaying(playingNow);
                     send(active, "IsPlayStatusChangedByNative", Boolean.toString(playingNow));
+                    send(active, "IsLoadingStatusChangedByNative",
+                        Boolean.toString(active.player.getPlaybackState() == Player.STATE_BUFFERING));
                 }
+                int promotedState = active.player != null ? active.player.getPlaybackState() : Player.STATE_BUFFERING;
+                active.loading.onPromotedActive(
+                    SystemClock.elapsedRealtime(),
+                    active.transferMeter.getTotalMediaBytes(),
+                    promotedState,
+                    !wantPlay);
+                emitLoadingTelemetry(active, true);
             }
             Slot s = active; if (s == null || s.input != i) return;
+            boolean dv5 = i.dvProfile5;
+            if (s.reportedDv5 != dv5) {
+                s.reportedDv5 = dv5;
+                send(s, "OnActiveVideoDv5Changed", Boolean.toString(dv5));
+            }
             if (!spherical && !unityOnly && !s.firstFlat && !pano) {
                 s.firstFlat = true;
                 if (s.initialSeekMs <= 0L || pts >= s.initialSeekMs - 1500L) s.initialSeekMs = 0L;
@@ -1782,6 +2143,9 @@ public final class PlayerAPI implements VideoOutput.Events {
                 s.resumeMs = -1;
                 send(s, "OnResumeSeekFrameRendered", Double.toString((double) pts / s.player.getDuration()));
             }
+            boolean isBuffering = s.player != null && s.player.getPlaybackState() == Player.STATE_BUFFERING;
+            s.loading.onFramePresented(SystemClock.elapsedRealtime(), isBuffering);
+            emitLoadingTelemetry(s, false);
     }
     private void rampAudio(Slot old, Slot next, long start, long duration) {
         if (old == null || old != fading || next == null || next != active) return;
@@ -1798,7 +2162,10 @@ public final class PlayerAPI implements VideoOutput.Events {
     private final Runnable clock = new Runnable() {
         public void run() {
             Slot s = active; if (s == null) return;
+            tickLoadingTelemetry(s);
+            if (active != s) return;
             if (s.player != null) {
+                if (s.player.isPlaying()) s.playingAudio = s.player.getAudioFormat();
                 // Also catches an adaptive change of frame rate without a size change.
                 reportDimensions(s);
                 long pos = s.player.getCurrentPosition(), length = s.player.getDuration();
@@ -1824,14 +2191,25 @@ public final class PlayerAPI implements VideoOutput.Events {
             main.postDelayed(this, 150);
         }
     };
+    static final float MIN_TRUSTED_HEADER_FPS = 5f;
+    static boolean isTrustedHeaderFrameRate(float fps) {
+        return Float.isFinite(fps) && fps >= MIN_TRUSTED_HEADER_FPS && fps <= 240f;
+    }
     private void reportDimensions(Slot s) {
         int width = s.input.width, height = s.input.height;
         if (width <= 0 || height <= 0) return;
         // The render thread supplies the format of a real video frame. Do not use the
         // maximum supported track or a frame count affected by pause, speed and drops.
         Format frame = s.frameFormat;
-        float fps = frame != null && frame.frameRate > 0f && Float.isFinite(frame.frameRate) &&
+        float rawHeaderFps = frame != null && frame.frameRate > 0f && Float.isFinite(frame.frameRate) &&
                 (frame.width <= 0 || (frame.width == width && frame.height == height)) ? frame.frameRate : 0f;
+        float fps = isTrustedHeaderFrameRate(rawHeaderFps) ? rawHeaderFps : 0f;
+        if (fps <= 0f && s.measuredFps > 0f && Float.isFinite(s.measuredFps)) {
+            fps = s.measuredFps;
+        }
+        if (fps <= 0f && rawHeaderFps > 0f) {
+            fps = rawHeaderFps;
+        }
         if (width == s.reportedWidth && height == s.reportedHeight && fps == s.reportedFps) return;
         s.reportedWidth = width;
         s.reportedHeight = height;
@@ -1864,6 +2242,10 @@ public final class PlayerAPI implements VideoOutput.Events {
             if (value && !wantPlay && active != null && active.player != null && active.descriptor.live)
                 active.player.seekToDefaultPosition();
             wantPlay = value;
+            if (active != null) {
+                active.loading.onPausedChanged(!value, SystemClock.elapsedRealtime());
+                emitLoadingTelemetry(active, false);
+            }
             if (active != null && active.player != null) active.player.setPlayWhenReady(value);
             if (fading != null && fading.player != null) fading.player.setPlayWhenReady(value);
             if (spare != null && spare.exposedToSwitch) {
@@ -1887,9 +2269,14 @@ public final class PlayerAPI implements VideoOutput.Events {
             s.endedSent = false;
             clearNativeCueText(s);
             MediaSource restarted = buildSlotMediaSource(s);
+            int generation = s.input.beginSeek(0L);
+            output.bumpGeneration();
             s.player.setMediaSource(restarted, 0L);
+            markRendererSeek(s, generation);
             s.player.prepare();
             s.player.setPlayWhenReady(wantPlay);
+            s.loading.beginSeek(SystemClock.elapsedRealtime(), s.transferMeter.getTotalMediaBytes(), !wantPlay);
+            emitLoadingTelemetry(s, true);
         } catch (Exception e) {
             failSlot(s, e.getClass().getSimpleName());
         }
@@ -1909,6 +2296,22 @@ public final class PlayerAPI implements VideoOutput.Events {
         }
     }
 
+    // This message runs behind the seek on the same playback thread as the frame metadata listener.
+    private static void markRendererSeek(Slot s, int generation) {
+        s.player.createMessage((type, payload) -> s.input.onRendererSeek(generation)).send();
+    }
+
+    private void seekActive(Slot s, long pos) {
+        int generation = s.input.beginSeek(pos);
+        output.bumpGeneration();
+        s.player.seekTo(pos);
+        markRendererSeek(s, generation);
+        syncSlotPeriodMapping(s, true);
+        retargetSpareOnSeek(pos);
+        s.loading.beginSeek(SystemClock.elapsedRealtime(), s.transferMeter.getTotalMediaBytes(), !wantPlay);
+        emitLoadingTelemetry(s, true);
+    }
+
     private void seek(float fraction, boolean resume) {
         main.post(() -> {
             Slot s = active;
@@ -1920,7 +2323,6 @@ public final class PlayerAPI implements VideoOutput.Events {
             long pos = (long) (s.player.getDuration() * (double) fraction);
             if (!s.descriptor.seekable || !s.player.isCurrentMediaItemSeekable()) {
                 if (!resume && (fraction <= 0.03f || pos <= 1500L)) {
-                    if (s.input != null) s.input.beginSeek(0L);
                     restartUnseekableFromStart(s);
                 } else {
                     if (s.input != null) s.input.clearPendingSeek();
@@ -1932,11 +2334,7 @@ public final class PlayerAPI implements VideoOutput.Events {
             s.endedSent = false;
             clearNativeCueText(s);
             if (resume) s.resumeMs = pos;
-            if (s.input != null) s.input.beginSeek(pos);
-            output.bumpGeneration();
-            s.player.seekTo(pos);
-            syncSlotPeriodMapping(s, true);
-            retargetSpareOnSeek(pos);
+            seekActive(s, pos);
         });
     }
     public void SeekToPosition(float f) { seek(f, false); }
@@ -1950,7 +2348,6 @@ public final class PlayerAPI implements VideoOutput.Events {
             if (dur > 0) pos = Math.min(pos, Math.max(0L, dur - 250L));
             if (!s.descriptor.seekable || !s.player.isCurrentMediaItemSeekable()) {
                 if (pos <= 1500L) {
-                    if (s.input != null) s.input.beginSeek(0L);
                     restartUnseekableFromStart(s);
                 } else if (s.input != null) {
                     s.input.clearPendingSeek();
@@ -1960,11 +2357,7 @@ public final class PlayerAPI implements VideoOutput.Events {
             s.initialSeekMs = 0L;
             s.endedSent = false;
             clearNativeCueText(s);
-            if (s.input != null) s.input.beginSeek(pos);
-            output.bumpGeneration();
-            s.player.seekTo(pos);
-            syncSlotPeriodMapping(s, true);
-            retargetSpareOnSeek(pos);
+            seekActive(s, pos);
         });
     }
     public void startSendingProgress() { main.post(() -> sendProgress = true); }
@@ -2032,8 +2425,31 @@ public final class PlayerAPI implements VideoOutput.Events {
     public void SetVideoEnhanceConfig(int srMode, float srStrength) {
         main.post(() -> output.setVideoEnhanceConfig(srMode, srStrength));
     }
+    public void SetVideoEnhanceConfig(int srMode, float srStrength, int animeTier, int vfiMode) {
+        main.post(() -> output.setVideoEnhanceConfig(srMode, srStrength, animeTier, vfiMode));
+    }
+    public int GetRenderedEnhancement() { return output.renderedEnhancement; }
+    public String GetAudioBadge() {
+        Slot s = active;
+        Format f = s == null ? null : s.playingAudio;
+        if (f == null) return "";
+        if ("audio/eac3".equals(f.sampleMimeType) || "audio/eac3-joc".equals(f.sampleMimeType)) return "DD+";
+        if ("audio/ac3".equals(f.sampleMimeType)) return "DD";
+        if ("audio/true-hd".equals(f.sampleMimeType)) return "TrueHD";
+        if ("audio/flac".equals(f.sampleMimeType)) return f.sampleRate > 48000 ? "Hi-Res" : "FLAC";
+        if ("audio/alac".equals(f.sampleMimeType)) return "ALAC";
+        if (f.channelCount == 8) return "7.1";
+        if (f.channelCount == 6) return "5.1";
+        return "";
+    }
+    public String GetVideoEnhanceStatus() {
+        return output.getVideoEnhanceStatusSync();
+    }
     public void RefreshDisplayTiming() {
         output.refreshDisplayTimingAsync();
+    }
+    public void RefreshDisplayTiming(float openXrHz) {
+        output.refreshDisplayTimingAsync(openXrHz);
     }
     public int GetThermalStatus() {
         if (Build.VERSION.SDK_INT >= 29) {
@@ -2084,5 +2500,56 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     public void SetPanoDisparity(float disparity) { output.setPanoDisparity(disparity); }
     public void SetPanoZoom(float zoom) { output.setPanoZoom(zoom); }
+    public void SetPanoVerticalOffset(float offset) {
+        main.post(() -> {
+            if (!disposed) output.setPanoVerticalOffset(offset);
+        });
+    }
+    public void SetChromaKeyConfig(int mode, float tolerance, float smoothness, float spillSuppression) {
+        main.post(() -> {
+            if (disposed) return;
+            int safeMode = (mode >= 0 && mode <= 3) ? mode : 0;
+            int epoch = ++chromaConfigEpoch;
+            latestChromaMode = safeMode;
+            if (safeMode != 0) latestRvmEnabled = false;
+            output.setChromaKeyConfig(safeMode, tolerance, smoothness, spillSuppression, epoch);
+        });
+    }
+    public void SetRvmPlatformBudget(int maxTier, int balancedMinIntervalMs, int ecoMinIntervalMs,
+                                     int moderateCapTier, int severeCapTier, int thermalExitLevel) {
+        main.post(() -> {
+            if (disposed) return;
+            output.setRvmPlatformBudget(maxTier, balancedMinIntervalMs, ecoMinIntervalMs,
+                moderateCapTier, severeCapTier, thermalExitLevel);
+        });
+    }
+    public void SetRvmMattingConfig(boolean enabled, boolean immediateExit, float threshold, float edgeSoftness, float foregroundBoost,
+                                    boolean vr180PopOut, String modelUrl, String modelSha256, int epoch) {
+        main.post(() -> {
+            if (disposed) return;
+            rvmConfigEpoch = epoch;
+            latestRvmEnabled = enabled;
+            if (enabled) latestChromaMode = 0;
+            output.setRvmMattingConfig(enabled, immediateExit, threshold, edgeSoftness, foregroundBoost,
+                vr180PopOut, modelUrl, modelSha256, epoch);
+        });
+    }
+    public void SetRvmMattingParams(float threshold, float edgeSoftness, float foregroundBoost, boolean vr180PopOut) {
+        main.post(() -> {
+            if (!disposed) output.setRvmMattingParams(threshold, edgeSoftness, foregroundBoost, vr180PopOut);
+        });
+    }
+    public String GetRvmMattingStatus() {
+        return output.getRvmMattingStatusSync();
+    }
+    public boolean IsActiveVideoDv5() {
+        return output.isActiveDv5();
+    }
+    public void SetStereoEyeSwap(boolean swapped) {
+        main.post(() -> {
+            if (!disposed) output.setStereoEyeSwap(swapped);
+        });
+    }
     public void SetPictureSaturation(float saturation) { output.setPictureSaturation(saturation); }
+    public void SetPictureSharpen(int value) { output.setPictureSharpen(value); }
 }

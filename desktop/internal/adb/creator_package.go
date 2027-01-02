@@ -131,7 +131,51 @@ func localizedSceneFile(name string) bool {
 		strings.IndexFunc(name, func(r rune) bool { return unicode.Is(unicode.Han, r) }) >= 0
 }
 
+// decodeRelativeScenePath validates a base64-encoded relative path under ABPlayerScenes/
+// returned by flexible headsets. Accepts Chinese, English, or mixed names in any subfolder
+// up to maxSceneScanDepth while blocking traversal, hidden entries, and unsafe characters.
+func decodeRelativeScenePath(encoded string) string {
+	if len(encoded) > base64.StdEncoding.EncodedLen(512) {
+		return ""
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return ""
+	}
+	rel := string(data)
+	if !validRelativeScenePath(rel) {
+		return ""
+	}
+	return rel
+}
+
+func validRelativeScenePath(rel string) bool {
+	if !utf8.ValidString(rel) || len(rel) == 0 || len(rel) > 512 {
+		return false
+	}
+	if strings.HasPrefix(rel, "/") || strings.HasSuffix(rel, "/") || strings.ContainsAny(rel, "\\:") {
+		return false
+	}
+	if !strings.HasSuffix(strings.ToLower(rel), ".abscene") {
+		return false
+	}
+	parts := strings.Split(rel, "/")
+	if len(parts)-1 > maxSceneScanDepth {
+		return false
+	}
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") ||
+			strings.EqualFold(seg, "__MACOSX") || !validCreatorText(seg) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s Scene) shellPath() string {
+	if s.devicePath != "" {
+		return shellQuote("./" + s.devicePath)
+	}
 	if s.deviceFile != "" {
 		if !s.Creator || s.rootCopy {
 			return shellQuote("./" + s.deviceFile)
@@ -217,7 +261,7 @@ func (st sceneStore) installPacked(item importPlanItem, native bool) error {
 	if err == nil {
 		// Publish atomically after the complete USB transfer has been verified.
 		publish := "sum=$(sha256sum " + part + ") && [ \"${sum%% *}\" = " + p.fileDigest + " ] && touch " + part + " && mv -f " + part + " " + item.target.shellPath()
-		if item.target.deviceFile == "" {
+		if item.target.deviceFile == "" && (item.target.devicePath == "" || item.target.devicePath == base+".abscene") {
 			publish += " && rm -f " + base + ".json"
 		}
 		_, err = st.shell(publish)

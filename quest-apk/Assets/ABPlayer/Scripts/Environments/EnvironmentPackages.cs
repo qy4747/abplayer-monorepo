@@ -20,6 +20,7 @@ namespace ABPlayer
         public int protocol_version, scene_protocol_version;
         public int creator_package_version;
         public bool root_scene_packages;
+        public bool flexible_scene_paths;
         public string android_package, apk_version, unity_version, platform;
         public Scene[] scenes;
 
@@ -39,15 +40,16 @@ namespace ABPlayer
 
         public static string Digest(string path) => SceneKit.ScenePackage.Digest(path);
 
-        internal static string BundlePath(string root, string id, string title, string creatorFile)
+        internal static string BundlePath(string root, string id, string title, string creatorFile,
+            long expectedBytes = 0, string expectedSha256 = null)
         {
             if (!string.IsNullOrEmpty(creatorFile)) return Path.Combine(root, creatorFile);
-            var canonical = Path.Combine(root, id + ".abscene");
-            if (!SceneKit.ScenePackage.HasChineseTitle(title) ||
-                title.Contains('/') || title.Contains('\\') || title.Contains(':')) return canonical;
-            var named = Path.Combine(root, title + ".abscene");
-            var file = new FileInfo(canonical);
-            return (!file.Exists || file.Length == 0) && File.Exists(named) ? named : canonical;
+            var resolved = ScenePackageDiscovery.ResolveOfficialFile(
+                root,
+                null,
+                new OfficialSceneDescriptor(id, title, expectedBytes, expectedSha256));
+            if (resolved.HasValue) return resolved.Value.FullPath;
+            return Path.Combine(root, id + ".abscene");
         }
 
         public static bool HasUnityFSHeader(string path)
@@ -71,29 +73,183 @@ namespace ABPlayer
 
     public sealed class EnvironmentPackages
     {
+        readonly string verifyCachePath;
+
+        [Serializable]
+        sealed class VerifyCacheFile
+        {
+            public int version = 1;
+            public VerifyCacheEntry[] entries = Array.Empty<VerifyCacheEntry>();
+        }
+
+        [Serializable]
+        sealed class VerifyCacheEntry
+        {
+            public string id;
+            public string name;
+            public long modified;
+            public long length;
+            public long offset;
+            public long bytes;
+            public string sha256;
+            public bool valid;
+        }
+
         public readonly string Root;
         readonly ScenePackCatalog manifest;
-        readonly Dictionary<string, (long modified, long length, string name, bool valid)> hashes = new();
-        Dictionary<string, (SceneAvailability state, int percent, long modified, long length)> states = new();
+        readonly Dictionary<string, (long modified, long length, string name, long offset, long bytes, string sha256, bool valid)> hashes = new();
+        Dictionary<string, (SceneAvailability state, int percent, long modified, long length, string file)> states = new();
+        readonly Dictionary<string, string> resolvedFiles = new(StringComparer.Ordinal);
         readonly HashSet<string> replaced = new();
         readonly HashSet<string> tuningChanged = new();
         Dictionary<string, (long modified, long length)> tuningStamps = new();
-        Task<(Dictionary<string, (SceneAvailability state, int percent, long modified, long length)> states, string creatorStamp, Dictionary<string, (long modified, long length)> tuningSnapshot)> pending;
+        Task<(Dictionary<string, (SceneAvailability state, int percent, long modified, long length, string file)> states, string creatorStamp, Dictionary<string, (long modified, long length)> tuningSnapshot, bool isFullScan)> pending;
         string lastCreatorStamp;
+        string priorityId;
         bool refreshCatalog;
         float nextRead;
         public bool Scanned { get; private set; }
+
+        bool rescan;
+
+        internal void RequestRefresh() => rescan = true;
+
+        internal void SetHidden(string id, bool hide)
+        {
+            if (!ScenePackageDiscovery.IsValidDynamicId(id) ||
+                !Array.Exists(manifest.scenes, s => s.id == id) ||
+                (File.GetAttributes(Root) & FileAttributes.ReparsePoint) != 0 ||
+                Status(id) != (hide ? SceneAvailability.Ready : SceneAvailability.Hidden))
+                throw new InvalidOperationException("场景状态已变，请刷新");
+            string marker = Path.Combine(Root, id + ".hidden");
+            if (hide) File.Open(marker, FileMode.CreateNew, FileAccess.Write).Dispose();
+            else File.Delete(marker);
+            RequestRefresh();
+        }
+
+        internal string PackageFile(string id) =>
+            // Until the full scan finishes, another scene could still reference this file.
+            Scanned && states.TryGetValue(id, out var item) && item.state == SceneAvailability.Ready ? item.file : null;
+
+        internal void DeletePackage(string id, string confirmedFile)
+        {
+            if (!ScenePackageDiscovery.IsValidDynamicId(id) || string.IsNullOrEmpty(confirmedFile) || confirmedFile != PackageFile(id) ||
+                !Array.Exists(manifest.scenes, s => s.id == id && s.external) ||
+                (File.GetAttributes(Root) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException("场景包已变，请刷新");
+            var entry = states[id];
+            foreach (var other in states)
+                if (other.Key != id && other.Value.file == confirmedFile)
+                    throw new InvalidOperationException("多个场景共用此文件，请在电脑上管理");
+            // Only remove the scanned file, never a guessed ID path or an adjacent manifest.
+            foreach (var file in ScenePackageDiscovery.EnumeratePackages(Root))
+            {
+                if (file.RelativePath != confirmedFile || file.Length != entry.length ||
+                    file.LastWriteUtcTicks != entry.modified) continue;
+                File.Delete(file.FullPath);
+                replaced.Add(id);
+                RequestRefresh();
+                return;
+            }
+            throw new InvalidOperationException("文件已移动或更新，请刷新后重新确认");
+        }
 
         public EnvironmentPackages(string root, ScenePackCatalog manifest)
         {
             Root = root;
             this.manifest = manifest;
+            // Never trust a verification result supplied alongside an imported scene.
+            verifyCachePath = Path.Combine(Application.isEditor ? root : Application.temporaryCachePath, ".creator_verify_cache.json");
+            LoadVerifyCache();
             lastCreatorStamp = ComputeCreatorStamp();
             tuningStamps = ScanTuningFiles();
             foreach (var entry in manifest.scenes)
-                if (entry.external) states[entry.id] = (SceneAvailability.Missing, 0, 0, 0);
+                if (entry.external) states[entry.id] = (SceneAvailability.Missing, 0, 0, 0, "");
                 else if (File.Exists(Path.Combine(root, entry.id + ".hidden")))
-                    states[entry.id] = (SceneAvailability.Hidden, 0, 0, 0);
+                    states[entry.id] = (SceneAvailability.Hidden, 0, 0, 0, "");
+        }
+
+        void LoadVerifyCache()
+        {
+            try
+            {
+                if (!File.Exists(verifyCachePath)) return;
+                var parsed = JsonUtility.FromJson<VerifyCacheFile>(File.ReadAllText(verifyCachePath, Encoding.UTF8));
+                if (parsed == null || parsed.version != 1 || parsed.entries == null) return;
+                foreach (var e in parsed.entries)
+                {
+                    if (e == null || string.IsNullOrEmpty(e.id) || string.IsNullOrEmpty(e.name) ||
+                        string.IsNullOrEmpty(e.sha256) || e.length != e.offset + e.bytes) continue;
+                    hashes[e.id] = (e.modified, e.length, e.name, e.offset, e.bytes, e.sha256 ?? "", e.valid);
+                }
+            }
+            catch { }
+        }
+
+        void SaveVerifyCache()
+        {
+            try
+            {
+                var list = new List<VerifyCacheEntry>(hashes.Count);
+                foreach (var kv in hashes)
+                {
+                    var v = kv.Value;
+                    if (v.offset <= 0) continue;
+                    list.Add(new VerifyCacheEntry
+                    {
+                        id = kv.Key,
+                        name = v.name,
+                        modified = v.modified,
+                        length = v.length,
+                        offset = v.offset,
+                        bytes = v.bytes,
+                        sha256 = v.sha256,
+                        valid = v.valid
+                    });
+                }
+                string tmp = verifyCachePath + ".new";
+                File.WriteAllText(tmp, JsonUtility.ToJson(new VerifyCacheFile { version = 1, entries = list.ToArray() }), new UTF8Encoding(false));
+                if (File.Exists(verifyCachePath)) File.Replace(tmp, verifyCachePath, null);
+                else File.Move(tmp, verifyCachePath);
+            }
+            catch { }
+        }
+
+        List<OfficialSceneDescriptor> BuildOfficialDescriptors()
+        {
+            var officialScenes = new List<OfficialSceneDescriptor>();
+            if (manifest?.scenes == null) return officialScenes;
+            foreach (var entry in manifest.scenes)
+            {
+                if (entry != null && !entry.creator && entry.external)
+                    officialScenes.Add(new OfficialSceneDescriptor(entry.id, entry.title, entry.bytes, entry.sha256));
+            }
+            return officialScenes;
+        }
+
+        /// <summary>
+        /// Called once during startup before any background Tick starts. If the saved external scene
+        /// already has a verified cache hit (or official UnityFS header), marks it Ready immediately
+        /// so the app can load it on Frame 1; otherwise marks it as the priority target to verify first.
+        /// </summary>
+        public bool TryPreparePriorityStartup(string sceneId)
+        {
+            if (string.IsNullOrEmpty(sceneId) || manifest?.scenes == null) return false;
+            ScenePackCatalog.Scene target = null;
+            foreach (var entry in manifest.scenes)
+            {
+                if (entry != null && entry.id == sceneId) { target = entry; break; }
+            }
+            if (target == null || !target.external) return false;
+            if (File.Exists(Path.Combine(Root, sceneId + ".hidden"))) return false;
+
+            bool dirty = false;
+            var item = EvaluateEntry(target, null, target.creator ? null : BuildOfficialDescriptors(),
+                null, null, ref dirty, cacheOnly: true);
+            if (item.state != SceneAvailability.Ready) return false;
+            states[sceneId] = item;
+            resolvedFiles[sceneId] = item.file;
+            return true;
         }
 
         internal static EnvironmentPackages Open(ref VirtualEnvironmentCatalog catalog)
@@ -140,6 +296,7 @@ namespace ABPlayer
                     };
                 }
                 index.root_scene_packages = true;
+                index.flexible_scene_paths = true;
                 string catalogJson = JsonUtility.ToJson(index, true);
                 var root = Path.Combine(Application.persistentDataPath, "ABPlayerScenes");
                 Directory.CreateDirectory(root);
@@ -163,17 +320,43 @@ namespace ABPlayer
         public SceneAvailability Status(string id) => states.TryGetValue(id, out var entry) ? entry.state : SceneAvailability.Ready;
         public int Percent(string id) => states.TryGetValue(id, out var entry) ? entry.percent : 0;
 
+        public string ResolveBundlePath(VirtualEnvironmentDescriptor descriptor)
+        {
+            if (!descriptor || string.IsNullOrEmpty(Root)) return null;
+            if (descriptor.Creator != null && !string.IsNullOrEmpty(descriptor.Creator.bundleFile))
+                return Path.Combine(Root, descriptor.Creator.bundleFile);
+            if (!string.IsNullOrEmpty(descriptor.id) &&
+                resolvedFiles.TryGetValue(descriptor.id, out var rel) && !string.IsNullOrEmpty(rel))
+                return Path.Combine(Root, rel);
+            long expectedBytes = 0;
+            string expectedSha = null;
+            if (manifest?.scenes != null)
+            {
+                foreach (var entry in manifest.scenes)
+                {
+                    if (entry != null && !entry.creator && entry.id == descriptor.id)
+                    {
+                        expectedBytes = entry.bytes;
+                        expectedSha = entry.sha256;
+                        break;
+                    }
+                }
+            }
+            return ScenePackCatalog.BundlePath(Root, descriptor.id, descriptor.displayName,
+                descriptor.Creator?.bundleFile, expectedBytes, expectedSha);
+        }
+
         string ComputeCreatorStamp()
         {
             try
             {
-                var list = new List<string>();
-                foreach (var file in CreatorScenes.PackageFiles(Root, manifest))
+                var scanned = ScenePackageDiscovery.EnumeratePackages(Root);
+                var list = new List<string>(scanned.Count);
+                for (int i = 0; i < scanned.Count; i++)
                 {
-                    var path = Path.Combine(Root, file);
-                    var fi = new FileInfo(path);
-                    var bfi = new FileInfo(Path.ChangeExtension(path, ".json"));
-                    list.Add(file + ":" + fi.LastWriteTimeUtc.Ticks + ":" + fi.Length + ":" +
+                    var item = scanned[i];
+                    var bfi = new FileInfo(Path.ChangeExtension(item.FullPath, ".json"));
+                    list.Add(item.NormalizedPath + ":" + item.LastWriteUtcTicks + ":" + item.Length + ":" +
                         (bfi.Exists ? bfi.LastWriteTimeUtc.Ticks + ":" + bfi.Length : "0"));
                 }
                 list.Sort(StringComparer.Ordinal);
@@ -242,28 +425,45 @@ namespace ABPlayer
             return true;
         }
 
-        // Poll off the render thread. Only rehash files that appeared or changed.
+        // Poll off the render thread. Only hash creator files on first sight or when modified.
         public bool Tick(float now, bool pickerOpen, ref VirtualEnvironmentCatalog catalog)
         {
             if (pending == null)
             {
+                if (rescan)
+                {
+                    rescan = false;
+                    priorityId = lastCreatorStamp = null;
+                    nextRead = now;
+                    refreshCatalog = true;
+                }
+                if (!string.IsNullOrEmpty(priorityId))
+                {
+                    string target = priorityId;
+                    priorityId = null;
+                    var baseStates = new Dictionary<string, (SceneAvailability state, int percent, long modified, long length, string file)>(states);
+                    pending = Task.Run(() => (ScanSingle(target, baseStates), lastCreatorStamp, tuningStamps, false));
+                    return false;
+                }
                 if (now >= nextRead)
-                    pending = Task.Run(() => (Scan(), ComputeCreatorStamp(), ScanTuningFiles()));
+                    pending = Task.Run(() => (Scan(), ComputeCreatorStamp(), ScanTuningFiles(), true));
                 return false;
             }
             if (!pending.IsCompleted) return false;
             var task = pending;
             pending = null;
-            nextRead = now + (pickerOpen ? .25f : 1.5f);
             if (task.IsFaulted)
             {
+                nextRead = now + (pickerOpen ? .25f : 1.5f);
                 Debug.LogWarning("[ABPlayerEnv] Scene refresh failed: " + task.Exception.GetBaseException().Message);
                 return false;
             }
+            if (rescan) return false; // This snapshot predates an explicit refresh or file change.
             bool changed = refreshCatalog;
             refreshCatalog = false;
-            var (snapshot, creatorStamp, tuningSnapshot) = task.Result;
-            if (!string.Equals(creatorStamp, lastCreatorStamp, StringComparison.Ordinal))
+            var (snapshot, creatorStamp, tuningSnapshot, isFullScan) = task.Result;
+            nextRead = isFullScan ? now + (pickerOpen ? .25f : 1.5f) : now;
+            if (isFullScan && !string.Equals(creatorStamp, lastCreatorStamp, StringComparison.Ordinal))
             {
                 lastCreatorStamp = creatorStamp;
                 if (CreatorScenes.Sync(Root, ref catalog, manifest, replaced))
@@ -276,8 +476,8 @@ namespace ABPlayer
                     return false;
                 }
             }
-            if (Apply(snapshot)) changed = true;
-            if (ApplyTuningSnapshot(tuningSnapshot)) changed = true;
+            if (Apply(snapshot, isFullScan)) changed = true;
+            if (isFullScan && ApplyTuningSnapshot(tuningSnapshot)) changed = true;
             return changed;
         }
 
@@ -290,18 +490,22 @@ namespace ABPlayer
             return true;
         }
 
-        public bool Apply(Dictionary<string, (SceneAvailability state, int percent, long modified, long length)> snapshot)
+        public bool Apply(Dictionary<string, (SceneAvailability state, int percent, long modified, long length, string file)> snapshot, bool markScanned = true)
         {
-            bool changed = !Scanned || snapshot.Count != states.Count;
+            bool changed = (markScanned && !Scanned) || snapshot.Count != states.Count;
             bool wasScanned = Scanned;
-            Scanned = true;
+            if (markScanned) Scanned = true;
+            resolvedFiles.Clear();
             foreach (var item in snapshot)
             {
+                if (item.Value.state == SceneAvailability.Ready && !string.IsNullOrEmpty(item.Value.file))
+                    resolvedFiles[item.Key] = item.Value.file;
                 if (!states.TryGetValue(item.Key, out var old) || old != item.Value)
                 {
                     changed = true;
                     if (wasScanned && old.state == SceneAvailability.Ready && item.Value.state == SceneAvailability.Ready &&
-                        (old.modified != item.Value.modified || old.length != item.Value.length))
+                        (old.modified != item.Value.modified || old.length != item.Value.length ||
+                         !string.Equals(old.file, item.Value.file, StringComparison.Ordinal)))
                         replaced.Add(item.Key);
                 }
             }
@@ -309,47 +513,120 @@ namespace ABPlayer
             return changed;
         }
 
-        public Dictionary<string, (SceneAvailability state, int percent, long modified, long length)> Scan()
+        (SceneAvailability state, int percent, long modified, long length, string file) EvaluateEntry(
+            ScenePackCatalog.Scene entry,
+            IReadOnlyList<DiscoveredPackageFile> officialOrdered,
+            IReadOnlyList<OfficialSceneDescriptor> officialScenes,
+            Dictionary<string, PackageHeaderKind> headerCache,
+            Dictionary<string, string> shaCache,
+            ref bool cacheDirty, bool cacheOnly = false)
         {
-            var result = new Dictionary<string, (SceneAvailability, int, long, long)>();
+            var path = entry.creator ? Path.Combine(Root, SceneKit.SceneManifest.Folder, entry.id) : Path.Combine(Root, entry.id);
+            string relFile = "";
+            string normalizedKey = "";
+            FileInfo final = null;
+            if (entry.creator)
+            {
+                relFile = entry.bundleFile ?? Path.Combine(SceneKit.SceneManifest.Folder, entry.id + ".abscene");
+                normalizedKey = DiscoveredPackageFile.NormalizeRelativePath(relFile);
+                final = new FileInfo(Path.Combine(Root, relFile));
+            }
+            else
+            {
+                var resolved = ScenePackageDiscovery.ResolveOfficialFile(
+                    Root,
+                    officialOrdered,
+                    new OfficialSceneDescriptor(entry.id, entry.title, entry.bytes, entry.sha256),
+                    officialScenes,
+                    headerCache,
+                    shaCache);
+                if (resolved.HasValue)
+                {
+                    relFile = resolved.Value.RelativePath;
+                    normalizedKey = resolved.Value.NormalizedPath;
+                    final = new FileInfo(resolved.Value.FullPath);
+                }
+            }
+            var part = new FileInfo(path + ".part");
+            var state = SceneAvailability.Missing;
+            long stamp = 0, length = 0;
+            if (final != null && final.Exists)
+            {
+                stamp = final.LastWriteTimeUtc.Ticks;
+                length = final.Length;
+                string expectedHash = entry.sha256 ?? "";
+                if (!hashes.TryGetValue(entry.id, out var cached) || cached.modified != stamp ||
+                    cached.length != length || cached.name != normalizedKey ||
+                    cached.offset != entry.bundleOffset || cached.bytes != entry.bytes ||
+                    !string.Equals(cached.sha256, expectedHash, StringComparison.Ordinal))
+                {
+                    if (cacheOnly && entry.creator)
+                    {
+                        priorityId = entry.id;
+                        return (SceneAvailability.Missing, 0, stamp, length, "");
+                    }
+                    bool valid = entry.creator
+                        ? length == entry.bundleOffset + entry.bytes &&
+                          SceneKit.ScenePackage.Digest(final.FullName, entry.bundleOffset) == entry.sha256
+                        : length >= 8 && length <= SceneKit.SceneManifest.MaxBytes && ScenePackCatalog.HasUnityFSHeader(final.FullName);
+                    hashes[entry.id] = cached = (stamp, length, normalizedKey, entry.bundleOffset, entry.bytes, expectedHash, valid);
+                    if (entry.creator) cacheDirty = true;
+                }
+                state = cached.valid ? SceneAvailability.Ready : SceneAvailability.Invalid;
+            }
+            else if (!cacheOnly && hashes.Remove(entry.id) && entry.creator)
+            {
+                cacheDirty = true;
+            }
+            int percent = 0;
+            if (state != SceneAvailability.Ready && part.Exists &&
+                DateTime.UtcNow - part.LastWriteTimeUtc < TimeSpan.FromSeconds(45))
+            {
+                state = SceneAvailability.Transferring;
+                percent = entry.bytes > 0 ? (int)Math.Min(99L, part.Length * 100L / entry.bytes) : 0;
+            }
+            if (state == SceneAvailability.Ready && File.Exists(Path.Combine(Root, entry.id + ".hidden")))
+                return (SceneAvailability.Hidden, 0, stamp, length, relFile);
+            return (state, percent, stamp, length, state == SceneAvailability.Ready ? relFile : "");
+        }
+
+        Dictionary<string, (SceneAvailability state, int percent, long modified, long length, string file)> ScanSingle(
+            string targetId,
+            Dictionary<string, (SceneAvailability state, int percent, long modified, long length, string file)> baseStates)
+        {
+            bool cacheDirty = false;
             foreach (var entry in manifest.scenes)
             {
-                var path = entry.creator ? Path.Combine(Root, SceneKit.SceneManifest.Folder,entry.id) : Path.Combine(Root, entry.id);
+                if (entry == null || entry.id != targetId || !entry.external) continue;
+                var officialScenes = entry.creator ? null : BuildOfficialDescriptors();
+                baseStates[entry.id] = EvaluateEntry(entry, null, officialScenes, null, null, ref cacheDirty);
+                break;
+            }
+            if (cacheDirty) SaveVerifyCache();
+            return baseStates;
+        }
+
+        public Dictionary<string, (SceneAvailability state, int percent, long modified, long length, string file)> Scan()
+        {
+            var result = new Dictionary<string, (SceneAvailability, int, long, long, string)>();
+            var scanned = ScenePackageDiscovery.EnumeratePackages(Root);
+            var officialOrdered = ScenePackageDiscovery.OrderForOfficialDiscovery(scanned);
+            var headerCache = new Dictionary<string, PackageHeaderKind>(StringComparer.Ordinal);
+            var shaCache = new Dictionary<string, string>(StringComparer.Ordinal);
+            var officialScenes = BuildOfficialDescriptors();
+            bool cacheDirty = false;
+            foreach (var entry in manifest.scenes)
+            {
+                var path = entry.creator ? Path.Combine(Root, SceneKit.SceneManifest.Folder, entry.id) : Path.Combine(Root, entry.id);
                 if (!entry.external)
                 {
-                    if (File.Exists(path + ".hidden")) result.Add(entry.id, (SceneAvailability.Hidden, 0, 0, 0));
+                    if (File.Exists(path + ".hidden")) result.Add(entry.id, (SceneAvailability.Hidden, 0, 0, 0, ""));
                     continue;
                 }
-                // The catalog ID is stable even when a direct copy kept its Chinese name.
-                var final = new FileInfo(ScenePackCatalog.BundlePath(Root, entry.id, entry.title, entry.bundleFile));
-                var part = new FileInfo(path + ".part");
-                var state = SceneAvailability.Missing;
-                long stamp = 0, length = 0;
-                if (final.Exists)
-                {
-                    stamp = final.LastWriteTimeUtc.Ticks;
-                    length = final.Length;
-                    if (!hashes.TryGetValue(entry.id, out var cached) || cached.modified != stamp ||
-                        cached.length != length || cached.name != final.Name)
-                    {
-                        bool valid = entry.creator
-                            ? length == entry.bundleOffset + entry.bytes &&
-                              SceneKit.ScenePackage.Digest(final.FullName, entry.bundleOffset) == entry.sha256
-                            : length >= 8 && length <= SceneKit.SceneManifest.MaxBytes && ScenePackCatalog.HasUnityFSHeader(final.FullName);
-                        hashes[entry.id] = cached = (stamp, length, final.Name, valid);
-                    }
-                    state = cached.valid ? SceneAvailability.Ready : SceneAvailability.Invalid;
-                }
-                else hashes.Remove(entry.id);
-                int percent = 0;
-                if (state != SceneAvailability.Ready && part.Exists &&
-                    DateTime.UtcNow - part.LastWriteTimeUtc < TimeSpan.FromSeconds(45))
-                {
-                    state = SceneAvailability.Transferring;
-                    percent = entry.bytes > 0 ? (int)Math.Min(99L, part.Length * 100L / entry.bytes) : 0;
-                }
-                result.Add(entry.id, (state, percent, stamp, length));
+                var item = EvaluateEntry(entry, officialOrdered, officialScenes, headerCache, shaCache, ref cacheDirty);
+                result.Add(entry.id, item);
             }
+            if (cacheDirty) SaveVerifyCache();
             return result;
         }
     }

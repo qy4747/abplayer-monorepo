@@ -118,7 +118,8 @@ namespace ABPlayer
                             yield return client.FetchViewInfo(bv, (v, e) => { info = v; error = e; }, music: true);
                             if (Stale()) yield break;
                             if (error == Unavailable) continue;
-                            if (info == null) { done(null, error); yield break; }
+                            // Keep the video in order and let Play resolve its default CID on demand.
+                            if (info == null) { Add(null); continue; }
                             foreach (var part in info.Parts)
                                 if (part.Cid > 0) Add(part);
                         }

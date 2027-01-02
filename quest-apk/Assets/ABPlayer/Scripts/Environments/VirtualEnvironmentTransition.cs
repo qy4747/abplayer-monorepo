@@ -274,7 +274,9 @@ namespace ABPlayer
             var eye = ResolveEyeTransform();
             transform.SetPositionAndRotation(eye ? eye.position : Vector3.zero, Quaternion.identity);
             domeMaterial.SetFloat(ProgressId, NormalizedProgress);
-            domeMaterial.SetFloat(RadianceId, Mathf.Lerp(.24f, 1f, Mathf.Clamp01(Relighted.GetExternalIntensity())));
+            float catalogRadiance = Relighted.GetBrowsingEnvironmentLight();
+            float playbackRadiance = Mathf.Lerp(.24f, 1f, Mathf.Clamp01(Relighted.GetExternalIntensity()));
+            domeMaterial.SetFloat(RadianceId, Mathf.Lerp(catalogRadiance, playbackRadiance, VirtualEnvironmentManager.PlaybackLightBlend));
         }
 
         public void Stop()

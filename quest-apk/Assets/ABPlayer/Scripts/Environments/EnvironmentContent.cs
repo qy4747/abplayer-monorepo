@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using UnityEngine;
 
@@ -12,6 +13,7 @@ namespace ABPlayer
         ResourceRequest resource;
         AssetBundle bundle;
         GameObject prefab;
+        Dictionary<string, AudioClip> creatorSfx;
         internal AudioClip CreatorLoop { get; private set; }
         internal StarryLakeShow Lake { get; private set; }
         internal string BundledTuningJson { get; private set; }
@@ -46,7 +48,7 @@ namespace ABPlayer
             UnityEditor.AssetDatabase.LoadAssetAtPath<GameObject>(EditorPath(scene));
 #endif
 
-        internal void Begin(string directory, bool immediate)
+        internal void Begin(string directory, bool immediate, string resolvedPath = null)
         {
             retained = true;
 #if UNITY_EDITOR
@@ -70,7 +72,10 @@ namespace ABPlayer
             }
             if (loading || prefab) return;
             loading = true;
-            var open = AssetBundle.LoadFromFileAsync(ScenePackCatalog.BundlePath(directory, descriptor.id, descriptor.displayName, descriptor.Creator?.bundleFile),
+            string bundlePath = !string.IsNullOrEmpty(resolvedPath)
+                ? resolvedPath
+                : ScenePackCatalog.BundlePath(directory, descriptor.id, descriptor.displayName, descriptor.Creator?.bundleFile);
+            var open = AssetBundle.LoadFromFileAsync(bundlePath,
                 0, (ulong)(descriptor.Creator?.bundleOffset ?? 0));
             open.completed += _ =>
             {
@@ -96,18 +101,61 @@ namespace ABPlayer
             {
                 spec.CheckPrefab(root);
                 if (spec.id == StarryLakeShow.Id) Lake = StarryLakeShow.Open(root, bundle);
-                if (!spec.ambience) { Complete(root); return; }
-                var request = bundle.LoadAssetAsync<AudioClip>("ambience");
-                request.completed += _ =>
+                var sfxIds = SceneKit.SceneAudio.ExtractClipIds(CreatorScenes.StripTrailingCommas(BundledTuningJson));
+                int pending = (spec.ambience ? 1 : 0) + (sfxIds?.Count ?? 0);
+                if (pending == 0) { Complete(root); return; }
+                bool ambienceOk = !spec.ambience;
+                if (spec.ambience)
                 {
-                    CreatorLoop = request.asset as AudioClip;
-                    Complete(CreatorLoop ? root : null);
-                };
+                    var request = bundle.LoadAssetAsync<AudioClip>("ambience");
+                    request.completed += _ =>
+                    {
+                        CreatorLoop = request.asset as AudioClip;
+                        ambienceOk = CreatorLoop != null;
+                        if (--pending == 0) Complete(ambienceOk ? root : null);
+                    };
+                }
+                if (sfxIds != null)
+                {
+                    for (int i = 0; i < sfxIds.Count; i++)
+                    {
+                        string clipId = sfxIds[i];
+                        var sfxRequest = bundle.LoadAssetAsync<AudioClip>("sfx/" + clipId);
+                        sfxRequest.completed += _ =>
+                        {
+                            if (sfxRequest.asset is AudioClip clip)
+                            {
+                                creatorSfx ??= new Dictionary<string, AudioClip>(StringComparer.Ordinal);
+                                creatorSfx[clipId] = clip;
+                            }
+                            if (--pending == 0) Complete(ambienceOk ? root : null);
+                        };
+                    }
+                }
             }
             catch (Exception e)
             {
                 Debug.LogWarning("[Scene Kit] Invalid room: "+e.Message);
                 Complete(null);
+            }
+        }
+
+        internal SceneKit.SceneAudio AttachAudio(GameObject room)
+        {
+            if (!bundle || descriptor.Creator == null) return null;
+            try
+            {
+                var mix = SceneKit.SceneAudio.Read(room, CreatorScenes.StripTrailingCommas(BundledTuningJson),
+                    id => (creatorSfx != null && creatorSfx.TryGetValue(id, out var cached) && cached)
+                        ? cached
+                        : bundle.LoadAsset<AudioClip>("sfx/" + id));
+                mix?.Attach(room.transform);
+                return mix;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[Scene Kit] Ignored audio cues: " + e.Message);
+                return null;
             }
         }
 
@@ -144,6 +192,7 @@ namespace ABPlayer
             resource = null;
             Lake = null;
             CreatorLoop = null;
+            creatorSfx = null;
             BundledTuningJson = null;
             prefab = null;
             if (bundle) bundle.Unload(true);

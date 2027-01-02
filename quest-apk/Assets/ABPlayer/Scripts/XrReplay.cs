@@ -136,7 +136,7 @@ namespace ABPlayer
             if (!File.Exists(file)) return;
             string[] tokens = File.ReadAllText(file).Trim().Split(' ');
             if ((tokens.Length != 2 && (tokens.Length != 3 || tokens[2] != "headset")) || !Guid.TryParseExact(tokens[0], "N", out _) ||
-                (Array.IndexOf(new[] {"stage3", "tour", "left", "hand", "motion", "presentation", "relight", "relight-mesh", "relight-no-room", "formats", "keyboard", "avm", "avm-only", "faults", "blocked-ray", "panel-sweep", "player-contract"}, tokens[1]) < 0 &&
+                (Array.IndexOf(new[] {"stage3", "tour", "left", "hand", "ear-rest", "motion", "presentation", "relight", "relight-mesh", "relight-no-room", "formats", "keyboard", "avm", "avm-only", "faults", "blocked-ray", "panel-sweep", "player-contract"}, tokens[1]) < 0 &&
                  !externalPresets.ContainsKey(tokens[1])))
             {
                 File.Delete(file);
@@ -221,7 +221,7 @@ namespace ABPlayer
             Require(Vector3.Distance(expected, placement.panel.position) < .025f, "recenter position");
             yield return CaptureStep("recentered");
             input = new ReplayInput(Find<ABPlayer.Interaction.CommonData>(), eye, preset == "left");
-            input.SetMode(preset == "hand");
+            input.SetMode(preset is "hand" or "ear-rest");
             if (preset == "motion" || preset == "tour")
             {
                 yield return Handles();
@@ -281,8 +281,47 @@ namespace ABPlayer
             input.Trigger(true); yield return Frames(4);
             input.Trigger(false); yield return Frames(4);
             Require(idle.clicks == 0, "off-target press clicked a card");
-            Destroy(idle);
             yield return CaptureStep("discovery-miss");
+            if (preset == "ear-rest")
+            {
+#if UNITY_EDITOR
+                HandEarRest.Check();
+#endif
+                using var other = new ReplayInput(CommonData.Instance, eye, true);
+                other.Target = other.Origin - eye.forward;
+                other.SetMode(true);
+                var rect = (RectTransform)card.transform;
+                input.Target = rect.TransformPoint(rect.rect.center);
+                yield return Until("ear-hover", () => idle.entered > 0 && input.Ray.CollisionInfo.HasValue && AimSettled());
+                input.Trigger(true);
+                yield return Until("ear-press", () => idle.downs == 1 && input.Ray.State == InteractorState.Select);
+                input.HandOffset = new Vector3(-.08f, .15f, -.30f);
+                yield return Frames(4);
+                var beam = input.Ray.GetComponentInChildren<RayInteractorRayVisual>(true);
+                var cursor = input.Ray.GetComponentInChildren<MyHandRayInteractorCursorVisual>(true);
+                Require(beam && !beam.isActiveAndEnabled && cursor && !cursor._renderer.enabled && other.Ray.isActiveAndEnabled &&
+                    input.Ray.State == InteractorState.Disabled && idle.clicks == 0, "ear pose did not cancel only the resting hand");
+                other.HandOffset = new Vector3(.08f, .15f, -.30f);
+                other.Tick();
+                yield return Frames(4);
+                Require(!input.Ray.isActiveAndEnabled && !other.Ray.isActiveAndEnabled, "both ear rays must be hidden");
+                input.Tracked = false;
+                yield return Frames(4);
+                input.HandOffset = Vector3.zero;
+                input.Tracked = true;
+                other.HandOffset = Vector3.zero;
+                other.Tick();
+                yield return Until("ear-left-recover", () => other.Ray.isActiveAndEnabled);
+                Require(!input.Ray.isActiveAndEnabled && idle.clicks == 0, "held pinch rearmed after tracking loss");
+                input.Trigger(false);
+                yield return Until("ear-recover", () => input.Ray.isActiveAndEnabled && beam.isActiveAndEnabled && cursor._renderer.enabled);
+                Require(idle.clicks == 0 && idle.downs == 1, "ear recovery selected the card");
+                Record("ear-rest", new { idle.downs, idle.ups, idle.clicks });
+                Destroy(idle);
+                yield return Click(card, "play-card");
+                yield break;
+            }
+            Destroy(idle);
             int sessions = 0;
             void OnPlay(string id, string session) { sessions++; }
             player.PlaybackRequested += OnPlay;

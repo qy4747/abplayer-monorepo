@@ -37,14 +37,15 @@ namespace ABPlayer
              view.IndexOf("360", StringComparison.OrdinalIgnoreCase) >= 0 ||
              view.IndexOf("equirect", StringComparison.OrdinalIgnoreCase) >= 0);
 
-        internal StereoPacking PackingOverride { get; private set; }
+        internal StereoPacking PackingOverride => stereoOverrideState.EffectivePacking;
         internal bool CanAdjustStereoPacking => IsFlatPlayback && !stereoFromConvertedTrack &&
             plugin.StereoLayout != 0 && (IsCurrentMediaNative || manualFormat == ManualFormat.Sbs || manualFormat == ManualFormat.Ou);
 
         internal void SetStereoPacking(StereoPacking packing)
         {
-            if (!CanAdjustStereoPacking || packing == PackingOverride) return;
-            PackingOverride = packing;
+            if (!CanAdjustStereoPacking || !IsStereoPartIdentitySynced || packing == PackingOverride) return;
+            stereoOverrideState.SetSessionPacking(packing);
+            PersistCurrentManualStereoOverride();
             plugin.RefreshDisplayAspect();
             plugin.NotifyFormatChanged();
         }
@@ -53,15 +54,20 @@ namespace ABPlayer
         {
             if (!CanAdjustStereoPacking) return eyeAspect;
             int layout = plugin.StereoLayout;
-            var packing = PackingOverride;
-            if (packing == StereoPacking.Auto) packing = StereoAspect.Hint(layout, ticket?.CurrentFilename);
-            if (packing == StereoPacking.Auto) packing = StereoAspect.Hint(layout, originalDescriptor?.PartLabel);
-            if (packing == StereoPacking.Auto) packing = StereoAspect.Hint(layout, originalDescriptor?.Title);
-            if (packing == StereoPacking.Auto) packing = StereoAspect.Hint(layout, CurrentPlayingFeed.title);
+            TryResolveVerifiedOnlinePartLabel(CurrentPlayingFeed, originalDescriptor, out string partLabel);
+            var packing = StereoAutoDetectRules.ResolveFlatDisplayPacking(
+                layout,
+                PackingOverride,
+                AutoDetectFilenameEnabled,
+                hasDistinctPartIdentity: PartCount > 1 || (originalDescriptor?.Parts?.Count ?? 0) > 1,
+                partFilename: ticket?.CurrentFilename,
+                partLabel: partLabel,
+                descriptorTitle: originalDescriptor?.Title,
+                feedTitle: CurrentPlayingFeed.title);
             return StereoAspect.Display(eyeAspect, layout, packing, plugin.ActiveVideoWidth, plugin.ActiveVideoHeight);
         }
 
-        bool HasCurrentFrame => inFeed && plugin && plugin.HasFrame && plugin.PlaybackError == null &&
+        internal bool HasCurrentFrame => inFeed && plugin && plugin.HasFrame && plugin.PlaybackError == null &&
             decoderMovie == PlaybackSessionGeneration && !string.IsNullOrEmpty(decoderTrack) &&
             decoderTrack == plugin.CurrentTrackId && decoderSession == plugin.currentTrackedPlaySessionId &&
             plugin.currentTrackedContentId == CurrentPlayingFeed?.uuid;
@@ -69,19 +75,51 @@ namespace ABPlayer
         void BeginMovie(Feed feed, bool requested2D, bool requested3D)
         {
             play3DClick = !requested2D && requested3D;
+            movieInitialFeedViewType = feed?.view_type ?? "";
             sourcePanorama = Panoramic(feed?.view_type) || Panoramic(feed?.catalogMedia?.Projection);
-            manualStereoOverride = manualProjectionOverride = false;
-            PackingOverride = StereoPacking.Auto;
+            stereoOverrideState.ResetForNewVideo();
+            stereoPartIdentitySynced = false;
+            stereoSyncedMediaKey = "";
+            hasPartMetadataDefaults = false;
+            partMetadataDefaultProj = 0;
+            partMetadataDefaultLayout = 0;
+            lastStereoDetectResult = null;
+            aspectAutoDetectEvaluatedForCurrentDecoder = false;
+            plugin?.SetStereoEyeSwap(false);
             var kind = SourceKind(feed, feed?.catalogMedia?.Native == true, Layout(feed?.catalogMedia?.Layout));
             var start = PlaybackDecision.Transition(default, PlaybackEvent.OpenFlat + (int)kind);
             if (requested2D) start = PlaybackDecision.Transition(start, PlaybackEvent.Watch2D);
             ResetPart(start);
         }
 
-        void BeginPart() => ResetPart(PlaybackDecision.Transition(Input(false), PlaybackEvent.Part));
+        void ClearPersistedOverrideBeforePartSwitch()
+        {
+            stereoOverrideState.BeginPartSwitch();
+            stereoPartIdentitySynced = false;
+            stereoSyncedMediaKey = "";
+            hasPartMetadataDefaults = false;
+            partMetadataDefaultProj = 0;
+            partMetadataDefaultLayout = 0;
+            manualFormat = stereoOverrideState.EffectiveManualFormat;
+            PreferFlatPreviewForCurrentFeed = stereoOverrideState.EffectivePreferFlat || (explicitForce2D && sourcePanorama);
+            if (!stereoOverrideState.HasSessionProjection)
+                sourcePanorama = false;
+            plugin?.SetStereoEyeSwap(false);
+        }
 
+        void BeginPart()
+        {
+            ClearPersistedOverrideBeforePartSwitch();
+            autoPanoEvaluated = false;
+            autoPanoSettleFrames = 0;
+            ResetPart(PlaybackDecision.Transition(Input(false), PlaybackEvent.Part));
+        }
+
+        // Decoder retries and quality switches can change the playback session within one part.
+        internal int PlaybackPartGeneration { get; private set; }
         void ResetPart(PlaybackInput state)
         {
+            PlaybackPartGeneration++;
             explicitForce2D = state.First2D;
             manualFormat = state.Manual;
             retriedOriginal = depthFailed = depthPending = autoFallback2DUsed = resolutionBlockedPreviously = false;
@@ -104,6 +142,7 @@ namespace ABPlayer
             stableAfter = double.PositiveInfinity;
             depthPending = false;
             resolutionBlockedPreviously = false;
+            aspectAutoDetectEvaluatedForCurrentDecoder = false;
             conversionEpoch++;
         }
 
@@ -240,8 +279,26 @@ namespace ABPlayer
             }
             if (depthPending && pendingDepthGeneration == DecoderGeneration)
             {
-                if (plugin.OnDevice3DActive) depthPending = false;
-                else if (!plugin.IsOnDevice3DRequested) DepthInitializationFailed();
+                var warmupAction = RvmMattingRules.EvaluateOnDevice3DWarmup(
+                    depthPending,
+                    plugin.OnDevice3DActive,
+                    plugin.IsOnDevice3DRequested,
+                    plugin.CurrentChromaKeyMode,
+                    plugin.IsRvmMattingBusyOrActive);
+                if (warmupAction == RvmWarmupCancelAction.Completed ||
+                    warmupAction == RvmWarmupCancelAction.CancelledByConflict)
+                {
+                    depthPending = false;
+                }
+                else if (warmupAction == RvmWarmupCancelAction.Failed)
+                {
+                    DepthInitializationFailed();
+                }
+                return;
+            }
+            if (!RvmMattingRules.CanEnableOnDevice3D(plugin.CurrentChromaKeyMode, plugin.IsRvmMattingBusyOrActive))
+            {
+                depthPending = false;
                 return;
             }
             if (IsOnDevice3DBlockedByResolution)

@@ -1,7 +1,8 @@
 # Unity calls public methods by name. The native renderer returns ImageReader leases by id.
--keep class com.abplayer.xr.PlayerAPI { public *; private native <methods>; }
+-keep class com.abplayer.xr.PlayerAPI { public *; private native <methods>; static native <methods>; }
 -keepclassmembers class com.abplayer.xr.PlayerAPI {
     public void SetPlaybackSpeed(float);
+    public int QueryTrackSwitchState(java.lang.String);
     public void SetUnityRgbOutput(boolean, boolean, int, int);
     public void SetOnDevice3DEnabled(boolean, boolean, float, float);
     public void SetOnDevice3DParams(float, float);
@@ -10,8 +11,16 @@
     public java.lang.String GetOnDevice3DStatus();
     public void ClearFlatOVRSurface();
     public void SetVideoEnhanceConfig(int, float);
+    public void SetVideoEnhanceConfig(int, float, int, int);
+    public java.lang.String GetVideoEnhanceStatus();
+    public int GetRenderedEnhancement();
+    public java.lang.String GetAudioBadge();
     public void RefreshDisplayTiming();
+    public void RefreshDisplayTiming(float);
     public int GetThermalStatus();
+    public void SetPanoVerticalOffset(float);
+    public void SetChromaKeyConfig(int, float, float, float);
+    public void SetStereoEyeSwap(boolean);
 }
 -keep class com.abplayer.xr.NativeDepthPipeline { private static native <methods>; }
 -keep,allowoptimization class com.abplayer.xr.HardwareFrames
@@ -32,8 +41,17 @@
 -keep,allowoptimization class com.abplayer.xr.MusicScoreScanner
 -keep,allowoptimization class com.abplayer.xr.MusicScoreAnalyzer
 -keep class com.abplayer.xr.DeviceMediaBridge { public static *; }
+-keep class com.abplayer.xr.SmbBridge { public static *; }
+-keep,allowoptimization class com.abplayer.xr.SmbDataSource
+-keep class com.abplayer.xr.NativeAsrPipeline { public static *; }
+-keep class com.abplayer.xr.NativeAsrJni { private static native <methods>; public static *; }
+-keep,allowoptimization class com.abplayer.xr.NativeAsrAudioDecoder
+-keep class com.abplayer.xr.NativeRvmPipeline { private static native <methods>; }
 -keep,allowoptimization class com.abplayer.xr.VideoOutput
+-keep,allowoptimization class com.abplayer.xr.VfiFrameRing
 -keep,allowoptimization class com.abplayer.xr.NativeVideoEnhancePipeline
+-keep,allowoptimization class com.abplayer.xr.Anime4kEngine
+-keep,allowoptimization class com.abplayer.xr.Anime4kShaders
 -keep,allowoptimization class com.abplayer.xr.SpatialAudioProcessor
 -keep,allowoptimization class com.abplayer.xr.SpatialDsp
 -keep class com.abplayer.xr.OutputProbe { public *; }
@@ -47,3 +65,18 @@
 -keep,allowoptimization class androidx.media3.exoplayer.source.FilteringMediaSource
 -keep,allowoptimization class androidx.media3.exoplayer.source.SingleSampleMediaSource
 -keep,allowoptimization class androidx.media3.datasource.okhttp.OkHttpDataSource
+# Media3 FFmpeg audio extension is instantiated reflectively by DefaultRenderersFactory
+# and invoked from JNI (libffmpegJNI.so). Keep reflection constructors and native callbacks.
+-keep,includedescriptorclasses class androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer {
+    public <init>(android.os.Handler, androidx.media3.exoplayer.audio.AudioRendererEventListener, androidx.media3.exoplayer.audio.AudioSink);
+    public <init>(android.os.Handler, androidx.media3.exoplayer.audio.AudioRendererEventListener, androidx.media3.common.audio.AudioProcessor[]);
+}
+-keep class androidx.media3.decoder.ffmpeg.FfmpegLibrary {
+    public static *;
+    private static native <methods>;
+}
+-keep,includedescriptorclasses class androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder {
+    private java.nio.ByteBuffer growOutputBuffer(androidx.media3.decoder.SimpleDecoderOutputBuffer, int);
+    private native <methods>;
+}
+-keep class androidx.media3.decoder.ffmpeg.FfmpegDecoderException { *; }

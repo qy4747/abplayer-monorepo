@@ -22,7 +22,7 @@ namespace ABPlayer
         readonly MarqueeTextEffect titleMarquee;
         readonly Button backButton, prevButton, nextButton, depthButton, pcButton, deviceButton, immersiveButton, brightnessButton;
         readonly ButtonHoverColorEffect prevHover, nextHover, depthHover, pcHover, deviceHover, immersiveHover, brightnessHover;
-        readonly Image pcSurface, deviceSurface, depthRing, immersiveSpriteImage;
+        readonly Image pcSurface, deviceSurface, depthRing, immersiveSpriteImage, favoriteIcon;
         readonly Sprite immersiveOffSprite, immersiveOnSprite;
         readonly Graphic prevIcon, nextIcon, depthIcon, immersiveIcon, brightnessIcon;
         readonly Material depthRingMat;
@@ -60,19 +60,15 @@ namespace ABPlayer
             // Layout geometry mirrors PlaybackToolbar (950px capsule, 42px circular rhythm).
             const float iconSize = 42f;
             const float iconStep = 46f;
-            const float dividerGap = 14f;
-            float brightnessAt = 46f;
-#if ABPLAYER_FIELD_DEBUG
-            brightnessAt += FieldDebug.FieldDebugTopBarWidget.PlaybackRightReserve;
-#endif
+            float brightnessAt = PlaybackToolbar.FavoriteRight + iconStep;
             float immersiveAt = brightnessAt + iconStep;
-            float divider1Right = immersiveAt + iconSize * .5f + dividerGap * .5f;
-            float nextAt = divider1Right + dividerGap * .5f + iconSize * .5f;
+            float divider1Right = immersiveAt + iconStep;
+            float nextAt = divider1Right + iconStep;
             float prevAt = nextAt + iconStep;
-            float divider2Right = prevAt + iconSize * .5f + dividerGap * .5f;
             const float segWidth = 122f;
-            float segRight = divider2Right + dividerGap * .5f + 4f;
-            float depthAt = segRight + segWidth + 12f + iconSize * .5f;
+            float depthAt = PlaybackToolbar.StandardDepthRight;
+            float segRight = depthAt - iconSize * .5f - 10f - segWidth;
+            float divider2Right = (segRight + prevAt + iconSize * .5f) * .5f;
             float titleLeft = 80f;
             float titleRight = depthAt + iconSize * .5f + 18f;
             float hoverTipRight = depthAt + iconSize * .5f + 12f;
@@ -81,27 +77,16 @@ namespace ABPlayer
             photoTipRight = hoverTipRight;
 
             // Left: Back button mirroring video TopBarBackButton.
-            Sprite stockBackSprite = ResolveStockBackSprite(barView ? barView.TopBarBackButton : null);
-            backButton = LeftCircularButton(transport, "返回相册", stockBackSprite, BackArrowTexture(), () =>
+            backButton = ReaderBackButton(transport, style, barView, "返回相册", () =>
             {
                 Haptics.Click();
                 home?.ClosePhotoFromUi();
-            }, 40f, "back");
+            });
+            AttachHoverTag((RectTransform)backButton.transform, "back");
 
             // Left info block: title with MarqueeTextEffect + subtitle/metadata line.
-            var titleMask = Rect(transport, "PhotoTitleMask");
-            titleMaskRect = titleMask;
-            InfoLine(titleMask, titleLeft, 10f, titleRight, 34f);
-            titleMask.gameObject.AddComponent<RectMask2D>();
-            Surface(titleMask, Color.clear, true, null);
-            titleText = PanelText(titleMask, "PhotoTitle", "", style.playerTitleSize, style.ink);
-            if (style.cardTemplate && style.cardTemplate.Title && style.cardTemplate.Title.font)
-                titleText.font = style.cardTemplate.Title.font;
-            Stretch(titleText.rectTransform);
-            titleMarquee = titleMask.gameObject.AddComponent<MarqueeTextEffect>();
-            titleMarquee.targetText = titleText as TextMeshProUGUI;
-            titleMarquee.scrollSpeed = 64f;
-            titleMarquee.edgeFadeWidth = 28f;
+            titleMarquee = ReaderTitle(transport, style, "PhotoTitle", titleLeft, titleRight, out titleText);
+            titleMaskRect = (RectTransform)titleMarquee.transform;
 
             var metaLine = Rect(transport, "PhotoMetaLine");
             metaLineRect = metaLine;
@@ -212,6 +197,13 @@ namespace ABPlayer
                 barView?.brightnessController?.ToggleBrightnessMode();
             }, brightnessAt, out brightnessHover, out brightnessIcon, "brightness");
 
+            var favorite = ReaderFavorite(transport, style, barView, false, () =>
+            {
+                Haptics.Click();
+                home?.TogglePhotoFavorite();
+            }, out favoriteIcon);
+            if (favorite) AttachHoverTag((RectTransform)favorite.transform, "favorite");
+
             // Hover tooltip capsule (mirrors PlaybackToolbar)
             hoverTipRoot = Rect(transport, "PhotoHoverTip");
             hoverTipRoot.anchorMin = hoverTipRoot.anchorMax = new Vector2(1f, .5f);
@@ -242,6 +234,7 @@ namespace ABPlayer
         internal void BindPhoto(string title, bool titleChanged)
         {
             if (!transport) return;
+            SetFavorite(home && home.CurrentPhotoSaved);
             if (titleText)
             {
                 string safe = title ?? "";
@@ -257,6 +250,11 @@ namespace ABPlayer
                 hoveredTool = "";
                 ApplyPhotoTitleAndTooltipLayout(false, "", force: true);
             }
+        }
+
+        internal void SetFavorite(bool saved)
+        {
+            if (favoriteIcon && topBar) favoriteIcon.sprite = saved ? topBar.LikeSprite : topBar.DislikeSprite;
         }
 
         internal void UpdateState(
@@ -531,6 +529,7 @@ namespace ABPlayer
                 "device" => lastUseDevice ? "当前：端侧 3D" : "切换端侧 3D",
                 "immersive" => lastImmersive ? "关闭沉浸暗幕" : "开启沉浸暗幕",
                 "brightness" => "亮度与羽化",
+                "favorite" => favoriteIcon && topBar && favoriteIcon.sprite == topBar.LikeSprite ? "取消收藏图片" : "收藏图片",
                 _ => ""
             };
         }
@@ -576,8 +575,27 @@ namespace ABPlayer
             return button;
         }
 
-        Button LeftCircularButton(RectTransform row, string name, Sprite stockSprite, Texture2D fallbackTex, Action action,
-            float centerFromLeft, string hoverTag)
+        internal static Button ReaderBackButton(RectTransform row, CatalogAppearance style, TopBarPanelView bar,
+            string name, Action action) => ReaderButton(row, style, name, 40f, BackArrowTexture(), action,
+                ResolveStockBackSprite(bar ? bar.TopBarBackButton : null));
+
+        internal static Button ReaderFavorite(RectTransform row, CatalogAppearance style, TopBarPanelView bar,
+            bool saved, Action action, out Image icon)
+        {
+            icon = null;
+            if (!bar || !bar.LikeSprite || !bar.DislikeSprite) return null;
+            var button = ReaderButton(row, style, saved ? "已收藏" : "收藏",
+                BrightnessController.StandardTopBarWidth - PlaybackToolbar.FavoriteRight, null, action,
+                saved ? bar.LikeSprite : bar.DislikeSprite);
+            icon = button.transform.Find("Icon").GetComponent<Image>();
+            if (bar.TopBarLikeButtonImage && bar.TopBarLikeButton)
+                icon.rectTransform.sizeDelta = Vector2.Scale(bar.TopBarLikeButtonImage.rectTransform.rect.size,
+                    bar.TopBarLikeButton.transform.localScale);
+            return button;
+        }
+
+        internal static Button ReaderButton(RectTransform row, CatalogAppearance style, string name,
+            float centerFromLeft, Texture2D texture, Action action, Sprite stockSprite = null, int atlasSlot = -1)
         {
             var rect = Rect(row, name);
             rect.anchorMin = rect.anchorMax = new Vector2(0f, .5f);
@@ -595,9 +613,8 @@ namespace ABPlayer
             hover.supportSelection = false;
             hover.RefreshVisual();
 
-            CreateIconChild(rect, stockSprite, fallbackTex, -1);
+            CreateIconChild(rect, stockSprite, texture, atlasSlot);
             if (action != null) button.onClick.AddListener(() => action());
-            AttachHoverTag(rect, hoverTag);
             return button;
         }
 
@@ -684,6 +701,24 @@ namespace ABPlayer
             };
         }
 
+        internal static MarqueeTextEffect ReaderTitle(RectTransform row, CatalogAppearance style, string name,
+            float left, float right, out TMP_Text title)
+        {
+            var mask = Rect(row, name + "Mask");
+            InfoLine(mask, left, 10f, right, 34f);
+            mask.gameObject.AddComponent<RectMask2D>();
+            Surface(mask, Color.clear, true, null);
+            title = PanelText(mask, name, "", style.playerTitleSize, style.ink);
+            if (style.cardTemplate && style.cardTemplate.Title && style.cardTemplate.Title.font)
+                title.font = style.cardTemplate.Title.font;
+            Stretch(title.rectTransform);
+            var marquee = mask.gameObject.AddComponent<MarqueeTextEffect>();
+            marquee.targetText = title as TextMeshProUGUI;
+            marquee.scrollSpeed = 64f;
+            marquee.edgeFadeWidth = 28f;
+            return marquee;
+        }
+
         static void InfoLine(RectTransform rect, float left, float top, float right, float height)
         {
             Box(rect, left, top, -(left + right), height);
@@ -737,8 +772,8 @@ namespace ABPlayer
         }
 
         static Texture2D BackArrowTexture() => backArrowTex ? backArrowTex : (backArrowTex = BuildArrowTexture("PhotoBackArrow", -1, true));
-        static Texture2D PrevArrowTexture() => prevArrowTex ? prevArrowTex : (prevArrowTex = BuildArrowTexture("PhotoPrevArrow", -1, false));
-        static Texture2D NextArrowTexture() => nextArrowTex ? nextArrowTex : (nextArrowTex = BuildArrowTexture("PhotoNextArrow", 1, false));
+        internal static Texture2D PrevArrowTexture() => prevArrowTex ? prevArrowTex : (prevArrowTex = BuildArrowTexture("PhotoPrevArrow", -1, false));
+        internal static Texture2D NextArrowTexture() => nextArrowTex ? nextArrowTex : (nextArrowTex = BuildArrowTexture("PhotoNextArrow", 1, false));
 
         static Texture2D BuildArrowTexture(string name, int dir, bool withShaft)
         {

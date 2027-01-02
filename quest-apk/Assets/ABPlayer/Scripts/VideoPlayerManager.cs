@@ -81,7 +81,94 @@ namespace ABPlayer
         bool resolving;
         bool reachedEnd;
         const string EndModeKey = "ABPlayer.OnlinePlayback.EndMode";
+        const string PreferPartSwitchKey = "ABPlayer.Playback.PreferPartSwitch";
         PlaybackEndMode? endMode;
+        static bool? preferPartSwitch;
+        static readonly Dictionary<string, bool> scopedPreferPartSwitch = new(StringComparer.Ordinal);
+        public static event Action PreferPartSwitchChanged;
+        public static bool PreferPartSwitch
+        {
+            get => preferPartSwitch ??= PlayerApp.GetNetworkManager()?.Connections.IsPreview != false
+                || PlayerPrefs.GetInt(PreferPartSwitchKey, 1) != 0;
+            set
+            {
+                if (PreferPartSwitch == value) return;
+                preferPartSwitch = value;
+                if (PlayerApp.GetNetworkManager()?.Connections.IsPreview == false)
+                {
+                    PlayerPrefs.SetInt(PreferPartSwitchKey, value ? 1 : 0);
+                    PlayerPrefs.Save();
+                }
+                PreferPartSwitchChanged?.Invoke();
+            }
+        }
+
+        static string ScopePrefsKey(string scope) => PreferPartSwitchKey + "." + scope;
+
+        public static bool GetPreferPartSwitchForScope(string scope)
+        {
+            if (string.IsNullOrEmpty(scope) || scope == TaskPlaylistRules.GlobalPartSwitchScope)
+                return PreferPartSwitch;
+            if (scopedPreferPartSwitch.TryGetValue(scope, out bool cached))
+                return cached;
+            if (PlayerApp.GetNetworkManager()?.Connections.IsPreview == false)
+            {
+                string key = ScopePrefsKey(scope);
+                if (PlayerPrefs.HasKey(key))
+                {
+                    bool saved = PlayerPrefs.GetInt(key, 1) != 0;
+                    scopedPreferPartSwitch[scope] = saved;
+                    return saved;
+                }
+            }
+            return PreferPartSwitch;
+        }
+
+        public static void SetPreferPartSwitchForScope(string scope, bool enabled)
+        {
+            if (string.IsNullOrEmpty(scope) || scope == TaskPlaylistRules.GlobalPartSwitchScope)
+            {
+                PreferPartSwitch = enabled;
+                return;
+            }
+            bool current = GetPreferPartSwitchForScope(scope);
+            scopedPreferPartSwitch[scope] = enabled;
+            if (PlayerApp.GetNetworkManager()?.Connections.IsPreview == false)
+            {
+                PlayerPrefs.SetInt(ScopePrefsKey(scope), enabled ? 1 : 0);
+                PlayerPrefs.Save();
+            }
+            if (current != enabled) PreferPartSwitchChanged?.Invoke();
+        }
+
+        public string CurrentPartSwitchScope
+        {
+            get
+            {
+                var feed = CurrentPlayingFeed;
+                if (!inFeed || feed == null) return TaskPlaylistRules.GlobalPartSwitchScope;
+                if (HasAvmParts || feed.avmMovieId > 0)
+                    return TaskPlaylistRules.ResolvePartSwitchScope("local");
+                var media = feed.catalogMedia;
+                string source = media?.Source ?? originalDescriptor?.Source;
+                string extMode = null;
+                if (string.Equals(source, ExternalSourceRules.SourceId, StringComparison.OrdinalIgnoreCase) && media != null)
+                {
+                    if (!ExternalSourceRules.TryParseItemUri(media.Uri, out extMode, out _, out _, out _) ||
+                        string.IsNullOrEmpty(extMode))
+                    {
+                        extMode = PlayerApp.GetNetworkManager()?.ExternalClient?.GetMeta(media)?.ModeId;
+                    }
+                }
+                return TaskPlaylistRules.ResolvePartSwitchScope(source, extMode);
+            }
+        }
+
+        public string CurrentPartSwitchScopeLabel =>
+            TaskPlaylistRules.ResolvePartSwitchScopeLabel(CurrentPartSwitchScope);
+
+        public bool PreferPartSwitchForCurrentFeed =>
+            GetPreferPartSwitchForScope(CurrentPartSwitchScope);
         internal PlaybackEndMode EndMode => endMode ??= PlayerApp.GetNetworkManager()?.Connections.IsPreview == false
             ? PlayerPrefs.GetInt(EndModeKey, 0) switch
             {
@@ -122,7 +209,9 @@ namespace ABPlayer
         bool currentPartNative, currentPartMonoOverride;
         int nativeStereoLayout = 1;
         bool explicitForce2D, pendingExplicitForce2D;
-        bool manualProjectionOverride, manualStereoOverride;
+        readonly StereoPartOverrideState stereoOverrideState = new StereoPartOverrideState();
+        bool manualProjectionOverride => stereoOverrideState.HasPersistedOverride || stereoOverrideState.HasSessionProjection;
+        bool manualStereoOverride => stereoOverrideState.HasPersistedOverride || stereoOverrideState.HasSessionLayout;
         int autoReResolveCount;
         double lastAutoReResolveAt = -1d;
         double sustainedPlaySeconds;
@@ -135,6 +224,39 @@ namespace ABPlayer
         string lastAppliedQualityKey = "auto";
         int autoPanoSettleFrames;
         bool autoPanoEvaluated;
+        StereoAutoDetectResult lastStereoDetectResult;
+        bool aspectAutoDetectEvaluatedForCurrentDecoder;
+        bool stereoPartIdentitySynced;
+        string stereoSyncedMediaKey = "";
+        bool hasPartMetadataDefaults;
+        int partMetadataDefaultProj;
+        int partMetadataDefaultLayout;
+        string movieInitialFeedViewType = "";
+
+        public const string AutoDetectFilenamePrefsKey = "ABPlayer.StereoAutoDetect.Filename";
+        public const string AutoDetectAspectPrefsKey = "ABPlayer.StereoAutoDetect.AspectRatio";
+
+        public static bool AutoDetectFilenameEnabled
+        {
+            get => PlayerPrefs.GetInt(AutoDetectFilenamePrefsKey, 1) != 0;
+            set { PlayerPrefs.SetInt(AutoDetectFilenamePrefsKey, value ? 1 : 0); PlayerPrefs.Save(); }
+        }
+
+        public static bool AutoDetectAspectRatioEnabled
+        {
+            get => PlayerPrefs.GetInt(AutoDetectAspectPrefsKey, 0) != 0;
+            set { PlayerPrefs.SetInt(AutoDetectAspectPrefsKey, value ? 1 : 0); PlayerPrefs.Save(); }
+        }
+
+        public static StereoAutoDetectOptions CurrentAutoDetectOptions => new StereoAutoDetectOptions
+        {
+            EnableFilenameDetection = AutoDetectFilenameEnabled,
+            EnableAspectRatioHeuristic = AutoDetectAspectRatioEnabled,
+            EnableFrameProbe = false
+        };
+
+        public StereoAutoDetectResult LastStereoDetectResult => lastStereoDetectResult;
+        public bool HasManualStereoOverride => stereoOverrideState.HasAnyManualOverride;
 
         bool IsCurrentMediaNative => currentPartNative || (CurrentPlayingFeed?.catalogMedia?.Native == true && !currentPartMonoOverride);
         public bool IsLoadingVisual => inFeed && (resolving || (plugin && (plugin.IsLoading || plugin.resumeTransitionActive)));
@@ -293,6 +415,33 @@ namespace ABPlayer
             PartsChanged?.Invoke();
         }
         static string ResumeKey(string id) => "ABPlayer.Catalog.Resume." + Hash128.Compute(id ?? "");
+        string CurrentPerVideoMediaKey(Feed feed, PlaybackSourceDescriptor descriptor = null, string avmLibraryId = null, int avmFileIdOverride = 0)
+        {
+            if (feed == null) return "";
+            int movieId = feed.avmMovieId > 0 ? feed.avmMovieId : (feed.catalogMedia?.MovieId ?? 0);
+            if (movieId > 0)
+            {
+                string libId = !string.IsNullOrEmpty(avmLibraryId)
+                    ? avmLibraryId
+                    : (!string.IsNullOrEmpty(ticket?.LibraryId)
+                        ? ticket.LibraryId
+                        : (!string.IsNullOrEmpty(feed.catalogMedia?.LibraryId)
+                            ? feed.catalogMedia.LibraryId
+                            : (PlayerApp.GetNetworkManager()?.avmOrigin ?? "")));
+                int fileId = avmFileIdOverride > 0
+                    ? avmFileIdOverride
+                    : (feed.avmFileId > 0 ? feed.avmFileId : (feed.catalogMedia?.FileId ?? 0));
+                return "avm:" + libId + ":" + movieId.ToString() + ":" + fileId.ToString();
+            }
+            // Emby identifies an episode by server and item. Its position in a playlist can change.
+            var desc = descriptor ?? originalDescriptor ?? feed.sourceDescriptor;
+            if (desc?.Source == RemoteMediaRules.EmbySourceId && !string.IsNullOrEmpty(desc.ContentKey))
+                return desc.ContentKey;
+            if (feed.catalogMedia?.Source == RemoteMediaRules.EmbySourceId)
+                return feed.catalogMedia.CanonicalKey;
+            return CurrentResumeIdentity(feed, descriptor);
+        }
+
         string CurrentResumeIdentity(Feed feed, PlaybackSourceDescriptor descriptor = null)
         {
             var desc = descriptor ?? originalDescriptor ?? feed?.sourceDescriptor;
@@ -332,6 +481,7 @@ namespace ABPlayer
         {
             plugin = FindFirstObjectByType<MyVulkanSurfacePlugin>(FindObjectsInactive.Include);
             topBar = FindFirstObjectByType<TopBarPanelView>(FindObjectsInactive.Include);
+            PlaybackControlsController.EnsureCreated(this, plugin, topBar);
         }
 
         void Start()
@@ -339,6 +489,9 @@ namespace ABPlayer
             plugin.OnPlaybackEndedEvent.AddListener(OnPartEnded);
             plugin.TrackSwitchCommitted += OnTrackCommitted;
             plugin.PlaybackRequested += DecoderOpened;
+            plugin.VideoDimensionsChanged += OnPluginVideoDimensionsChanged;
+            plugin.ChromaKeyChanged += OnPluginChromaKeyChanged;
+            plugin.RvmMattingChanged += OnPluginRvmMattingChanged;
             viewSubscription = PlayerApp.GetViewModel()?.CurrentView.Subscribe(view =>
             {
                 if (view?.IsFeedStream != true && inFeed) PauseOnLeaveFeedView();
@@ -371,7 +524,7 @@ namespace ABPlayer
         void VrAcquired() => SetSuspension(Suspension.Vr, false);
         void Unmounted() => SetSuspension(Suspension.Unmounted, true);
         void Mounted() => SetSuspension(Suspension.Unmounted, false);
-        void OnApplicationPause(bool paused) { if (paused) FlushPendingPrefs(); SetSuspension(Suspension.Application, paused); }
+        void OnApplicationPause(bool paused) { if (paused) { FlushPendingPrefs(); PerVideoSettingsStore.Instance.Flush(); } SetSuspension(Suspension.Application, paused); }
         void OnApplicationFocus(bool focus) => SetSuspension(Suspension.Window, !focus);
 
         void SetSuspension(Suspension reason, bool active)
@@ -385,6 +538,7 @@ namespace ABPlayer
             if (!inFeed || !plugin) return;
             if (stop)
             {
+                PlaybackControlsController.Instance?.CancelHoldSpeed(requireRelease: true);
                 SaveProgress();
                 plugin.Pause();
             }
@@ -409,6 +563,7 @@ namespace ABPlayer
 
         void Update()
         {
+            PerVideoSettingsStore.Instance.Tick(Time.realtimeSinceStartupAsDouble);
             if (pendingPrefsFlushAt >= 0 && Time.realtimeSinceStartupAsDouble >= pendingPrefsFlushAt)
                 FlushPendingPrefs();
             if (refresh2D != null) return;
@@ -495,10 +650,11 @@ namespace ABPlayer
                 {
                     if (autoPanoSettleFrames++ >= 1)
                     {
+                        bool shouldEnter = StereoAutoDetectRules.ShouldAutoEnterPano(
+                            (int)plugin.Projection, PreferFlatPreviewForCurrentFeed, plugin.IsPanoMode.Value, autoPanoEvaluated);
                         autoPanoEvaluated = true;
                         var pano = PlayerApp.GetPanoModeController();
-                        if (pano && plugin.Projection != MyVulkanSurfacePlugin.VideoProjection.Flat &&
-                            !PreferFlatPreviewForCurrentFeed && !plugin.IsPanoMode.Value)
+                        if (pano && shouldEnter)
                         {
                             pano.EnterPanoMode();
                         }
@@ -510,10 +666,21 @@ namespace ABPlayer
                 plugin.SeekToPositionForResume((float)(resumeSeconds * 1000 / plugin.currentTrackedDurationMs));
                 resumeSeconds = 0;
             }
+            if (!plugin.resumeTransitionActive)
+                PlaybackControlsController.Instance?.TickPendingEndedAbLoop(plugin.PositionMs, plugin.CanSeek);
             if (!plugin.IsPlaying.Value || plugin.resumeTransitionActive) return;
             double dt = Math.Min(Time.unscaledDeltaTime, 1);
             watchedSeconds += dt;
             if (plugin.PlaybackError == null) sustainedPlaySeconds += dt;
+            bool startedFreshForSkip = requestedResume <= 5.0 && resumeSeconds <= 0.0;
+            PlaybackControlsController.Instance?.TickPlayback(
+                plugin.PositionMs,
+                plugin.EffectivePositionMs,
+                plugin.currentTrackedDurationMs,
+                plugin.IsPlaying.Value,
+                plugin.CanSeek,
+                originalDescriptor?.IsBilibiliLive == true,
+                startedFreshForSkip);
             double now = Time.realtimeSinceStartupAsDouble;
             if (originalDescriptor?.IsBilibiliLive == true)
             {
@@ -709,30 +876,60 @@ namespace ABPlayer
                 plugin.Fail("视频未能起播，请重试");
                 return;
             }
+            if (PlaybackControlsController.Instance?.TryHandleAbLoopOnPlaybackEnded(plugin.currentTrackedDurationMs) == true)
+                return;
+            CompleteCurrentPlayback(fromOutroSkip: false, out _);
+        }
+
+        internal bool TryCompleteForOutroSkip(out string feedback)
+        {
+            feedback = "";
+            if (!inFeed || reachedEnd || CurrentPlayingFeed == null || !plugin || !plugin.HasFrame ||
+                plugin.PlaybackError != null || resolving || pendingPartIndex >= 0 ||
+                originalDescriptor?.IsBilibiliLive == true || CurrentPlayingFeed.isCalibrationDemo)
+                return false;
+            return CompleteCurrentPlayback(fromOutroSkip: true, out feedback);
+        }
+
+        bool CompleteCurrentPlayback(bool fromOutroSkip, out string feedback)
+        {
+            feedback = "";
             var mode = SupportsEndMode(CurrentPlayingFeed) ? EndMode : PlaybackEndMode.Return;
             if (mode == PlaybackEndMode.Repeat)
             {
                 // Preserve active AVM / PC folder playback ticket when repeating in place.
                 SaveProgress(ended: ticket == null, finished: true, flushDisk: false);
                 RepeatCurrentPart();
-                return;
+                feedback = fromOutroSkip ? "已自动跳过片尾 · 重播" : "";
+                return true;
             }
             if (HasAvmParts && ticket.Index + 1 < ticket.Parts.Count)
             {
-                if (SwitchPartCore(ticket.Index + 1, fromPartEnded: true)) return;
+                if (SwitchPartCore(ticket.Index + 1, fromPartEnded: true))
+                {
+                    feedback = fromOutroSkip ? "已自动跳过片尾 · 下一集" : "";
+                    return true;
+                }
             }
             else if (HasNextOnlinePart)
             {
-                if (SwitchPartCore(onlinePartIndex + 1, fromPartEnded: true)) return;
+                if (SwitchPartCore(onlinePartIndex + 1, fromPartEnded: true))
+                {
+                    feedback = fromOutroSkip ? "已自动跳过片尾 · 下一集" : "";
+                    return true;
+                }
             }
             reachedEnd = true;
             SaveProgress(true, true);
             if (mode == PlaybackEndMode.Next)
             {
+                feedback = fromOutroSkip ? "已自动跳过片尾 · 下一部" : "";
                 StartCoroutine(AdvanceAfterEnd(selection));
-                return;
+                return true;
             }
-            ReturnAfterEnd();
+            feedback = fromOutroSkip ? "已自动跳过片尾" : "";
+            PlayerApp.GetViewModel()?.ExitPlayback();
+            return true;
         }
 
         void RepeatCurrentPart()
@@ -743,17 +940,8 @@ namespace ABPlayer
             nextSave = Time.realtimeSinceStartupAsDouble + 5d;
             // Keep the selected part, decoder, playback speed and current 3D track.
             plugin.RestartFromBeginning();
+            PlaybackControlsController.Instance?.OnPlaybackRepeated();
             if (playIntent && suspended == Suspension.None) plugin.Play();
-        }
-
-        void ReturnAfterEnd()
-        {
-            var vm = PlayerApp.GetViewModel();
-            if (vm && vm.CurrentView.Value?.IsFeedStream == true)
-            {
-                vm.SettingsOverlayOpen.Value = false;
-                vm.NavigateBack();
-            }
         }
 
         public bool SwitchPart(int index) => SwitchPartCore(index, fromPartEnded: false);
@@ -796,6 +984,16 @@ namespace ABPlayer
                 nextSave = Time.realtimeSinceStartupAsDouble + 5d;
                 plugin.BeginSelection(CurrentPlayingFeed.uuid);
                 plugin.SetSeekAvailable(false);
+                stereoPartIdentitySynced = false;
+                stereoSyncedMediaKey = "";
+                PlaybackControlsController.Instance?.OnFeedSelected(
+                    CurrentPlayingFeed,
+                    CurrentPerVideoMediaKey(CurrentPlayingFeed, null, ticket?.LibraryId, part.Id),
+                    null,
+                    ticket?.LibraryId ?? "",
+                    part.Filename ?? "",
+                    CurrentPlayingFeed.catalogMedia?.IsPcFile == true,
+                    !string.IsNullOrEmpty(ticket?.FolderId) ? ticket.FolderId : (CurrentPlayingFeed.catalogMedia?.IsPcFile == true ? (CurrentPlayingFeed.catalogMedia.Value ?? "") : ""));
                 resolving = true;
                 RefreshPlaybackState();
                 SyncPartLabelsAndNotify();
@@ -855,6 +1053,9 @@ namespace ABPlayer
             nextHeartbeatAt = Time.realtimeSinceStartupAsDouble + 15d;
             plugin.BeginSelection(CurrentPlayingFeed.uuid);
             plugin.SetSeekAvailable(false);
+            stereoPartIdentitySynced = false;
+            stereoSyncedMediaKey = "";
+            PlaybackControlsController.Instance?.PrepareForMediaSwitch(requireHoldRelease: true);
             resolving = true;
             RefreshPlaybackState();
             SyncPartLabelsAndNotify();
@@ -905,6 +1106,7 @@ namespace ABPlayer
                 yield break;
             }
             PlaybackSessionGeneration++;
+            ClearPersistedOverrideBeforePartSwitch();
             if (!manualProjectionOverride) feed.view_type = feed.catalogMedia?.Projection ?? "flat";
             BeginPart();
             if (keepPc3D) play3DClick = true;
@@ -1010,6 +1212,7 @@ namespace ABPlayer
             watchedSeconds = 0d;
             resumeSeconds = requestedResume = !fromPartEnded && resolved.ResumeSeconds > 0.5 ? resolved.ResumeSeconds : 0d;
             nextSave = Time.realtimeSinceStartupAsDouble + 5d;
+            ClearPersistedOverrideBeforePartSwitch();
             if (!manualProjectionOverride) CurrentPlayingFeed.view_type = CurrentPlayingFeed.catalogMedia?.Projection ?? "flat";
             bool keepPc3D = stereoFromConvertedTrack && stereo && !explicitForce2D;
             BeginPart();
@@ -1019,7 +1222,7 @@ namespace ABPlayer
             SyncPartLabelsAndNotify();
         }
 
-        void OnApplicationQuit() { SaveProgress(true); FlushPendingPrefs(); }
+        void OnApplicationQuit() { SaveProgress(true); FlushPendingPrefs(); PerVideoSettingsStore.Instance.Flush(); }
 
         void OnDestroy()
         {
@@ -1028,6 +1231,9 @@ namespace ABPlayer
             viewSubscription?.Dispose();
             if (plugin) plugin.TrackSwitchCommitted -= OnTrackCommitted;
             if (plugin) plugin.PlaybackRequested -= DecoderOpened;
+            if (plugin) plugin.VideoDimensionsChanged -= OnPluginVideoDimensionsChanged;
+            if (plugin) plugin.ChromaKeyChanged -= OnPluginChromaKeyChanged;
+            if (plugin) plugin.RvmMattingChanged -= OnPluginRvmMattingChanged;
             if (observedCache != null) observedCache.CacheRefreshed -= InvalidateMissingCache;
             if (plugin && plugin.OnPlaybackEndedEvent != null) plugin.OnPlaybackEndedEvent.RemoveListener(OnPartEnded);
         }
@@ -1073,8 +1279,18 @@ namespace ABPlayer
                 ConfigureFlatStart(feed, native, native ? feed.catalogMedia?.Layout ?? feed.stereo_mode : "mono",
                     feed.spatialCache, resolved: false);
             }
+            var controls = PlaybackControlsController.EnsureCreated(this, plugin, topBar);
+            controls?.PrepareForMediaSwitch(requireHoldRelease: true);
             plugin.SetPlaybackSpeed(1.0f, persist: false);
             plugin.SetSeekAvailable(false);
+            controls?.OnFeedSelected(
+                feed,
+                CurrentPerVideoMediaKey(feed, feed.sourceDescriptor),
+                feed.sourceDescriptor,
+                feed.catalogMedia?.LibraryId ?? "",
+                feed.catalogMedia?.DeviceFilePath ?? "",
+                feed.catalogMedia?.IsPcFile == true,
+                feed.catalogMedia?.IsPcFile == true ? (feed.catalogMedia.Value ?? "") : "");
             resolving = true;
             isCurrentVideoReadyAndPlaying.Value = false;
             Relighted.SetCurrentVideoSupportsFloorProjection(feed.SupportsFloorProjection());
@@ -1115,15 +1331,16 @@ namespace ABPlayer
 
         static void InferAvmFormat(Feed feed, NetworkManager.AvmPlayback plan, out string viewType, out string stereoMode, out bool isNativeStereo)
         {
-            string formatName = plan?.CurrentFilename ?? "";
-            if (string.IsNullOrWhiteSpace(formatName)) formatName = feed?.title ?? "";
+            bool allowFilenameTags = AutoDetectFilenameEnabled;
+            string formatName = allowFilenameTags ? (plan?.CurrentFilename ?? "") : "";
+            if (allowFilenameTags && string.IsNullOrWhiteSpace(formatName)) formatName = feed?.title ?? "";
             bool isVr = (plan != null && plan.IsVr) || Panoramic(feed?.catalogMedia?.Projection);
 
-            bool match180 = !string.IsNullOrEmpty(formatName) && Vr180Name.IsMatch(formatName);
-            bool match360 = !string.IsNullOrEmpty(formatName) && Vr360Name.IsMatch(formatName);
-            bool matchTb = !string.IsNullOrEmpty(formatName) && (OverUnderName.IsMatch(formatName) || StereoAspect.HasLayoutTag(2, formatName));
-            bool matchSbs = !string.IsNullOrEmpty(formatName) && (SideBySideName.IsMatch(formatName) || StereoAspect.HasLayoutTag(1, formatName));
-            bool matchMono = !string.IsNullOrEmpty(formatName) && MonoName.IsMatch(formatName);
+            bool match180 = allowFilenameTags && !string.IsNullOrEmpty(formatName) && Vr180Name.IsMatch(formatName);
+            bool match360 = allowFilenameTags && !string.IsNullOrEmpty(formatName) && Vr360Name.IsMatch(formatName);
+            bool matchTb = allowFilenameTags && !string.IsNullOrEmpty(formatName) && (OverUnderName.IsMatch(formatName) || StereoAspect.HasLayoutTag(2, formatName));
+            bool matchSbs = allowFilenameTags && !string.IsNullOrEmpty(formatName) && (SideBySideName.IsMatch(formatName) || StereoAspect.HasLayoutTag(1, formatName));
+            bool matchMono = allowFilenameTags && !string.IsNullOrEmpty(formatName) && MonoName.IsMatch(formatName);
             bool explicitFlat2DPart = matchMono && !match180 && !match360 && !matchTb && !matchSbs;
 
             if (match360 && !match180)
@@ -1132,13 +1349,17 @@ namespace ABPlayer
                 viewType = "VR180";
             else if (explicitFlat2DPart)
                 viewType = "flat";
-            else if (!string.IsNullOrEmpty(feed?.catalogMedia?.Projection) &&
-                     !string.Equals(feed.catalogMedia.Projection, "flat", StringComparison.OrdinalIgnoreCase))
-                viewType = feed.catalogMedia.Projection;
-            else if (isVr)
-                viewType = "VR180";
             else
-                viewType = "flat";
+            {
+                StereoAutoDetectRules.ResolveMetadataFallback(
+                    feed?.catalogMedia?.Projection,
+                    feed?.catalogMedia?.Layout,
+                    feed?.catalogMedia?.Native == true,
+                    isVr,
+                    out int fbProj,
+                    out _);
+                viewType = ProjectionToViewType(fbProj);
+            }
 
             if (matchTb)
                 stereoMode = "tb";
@@ -1146,14 +1367,430 @@ namespace ABPlayer
                 stereoMode = "sbs";
             else if (matchMono)
                 stereoMode = "mono";
-            else if (feed?.catalogMedia != null && (feed.catalogMedia.Layout == "sbs" || feed.catalogMedia.Layout == "tb"))
-                stereoMode = feed.catalogMedia.Layout;
-            else if (isVr || match180 || match360)
-                stereoMode = "sbs";
             else
-                stereoMode = "mono";
+            {
+                StereoAutoDetectRules.ResolveMetadataFallback(
+                    viewType,
+                    feed?.catalogMedia?.Layout,
+                    feed?.catalogMedia?.Native == true,
+                    isVr || match180 || match360,
+                    out _,
+                    out int fbLayout);
+                stereoMode = LayoutToStereoMode(fbLayout);
+            }
 
             isNativeStereo = Layout(stereoMode) != 0 && (isVr || match180 || match360 || matchTb || matchSbs || feed?.catalogMedia?.Native == true);
+        }
+
+        static string ProjectionToViewType(int projectionCode) =>
+            projectionCode == 2 ? "360" : projectionCode == 1 ? "VR180" : "flat";
+
+        static string LayoutToStereoMode(int stereoLayout) =>
+            stereoLayout == 1 ? "sbs" : stereoLayout == 2 ? "tb" : "mono";
+
+        bool IsPartResolutionPending => resolving || pendingPartIndex >= 0;
+
+        string CurrentActivePerVideoMediaKey() =>
+            PlaybackControlsController.Instance != null && !string.IsNullOrEmpty(PlaybackControlsController.Instance.CurrentMediaKey)
+                ? PlaybackControlsController.Instance.CurrentMediaKey
+                : CurrentPerVideoMediaKey(CurrentPlayingFeed);
+
+        bool IsStereoPartIdentitySynced => StereoAutoDetectRules.IsPartIdentitySynced(
+            stereoPartIdentitySynced,
+            IsPartResolutionPending,
+            stereoSyncedMediaKey,
+            CurrentActivePerVideoMediaKey());
+
+        bool TryResolveVerifiedOnlinePartLabel(Feed feed, PlaybackSourceDescriptor desc, out string verifiedLabel)
+        {
+            if (!string.IsNullOrWhiteSpace(desc?.PartLabel))
+            {
+                verifiedLabel = desc.PartLabel.Trim();
+                return true;
+            }
+            if (!string.IsNullOrWhiteSpace(originalDescriptor?.PartLabel))
+            {
+                verifiedLabel = originalDescriptor.PartLabel.Trim();
+                return true;
+            }
+
+            IReadOnlyList<PlaybackPartInfo> sourceParts = (desc?.Parts != null && desc.Parts.Count > 0)
+                ? desc.Parts
+                : ((originalDescriptor?.Parts != null && originalDescriptor.Parts.Count > 0)
+                    ? originalDescriptor.Parts
+                    : (onlineParts.Count > 0 ? onlineParts : null));
+            if (sourceParts == null || sourceParts.Count == 0)
+            {
+                verifiedLabel = null;
+                return false;
+            }
+
+            long activeCid = desc != null && desc.Cid > 0 ? desc.Cid
+                : (originalDescriptor != null && originalDescriptor.Cid > 0 ? originalDescriptor.Cid
+                : (feed != null ? feed.bilibiliCid : 0L));
+            int activePage = desc != null && desc.PartPage > 0 ? desc.PartPage
+                : (originalDescriptor != null && originalDescriptor.PartPage > 0 ? originalDescriptor.PartPage
+                : (feed != null ? feed.requestedPart : 0));
+
+            var identities = new StereoAutoDetectRules.OnlinePartIdentity[sourceParts.Count];
+            for (int i = 0; i < sourceParts.Count; i++)
+            {
+                var p = sourceParts[i];
+                identities[i] = p != null
+                    ? new StereoAutoDetectRules.OnlinePartIdentity(p.Cid, p.Page, p.Label)
+                    : default;
+            }
+            return StereoAutoDetectRules.TryFindVerifiedPartLabel(identities, activeCid, activePage, out verifiedLabel);
+        }
+
+        string ResolveAutoDetectFilename(Feed feed, NetworkManager.AvmPlayback plan = null, PlaybackSourceDescriptor desc = null)
+        {
+            bool isMultiPart =
+                (plan?.Parts?.Count ?? 0) > 1 ||
+                (desc?.Parts?.Count ?? 0) > 1 ||
+                (originalDescriptor?.Parts?.Count ?? 0) > 1 ||
+                PartCount > 1;
+            string partFilename = !string.IsNullOrWhiteSpace(plan?.CurrentFilename)
+                ? plan.CurrentFilename
+                : ticket?.CurrentFilename;
+            TryResolveVerifiedOnlinePartLabel(feed, desc, out string partLabel);
+            string descTitle = !string.IsNullOrWhiteSpace(desc?.Title)
+                ? desc.Title
+                : originalDescriptor?.Title;
+            string mediaUrl = !string.IsNullOrWhiteSpace(desc?.PrimaryVideoUrl)
+                ? desc.PrimaryVideoUrl
+                : (!string.IsNullOrWhiteSpace(originalUrl) ? originalUrl : feed?.video_url);
+
+            return StereoAutoDetectRules.ResolveAutoDetectCandidateName(
+                isMultiPart,
+                partFilename,
+                partLabel,
+                feed?.catalogMedia?.DeviceFilePath,
+                descTitle,
+                feed?.title,
+                mediaUrl);
+        }
+
+        bool TryGetSavedStereoOverride(string mediaKey, string filename, int width, int height, out StereoAutoDetectResult savedResult)
+        {
+            savedResult = null;
+            if (string.IsNullOrEmpty(mediaKey)) return false;
+            if (!PerVideoSettingsStore.Instance.TryGetVideo(mediaKey, out PerVideoSettingsRecord rec, touchLru: false))
+                return false;
+            return StereoAutoDetectRules.TryResolveSavedOverride(
+                rec.StereoModeOverride,
+                rec.StereoEyesSwapped,
+                filename,
+                width,
+                height,
+                CurrentAutoDetectOptions,
+                out savedResult);
+        }
+
+        internal void PersistCurrentManualStereoOverride()
+        {
+            if (!plugin || !inFeed || CurrentPlayingFeed == null) return;
+            if (!StereoAutoDetectRules.CanPersistManualStereoOverride(stereoFromConvertedTrack, !IsStereoPartIdentitySynced)) return;
+            string mediaKey = PlaybackControlsController.Instance != null && !string.IsNullOrEmpty(PlaybackControlsController.Instance.CurrentMediaKey)
+                ? PlaybackControlsController.Instance.CurrentMediaKey
+                : CurrentPerVideoMediaKey(CurrentPlayingFeed);
+            int curLayout = plugin.StereoLayout;
+            bool curSwapped = curLayout != 0 && plugin.StereoEyesSwapped;
+            DetectedStereoFormat fmt = StereoAutoDetectRules.ComposeFormat((int)plugin.Projection, curLayout, (int)PackingOverride);
+            lastStereoDetectResult = StereoAutoDetectRules.Detect(new StereoAutoDetectInput
+            {
+                HasManualOverride = true,
+                ManualFormat = fmt,
+                ManualPackingCode = (int)PackingOverride,
+                ManualEyesSwapped = curSwapped
+            }, CurrentAutoDetectOptions);
+            if (!string.IsNullOrEmpty(mediaKey))
+            {
+                int code = (int)fmt;
+                bool? swapStore = curLayout != 0 ? (bool?)curSwapped : null;
+                PerVideoSettingsStore.Instance.UpdateVideo(mediaKey, rec =>
+                {
+                    rec.StereoModeOverride = code;
+                    rec.StereoEyesSwapped = swapStore;
+                }, flushImmediately: false);
+            }
+        }
+
+        ResolvedStereoPartFormat ResolveCurrentPartFormat(
+            string mediaKey,
+            string filename,
+            int videoWidth,
+            int videoHeight,
+            int defaultProjection,
+            int defaultLayout,
+            out bool appliedOverrideOrAuto)
+        {
+            appliedOverrideOrAuto = false;
+
+            // Priority 0: Per-video saved manual override for THIS part (never clobbers Session Manual).
+            if (!explicitForce2D && TryGetSavedStereoOverride(mediaKey, filename, videoWidth, videoHeight, out StereoAutoDetectResult savedRes))
+            {
+                stereoOverrideState.ApplyPersistedOverride(savedRes);
+                lastStereoDetectResult = savedRes;
+                appliedOverrideOrAuto = true;
+            }
+            else
+            {
+                // Run part-scoped auto-detect into Layer 3 (independent of Layer 1 Session Manual).
+                var detected = StereoAutoDetectRules.Detect(new StereoAutoDetectInput
+                {
+                    Filename = filename ?? "",
+                    VideoWidth = videoWidth,
+                    VideoHeight = videoHeight
+                }, CurrentAutoDetectOptions);
+                lastStereoDetectResult = detected;
+                if (detected.SignalSource != StereoDetectSignalSource.Default)
+                {
+                    stereoOverrideState.ApplyAutoDetect(detected);
+                    appliedOverrideOrAuto = true;
+                }
+            }
+
+            if (stereoOverrideState.HasSessionProjection || stereoOverrideState.HasSessionLayout ||
+                stereoOverrideState.HasSessionPacking || stereoOverrideState.SessionEyesSwapped.HasValue)
+                appliedOverrideOrAuto = true;
+
+            return stereoOverrideState.ResolveEffective(
+                defaultProjection,
+                defaultLayout,
+                StereoPacking.Auto,
+                defaultEyesSwapped: false,
+                defaultPreferFlat: explicitForce2D && defaultProjection != 0);
+        }
+
+        void ApplyAutoDetectOverrideToRuntime(Feed feed, StereoAutoDetectResult result, bool isManualOverride, bool syncPanoShell)
+        {
+            if (feed == null || result == null || !plugin) return;
+            lastStereoDetectResult = result;
+            string viewType = ProjectionToViewType(result.ProjectionCode);
+            string stereoMode = LayoutToStereoMode(result.StereoLayout);
+
+            if (isManualOverride)
+            {
+                manualFormat = result.StereoLayout == 0 ? ManualFormat.Mono
+                    : result.StereoLayout == 2 ? ManualFormat.Ou : ManualFormat.Sbs;
+                sourcePanorama = result.IsVr;
+                if (!result.IsVr) PreferFlatPreviewForCurrentFeed = true;
+            }
+            else
+            {
+                sourcePanorama = result.IsVr;
+                currentPartNative = result.IsStereo;
+                currentPartMonoOverride = !result.IsStereo;
+                if (result.IsStereo) nativeStereoLayout = result.StereoLayout == 2 ? 2 : 1;
+            }
+
+            feed.view_type = viewType;
+            if (result.IsStereo || result.IsVr)
+            {
+                ClearLocalConversion();
+                depthPending = false;
+                if (IsOnDevice3DActive) plugin.ForceAbortOnDevice3D();
+            }
+
+            if (syncPanoShell)
+            {
+                stereo = feed.startStereo = result.IsStereo;
+                feed.stereo_mode = stereoMode;
+                var proj = ProjectionOf(feed);
+                Relighted.SetCurrentVideoSupportsFloorProjection(proj == MyVulkanSurfacePlugin.VideoProjection.Flat);
+                plugin.SetProjection(proj);
+                plugin.SetNativeEyeFlatten(0f);
+                plugin.SetStereoEyeSwap(result.IsStereo && result.EyesSwapped);
+                plugin.SetStereoLayout(result.StereoLayout);
+                plugin.RefreshDisplayAspect();
+                var pano = PlayerApp.GetPanoModeController();
+                pano?.SyncProjectionUI(proj);
+                if (proj == MyVulkanSurfacePlugin.VideoProjection.Flat)
+                    pano?.TryExitPanoMode();
+                else if (!PreferFlatPreviewForCurrentFeed && pano && !plugin.IsPanoMode.Value)
+                    pano.EnterPanoMode();
+                plugin.NotifyFormatChanged();
+            }
+            else
+            {
+                plugin.SetStereoEyeSwap(result.IsStereo && result.EyesSwapped);
+            }
+        }
+
+        void OnPluginChromaKeyChanged()
+        {
+            if (!plugin || !inFeed) return;
+            if (plugin.IsChromaKeyActive || plugin.IsRvmMattingBusyOrActive || plugin.IsDv5Active)
+            {
+                // Silently cancel any pending 3D warmup without poisoning depthFailed or showing a failure toast.
+                depthPending = false;
+                return;
+            }
+            if (OrdinaryFlat && !IsOnDevice3DActive && !depthFailed)
+            {
+                attemptedGeneration = -1;
+                stableAfter = double.PositiveInfinity;
+            }
+        }
+
+        void OnPluginRvmMattingChanged()
+        {
+            OnPluginChromaKeyChanged();
+        }
+
+        void OnPluginVideoDimensionsChanged(int width, int height)
+        {
+            if (aspectAutoDetectEvaluatedForCurrentDecoder || !IsStereoPartIdentitySynced || !inFeed || CurrentPlayingFeed == null || !plugin ||
+                stereoOverrideState.HasPersistedOverride || stereoFromConvertedTrack || explicitForce2D)
+                return;
+            aspectAutoDetectEvaluatedForCurrentDecoder = true;
+
+            string mediaKey = PlaybackControlsController.Instance != null && !string.IsNullOrEmpty(PlaybackControlsController.Instance.CurrentMediaKey)
+                ? PlaybackControlsController.Instance.CurrentMediaKey
+                : CurrentPerVideoMediaKey(CurrentPlayingFeed);
+            string filename = ResolveAutoDetectFilename(CurrentPlayingFeed);
+            if (TryGetSavedStereoOverride(mediaKey, filename, width, height, out _)) return;
+
+            var detected = StereoAutoDetectRules.Detect(new StereoAutoDetectInput
+            {
+                Filename = filename,
+                VideoWidth = width,
+                VideoHeight = height
+            }, CurrentAutoDetectOptions);
+
+            if (detected.SignalSource == StereoDetectSignalSource.Default)
+                return;
+
+            stereoOverrideState.ApplyAutoDetect(detected);
+            var eff = stereoOverrideState.ResolveEffective((int)plugin.Projection, plugin.StereoLayout);
+
+            var effFmt = StereoAutoDetectRules.ComposeFormat(eff.ProjectionCode, eff.StereoLayout, (int)eff.Packing);
+            StereoAutoDetectRules.DecomposeFormat(effFmt, out int p, out int l, out int pk, out string pName, out string sName);
+            var effResult = new StereoAutoDetectResult
+            {
+                Format = effFmt,
+                ProjectionCode = p,
+                StereoLayout = l,
+                PackingCode = pk,
+                ProjectionName = pName,
+                StereoModeName = sName,
+                EyesSwapped = eff.EyesSwapped,
+                SignalSource = eff.Source,
+                Confidence = detected.Confidence,
+                Reason = detected.Reason
+            };
+            lastStereoDetectResult = effResult;
+
+            bool changed =
+                eff.ProjectionCode != (int)plugin.Projection ||
+                eff.StereoLayout != plugin.StereoLayout ||
+                eff.EyesSwapped != plugin.StereoEyesSwapped;
+            if (changed)
+            {
+                ApplyAutoDetectOverrideToRuntime(CurrentPlayingFeed, effResult, isManualOverride: false, syncPanoShell: true);
+            }
+            else
+            {
+                plugin.RefreshDisplayAspect();
+                plugin.NotifyFormatChanged();
+            }
+        }
+
+        public bool RedetectStereoFormat(out string feedback)
+        {
+            feedback = "";
+            if (!plugin || !inFeed || CurrentPlayingFeed == null)
+                return false;
+
+            if (!StereoAutoDetectRules.CanRedetectStereoFormat(stereoFromConvertedTrack, !IsStereoPartIdentitySynced, out string blockedReason))
+            {
+                feedback = blockedReason;
+                return false;
+            }
+
+            string mediaKey = PlaybackControlsController.Instance != null && !string.IsNullOrEmpty(PlaybackControlsController.Instance.CurrentMediaKey)
+                ? PlaybackControlsController.Instance.CurrentMediaKey
+                : CurrentPerVideoMediaKey(CurrentPlayingFeed);
+            if (!string.IsNullOrEmpty(mediaKey))
+            {
+                PerVideoSettingsStore.Instance.UpdateVideo(mediaKey, rec =>
+                {
+                    rec.StereoModeOverride = null;
+                    rec.StereoEyesSwapped = null;
+                }, flushImmediately: false);
+            }
+
+            stereoOverrideState.ClearAllForRedetect();
+            manualFormat = ManualFormat.Auto;
+            PreferFlatPreviewForCurrentFeed = false;
+            aspectAutoDetectEvaluatedForCurrentDecoder = plugin.ActiveVideoWidth > 0 && plugin.ActiveVideoHeight > 0;
+
+            string filename = ResolveAutoDetectFilename(CurrentPlayingFeed);
+            var detected = StereoAutoDetectRules.Detect(new StereoAutoDetectInput
+            {
+                Filename = filename,
+                VideoWidth = plugin.ActiveVideoWidth,
+                VideoHeight = plugin.ActiveVideoHeight
+            }, CurrentAutoDetectOptions);
+
+            if (detected.SignalSource != StereoDetectSignalSource.Default)
+            {
+                stereoOverrideState.ApplyAutoDetect(detected);
+            }
+            else
+            {
+                int fbProj, fbLayout;
+                if (hasPartMetadataDefaults)
+                {
+                    fbProj = partMetadataDefaultProj;
+                    fbLayout = partMetadataDefaultLayout;
+                }
+                else if (ticket != null)
+                {
+                    string fbView = CurrentPlayingFeed.catalogMedia?.Projection ?? "flat";
+                    string fbStereo = CurrentPlayingFeed.catalogMedia?.Native == true ? (CurrentPlayingFeed.catalogMedia.Layout ?? "sbs") : "mono";
+                    bool isVrHint = ticket.IsVr || Panoramic(fbView);
+                    StereoAutoDetectRules.ResolveMetadataFallback(
+                        fbView, fbStereo, CurrentPlayingFeed.catalogMedia?.Native == true, isVrHint,
+                        out fbProj, out fbLayout);
+                }
+                else
+                {
+                    StereoAutoDetectRules.ResolveDescriptorMetadataFallback(
+                        originalDescriptor?.ViewType,
+                        CurrentPlayingFeed.view_type,
+                        CurrentPlayingFeed.catalogMedia?.Projection,
+                        originalDescriptor?.StereoMode,
+                        CurrentPlayingFeed.catalogMedia?.Native == true,
+                        CurrentPlayingFeed.catalogMedia?.Layout,
+                        out fbProj,
+                        out fbLayout);
+                }
+                if (fbProj != 0 || fbLayout != 0)
+                {
+                    var fbFmt = StereoAutoDetectRules.ComposeFormat(fbProj, fbLayout, 0);
+                    StereoAutoDetectRules.DecomposeFormat(fbFmt, out int p, out int l, out int pk, out string pName, out string sName);
+                    detected = new StereoAutoDetectResult
+                    {
+                        Format = fbFmt,
+                        ProjectionCode = p,
+                        StereoLayout = l,
+                        PackingCode = pk,
+                        ProjectionName = pName,
+                        StereoModeName = sName,
+                        SignalSource = StereoDetectSignalSource.Default,
+                        Confidence = 0.5f,
+                        Reason = "metadata_fallback"
+                    };
+                }
+            }
+
+            ApplyAutoDetectOverrideToRuntime(CurrentPlayingFeed, detected, isManualOverride: false, syncPanoShell: true);
+            string fmtLabel = StereoAutoDetectRules.FormatDisplayLabel(detected.Format);
+            string srcLabel = StereoAutoDetectRules.SignalSourceLabel(detected.SignalSource);
+            feedback = $"已重新识别：{fmtLabel}（{srcLabel}）";
+            return true;
         }
 
         void ApplyResolvedAvmPart(Feed feed, NetworkManager.AvmPlayback plan, out string urlToOpen)
@@ -1163,18 +1800,72 @@ namespace ABPlayer
             string partUrl = part?.Url ?? "";
             InferAvmFormat(feed, plan, out string viewType, out string inferredStereo, out bool isNativeStereo);
 
-            sourcePanorama |= Panoramic(viewType);
+            int defaultProj = viewType.IndexOf("360", StringComparison.OrdinalIgnoreCase) >= 0 ? 2
+                : (Panoramic(viewType) ? 1 : 0);
+            int defaultLayout = Layout(inferredStereo);
+            if (!hasPartMetadataDefaults)
+            {
+                // Snapshot strictly from pure catalog/plan metadata (never filename inference from InferAvmFormat)
+                // so disabling filename auto-detect and clicking Redetect can cleanly revert to pure metadata.
+                string pureAvmView = feed.catalogMedia?.Projection ?? "";
+                if (string.IsNullOrWhiteSpace(pureAvmView) && plan?.IsVr == true)
+                    pureAvmView = "VR180";
+                bool pureAvmNative = feed.catalogMedia?.Native == true;
+                string pureAvmStereo = pureAvmNative
+                    ? (StereoAutoDetectRules.ParseStereoLayoutName(feed.catalogMedia?.Layout) != 0 ? feed.catalogMedia.Layout : "sbs")
+                    : "mono";
+                StereoAutoDetectRules.ResolveMetadataFallback(
+                    pureAvmView,
+                    pureAvmStereo,
+                    pureAvmNative,
+                    (plan?.IsVr == true) || Panoramic(pureAvmView),
+                    out partMetadataDefaultProj,
+                    out partMetadataDefaultLayout);
+                hasPartMetadataDefaults = true;
+            }
+
+            string avmMediaKey = CurrentPerVideoMediaKey(feed, null, plan?.LibraryId, fileId);
+            string avmFilename = ResolveAutoDetectFilename(feed, plan, null);
+            var eff = ResolveCurrentPartFormat(
+                avmMediaKey, avmFilename,
+                plugin ? plugin.ActiveVideoWidth : 0,
+                plugin ? plugin.ActiveVideoHeight : 0,
+                defaultProj,
+                defaultLayout,
+                out bool appliedOverrideOrAuto);
+
+            if (appliedOverrideOrAuto)
+            {
+                viewType = ProjectionToViewType(eff.ProjectionCode);
+                inferredStereo = LayoutToStereoMode(eff.StereoLayout);
+                isNativeStereo = eff.IsStereo;
+                manualFormat = eff.ManualFormat;
+                sourcePanorama = eff.IsVr;
+                feed.view_type = viewType;
+                PreferFlatPreviewForCurrentFeed = eff.PreferFlatPreview;
+                plugin?.SetStereoEyeSwap(eff.IsStereo && eff.EyesSwapped);
+            }
+            else
+            {
+                plugin?.SetStereoEyeSwap(false);
+                sourcePanorama = Panoramic(viewType);
+                PreferFlatPreviewForCurrentFeed = eff.PreferFlatPreview;
+            }
             // The drawer's explicit 2D correction is for mislabeled AVM files.
             // Keep the panorama exclusion even when the user corrects the projection.
             if (sourcePanorama && explicitForce2D)
             {
-                manualProjectionOverride = manualStereoOverride = true;
+                stereoOverrideState.SetSessionProjection(0, preferFlat: true);
+                stereoOverrideState.SetSessionLayout(0, ManualFormat.Mono, eyesSwapped: false);
                 manualFormat = ManualFormat.Mono;
+                PreferFlatPreviewForCurrentFeed = true;
                 feed.view_type = "flat";
                 isNativeStereo = false;
                 inferredStereo = "mono";
             }
             if (!manualProjectionOverride) feed.view_type = viewType;
+            stereoPartIdentitySynced = true;
+            stereoSyncedMediaKey = avmMediaKey ?? "";
             var repo = PlayerApp.GetNetworkManager()?.Catalog;
             SpatialCacheItem partCache = null;
             if (feed.catalogMedia != null) feed.catalogMedia.LibraryId = plan.LibraryId;
@@ -1192,6 +1883,14 @@ namespace ABPlayer
                 feed.duration = (float)part.DurationSeconds;
             originalUrl = partUrl;
             originalDescriptor = BuildAvmDescriptor(feed, plan, partUrl);
+            PlaybackControlsController.Instance?.RefreshResolvedMediaMetadata(
+                feed,
+                CurrentPerVideoMediaKey(feed, originalDescriptor, plan?.LibraryId, fileId),
+                originalDescriptor,
+                plan?.LibraryId ?? "",
+                plan?.CurrentFilename ?? "",
+                feed.catalogMedia?.IsPcFile == true,
+                !string.IsNullOrEmpty(plan?.FolderId) ? plan.FolderId : (feed.catalogMedia?.IsPcFile == true ? (feed.catalogMedia.Value ?? "") : ""));
 
             ConfigureFlatStart(feed, isNativeStereo, inferredStereo, partCache);
             urlToOpen = stereoFromConvertedTrack ? partCache.PlaybackHls : partUrl;
@@ -1438,7 +2137,8 @@ namespace ABPlayer
             double start = saved > 0.5 ? saved : !fromPartEnded && descriptor.StartPositionMs > 500L
                 ? descriptor.StartPositionMs / 1000d : 0d;
             if (descriptor?.Source == RemoteMediaRules.CloudDriveSourceId ||
-                descriptor?.Source == DeviceFolderRules.SourceId)
+                descriptor?.Source == DeviceFolderRules.SourceId ||
+                descriptor?.Source == SmbRules.SourceId)
                 return RemoteMediaRules.SanitizeResumeSeconds(start, descriptor.DurationSeconds);
             if (descriptor.Source == ExternalSourceRules.SourceId && descriptor.Parts.Count > 1)
                 return ExternalSourceRules.EpisodeResumeSeconds(start, descriptor.DurationSeconds);
@@ -1460,6 +2160,7 @@ namespace ABPlayer
                 if (feed.isExternalLaunch ||
                     feed.catalogMedia?.Source == ExternalSourceRules.SourceId ||
                     feed.catalogMedia?.Source == DeviceFolderRules.SourceId ||
+                    feed.catalogMedia?.Source == SmbRules.SourceId ||
                     RemoteMediaRules.IsRemoteMediaSource(feed.catalogMedia?.Source)) return 0d;
                 // Legacy fallback key for seamless upgrade of pre-Wave-2 saved positions.
                 string legacyKey = ResumeKey(feed.uuid ?? "");
@@ -1513,19 +2214,45 @@ namespace ABPlayer
             if (creatorMetaUpdated)
                 topBar?.RefreshCreatorMetadata();
 
-            if (!manualProjectionOverride && !string.IsNullOrWhiteSpace(desc.ViewType))
+            string descMediaKey = CurrentPerVideoMediaKey(feed, desc);
+            bool restoredEmbyPage = desc.Source == RemoteMediaRules.EmbySourceId && desc.PartPage > 1 &&
+                PerVideoSettingsStore.Instance.AdoptEmbyPage(descMediaKey, desc.PartPage);
+            string descFilename = ResolveAutoDetectFilename(feed, null, desc);
+            if (!hasPartMetadataDefaults)
             {
-                bool descIsFlat = string.Equals(desc.ViewType.Trim(), "flat", StringComparison.OrdinalIgnoreCase);
-                bool feedAlreadyPano = ProjectionOf(feed) != MyVulkanSurfacePlugin.VideoProjection.Flat;
-                if (!descIsFlat || !feedAlreadyPano)
-                    feed.view_type = desc.ViewType;
-                var proj = ProjectionOf(feed);
-                Relighted.SetCurrentVideoSupportsFloorProjection(proj == MyVulkanSurfacePlugin.VideoProjection.Flat);
-                plugin?.SetProjection(proj);
-                PlayerApp.GetPanoModeController()?.SyncProjectionUI(proj);
+                StereoAutoDetectRules.ResolveDescriptorMetadataFallback(
+                    desc.ViewType,
+                    movieInitialFeedViewType,
+                    feed.catalogMedia?.Projection,
+                    desc.StereoMode,
+                    feed.catalogMedia?.Native == true,
+                    feed.catalogMedia?.Layout,
+                    out partMetadataDefaultProj,
+                    out partMetadataDefaultLayout);
+                hasPartMetadataDefaults = true;
             }
+            int descDefaultProj = partMetadataDefaultProj;
+            int descDefaultLayout = partMetadataDefaultLayout;
 
-            sourcePanorama |= Panoramic(desc.ViewType);
+            var descEff = ResolveCurrentPartFormat(
+                descMediaKey, descFilename,
+                plugin ? plugin.ActiveVideoWidth : 0,
+                plugin ? plugin.ActiveVideoHeight : 0,
+                descDefaultProj,
+                descDefaultLayout,
+                out bool usedAutoDetect);
+
+            if (usedAutoDetect)
+                manualFormat = descEff.ManualFormat;
+            if (usedAutoDetect || !manualProjectionOverride)
+                feed.view_type = ProjectionToViewType(descEff.ProjectionCode);
+            sourcePanorama = descEff.IsVr;
+            PreferFlatPreviewForCurrentFeed = descEff.PreferFlatPreview;
+            plugin?.SetStereoEyeSwap(descEff.IsStereo && descEff.EyesSwapped);
+            var proj = ProjectionOf(feed);
+            Relighted.SetCurrentVideoSupportsFloorProjection(proj == MyVulkanSurfacePlugin.VideoProjection.Flat);
+            plugin?.SetProjection(proj);
+            PlayerApp.GetPanoModeController()?.SyncProjectionUI(proj);
             if (desc.Parts != null && desc.Parts.Count > 0)
             {
                 SetOnlineParts(desc.Parts, desc.Cid, desc.PartPage);
@@ -1542,13 +2269,121 @@ namespace ABPlayer
                 if (feed.spatialCache?.Media?.CanonicalKey != feed.catalogMedia.CanonicalKey)
                     feed.spatialCache = observedCache?.Find(feed.catalogMedia);
             }
+            string finalDescMediaKey = CurrentPerVideoMediaKey(feed, desc);
+            PlaybackControlsController.Instance?.RefreshResolvedMediaMetadata(
+                feed,
+                finalDescMediaKey,
+                desc,
+                feed.catalogMedia?.LibraryId ?? "",
+                feed.catalogMedia?.DeviceFilePath ?? "",
+                feed.catalogMedia?.IsPcFile == true,
+                feed.catalogMedia?.IsPcFile == true ? (feed.catalogMedia.Value ?? "") : "",
+                reloadSettings: restoredEmbyPage);
             if (!preserveExistingParts || decoderTrack == null)
             {
-                bool encoded = Layout(desc.StereoMode) != 0;
-                bool native = encoded || feed.catalogMedia?.Native == true;
-                ConfigureFlatStart(feed, native, encoded ? desc.StereoMode : feed.catalogMedia?.Layout, feed.spatialCache);
+                ConfigureFlatStart(feed, descEff.IsStereo, LayoutToStereoMode(descEff.StereoLayout), feed.spatialCache);
             }
+            stereoPartIdentitySynced = true;
+            stereoSyncedMediaKey = finalDescMediaKey ?? "";
             plugin?.NotifyFormatChanged();
+        }
+
+        void ReevaluateAutoDetectAfterPartsLoaded()
+        {
+            if (!inFeed || !plugin || CurrentPlayingFeed == null || !IsStereoPartIdentitySynced ||
+                stereoFromConvertedTrack || explicitForce2D || stereoOverrideState.HasPersistedOverride)
+                return;
+
+            // Only re-evaluate when the current playing CID/Page is actually verified in the parts list;
+            // never borrow an unmatched first part's label!
+            if (!TryResolveVerifiedOnlinePartLabel(CurrentPlayingFeed, originalDescriptor, out _))
+                return;
+
+            string candidate = ResolveAutoDetectFilename(CurrentPlayingFeed, ticket, originalDescriptor);
+            int w = plugin.ActiveVideoWidth;
+            int h = plugin.ActiveVideoHeight;
+            string mediaKey = CurrentActivePerVideoMediaKey();
+            // Protect any persisted per-video manual format/packing (including one just saved before parts arrived).
+            if (TryGetSavedStereoOverride(mediaKey, candidate, w, h, out _))
+                return;
+
+            bool hadPriorAutoDetect = stereoOverrideState.HasAutoDetect;
+            var detected = StereoAutoDetectRules.Detect(new StereoAutoDetectInput
+            {
+                Filename = candidate,
+                VideoWidth = w,
+                VideoHeight = h
+            }, CurrentAutoDetectOptions);
+
+            // If there was neither a stale shared-title detection to revoke nor a new part signal,
+            // leave projection/layout untouched (never exit VR sphere or downgrade native stereo).
+            if (!hadPriorAutoDetect && detected.SignalSource == StereoDetectSignalSource.Default)
+            {
+                plugin.RefreshDisplayAspect();
+                return;
+            }
+
+            // Always drop any stale shared-title Layer 3 detection from before the multi-part list arrived;
+            // Layer 1 (Session Manual) and Layer 2 (Persisted Override) stay completely untouched.
+            stereoOverrideState.ClearAutoDetect();
+            if (detected.SignalSource != StereoDetectSignalSource.Default)
+                stereoOverrideState.ApplyAutoDetect(detected);
+
+            int defaultProj, defaultLayout;
+            if (hasPartMetadataDefaults)
+            {
+                defaultProj = partMetadataDefaultProj;
+                defaultLayout = partMetadataDefaultLayout;
+            }
+            else
+            {
+                StereoAutoDetectRules.ResolveDescriptorMetadataFallback(
+                    originalDescriptor?.ViewType,
+                    CurrentPlayingFeed.view_type,
+                    CurrentPlayingFeed.catalogMedia?.Projection,
+                    originalDescriptor?.StereoMode,
+                    CurrentPlayingFeed.catalogMedia?.Native == true,
+                    CurrentPlayingFeed.catalogMedia?.Layout,
+                    out defaultProj,
+                    out defaultLayout);
+            }
+
+            var eff = stereoOverrideState.ResolveEffective(
+                defaultProj, defaultLayout, StereoPacking.Auto,
+                defaultEyesSwapped: false,
+                defaultPreferFlat: explicitForce2D && defaultProj != 0);
+
+            var effFmt = StereoAutoDetectRules.ComposeFormat(eff.ProjectionCode, eff.StereoLayout, (int)eff.Packing);
+            StereoAutoDetectRules.DecomposeFormat(effFmt, out int p, out int l, out int pk, out string pName, out string sName);
+            var effResult = new StereoAutoDetectResult
+            {
+                Format = effFmt,
+                ProjectionCode = p,
+                StereoLayout = l,
+                PackingCode = pk,
+                ProjectionName = pName,
+                StereoModeName = sName,
+                EyesSwapped = eff.EyesSwapped,
+                SignalSource = eff.Source,
+                Confidence = detected.Confidence,
+                Reason = detected.Reason
+            };
+            lastStereoDetectResult = effResult;
+            PreferFlatPreviewForCurrentFeed = eff.PreferFlatPreview;
+
+            bool changed =
+                eff.ProjectionCode != (int)plugin.Projection ||
+                eff.StereoLayout != plugin.StereoLayout ||
+                eff.EyesSwapped != plugin.StereoEyesSwapped;
+            if (changed)
+            {
+                ApplyAutoDetectOverrideToRuntime(CurrentPlayingFeed, effResult, isManualOverride: false, syncPanoShell: true);
+            }
+            else
+            {
+                plugin.RefreshDisplayAspect();
+                plugin.NotifyFormatChanged();
+            }
         }
 
         IEnumerator ResolveBilibiliPartsBackground(IPlaybackSourceResolver resolver, CatalogMedia media, int version, long activeCid, int activePage)
@@ -1560,11 +2395,14 @@ namespace ABPlayer
             if (originalDescriptor != null && (originalDescriptor.Parts == null || originalDescriptor.Parts.Count == 0))
                 originalDescriptor.Parts = parts;
             SetOnlineParts(parts, activeCid, activePage);
+            if (onlineParts.Count > 1)
+                ReevaluateAutoDetectAfterPartsLoaded();
         }
 
         static bool IsDescriptorFreshForCurrentAuth(PlaybackSourceDescriptor desc)
         {
             if (desc == null) return true;
+            if (desc.Douyin != null) return PlayerApp.GetNetworkManager()?.ExternalClient?.IsCurrent(desc.Douyin) == true;
             if (string.Equals(desc.Source, "bilibili", StringComparison.OrdinalIgnoreCase))
             {
                 var bili = PlayerApp.GetNetworkManager()?.Catalog?.Bilibili;
@@ -1672,6 +2510,11 @@ namespace ABPlayer
                     {
                         PlayerApp.GetNetworkManager()?.Catalog?.RecordDeviceFolderRecent(feed.catalogMedia);
                     }
+                    else if (feed.catalogMedia.Source == SmbRules.SourceId &&
+                        SmbRules.TryParseCatalogItemUri(feed.catalogMedia.Uri, out string smbSrvId, out string smbShare, out string smbRel))
+                    {
+                        PlayerApp.GetNetworkManager()?.SmbServers?.RecordRecent(smbSrvId, smbShare, smbRel, feed.catalogMedia.Title, feed.catalogMedia.FileBytes);
+                    }
                     resumeSeconds = requestedResume = OnlineStartSeconds(feed, onlineDesc);
                     nextSave = Time.realtimeSinceStartupAsDouble + 5;
                     resolving = false;
@@ -1740,9 +2583,40 @@ namespace ABPlayer
                 yield break;
             }
             originalUrl = url;
-            ConfigureFlatStart(feed, feed.catalogMedia?.Native ?? currentPartNative,
-                feed.catalogMedia?.Layout ?? feed.stereo_mode, feed.spatialCache,
-                allowPcWithoutOriginal: string.IsNullOrEmpty(url));
+            string directMediaKey = CurrentPerVideoMediaKey(feed, null);
+            string directFilename = ResolveAutoDetectFilename(feed, null, null);
+            if (!hasPartMetadataDefaults)
+            {
+                StereoAutoDetectRules.ResolveDescriptorMetadataFallback(
+                    null,
+                    movieInitialFeedViewType,
+                    feed.catalogMedia?.Projection,
+                    null,
+                    feed.catalogMedia?.Native ?? currentPartNative,
+                    feed.catalogMedia?.Layout ?? feed.stereo_mode,
+                    out partMetadataDefaultProj,
+                    out partMetadataDefaultLayout);
+                hasPartMetadataDefaults = true;
+            }
+            int directDefProj = partMetadataDefaultProj;
+            int directDefLayout = partMetadataDefaultLayout;
+            var directEff = ResolveCurrentPartFormat(
+                directMediaKey, directFilename,
+                plugin ? plugin.ActiveVideoWidth : 0,
+                plugin ? plugin.ActiveVideoHeight : 0,
+                directDefProj, directDefLayout,
+                out bool directApplied);
+            if (directApplied)
+                manualFormat = directEff.ManualFormat;
+            if (directApplied || !manualProjectionOverride)
+                feed.view_type = ProjectionToViewType(directEff.ProjectionCode);
+            sourcePanorama = directEff.IsVr;
+            PreferFlatPreviewForCurrentFeed = directEff.PreferFlatPreview;
+            plugin?.SetStereoEyeSwap(directEff.IsStereo && directEff.EyesSwapped);
+            ConfigureFlatStart(feed, directEff.IsStereo, LayoutToStereoMode(directEff.StereoLayout),
+                feed.spatialCache, allowPcWithoutOriginal: string.IsNullOrEmpty(url));
+            stereoPartIdentitySynced = true;
+            stereoSyncedMediaKey = directMediaKey ?? "";
             originalDescriptor = !string.IsNullOrEmpty(url)
                 ? PlaybackSourceDescriptor.FromSingleUrl(CurrentResumeIdentity(feed), feed.catalogMedia?.Source ?? "", url,
                     seekable: feed.seekable, bypassCache: false)
@@ -1814,7 +2688,7 @@ namespace ABPlayer
             if (pano && pano.videoTitle) pano.videoTitle.text = title;
         }
 
-        static int Layout(string layout) => layout == "sbs" ? 1 : layout == "tb" ? 2 : 0;
+        static int Layout(string layout) => StereoAutoDetectRules.ParseStereoLayoutName(layout);
         internal static MyVulkanSurfacePlugin.VideoProjection ProjectionOf(Feed feed)
         {
             string source = feed.view_type ?? "";
@@ -1875,6 +2749,7 @@ namespace ABPlayer
         public void Pause()
         {
             playIntent = false;
+            PlaybackControlsController.Instance?.CancelHoldSpeed(requireRelease: true);
             ReportBilibiliHeartbeat();
             ReportEmbyProgress(plugin ? plugin.PositionMs : 0L, isPaused: true, eventName: "pause");
             SaveProgress();
@@ -1942,6 +2817,7 @@ namespace ABPlayer
 
         public void PauseOnLeaveFeedView()
         {
+            PlaybackControlsController.Instance?.OnLeaveFeedView();
             CatalogHomeView.Instance?.Presentation?.CaptureReturnFrame(plugin);
             CancelResolution();
             inFeed = false;
@@ -1951,6 +2827,7 @@ namespace ABPlayer
             PlayerApp.GetPanoModeController()?.TryExitPanoMode();
             plugin?.StopSession();
             plugin?.SetPlaybackSpeed(1.0f, persist: false);
+            plugin?.SetStereoEyeSwap(false);
             plugin?.SetStereoLayout(0);
             plugin?.SetProjection(MyVulkanSurfacePlugin.VideoProjection.Flat);
             if (CurrentPlayingFeed?.sourceDescriptor?.IsBilibiliLive == true)
@@ -1959,7 +2836,6 @@ namespace ABPlayer
             PreferFlatPreviewForCurrentFeed = false;
             BeginMovie(null, false, false);
             pendingExplicitForce2D = pendingExplicit3D = false;
-            manualProjectionOverride = manualStereoOverride = false;
             autoReResolveCount = 0;
             lastAutoReResolveAt = -1d;
             sustainedPlaySeconds = 0d;

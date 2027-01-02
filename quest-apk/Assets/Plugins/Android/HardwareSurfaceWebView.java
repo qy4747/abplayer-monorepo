@@ -22,6 +22,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -37,10 +38,15 @@ import android.widget.FrameLayout;
  */
 final class HardwareSurfaceWebView {
     private static final String TAG = "ABPlayerBrowser";
-    static final int DEFAULT_WIDTH = 1920;
-    static final int DEFAULT_HEIGHT = 1080;
-    // 240 dpi (1.5x) gives a crisp 1280x720 CSS desktop viewport rendered onto 1920x1080 physical pixels.
-    static final int DEFAULT_DENSITY_DPI = DisplayMetrics.DENSITY_HIGH;
+    static final int DEFAULT_WIDTH = 2560;
+    static final int DEFAULT_HEIGHT = 1440;
+    // Keep the 1280x720 desktop layout at 2 physical pixels per CSS pixel.
+    static final int DEFAULT_DENSITY_DPI = DisplayMetrics.DENSITY_XHIGH;
+    private static final WebViewClient TEARDOWN_CLIENT = new WebViewClient() {
+        @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            return true;
+        }
+    };
 
     private final int densityDpi;
     private int width;
@@ -57,6 +63,16 @@ final class HardwareSurfaceWebView {
     private float lastPointerX;
     private float lastPointerY;
     private boolean closed;
+    private final MotionEvent.PointerProperties[] mouse = { new MotionEvent.PointerProperties() };
+    private final MotionEvent.PointerCoords[] coords = { new MotionEvent.PointerCoords() };
+    private float pendingWheel;
+    private boolean wheelScheduled;
+    private final Runnable flushWheel = () -> {
+        wheelScheduled = false;
+        float delta = pendingWheel;
+        pendingWheel = 0f;
+        dispatchWheel(delta);
+    };
 
     static final class BrowserWebView extends WebView {
         BrowserWebView(Context context) {
@@ -137,6 +153,8 @@ final class HardwareSurfaceWebView {
         densityDpi = dpi > 0 ? dpi : DEFAULT_DENSITY_DPI;
         lastPointerX = width * 0.5f;
         lastPointerY = height * 0.5f;
+        mouse[0].id = 0;
+        mouse[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
 
         DisplayManager dm = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
         if (dm == null) throw new IllegalStateException("DisplayManager unavailable");
@@ -198,6 +216,7 @@ final class HardwareSurfaceWebView {
         if (fullscreenView != null) {
             hideCustomView();
         }
+        cancelInput();
         fullscreenView = view;
         fullscreenCallback = callback;
         fullscreenContainer.removeAllViews();
@@ -209,6 +228,7 @@ final class HardwareSurfaceWebView {
     }
 
     void hideCustomView() {
+        cancelInput();
         View oldView = fullscreenView;
         WebChromeClient.CustomViewCallback oldCb = fullscreenCallback;
         fullscreenView = null;
@@ -275,36 +295,39 @@ final class HardwareSurfaceWebView {
         float py = Math.max(0f, Math.min(height - 1f, normY * height));
         lastPointerX = px;
         lastPointerY = py;
-        long now = SystemClock.uptimeMillis();
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[] { new MotionEvent.PointerProperties() };
-        props[0].id = 0;
-        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[] { new MotionEvent.PointerCoords() };
-        coords[0].x = px;
-        coords[0].y = py;
-        MotionEvent ev = MotionEvent.obtain(
-            now, now, MotionEvent.ACTION_HOVER_MOVE, 1, props, coords,
-            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
-        try {
-            target.dispatchGenericMotionEvent(ev);
-        } finally {
-            ev.recycle();
-        }
+        dispatchMouse(target, MotionEvent.ACTION_HOVER_MOVE, 0f);
     }
 
-    void dispatchWheel(float vScrollUnits) {
+    void cancelInput() {
+        if (wheelScheduled && rootLayout != null) rootLayout.removeCallbacks(flushWheel);
+        wheelScheduled = false;
+        pendingWheel = 0f;
+        if (touchDownTime != 0L) dispatchTouch(3, lastPointerX / width, lastPointerY / height);
+    }
+
+    void queueWheel(float delta) {
+        if (closed || rootLayout == null || !Float.isFinite(delta)) return;
+        // Preserve travel when Unity and the virtual display tick at different rates.
+        pendingWheel += delta;
+        if (wheelScheduled) return;
+        wheelScheduled = true;
+        rootLayout.postOnAnimation(flushWheel);
+    }
+
+    private void dispatchWheel(float vScrollUnits) {
         View target = activeInputTarget();
         if (closed || target == null || !Float.isFinite(vScrollUnits) || Math.abs(vScrollUnits) < 1e-4f) return;
+        dispatchMouse(target, MotionEvent.ACTION_SCROLL, vScrollUnits);
+    }
+
+    private void dispatchMouse(View target, int action, float vScrollUnits) {
         long now = SystemClock.uptimeMillis();
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[] { new MotionEvent.PointerProperties() };
-        props[0].id = 0;
-        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[] { new MotionEvent.PointerCoords() };
+        coords[0].clear();
         coords[0].x = Math.max(0f, Math.min(width - 1f, lastPointerX));
         coords[0].y = Math.max(0f, Math.min(height - 1f, lastPointerY));
-        coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vScrollUnits);
+        if (action == MotionEvent.ACTION_SCROLL) coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vScrollUnits);
         MotionEvent ev = MotionEvent.obtain(
-            now, now, MotionEvent.ACTION_SCROLL, 1, props, coords,
+            now, now, action, 1, mouse, coords,
             0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
         try {
             target.dispatchGenericMotionEvent(ev);
@@ -331,10 +354,12 @@ final class HardwareSurfaceWebView {
             try {
                 oldView.stopLoading();
                 oldView.onPause();
-                oldView.loadUrl("about:blank");
                 oldView.setWebChromeClient(null);
-                oldView.setWebViewClient(new WebViewClient());
+                // Keep a client that absorbs renderer exit during teardown so an async
+                // RenderProcessGone callback never crashes the host process.
+                oldView.setWebViewClient(TEARDOWN_CLIENT);
                 if (rootLayout != null) rootLayout.removeView(oldView);
+                oldView.removeAllViews();
                 oldView.destroy();
             } catch (RuntimeException e) {
                 Log.w(TAG, "Error destroying WebView: " + e.getMessage());

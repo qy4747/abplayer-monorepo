@@ -17,5 +17,7 @@ VulkanFrames.cpp
 VulkanSurface.cpp
 -landroid
 -lvulkan
+-lEGL
+-lGLESv2
 -llog
 -Wl,--no-undefined,--exclude-libs,ALL,--build-id=sha1,-z,max-page-size=16384,-soname,libvulkansurface.so,-s

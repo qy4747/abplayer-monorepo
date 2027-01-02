@@ -19,7 +19,7 @@ namespace ABPlayer
         const float PadX = 28f;
         const float HeaderHeight = 76f;
         const float TabHeight = 50f;
-        const float FooterPad = 20f;
+        const float FooterPad = 60f;
         const float RowHeight = 48f;
         const float RowGap = 8f;
         const float RowStep = RowHeight + RowGap;
@@ -44,8 +44,8 @@ namespace ABPlayer
 
         FloatingOverlayHost host;
         RectTransform front;
-        TMP_Text headingText, countText, emptyHint;
-        Button order;
+        TMP_Text headingText, countText, emptyHint, switchHintText;
+        Button order, partSwitchModeButton;
         RectTransform tabs;
         readonly List<(string name, List<int> indices)> sections = new();
         int sectionIndex, latestTrailer;
@@ -85,6 +85,7 @@ namespace ABPlayer
 
             BuildBody(cachedStyle);
             if (manager) manager.PartsChanged += OnPartsChanged;
+            VideoPlayerManager.PreferPartSwitchChanged += RefreshPartSwitchModeButton;
         }
 
         void BuildBody(CatalogAppearance style)
@@ -142,6 +143,44 @@ namespace ABPlayer
             emptyHint = PanelText(viewport, "Empty parts hint", "当前视频仅有一个分段", 17f, style.muted, true);
             Stretch(emptyHint.rectTransform);
             emptyHint.gameObject.SetActive(false);
+
+            var footerDivider = Rect(front, "Footer divider");
+            Box(footerDivider, PadX, PanelSize.y - FooterPad + 4f, viewportW, 1.5f);
+            Surface(footerDivider, new Color(1f, 1f, 1f, .16f), false, null);
+
+            switchHintText = PanelText(front, "Parts switch hint", "滑动 / 快捷下一个", 16f, style.muted);
+            Box(switchHintText.rectTransform, PadX, PanelSize.y - FooterPad + 14f, 340f, 34f);
+
+            partSwitchModeButton = PillButton(front, "优先切分集：开", () =>
+            {
+                Haptics.Click();
+                string scope = manager ? manager.CurrentPartSwitchScope : TaskPlaylistRules.GlobalPartSwitchScope;
+                string scopeLabel = TaskPlaylistRules.ResolvePartSwitchScopeLabel(scope);
+                bool next = !VideoPlayerManager.GetPreferPartSwitchForScope(scope);
+                VideoPlayerManager.SetPreferPartSwitchForScope(scope, next);
+                RefreshPartSwitchModeButton();
+                feedbackSink?.Invoke(next
+                    ? $"{scopeLabel}切集已记住：优先分集内"
+                    : $"{scopeLabel}切集已记住：直接切列表下一部");
+            }, style, VideoPlayerManager.PreferPartSwitch, false, 16f);
+            partSwitchModeButton.name = "TogglePartsSwitchMode";
+            Box((RectTransform)partSwitchModeButton.transform, w - PadX - 196f, PanelSize.y - FooterPad + 14f, 196f, 34f);
+            RefreshPartSwitchModeButton();
+        }
+
+        void RefreshPartSwitchModeButton()
+        {
+            if (!partSwitchModeButton) return;
+            string scope = manager ? manager.CurrentPartSwitchScope : TaskPlaylistRules.GlobalPartSwitchScope;
+            string scopeLabel = TaskPlaylistRules.ResolvePartSwitchScopeLabel(scope);
+            bool enabled = VideoPlayerManager.GetPreferPartSwitchForScope(scope);
+            if (switchHintText)
+                switchHintText.text = scope == TaskPlaylistRules.GlobalPartSwitchScope
+                    ? "滑动 / 快捷下一个"
+                    : $"{scopeLabel} · 滑动 / 下一个（分区记忆）";
+            SetPillSelected(partSwitchModeButton, enabled);
+            var label = partSwitchModeButton.GetComponentInChildren<TMP_Text>(true);
+            if (label) label.text = enabled ? "优先切分集：开" : "优先切分集：关";
         }
 
         void OnPartsChanged()
@@ -152,6 +191,7 @@ namespace ABPlayer
         public void Open(Transform customAnchor = null, bool placeAbove = false)
         {
             if (host == null) return;
+            RefreshPartSwitchModeButton();
             RefreshParts(opening: true);
             host.Open(this, player, customAnchor, placeAbove);
         }
@@ -350,6 +390,7 @@ namespace ABPlayer
         void OnDestroy()
         {
             if (manager) manager.PartsChanged -= OnPartsChanged;
+            VideoPlayerManager.PreferPartSwitchChanged -= RefreshPartSwitchModeButton;
             host?.Dispose();
         }
     }

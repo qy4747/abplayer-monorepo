@@ -71,6 +71,7 @@ namespace ABPlayer.Interaction
         Vector2Int heldDirection;
         float nextScrollRepeatTime;
         bool waitForStickRelease;
+        bool waitForFaceRelease;
         bool leftTriggerUsedChord;
         bool rightTriggerUsedChord;
         bool lastSwitchModifierHeld;
@@ -79,6 +80,10 @@ namespace ABPlayer.Interaction
         bool panoBackHeld;
         bool panoBackLongTriggered;
         float panoBackHeldSince;
+        bool flatFaceHeld;
+        bool flatFaceUsedHoldSpeed;
+        bool handLockBackJustUnlocked;
+        bool preSelectBackConsumed;
 
         private const float scrollThreshold = 0.5f;
         private const float seekStepSeconds = 10f;
@@ -119,7 +124,8 @@ namespace ABPlayer.Interaction
 
         private bool TryHandleBackPress(ABPlayer.ViewModel vm, bool isFeed, bool alwaysNotifyEvent)
         {
-            if (CommonData.IsPanelGrabActive) return false;
+            if (PlayerApp.GetUIController()?.RestorePanels() == true) return true;
+            if (CommonData.IsPanelGrabActive || ABPlayer.WindowPassthroughController.IsInputCaptured) return false;
             if (ABPlayer.LoungeMusicStage.HandleBackAction())
             {
                 if (alwaysNotifyEvent) OnControllerBButtonPressed?.Invoke();
@@ -133,11 +139,14 @@ namespace ABPlayer.Interaction
             if (alwaysNotifyEvent) OnControllerBButtonPressed?.Invoke();
             var home = ABPlayer.CatalogHomeView.Instance;
             bool handled = false;
-            if (isFeed && home && home.Drawer && home.Drawer.CommentsOpen && home.Drawer.DismissStep()) handled = true;
+            if (isFeed && home && home.Drawer && home.Drawer.CommentsOpen &&
+                (home.Drawer.IsCommentDragging || home.Drawer.IsCommentEditing) && home.Drawer.DismissStep()) handled = true;
+            else if (isFeed && ABPlayer.PlaybackControlsDockButton.Instance?.ClosePopup() == true) handled = true;
+            else if (isFeed && playbackBar && playbackBar.CloseAdjustment()) handled = true;
+            else if (isFeed && home && home.Drawer && home.Drawer.CommentsOpen && home.Drawer.DismissStep()) handled = true;
             else if (!isFeed && home != null && home.IsPhotoOpen && playbackBar && playbackBar.CloseAdjustment()) handled = true;
             else if (!isFeed && home != null && home.CloseTopOverlay()) handled = true;
             else if (!isFeed && ABPlayer.SettingsPanelView.Instance != null && ABPlayer.SettingsPanelView.Instance.DismissModal()) handled = true;
-            else if (isFeed && playbackBar && playbackBar.CloseAdjustment()) handled = true;
             else if (vm != null && vm.NavigateBack()) handled = true;
             if (!alwaysNotifyEvent && handled) OnControllerBButtonPressed?.Invoke();
             return handled;
@@ -151,8 +160,30 @@ namespace ABPlayer.Interaction
                 !vm.SettingsOverlayOpen.Value;
             var common = CommonData.Instance;
             RefreshControllerTrackingStates(common);
+            if (ABPlayer.WindowPassthroughController.IsInputCaptured)
+            {
+                ABPlayer.PlaybackControlsController.Instance?.CancelHoldSpeed(requireRelease: true);
+                ABPlayer.PlaybackControlsController.Instance?.ResetThumbstickPreSelectSeek();
+                if (owner != Source.None)
+                {
+                    if (leftGesture.pressed) CancelOwner(ref leftGesture);
+                    if (rightGesture.pressed) CancelOwner(ref rightGesture);
+                    owner = Source.None;
+                }
+                leftWave = rightWave = default;
+                ResetFistControl();
+                flatFaceHeld = flatFaceUsedHoldSpeed = false;
+                panoFaceHeld = panoFaceUsedChord = false;
+                panoBackHeld = panoBackLongTriggered = false;
+                heldDirection = Vector2Int.zero;
+                waitForStickRelease = true;
+                waitForFaceRelease = true;
+                return;
+            }
             if (LoungeHost.IsReadingComic && !CommonData.IsPanelGrabActive && vm?.SettingsOverlayOpen.Value != true)
             {
+                ABPlayer.PlaybackControlsController.Instance?.CancelHoldSpeed(requireRelease: true);
+                ABPlayer.PlaybackControlsController.Instance?.ResetThumbstickPreSelectSeek();
                 if (owner != Source.None)
                 {
                     if (leftGesture.pressed) CancelOwner(ref leftGesture);
@@ -174,6 +205,7 @@ namespace ABPlayer.Interaction
                 return;
             }
             var player = MyVulkanSurfacePlugin.Instance;
+            var controls = ABPlayer.PlaybackControlsController.Instance;
             bool inPano = isFeed && player && player.IsPanoMode.Value;
             var pano = inPano ? CommonData.GetPanoModeController() : null;
             Vector2 primaryStick = OVRInput.Get(OVRInput.Axis2D.PrimaryThumbstick, OVRInput.Controller.LTouch);
@@ -181,10 +213,55 @@ namespace ABPlayer.Interaction
             Vector2 activeStick = secondaryStick.sqrMagnitude >= primaryStick.sqrMagnitude ? secondaryStick : primaryStick;
             float dt = Mathf.Min(Time.unscaledDeltaTime, 1f / 30f);
 
+            if (isFeed && controls && controls.IsHandLocked)
+            {
+                if (owner != Source.None)
+                {
+                    if (leftGesture.pressed) CancelOwner(ref leftGesture);
+                    if (rightGesture.pressed) CancelOwner(ref rightGesture);
+                    owner = Source.None;
+                }
+                leftWave = rightWave = default;
+                ResetFistControl();
+                flatFaceHeld = flatFaceUsedHoldSpeed = false;
+                panoFaceHeld = panoFaceUsedChord = false;
+                panoBackHeld = panoBackLongTriggered = false;
+                heldDirection = Vector2Int.zero;
+                waitForStickRelease = true;
+                waitForFaceRelease = true;
+
+                bool unlockHeld = IsBackButtonHeld(common);
+                if (controls.UpdateHandLockUnlockHold(unlockHeld, dt))
+                {
+                    handLockBackJustUnlocked = true;
+                    return;
+                }
+
+                bool hoveringUnlockPill = controls.Hud != null && controls.Hud.IsHandLockPillHovered;
+                bool strayInput = OVRInput.GetDown(OVRInput.Button.One, OVRInput.Controller.Touch) ||
+                                  OVRInput.GetDown(OVRInput.Button.Three, OVRInput.Controller.Touch) ||
+                                  OVRInput.GetDown(OVRInput.Button.Two, OVRInput.Controller.Touch) ||
+                                  OVRInput.GetDown(OVRInput.Button.Four, OVRInput.Controller.Touch) ||
+                                  activeStick.sqrMagnitude >= scrollThreshold * scrollThreshold ||
+                                  (!hoveringUnlockPill && (IsRawControllerTriggerOrGripHeld(true, common != null ? common.leftController : null) ||
+                                                           IsRawControllerTriggerOrGripHeld(false, common != null ? common.rightController : null)));
+                if (strayInput) controls.NotifyLockedInputBlocked();
+                return;
+            }
+
+            bool rawBackHeld = IsBackButtonHeld(common);
+            if (!rawBackHeld)
+            {
+                handLockBackJustUnlocked = false;
+                preSelectBackConsumed = false;
+            }
+
             if (inPano && pano)
             {
+                flatFaceHeld = flatFaceUsedHoldSpeed = false;
                 bool faceNow = IsFaceButtonHeld(common);
-                if (faceNow && !panoFaceHeld)
+                if (!faceNow) waitForFaceRelease = false;
+                if (faceNow && !panoFaceHeld && !waitForFaceRelease)
                 {
                     panoFaceHeld = true;
                     panoFaceUsedChord = false;
@@ -207,8 +284,16 @@ namespace ABPlayer.Interaction
                     if (!usedChord) OnControllerAButtonPressed?.Invoke();
                 }
 
-                bool backNow = IsBackButtonHeld(common);
-                if (backNow && !panoBackHeld)
+                bool backNow = rawBackHeld;
+                if (backNow && !panoBackHeld && !handLockBackJustUnlocked && !preSelectBackConsumed &&
+                    controls && controls.IsPreSelectSeekActive)
+                {
+                    controls.CancelThumbstickPreSelectSeek(requireCenter: true, showFeedback: true);
+                    waitForStickRelease = true;
+                    heldDirection = Vector2Int.zero;
+                    preSelectBackConsumed = true;
+                }
+                else if (backNow && !panoBackHeld && !handLockBackJustUnlocked && !preSelectBackConsumed)
                 {
                     panoBackHeld = true;
                     panoBackHeldSince = Time.unscaledTime;
@@ -232,16 +317,27 @@ namespace ABPlayer.Interaction
                     if (!wasLong) HandleBackPress(vm, isFeed);
                 }
 
+                if (controls)
+                {
+                    bool stickClickHeld = IsThumbstickClickHeld(common);
+                    bool canBoost = CanRunHoldSpeed(player, isFeed) && !pano.isDraggingSlider && !panoFaceHeld && !panoBackHeld;
+                    controls.UpdateHoldSpeed(stickClickHeld, dt, canBoost, ABPlayer.HoldSpeedStateMachine.DefaultStickClickHoldDelaySec);
+                }
+
                 bool zoomModifier = IsPanoZoomModifierHeld(common, out bool leftZoomHeld, out bool rightZoomHeld);
                 if (panoFaceHeld)
                 {
+                    if (controls && controls.IsPreSelectSeekActive)
+                        controls.CancelThumbstickPreSelectSeek(requireCenter: activeStick.sqrMagnitude >= (scrollThreshold * 0.65f) * (scrollThreshold * 0.65f), showFeedback: false);
                     // A/X + thumbstick drives orientation nudge; do not run seek/volume.
                 }
                 else if (zoomModifier)
                 {
+                    if (controls && controls.IsPreSelectSeekActive)
+                        controls.CancelThumbstickPreSelectSeek(requireCenter: activeStick.sqrMagnitude >= (scrollThreshold * 0.65f) * (scrollThreshold * 0.65f), showFeedback: false);
                     bool blockedByUi = CommonData.IsPanelGrabActive || (playbackBar && playbackBar.Adjusting) ||
                         pano.isDraggingSlider || AnyRaySelectingUI(common) ||
-                        ABPlayer.CatalogHomeView.Instance?.Drawer?.IsOpen == true;
+                        ABPlayer.CatalogHomeView.Instance?.Drawer?.IsModalOpen == true;
                     if (!blockedByUi)
                     {
                         float axis = Mathf.Abs(activeStick.y) >= Mathf.Abs(activeStick.x) ? activeStick.y : activeStick.x;
@@ -272,16 +368,63 @@ namespace ABPlayer.Interaction
             {
                 panoFaceHeld = panoFaceUsedChord = false;
                 panoBackHeld = panoBackLongTriggered = false;
-                if (OVRInput.GetDown(OVRInput.Button.One, OVRInput.Controller.Touch) ||
-                    OVRInput.GetDown(OVRInput.Button.Three, OVRInput.Controller.Touch))
+
+                if (isFeed && controls)
                 {
-                    OnControllerAButtonPressed?.Invoke();
+                    bool stickClickHeld = IsThumbstickClickHeld(common);
+                    bool faceNow = IsFaceButtonHeld(common);
+                    if (!faceNow) waitForFaceRelease = false;
+                    if (faceNow && !flatFaceHeld && !waitForFaceRelease)
+                    {
+                        flatFaceHeld = true;
+                        flatFaceUsedHoldSpeed = false;
+                    }
+
+                    bool canBoost = CanRunHoldSpeed(player, isFeed) &&
+                                    CommonData.GetVideoProgressController()?.isDraggingSlider != true;
+                    bool holdPressed = stickClickHeld || (flatFaceHeld && faceNow);
+                    float delay = stickClickHeld
+                        ? ABPlayer.HoldSpeedStateMachine.DefaultStickClickHoldDelaySec
+                        : ABPlayer.HoldSpeedStateMachine.DefaultFaceHoldDelaySec;
+                    var transition = controls.UpdateHoldSpeed(holdPressed, dt, canBoost, delay);
+                    if (transition.Kind == ABPlayer.HoldSpeedTransitionKind.Activated && faceNow)
+                        flatFaceUsedHoldSpeed = true;
+
+                    if (!faceNow && flatFaceHeld)
+                    {
+                        bool usedHold = flatFaceUsedHoldSpeed;
+                        flatFaceHeld = false;
+                        flatFaceUsedHoldSpeed = false;
+                        if (!usedHold) OnControllerAButtonPressed?.Invoke();
+                    }
+                }
+                else
+                {
+                    flatFaceHeld = flatFaceUsedHoldSpeed = false;
+                    controls?.CancelHoldSpeed(requireRelease: true);
+                    if (!isFeed) controls?.ResetThumbstickPreSelectSeek();
+                    if (OVRInput.GetDown(OVRInput.Button.One, OVRInput.Controller.Touch) ||
+                        OVRInput.GetDown(OVRInput.Button.Three, OVRInput.Controller.Touch))
+                    {
+                        OnControllerAButtonPressed?.Invoke();
+                    }
                 }
 
-                if (OVRInput.GetDown(OVRInput.Button.Two, OVRInput.Controller.Touch) ||
-                    OVRInput.GetDown(OVRInput.Button.Four, OVRInput.Controller.Touch))
+                if (!handLockBackJustUnlocked && !preSelectBackConsumed &&
+                    (OVRInput.GetDown(OVRInput.Button.Two, OVRInput.Controller.Touch) ||
+                     OVRInput.GetDown(OVRInput.Button.Four, OVRInput.Controller.Touch)))
                 {
-                    HandleBackPress(vm, isFeed);
+                    if (isFeed && controls && controls.IsPreSelectSeekActive)
+                    {
+                        controls.CancelThumbstickPreSelectSeek(requireCenter: true, showFeedback: true);
+                        waitForStickRelease = true;
+                        heldDirection = Vector2Int.zero;
+                        preSelectBackConsumed = true;
+                    }
+                    else
+                    {
+                        HandleBackPress(vm, isFeed);
+                    }
                 }
 
                 bool switchModifier = IsSwitchModifierHeld(common, out bool leftModHeld, out bool rightModHeld);
@@ -289,7 +432,27 @@ namespace ABPlayer.Interaction
             }
 
             if (common == null) return;
-            SampleFistControl(common, isFeed, OVRManager.hasInputFocus);
+            if (SettingsPanelView.Practicing(vm))
+            {
+                if (leftGesture.pressed) CancelOwner(ref leftGesture);
+                if (rightGesture.pressed) CancelOwner(ref rightGesture);
+                SamplePractice(common, SettingsPanelView.Instance);
+                return;
+            }
+            if (practiceFrame != 0)
+            {
+                practiceFrame = 0;
+                leftWave = rightWave = default;
+                waveCooldown = Time.unscaledTime + .4f;
+            }
+            if (controls && controls.IsPreSelectSeekActive)
+            {
+                if (IsFistControlActive) ResetFistControl();
+            }
+            else
+            {
+                SampleFistControl(common, isFeed, OVRManager.hasInputFocus);
+            }
             SampleGesture(ref leftGesture, true, common.leftHand, common.leftController, common.leftHandRayInteractor, common.leftControllerRayInteractor);
             SampleGesture(ref rightGesture, false, common.rightHand, common.rightController, common.rightHandRayInteractor, common.rightControllerRayInteractor);
             SampleBackWave(common, vm, isFeed);
@@ -317,6 +480,51 @@ namespace ABPlayer.Interaction
                 }
                 catch { }
             }
+            return false;
+        }
+
+        private bool CanRunHoldSpeed(MyVulkanSurfacePlugin player, bool isFeed)
+        {
+            var home = ABPlayer.CatalogHomeView.Instance;
+            return isFeed && !suspended && player && player.HasFrame && player.PlaybackError == null &&
+                   !player.resumeTransitionActive && player.IsPlaying.Value && !CommonData.IsPanelGrabActive &&
+                   !(playbackBar && playbackBar.Adjusting) &&
+                   ABPlayer.PlaybackControlsDockButton.Instance?.IsPopupOpen != true &&
+                   ABPlayer.EnvironmentDockButton.Instance?.IsPopupOpen != true &&
+                   ABPlayer.LoungeMusicDockButton.Instance?.IsPopupOpen != true &&
+                   home?.Drawer?.IsModalOpen != true &&
+                   home?.Drawer?.IsCommentEditing != true &&
+                   ABPlayer.PlayerApp.GetVideoPlayerManager()?.ActiveSourceDescriptor?.IsBilibiliLive != true;
+        }
+
+        private bool IsThumbstickClickHeld(CommonData common)
+        {
+            bool leftAllowed = common == null || leftCtrlState.inputReady;
+            bool rightAllowed = common == null || rightCtrlState.inputReady;
+            try
+            {
+                if (leftAllowed && OVRInput.Get(OVRInput.Button.PrimaryThumbstick, OVRInput.Controller.Touch))
+                    return true;
+                if (rightAllowed && OVRInput.Get(OVRInput.Button.SecondaryThumbstick, OVRInput.Controller.Touch))
+                    return true;
+            }
+            catch { }
+            try
+            {
+                if (leftAllowed)
+                {
+                    var leftDev = UnityEngine.XR.InputDevices.GetDeviceAtXRNode(UnityEngine.XR.XRNode.LeftHand);
+                    if (leftDev.isValid && leftDev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primary2DAxisClick, out bool leftClick) && leftClick)
+                        return true;
+                }
+                if (rightAllowed)
+                {
+                    var rightDev = UnityEngine.XR.InputDevices.GetDeviceAtXRNode(UnityEngine.XR.XRNode.RightHand);
+                    if (rightDev.isValid && rightDev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.primary2DAxisClick, out bool rightClick) && rightClick)
+                        return true;
+                }
+            }
+            catch { }
             return false;
         }
 
@@ -561,7 +769,8 @@ namespace ABPlayer.Interaction
             pose = default;
             ref var ctrlState = ref (left ? ref leftCtrlState : ref rightCtrlState);
             bool ctrlTracked = ctrlState.isTrackedNow;
-            bool handAllowed = IsHandActiveState(CommonData.Instance, left) || !ctrlTracked;
+            var common = CommonData.Instance;
+            bool handAllowed = !common.HandAtEar(left) && (IsHandActiveState(common, left) || !ctrlTracked);
             bool usingHand = handAllowed && hand != null && hand.isActiveAndEnabled && hand.IsConnected && hand.GetPointerPose(out pose);
             if (usingHand)
             {
@@ -632,7 +841,8 @@ namespace ABPlayer.Interaction
                         facingAway = toPanel.sqrMagnitude > 1e-4f && Vector3.Angle(rig.centerEyeAnchor.forward, toPanel) >= 75f;
                     }
                 }
-                if (facingAway || (activeRay && activeRay.State != Oculus.Interaction.InteractorState.Normal))
+                if ((facingAway || (activeRay && activeRay.State != Oculus.Interaction.InteractorState.Normal)) &&
+                    PlayerApp.GetUIController()?.SceneryOnly != true)
                 {
                     gesture.blocked = true;
                     return;
@@ -743,11 +953,14 @@ namespace ABPlayer.Interaction
             var stick = right.sqrMagnitude > left.sqrMagnitude ? right : left;
             float x = Mathf.Abs(stick.x), y = Mathf.Abs(stick.y);
             const float release = scrollThreshold * .65f;
+            var controls = ABPlayer.PlaybackControlsController.Instance;
             if (switchModifierHeld != lastSwitchModifierHeld)
             {
                 bool wasHeld = heldDirection != Vector2Int.zero;
                 bool releasedModifier = !switchModifierHeld && lastSwitchModifierHeld;
                 lastSwitchModifierHeld = switchModifierHeld;
+                if (switchModifierHeld && controls && controls.IsPreSelectSeekActive)
+                    controls.CancelThumbstickPreSelectSeek(requireCenter: Mathf.Max(x, y) >= release, showFeedback: false);
                 if ((releasedModifier || wasHeld) && Mathf.Max(x, y) >= release)
                 {
                     waitForStickRelease = true;
@@ -757,6 +970,8 @@ namespace ABPlayer.Interaction
             }
             if (isFeed && playbackBar && playbackBar.PartsPopup is { IsOpen: true } parts)
             {
+                if (controls && controls.IsPreSelectSeekActive)
+                    controls.CancelThumbstickPreSelectSeek(requireCenter: Mathf.Max(x, y) >= release, showFeedback: false);
                 if (!suspended && !CommonData.IsPanelGrabActive && !switchModifierHeld &&
                     y > ScrollViewJoystickController.Deadzone && y >= x)
                     parts.ScrollBy(ScrollViewJoystickController.ScrollDelta(stick.y));
@@ -765,31 +980,63 @@ namespace ABPlayer.Interaction
                 heldDirection = Vector2Int.zero;
                 return;
             }
+            var home = ABPlayer.CatalogHomeView.Instance;
+            if (isFeed && home && home.Drawer && home.Drawer.CommentsOpen && home.Drawer.IsCommentsPointed)
+            {
+                if (controls && controls.IsPreSelectSeekActive)
+                    controls.CancelThumbstickPreSelectSeek(requireCenter: Mathf.Max(x, y) >= release, showFeedback: false);
+                if (!suspended && !CommonData.IsPanelGrabActive && !switchModifierHeld &&
+                    y > ScrollViewJoystickController.Deadzone && y >= x)
+                    home.Drawer.ScrollComments(ScrollViewJoystickController.ScrollDelta(stick.y));
+                // Moving the pointer off comments while holding the stick must not seek or change volume.
+                waitForStickRelease = Mathf.Max(x, y) >= release;
+                heldDirection = Vector2Int.zero;
+                return;
+            }
+            var player = MyVulkanSurfacePlugin.Instance;
+            var common = CommonData.Instance;
+            bool isMusicStage = !isFeed && ABPlayer.LoungeMusicStage.IsActive;
+            bool isPhoto = !isFeed && !isMusicStage && home != null && home.IsPhotoOpen;
+            bool sliderActive = CommonData.GetVideoProgressController()?.isDraggingSlider == true ||
+                                CommonData.GetPanoModeController()?.isDraggingSlider == true;
+            bool blockedByUi = (!isFeed && !isPhoto && !isMusicStage) || suspended || CommonData.IsPanelGrabActive || sliderActive ||
+                IsFistControlActive ||
+                (playbackBar && playbackBar.Adjusting) ||
+                (home?.Drawer is { } stickDrawer && (stickDrawer.IsModalOpen || stickDrawer.IsCommentEditing)) ||
+                ABPlayer.EnvironmentDockButton.Instance?.IsPopupOpen == true ||
+                ABPlayer.LoungeMusicDockButton.Instance?.IsPopupOpen == true ||
+                ABPlayer.PlaybackControlsDockButton.Instance?.IsPopupOpen == true;
+
+            if (!isFeed)
+            {
+                if (controls != null && (controls.IsPreSelectSeekActive || controls.IsPreSelectWaitingForCenter))
+                    controls.ResetThumbstickPreSelectSeek();
+            }
+            else if (controls != null && (controls.IsPreSelectSeekActive || controls.IsPreSelectWaitingForCenter))
+            {
+                bool allowPreSelect = !blockedByUi && !switchModifierHeld && player && player.HasFrame;
+                if (!allowPreSelect)
+                {
+                    controls.CancelThumbstickPreSelectSeek(requireCenter: Mathf.Max(x, y) >= release, showFeedback: false);
+                    waitForStickRelease = Mathf.Max(x, y) >= release;
+                    heldDirection = Vector2Int.zero;
+                    return;
+                }
+                controls.UpdateThumbstickPreSelectSeek(stick.x, stick.y, Mathf.Min(Time.unscaledDeltaTime, 1f / 30f), canSeek: true);
+                if (!controls.IsPreSelectSeekActive && !controls.IsPreSelectWaitingForCenter)
+                {
+                    heldDirection = Vector2Int.zero;
+                    waitForStickRelease = false;
+                }
+                return;
+            }
+
             if (Mathf.Max(x, y) < release)
             {
                 heldDirection = Vector2Int.zero;
                 waitForStickRelease = false;
                 return;
             }
-            var player = MyVulkanSurfacePlugin.Instance;
-            var common = CommonData.Instance;
-            var home = ABPlayer.CatalogHomeView.Instance;
-            bool isMusicStage = !isFeed && ABPlayer.LoungeMusicStage.IsActive;
-            bool isPhoto = !isFeed && !isMusicStage && home != null && home.IsPhotoOpen;
-            if (isFeed && home && home.Drawer && home.Drawer.CommentsOpen)
-            {
-                if (y > ScrollViewJoystickController.Deadzone && !CommonData.IsPanelGrabActive && !suspended)
-                    home.Drawer.ScrollComments(-stick.y * 1350f * Mathf.Min(Time.unscaledDeltaTime, 1f / 30f));
-                waitForStickRelease = true;
-                heldDirection = Vector2Int.zero;
-                return;
-            }
-            bool sliderActive = CommonData.GetVideoProgressController()?.isDraggingSlider == true ||
-                                CommonData.GetPanoModeController()?.isDraggingSlider == true;
-            bool blockedByUi = (!isFeed && !isPhoto && !isMusicStage) || suspended || CommonData.IsPanelGrabActive || sliderActive ||
-                (playbackBar && playbackBar.Adjusting) ||
-                home?.Drawer?.IsOpen == true ||
-                ABPlayer.EnvironmentDockButton.Instance?.IsPopupOpen == true;
             if (blockedByUi || (!isPhoto && !isMusicStage && !switchModifierHeld && (!player || !player.HasFrame)))
             {
                 waitForStickRelease = true;
@@ -892,6 +1139,13 @@ namespace ABPlayer.Interaction
             nextScrollRepeatTime = Time.unscaledTime + (first ? initialRepeatDelay : holdRepeatInterval);
             if (horizontal)
             {
+                if (controls != null && isFeed && !isPhoto && !isMusicStage && !switchModifierHeld)
+                {
+                    var ev = controls.UpdateThumbstickPreSelectSeek(stick.x, stick.y, Mathf.Min(Time.unscaledDeltaTime, 1f / 30f), canSeek: true);
+                    if (ev.Kind == ABPlayer.ThumbstickPreSelectEventKind.Started)
+                        (ev.DirectionSign > 0 ? OnControllerScrollRight : OnControllerScrollLeft)?.Invoke();
+                    return;
+                }
                 if (first) (direction.x > 0 ? OnControllerScrollRight : OnControllerScrollLeft)?.Invoke();
                 ABPlayer.Haptics.Tick();
                 player.StepSeekSeconds(direction.x * SeekStep(first, x));
@@ -928,6 +1182,12 @@ namespace ABPlayer.Interaction
             panoFaceUsedChord = false;
             panoBackHeld = false;
             panoBackLongTriggered = false;
+            flatFaceHeld = false;
+            flatFaceUsedHoldSpeed = false;
+            handLockBackJustUnlocked = false;
+            preSelectBackConsumed = false;
+            ABPlayer.PlaybackControlsController.Instance?.CancelHoldSpeed(requireRelease: true);
+            ABPlayer.PlaybackControlsController.Instance?.CancelThumbstickPreSelectSeek(requireCenter: true, showFeedback: false);
             CommonData.CancelPanelInteraction();
         }
     }

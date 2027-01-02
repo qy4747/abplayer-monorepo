@@ -82,7 +82,7 @@ namespace ABPlayer
         string secondaryTrack;
         PlaybackSourceDescriptor secondaryDescriptor;
         int secondaryLayout;
-        bool switchPending, cancelRequested;
+        bool switchPending, cancelRequested, awaitingPresentedTrack;
         float blendSeconds;
         double switchDeadline, fadeStart;
         double nextDesktopAlignment;
@@ -248,6 +248,7 @@ namespace ABPlayer
         void ClearPlayback()
         {
             ForceAbortOnDevice3D();
+            ForceAbortRvmMatting("playback_cleared");
             ClearSecondary();
             ActiveDescriptor = null;
             HasNativeSubtitleTrack = false;
@@ -255,6 +256,7 @@ namespace ABPlayer
             SetNativeEyeFlatten(0f);
             SetPanoDisparity(0f);
             CurrentTrackId = "";
+            IsDv5Active = false;
             lastNativeAspect = 0f;
             flatFrameReady = false;
             unityRgbFrameReady = false;
@@ -439,15 +441,17 @@ namespace ABPlayer
 
         public void CancelSecondaryTrack()
         {
+            // A second cancel must not drop a commit already in flight from the render thread.
+            if (cancelRequested) return;
             if (IsAndroidPlayer && !string.IsNullOrEmpty(secondaryTrack))
             {
                 bool sent = CallPlayerApi("CancelSecondaryTrack");
-                if (sent && switchPending && !cancelRequested)
+                if (sent && switchPending)
                 {
                     // Brief bounded wait so the render thread can resolve a cancellation racing a presented switch.
                     cancelRequested = true;
                     ClearStereoUpgradeFeatherHandoff();
-                    switchDeadline = Math.Min(switchDeadline, Time.realtimeSinceStartupAsDouble + 1.5);
+                    switchDeadline = Time.realtimeSinceStartupAsDouble + 1.5;
                     return;
                 }
             }
@@ -462,7 +466,7 @@ namespace ABPlayer
             foldingStart = -1;
             secondaryTrack = null;
             secondaryDescriptor = null;
-            SecondaryReady = switchPending = cancelRequested = false;
+            SecondaryReady = switchPending = cancelRequested = awaitingPresentedTrack = false;
             SecondaryPositionMs = -1;
             SecondaryError = null;
             secondaryDesktop?.Dispose();
@@ -499,12 +503,18 @@ namespace ABPlayer
         [UnityEngine.Scripting.Preserve]
         public void OnTrackSwitchCommitted(string payload)
         {
-            if (!switchPending || cancelRequested || !ReadTag(payload, secondaryTrack, currentTrackedContentId, currentTrackedPlaySessionId, out string value)) return;
+            if (!switchPending || !ReadTag(payload, secondaryTrack, currentTrackedContentId, currentTrackedPlaySessionId, out string value)) return;
             string[] fields = value.Split(',');
             if (fields.Length != 3 || !int.TryParse(fields[0], out int layout) || layout != secondaryLayout ||
                 !float.TryParse(fields[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float aspect) ||
                 !float.IsFinite(aspect) || aspect <= 0 || !long.TryParse(fields[2], out long position)) return;
+            AdoptSecondaryTrack(layout, aspect, position);
+        }
+
+        void AdoptSecondaryTrack(int layout, float aspect, long position)
+        {
             CurrentTrackId = secondaryTrack;
+            IsDv5Active = IsActiveVideoDv5;
             nativeBuffering = false;
             ActiveDescriptor = secondaryDescriptor;
             ActiveVideoWidth = ActiveVideoHeight = 0;
@@ -773,6 +783,7 @@ namespace ABPlayer
         {
             LastPlaybackErrorCode = reason ?? "";
             ForceAbortOnDevice3D();
+            ForceAbortRvmMatting("playback_failed");
             ClearSecondary();
             HasFrame = false;
             flatFrameReady = false;
@@ -865,8 +876,33 @@ namespace ABPlayer
             double now = Time.realtimeSinceStartupAsDouble;
             if (secondaryTrack != null && (!SecondaryReady || switchPending) && now > switchDeadline)
             {
+                if (IsAndroidPlayer && _playerAPI != null && switchPending)
+                {
+                    int state = 0;
+                    try { state = _playerAPI.Call<int>("QueryTrackSwitchState", secondaryTrack); }
+                    catch (Exception) { /* Fall back to cancellation on older bridges. */ }
+                    if (state == 2)
+                    {
+                        AdoptSecondaryTrack(secondaryLayout, lastNativeAspect, PositionMs);
+                        return;
+                    }
+                    if (state == 1)
+                    {
+                        // GL switched first. Give the Android main thread time to acknowledge presentation.
+                        if (awaitingPresentedTrack) { Fail("等待切轨画面确认超时"); return; }
+                        awaitingPresentedTrack = true;
+                        switchDeadline = now + 1.5;
+                        return;
+                    }
+                    if (!cancelRequested)
+                    {
+                        CancelSecondaryTrack();
+                        if (!cancelRequested) SecondaryError = "等待副轨对齐超时";
+                        return;
+                    }
+                }
                 bool wasCancelling = cancelRequested;
-                if (IsAndroidPlayer) CallPlayerApi("CancelSecondaryTrack");
+                if (IsAndroidPlayer && !wasCancelling) CallPlayerApi("CancelSecondaryTrack");
                 ClearSecondary();
                 if (!wasCancelling) SecondaryError = "等待副轨对齐超时";
             }
@@ -933,6 +969,7 @@ namespace ABPlayer
             ClearSecondary();
             if (_flatOverlay) _flatOverlay.externalSurfaceObjectCreated -= BindFlat;
             if (panoOverlay) Destroy(panoOverlay.gameObject);
+            if (retiringPanoOverlay) Destroy(retiringPanoOverlay.gameObject);
             ReleaseDesktopPlayback();
             if (IsAndroidPlayer && _playerAPI != null)
             {

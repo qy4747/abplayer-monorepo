@@ -1,8 +1,6 @@
 using System;
 using UnityEngine;
-#if !ABPLAYER_PICO
 using Oculus.Interaction.Input;
-#endif
 
 namespace ABPlayer
 {
@@ -67,6 +65,8 @@ namespace ABPlayer.Interaction
             if (!DetectBackWave(common, legacyAllowed || globalAllowed, OVRManager.hasInputFocus, Time.unscaledTime,
                     !legacyAllowed && globalAllowed ? .40f : .25f))
                 return;
+            // A wave leaves playback in one step. The controller back button still dismisses panels first.
+            if (vm && vm.ExitPlayback()) return;
             var room = VirtualEnvironmentManager.Instance;
             if (!legacyAllowed && vm?.SettingsOverlayOpen.Value != true && room && !room.IsHiddenForPano &&
                 !room.IsTransitioning && room.ActiveEnvironmentInstance &&
@@ -110,12 +110,7 @@ namespace ABPlayer.Interaction
 
         bool TrackWave(ref Wave wave, CommonData common, OVRCameraRig rig, bool left, float now)
         {
-#if ABPLAYER_PICO
-            var hand = left ? rig.leftPinch : rig.rightPinch;
-            if (!hand || !hand.TryWavePose(out var wrist, out var index, out var middle, out var ring))
-            { wave = default; return false; }
-#else
-            if (IsSystemGestureInProgress(left, now)) { wave = default; return false; }
+            if (common.HandAtEar(left) || IsSystemGestureInProgress(left, now)) { wave = default; return false; }
             var hand = left ? common.leftHand : common.rightHand;
             if (!hand || !hand.isActiveAndEnabled || !hand.IsConnected || !hand.IsHighConfidence ||
                 hand.GetFingerIsPinching(HandFinger.Index) || !hand.GetRootPose(out var root) ||
@@ -127,7 +122,6 @@ namespace ABPlayer.Interaction
             var index = i.position;
             var middle = m.position;
             var ring = r.position;
-#endif
             return TrackOpenHand(ref wave, rig.centerEyeAnchor, wrist, index, middle, ring, now);
         }
 
@@ -206,7 +200,7 @@ namespace ABPlayer.Interaction
             VolumeChanged, VolumeCeilingHint, Released, Cancelled
         }
 
-        internal struct FistSample
+        internal partial struct FistSample
         {
             public bool tracked;
             public bool inArmZone;
@@ -228,10 +222,8 @@ namespace ABPlayer.Interaction
             public float targetVolume;
         }
 
-#if !ABPLAYER_PICO
         OVRHand leftOvrHand, rightOvrHand;
         float nextOvrHandScan;
-#endif
         FistHand fistHand;
         FistTracker fistTracker;
         string lastFistFeedback;
@@ -244,9 +236,6 @@ namespace ABPlayer.Interaction
 
         bool IsSystemGestureInProgress(bool left, float now)
         {
-#if ABPLAYER_PICO
-            return false;
-#else
             if (!leftOvrHand && !rightOvrHand && now >= nextOvrHandScan)
             {
                 nextOvrHandScan = now + 2f;
@@ -262,7 +251,6 @@ namespace ABPlayer.Interaction
             }
             var hand = left ? leftOvrHand : rightOvrHand;
             return hand && hand.isActiveAndEnabled && hand.IsSystemGestureInProgress;
-#endif
         }
 
         void ResetFistControl()
@@ -331,14 +319,7 @@ namespace ABPlayer.Interaction
 
         FistSample ReadFistSample(CommonData common, OVRCameraRig rig, bool left, float now)
         {
-#if ABPLAYER_PICO
-            var pinch = left ? rig.leftPinch : rig.rightPinch;
-            if (!pinch || !pinch.TryFistPose(out var wrist, out var i1, out var m1, out var r1,
-                    out var iTip, out var mTip, out var rTip))
-                return default;
-            return EvaluateFistPose(rig.centerEyeAnchor, wrist, i1, m1, r1, iTip, mTip, rTip);
-#else
-            if (IsSystemGestureInProgress(left, now)) return default;
+            if (common.HandAtEar(left) || IsSystemGestureInProgress(left, now)) return default;
             var hand = left ? common.leftHand : common.rightHand;
             if (!hand || !hand.isActiveAndEnabled || !hand.IsConnected || !hand.IsHighConfidence ||
                 !hand.GetRootPose(out var root) ||
@@ -349,9 +330,13 @@ namespace ABPlayer.Interaction
                 !hand.GetJointPose(HandJointId.HandMiddleTip, out var mTip) ||
                 !hand.GetJointPose(HandJointId.HandRingTip, out var rTip))
                 return default;
-            return EvaluateFistPose(rig.centerEyeAnchor, root.position,
+            var sample = EvaluateFistPose(rig.centerEyeAnchor, root.position,
                 i1.position, m1.position, r1.position, iTip.position, mTip.position, rTip.position);
-#endif
+            if (hand.GetJointPose(HandJointId.HandThumb2, out var thumb) &&
+                hand.GetJointPose(HandJointId.HandThumbTip, out var tip))
+                sample.ReadSign(rig.centerEyeAnchor.up, root.position, i1.position, m1.position, r1.position,
+                    iTip.position, mTip.position, rTip.position, thumb.position, tip.position);
+            return sample;
         }
 
         internal struct FistTracker
@@ -540,7 +525,11 @@ namespace ABPlayer.Interaction
                     }
                     seekCancelled = false;
                     float travel = Mathf.Max(0f, absX - .022f);
-                    float secs = travel > .003f ? Mathf.Max(1f, Mathf.Round(travel * 140f + travel * travel * 1250f)) : 0f;
+                    float seconds = travel * 140f + travel * travel * 1250f;
+                    // Keep fine seeks and clips up to ten minutes unchanged. A wide drag spans a movie.
+                    float reach = Mathf.Max(0f, absX - .08f) / .23f;
+                    seconds += Mathf.Max(0f, durationMs * .001f - 600f) * reach * reach * reach;
+                    float secs = travel > .003f ? Mathf.Max(1f, Mathf.Round(seconds)) : 0f;
                     float signed = delta.x >= 0f ? secs : -secs;
                     long target = Math.Clamp(basePosMs + (long)Math.Round(signed * 1000d), 0L, durationMs);
                     bool capped = false;
@@ -610,7 +599,7 @@ namespace ABPlayer.Interaction
             bool blocked = !isFeed || !focused || !player || !player.HasFrame || player.PlaybackError != null ||
                            CommonData.IsPanelGrabActive || AnyRaySelectingUI(common) || sliderActive ||
                            (playbackBar && playbackBar.Adjusting) ||
-                           home?.Drawer?.IsOpen == true ||
+                           (home?.Drawer is { } fistDrawer && (fistDrawer.IsModalOpen || fistDrawer.IsCommentDragging || fistDrawer.IsCommentEditing || fistDrawer.IsCommentsPointed)) ||
                            ABPlayer.EnvironmentDockButton.Instance?.IsPopupOpen == true ||
                            ABPlayer.LoungeMusicDockButton.Instance?.IsPopupOpen == true ||
                            heldDirection != Vector2Int.zero ||
@@ -647,9 +636,16 @@ namespace ABPlayer.Interaction
             }
 
             FistSample activeSample = default;
+            var rightSample = ReadFistSample(common, rig, false, now);
+            var leftSample = ReadFistSample(common, rig, true, now);
+            if (fistTracker.Phase < FistPhase.Seek && owner == Source.None &&
+                SampleSign(leftSample, rightSample, now, null))
+            {
+                if (IsFistControlActive) ResetFistControl();
+                return;
+            }
             if (fistHand == FistHand.None)
             {
-                var rightSample = ReadFistSample(common, rig, false, now);
                 if (rightSample.tracked && rightSample.inArmZone && rightSample.fistEnter && CanSupersede(false))
                 {
                     fistHand = FistHand.Right;
@@ -657,7 +653,6 @@ namespace ABPlayer.Interaction
                 }
                 else
                 {
-                    var leftSample = ReadFistSample(common, rig, true, now);
                     if (leftSample.tracked && leftSample.inArmZone && leftSample.fistEnter && CanSupersede(true))
                     {
                         fistHand = FistHand.Left;
@@ -668,24 +663,18 @@ namespace ABPlayer.Interaction
             }
             else
             {
-                activeSample = ReadFistSample(common, rig, fistHand == FistHand.Left, now);
+                activeSample = fistHand == FistHand.Left ? leftSample : rightSample;
             }
 
             if (fistHand == FistHand.Left)
             {
                 suppressLeftHandPinch = true;
                 if (leftGesture.pressed && !leftGesture.dragged) CancelOwner(ref leftGesture);
-#if ABPLAYER_PICO
-                rig.leftPinch?.SuppressPinchForFist();
-#endif
             }
             else if (fistHand == FistHand.Right)
             {
                 suppressRightHandPinch = true;
                 if (rightGesture.pressed && !rightGesture.dragged) CancelOwner(ref rightGesture);
-#if ABPLAYER_PICO
-                rig.rightPinch?.SuppressPinchForFist();
-#endif
             }
 
             var action = fistTracker.Step(activeSample, rig.centerEyeAnchor.rotation, now,
@@ -823,7 +812,6 @@ namespace ABPlayer.Interaction
         }
 
 #if UNITY_EDITOR
-#if !ABPLAYER_PICO
         // Feed the actual Quest hand and controller data sources. A second visible
         // hand must never be needed, even if the other Touch controller is tracked.
         public void CheckQuestSingleHand()
@@ -909,7 +897,6 @@ namespace ABPlayer.Interaction
                 waveCooldown = oldCooldown;
             }
         }
-#endif
 
         public static void CheckPlaybackGestures()
         {
@@ -961,6 +948,7 @@ namespace ABPlayer.Interaction
                 var eye = eyeGo.transform;
                 eye.position = Vector3.zero;
                 eye.rotation = Quaternion.identity;
+                CheckSigns(eye);
 
                 Vector3 w = new(0f, -.05f, .40f);
                 Vector3 i1 = w + new Vector3(-.022f, .088f, 0f);
@@ -1057,6 +1045,22 @@ namespace ABPlayer.Interaction
                     if (!previewed || !committed || committedMs <= 65_000)
                         throw new InvalidOperationException($"Fist seek commit failed at {hz} Hz (ms={committedMs})");
 
+                    long MovieSeek(float x, float cap = 1f)
+                    {
+                        FistTracker tracker = default;
+                        FistAction result = default;
+                        for (int i = 0; i < hz; i++)
+                            tracker.Step(MakeFist(Vector3.zero), Quaternion.identity, i * dt, true, 3_600_000, 7_200_000, .8f, false, 1f);
+                        for (int i = 1; i <= 5; i++)
+                            result = tracker.Step(MakeFist(Vector3.right * (x * i / 5f)),
+                                Quaternion.identity, 1f + i * dt, true, 3_600_000, 7_200_000, .8f, cap < 1f, cap);
+                        return result.deltaMs;
+                    }
+                    long wide = MovieSeek(.20f);
+                    if (committedMs != 137_000 || MovieSeek(.06f) != 7_000 || wide < 900_000 ||
+                        MovieSeek(-.20f) != -wide || MovieSeek(.26f) < 3 * wide ||
+                        MovieSeek(.32f) != 3_600_000 || MovieSeek(.20f, .5625f) != 450_000)
+                        throw new InvalidOperationException($"Fist long-film acceleration failed at {hz} Hz");
                     // 2) Tracking loss during Seek must CANCEL, never commit.
                     t += .5f;
                     for (int f = 0; f < Mathf.CeilToInt(.20f * hz); f++, t += dt)
@@ -1125,7 +1129,6 @@ namespace ABPlayer.Interaction
             }
         }
 
-#if !ABPLAYER_PICO
         public void CheckQuestGlobalGestures()
         {
             var scene = CommonData.Instance;
@@ -1188,6 +1191,26 @@ namespace ABPlayer.Interaction
                 ResetGlobalGestures();
                 if (DetectBackWave(scene, false, true, Time.unscaledTime))
                     throw new InvalidOperationException("Back wave fired when global gestures were off outside playback");
+
+                var right = handSim.HandRay.GetComponent<QuestHandRay>();
+                rightGesture = default;
+                handSim.Trigger(true);
+                void SampleRight() => SampleGesture(ref rightGesture, false, hand, scene.rightController, null, scene.rightControllerRayInteractor);
+                SampleRight();
+                if (!rightGesture.pressed)
+                    throw new InvalidOperationException("Quest ear test could not start a normal pinch");
+                handSim.HandOffset = new Vector3(-.08f, .15f, -.30f);
+                handSim.Tick();
+                right.Sample(0f);
+                SampleRight();
+                if (rightGesture.pressed || !CommonData.IsRestingPointer(handSim.HandRay.Identifier))
+                    throw new InvalidOperationException("Quest ear pose did not cancel the screen gesture");
+                handSim.HandOffset = Vector3.zero;
+                handSim.Trigger(false);
+                right.Sample(.21f);
+                right.Sample(.37f);
+                SampleRight();
+                if (!right.Active || clicks != 0) throw new InvalidOperationException("Quest ear recovery produced a click");
             }
             finally
             {
@@ -1202,7 +1225,6 @@ namespace ABPlayer.Interaction
                 rightTriggerUsedChord = oldRightTriggerChord;
             }
         }
-#endif
 #endif
     }
 }

@@ -2,6 +2,8 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -157,6 +159,274 @@ namespace ABPlayer
                 return true;
             }
             return false;
+        }
+
+        /// <summary>
+        /// Streaming DownloadHandler that enforces a strict byte cap while receiving chunks
+        /// so oversized server responses are aborted mid-transfer before exhausting headset RAM.
+        /// </summary>
+        sealed class BoundedDownloadHandler : DownloadHandlerScript
+        {
+            const int ChunkBufferSize = 16 * 1024;
+            readonly int maxBytes;
+            readonly MemoryStream buffer;
+            bool disposed;
+
+            public bool ExceededLimit { get; private set; }
+
+            public BoundedDownloadHandler(int maxBytes) : base(new byte[ChunkBufferSize])
+            {
+                this.maxBytes = Math.Max(1, maxBytes);
+                buffer = new MemoryStream(Math.Min(this.maxBytes, 64 * 1024));
+            }
+
+            protected override void ReceiveContentLengthHeader(ulong contentLength)
+            {
+                if (contentLength > (ulong)maxBytes)
+                    ExceededLimit = true;
+            }
+
+            protected override bool ReceiveData(byte[] data, int dataLength)
+            {
+                if (disposed || ExceededLimit) return false;
+                if (data == null || dataLength <= 0) return true;
+                if (buffer.Length + dataLength > maxBytes)
+                {
+                    ExceededLimit = true;
+                    buffer.SetLength(0);
+                    return false;
+                }
+                buffer.Write(data, 0, dataLength);
+                return true;
+            }
+
+            public byte[] ToArray() => disposed || ExceededLimit ? Array.Empty<byte>() : buffer.ToArray();
+
+            public string GetUtf8Text()
+            {
+                if (disposed || ExceededLimit || buffer.Length == 0) return "";
+                byte[] bytes = buffer.ToArray();
+                return Encoding.UTF8.GetString(bytes);
+            }
+
+            public void ReleaseBuffer()
+            {
+                if (disposed) return;
+                disposed = true;
+                buffer.Dispose();
+            }
+        }
+
+        internal int AuthVersion => store != null ? store.AuthVersion : 0;
+
+        internal string GetServerCacheScope(EmbyServerEntry server)
+        {
+            if (server == null) return "";
+            string raw = (server.BaseUrl ?? "") + "|" + (server.UserId ?? "") + "|" + (server.Secret ?? "");
+            string hash;
+            using (var sha = SHA256.Create())
+            {
+                byte[] digest = sha.ComputeHash(Encoding.UTF8.GetBytes(raw));
+                var sb = new StringBuilder(16);
+                for (int i = 0; i < 8; i++)
+                    sb.Append(digest[i].ToString("x2", CultureInfo.InvariantCulture));
+                hash = sb.ToString();
+            }
+            return $"{server.Id}|v{AuthVersion}|{hash}";
+        }
+
+        internal bool TryResolveServerAndItem(string mediaKey, out EmbyServerEntry server, out string itemId)
+        {
+            server = null;
+            itemId = "";
+            if (!EmbyChapterRules.TryParseEmbyMediaKey(mediaKey, out string serverId, out itemId))
+                return false;
+            server = store.FindById(serverId);
+            return server != null && !string.IsNullOrEmpty(server.Secret) && !string.IsNullOrEmpty(itemId);
+        }
+
+        internal IEnumerator FetchItemChaptersAndTrickplayJson(
+            EmbyServerEntry server,
+            string itemId,
+            Action<string, long, string> done)
+        {
+            const int MaxMetadataJsonBytes = 2 * 1024 * 1024;
+            if (server == null || string.IsNullOrEmpty(server.Secret) || string.IsNullOrEmpty(server.UserId) || string.IsNullOrEmpty(itemId))
+            {
+                done?.Invoke("", 0, "无效的 Emby 服务器或条目");
+                yield break;
+            }
+            string uid = Uri.EscapeDataString(server.UserId);
+            string url = EmbyRules.BuildEndpointUrl(
+                server.BaseUrl,
+                $"/Users/{uid}/Items/{Uri.EscapeDataString(itemId)}?Fields=Chapters,Trickplay,MediaSources");
+            if (string.IsNullOrEmpty(url))
+            {
+                done?.Invoke("", 0, "地址无效");
+                yield break;
+            }
+            var handler = new BoundedDownloadHandler(MaxMetadataJsonBytes);
+            using var req = new UnityWebRequest(url, UnityWebRequest.kHttpVerbGET);
+            req.downloadHandler = handler;
+            req.timeout = HttpTimeoutSeconds;
+            req.redirectLimit = 0;
+            req.SetRequestHeader("Accept", "application/json");
+            req.SetRequestHeader("Authorization", AuthHeader(server.Secret));
+            req.SetRequestHeader("X-Emby-Token", server.Secret);
+            try
+            {
+                yield return req.SendWebRequest();
+                long code = req.responseCode;
+                if (handler.ExceededLimit)
+                {
+                    done?.Invoke("", code, "响应超过大小上限");
+                    yield break;
+                }
+                if (req.result == UnityWebRequest.Result.ConnectionError || req.result == UnityWebRequest.Result.DataProcessingError)
+                {
+                    done?.Invoke("", code, "无法连接到 Emby 服务器");
+                    yield break;
+                }
+                if (code >= 300 && code < 400)
+                {
+                    done?.Invoke("", code, "服务器返回重定向");
+                    yield break;
+                }
+                if (code < 200 || code >= 300)
+                {
+                    done?.Invoke("", code, $"HTTP {code}");
+                    yield break;
+                }
+                done?.Invoke(handler.GetUtf8Text(), code, "");
+            }
+            finally
+            {
+                handler.ReleaseBuffer();
+            }
+        }
+
+        internal IEnumerator FetchAuthorizedBytes(
+            EmbyServerEntry server,
+            string url,
+            int timeoutSec,
+            int maxBytes,
+            Action<byte[], long, string> done)
+        {
+            if (server == null || string.IsNullOrEmpty(server.Secret) || string.IsNullOrEmpty(url))
+            {
+                done?.Invoke(null, 0, "地址或凭据无效");
+                yield break;
+            }
+            int effectiveMax = maxBytes > 0 ? maxBytes : 12 * 1024 * 1024;
+            var handler = new BoundedDownloadHandler(effectiveMax);
+            using var req = new UnityWebRequest(url, UnityWebRequest.kHttpVerbGET);
+            req.downloadHandler = handler;
+            req.timeout = Math.Max(2, timeoutSec);
+            req.redirectLimit = 0;
+            req.SetRequestHeader("Authorization", AuthHeader(server.Secret));
+            req.SetRequestHeader("X-Emby-Token", server.Secret);
+            try
+            {
+                yield return req.SendWebRequest();
+                long code = req.responseCode;
+                if (handler.ExceededLimit)
+                {
+                    done?.Invoke(null, code, "响应超过大小上限");
+                    yield break;
+                }
+                if (req.result != UnityWebRequest.Result.Success || code < 200 || code >= 300)
+                {
+                    done?.Invoke(null, code, code > 0 ? $"HTTP {code}" : "网络请求失败");
+                    yield break;
+                }
+                byte[] data = handler.ToArray();
+                if (data == null || data.Length == 0)
+                {
+                    done?.Invoke(null, code, "响应为空");
+                    yield break;
+                }
+                done?.Invoke(data, code, "");
+            }
+            finally
+            {
+                handler.ReleaseBuffer();
+            }
+        }
+
+        internal IEnumerator FetchAuthorizedTexture(
+            EmbyServerEntry server,
+            string url,
+            int timeoutSec,
+            Action<Texture2D, long, string> done,
+            int maxDownloadBytes = 4 * 1024 * 1024,
+            int maxDimension = EmbyChapterRules.MaxDecodedTextureDimension,
+            long maxPixels = EmbyChapterRules.MaxDecodedTexturePixels,
+            long maxEstimatedBytes = 24L * 1024L * 1024L)
+        {
+            if (server == null || string.IsNullOrEmpty(server.Secret) || string.IsNullOrEmpty(url))
+            {
+                done?.Invoke(null, 0, "地址或凭据无效");
+                yield break;
+            }
+            int capBytes = Math.Max(64 * 1024, maxDownloadBytes);
+            int capDim = Math.Max(64, maxDimension);
+            long capPixels = Math.Max(65_536L, maxPixels);
+            long capEstBytes = Math.Max(256 * 1024L, maxEstimatedBytes);
+
+            byte[] data = null;
+            long code = 0;
+            string err = "";
+            yield return FetchAuthorizedBytes(server, url, timeoutSec, capBytes, (bytes, c, e) =>
+            {
+                data = bytes;
+                code = c;
+                err = e;
+            });
+
+            if (!string.IsNullOrEmpty(err) || data == null || data.Length == 0)
+            {
+                done?.Invoke(null, code, string.IsNullOrEmpty(err) ? "纹理加载失败" : err);
+                yield break;
+            }
+
+            // Pre-decode header dimension guard: reject decompression bombs BEFORE Texture2D allocation or LoadImage.
+            if (!EmbyChapterRules.ValidateImageBytesForDecode(
+                data, 0, data.Length, capDim, capPixels, capEstBytes, out _, out _))
+            {
+                done?.Invoke(null, code, "图片尺寸超过上限或格式不受支持");
+                yield break;
+            }
+
+            var tex = new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: false);
+            bool loaded = false;
+            try
+            {
+                loaded = ImageConversion.LoadImage(tex, data, markNonReadable: true);
+            }
+            catch (Exception)
+            {
+                loaded = false;
+            }
+            if (!loaded)
+            {
+                UnityEngine.Object.Destroy(tex);
+                done?.Invoke(null, code, "纹理解码失败");
+                yield break;
+            }
+
+            // Second-line post-decode dimension and pixel guard.
+            long actualPixels = (long)tex.width * tex.height;
+            if (tex.width <= 0 || tex.height <= 0 ||
+                tex.width > capDim || tex.height > capDim ||
+                actualPixels > capPixels || actualPixels * 4L > capEstBytes)
+            {
+                UnityEngine.Object.Destroy(tex);
+                done?.Invoke(null, code, "图片分辨率超过上限");
+                yield break;
+            }
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+            done?.Invoke(tex, code, "");
         }
 
         string AuthHeader(string token = "") =>

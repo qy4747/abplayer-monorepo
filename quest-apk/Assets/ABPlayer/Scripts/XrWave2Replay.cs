@@ -53,12 +53,12 @@ namespace ABPlayer
                 button.onClick.Invoke();
             }
             void MainButton() => Press(home.Presentation.PlayControls, "转 3D");
-            void UpgradePcButton() => Press(home.Presentation.PlayControls, "升级 PC 3D");
             IEnumerator Format(string label)
             {
                 if (!popup.IsOpen) Press(home.Presentation.PlayControls, "格式");
                 yield return Frames(4);
                 Require(popup.IsOpen, "Closed spatial format popup");
+                Press(popup.Front, "立体与 3D");
                 Press(popup.Front, label);
                 if (popup.IsOpen) popup.Close();
             }
@@ -97,7 +97,7 @@ namespace ABPlayer
                 manager.Pause();
                 MainButton();
                 yield return Until("seek-device", Device, 16);
-                UpgradePcButton();
+                yield return Format("PC 3D 转换");
                 yield return Until("seek-pc", Pc, 30);
                 var slider = top.videoProgressController;
                 string track = player.CurrentTrackId;
@@ -301,7 +301,7 @@ namespace ABPlayer
                 yield return Preview("avm-scrub-18", false);
                 Require(manager.SwitchPart(1), "Cannot return to AVM segment");
                 yield return Until("part-two-return-device", () => manager.CurrentFileId == 17 && Device(), 24);
-                UpgradePcButton();
+                yield return Format("PC 3D 转换");
                 yield return Until("part-two-return", () => manager.CurrentFileId == 17 && Pc(), 24);
                 Check("3D-14-local/13", repo.FindJob(partTwo.Id).Retained);
                 yield return StartClip(new CatalogMedia { Source = "bilibili", Uri = "https://www.bilibili.com/video/BV1p1a1n0001", Title = "Parts" });
@@ -333,7 +333,7 @@ namespace ABPlayer
             yield return StartClip(queued);
             MainButton();
             yield return Until("device-before-pc", Device);
-            UpgradePcButton();
+            yield return Format("PC 3D 转换");
             yield return Until("submitted", () => repo.Find(queued)?.Active == true);
             yield return Until("device-during-conversion", Device);
             Check("3D-02", Enabled() && Device());
@@ -368,7 +368,7 @@ namespace ABPlayer
                 yield return StartClip(queued);
                 MainButton();
                 yield return Until("concurrent", Device, 15);
-                UpgradePcButton();
+                yield return Format("PC 3D 转换");
                 yield return Until("conversion-monitored", () => manager.IsConverting);
                 Check("3D-04", manager.IsConverting);
                 yield return ChangeFault(origin, "finish-queued");
@@ -389,7 +389,7 @@ namespace ABPlayer
                 Check("3D-23-cache", Mono() && !Enabled());
                 MainButton();
                 yield return Until("manual-device-before-cache", Device, 15);
-                UpgradePcButton();
+                yield return Format("PC 3D 转换");
                 yield return Until("manual-cache", Pc, 20);
                 MainButton();
                 yield return Until("cache-off", Mono, 20);

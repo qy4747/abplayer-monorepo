@@ -433,6 +433,7 @@ namespace ABPlayer
             if (eventData == null || eventData.button != PointerEventData.InputButton.Left) return;
             bool hadPress = pointerDownActive;
             pointerDownActive = false;
+            if (Interaction.CommonData.IsRestingPointer(eventData.pointerId)) return;
             if (!UseManagedSystemKeyboard || !hadPress || eventData.dragging || !CanInteract()) return;
             ActivateFieldOnly();
             ScheduleManagedOpen(forceReopen: true);

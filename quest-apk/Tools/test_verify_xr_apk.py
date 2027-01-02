@@ -126,12 +126,70 @@ def cases(apk):
         "detached-method-name-present": ({metadata: detach_method}, "missing managed player methods: ['PrepareSecondaryTrack']"),
     }
     with ZipFile(apk) as archive:
-        provider = next(name for name in archive.namelist() if name.endswith(".dex")
-                        and b"Lcom/abplayer/xr/ExternalProviderBridge;" in archive.read(name))
+        dex_class_map = {
+            name: set(verifier.dex_classes(archive.read(name)))
+            for name in archive.namelist()
+            if name.endswith(".dex")
+        }
+        provider = next(name for name, cls in dex_class_map.items()
+                        if "com.abplayer.xr.ExternalProviderBridge" in cls)
+        ffmpeg_renderer_dex = next((name for name, cls in dex_class_map.items()
+                                    if "androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer" in cls), None)
+        ffmpeg_decoder_dex = next((name for name, cls in dex_class_map.items()
+                                   if "androidx.media3.decoder.ffmpeg.FfmpegAudioDecoder" in cls), None)
+        ffmpeg_library_dex = next((name for name, cls in dex_class_map.items()
+                                   if "androidx.media3.decoder.ffmpeg.FfmpegLibrary" in cls), None)
+        smb_ds_dex = next((name for name, cls in dex_class_map.items()
+                           if "com.abplayer.xr.SmbDataSource" in cls), None)
+        asr_dex = next((name for name, cls in dex_class_map.items()
+                        if "com.abplayer.xr.NativeAsrPipeline" in cls), None)
+        rvm_dex = next((name for name, cls in dex_class_map.items()
+                        if "com.abplayer.xr.NativeRvmPipeline" in cls), None)
+        player_dex = next((name for name, cls in dex_class_map.items()
+                           if "com.abplayer.xr.PlayerAPI" in cls), None)
     result["missing-provider-bridge"] = (
         {provider: lambda data: hide(data, "Lcom/abplayer/xr/ExternalProviderBridge;")}, "missing DEX class definitions")
     result["missing-provider-discovery"] = (
         {provider: lambda data: hide(data, "discoverProvidersJson")}, "missing media provider methods")
+    if smb_ds_dex:
+        result["missing-smb-datasource"] = (
+            {smb_ds_dex: lambda data: hide(data, "Lcom/abplayer/xr/SmbDataSource;")}, "missing DEX class definitions")
+    if asr_dex:
+        result["missing-asr-pipeline"] = (
+            {asr_dex: lambda data: hide(data, "Lcom/abplayer/xr/NativeAsrPipeline;")}, "missing DEX class definitions")
+        result["missing-asr-start-method"] = (
+            {asr_dex: lambda data: hide(data, "startSessionScoped")}, "missing ASR DEX method definitions")
+    if rvm_dex:
+        result["missing-rvm-pipeline"] = (
+            {rvm_dex: lambda data: hide(data, "Lcom/abplayer/xr/NativeRvmPipeline;")}, "missing DEX class definitions")
+    if player_dex:
+        for method in ("SetRvmMattingConfig", "QueryTrackSwitchState", "IsActiveVideoDv5"):
+            result["missing-player-" + method] = (
+                {player_dex: lambda data, name=method: hide(data, name)}, "missing PlayerAPI DEX method definitions")
+    result["truncated-rvm-lib"] = (
+        {verifier.ABI + "libabplayer_rvm.so": lambda data: data[:-1]}, "truncated ELF")
+    result["corrupted-rvm-model"] = (
+        {"assets/Rvm/rvm_mobilenetv3_fp16.tflite": lambda data: data[:4] + b"BAD!" + data[8:]}, "invalid TFLite model header or size")
+    result["tampered-rvm-model"] = (
+        {"assets/Rvm/rvm_mobilenetv3_fp16.tflite": lambda data: b"BAD!" + data[4:]}, "differs from StreamingAssets/Rvm")
+    result["missing-rvm-shader-uniforms"] = (
+        {verifier.SHADER: lambda data: hide(data, "uRvmMaskTex")}, "incomplete flat video shader")
+    result["truncated-asr-lib"] = (
+        {verifier.ABI + "libabplayer_asr.so": lambda data: data[:-1]}, "truncated ELF")
+    result["truncated-ffmpeg-lib"] = (
+        {verifier.ABI + verifier.FFMPEG_LIB: lambda data: data[:-1]}, "truncated ELF")
+    if ffmpeg_renderer_dex:
+        result["missing-ffmpeg-renderer"] = (
+            {ffmpeg_renderer_dex: lambda data: hide(data, "Landroidx/media3/decoder/ffmpeg/FfmpegAudioRenderer;")},
+            "missing DEX class definitions")
+    if ffmpeg_decoder_dex:
+        result["missing-ffmpeg-grow-output"] = (
+            {ffmpeg_decoder_dex: lambda data: hide(data, "growOutputBuffer")},
+            "missing FFmpeg DEX method definitions")
+    if ffmpeg_library_dex:
+        result["missing-ffmpeg-supports-format"] = (
+            {ffmpeg_library_dex: lambda data: hide(data, "supportsFormat")},
+            "missing FFmpeg DEX method definitions")
     for change, reason in (
         ("empty-both", "sourceCanvases: expected 10 references, got 0"),
         ("empty-canvases", "sourceCanvases: expected 10 references, got 0"),

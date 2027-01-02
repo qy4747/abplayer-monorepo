@@ -16,6 +16,38 @@ namespace ABPlayer
         static TMP_FontAsset loungeFallback;
         static List<TMP_FontAsset> authoredFallbacks;
 
+        static TMP_FontAsset catalogExtension;
+
+        // TMP otherwise rasterizes one missing glyph at a time inside the first canvas draw.
+        internal static void PrepareCatalogGlyphs(List<CatalogMedia> items, int first, int end, int keepStart, int keepEnd)
+        {
+            if (!catalogExtension || authoredFallbacks == null || authoredFallbacks.Count != 1) return;
+            var baked = authoredFallbacks[0];
+            if (!baked) return;
+            System.Text.StringBuilder missing = null;
+            for (int i = first; i < end && i < items.Count; i++)
+            {
+                if (i >= keepStart && i < keepEnd) continue;
+                Collect(items[i].Title);
+                Collect(items[i].Author);
+            }
+            if (missing == null) return;
+            catalogExtension.TryAddCharacters(missing.ToString());
+
+            void Collect(string text)
+            {
+                if (string.IsNullOrEmpty(text)) return;
+                // Bound work on long titles. Normal TMP fallback still handles the rest of the text.
+                for (int j = 0; j < text.Length && j < 128; j++)
+                {
+                    if (missing?.Length >= 256) break;
+                    char c = text[j];
+                    if (c < '\u4e00' || c > '\u9fff' || baked.HasCharacter(c) || catalogExtension.HasCharacter(c)) continue;
+                    (missing ??= new System.Text.StringBuilder(128)).Append(c);
+                }
+            }
+        }
+
         // Keep the card's original Latin and 64pt CJK faces ahead of the extra baked glyphs.
         internal static TMP_FontAsset ForLoungeList(TMP_FontAsset original)
         {
@@ -71,8 +103,10 @@ namespace ABPlayer
             foreach (var face in new[] { primaryFace, config.source != primaryFace ? config.source : null })
             {
                 if (!face || runtime.Exists(f => f && f.sourceFontFile == face)) continue;
-                AddFace(TMP_FontAsset.CreateFontAsset(face, 64, 8,
-                    UnityEngine.TextCore.LowLevel.GlyphRenderMode.SDFAA, 1024, 1024, AtlasPopulationMode.Dynamic, true), face.name);
+                var extension = TMP_FontAsset.CreateFontAsset(face, 64, 8,
+                    UnityEngine.TextCore.LowLevel.GlyphRenderMode.SDFAA, 1024, 1024, AtlasPopulationMode.Dynamic, true);
+                AddFace(extension, face.name);
+                if (face == primaryFace) catalogExtension = extension;
             }
             if (Application.platform == RuntimePlatform.Android)
             {
@@ -123,12 +157,19 @@ namespace ABPlayer
             try
             {
                 Install();
+                var cards = new List<CatalogMedia> {
+                    new() { Title = "湖" }, new() { Title = "设置暴雪", Author = "石桥" }, new() { Title = "溪" }
+                };
+                PrepareCatalogGlyphs(cards, 0, 2, 0, 1);
+                if (!catalogExtension || !catalogExtension.HasCharacters("暴雪石桥") ||
+                    catalogExtension.HasCharacter('设') || catalogExtension.HasCharacter('湖') || catalogExtension.HasCharacter('溪'))
+                    throw new System.InvalidOperationException("The catalog must batch only missing title and author glyphs entering the grid");
                 root.GetComponent<Canvas>().renderMode = RenderMode.WorldSpace;
                 var label = Instantiate(CatalogAppearance.Active.cardTemplate.Title, root.transform, false);
                 CatalogCard.ConfigureLabel(label);
                 label.overflowMode = TextOverflowModes.Overflow;
                 label.gameObject.SetActive(true);
-                const string sample = "A暴雪粉丝融宗爽帅鸣潮宵";
+                const string sample = "A暴雪粉丝融宗爽帅鸣潮宵上章下章教育";
                 label.canvasRenderer.cull = true;
                 label.text = sample;
                 label.ForceMeshUpdate();
@@ -162,6 +203,7 @@ namespace ABPlayer
 
         static void Restore()
         {
+            catalogExtension = null;
             Application.quitting -= Restore;
             if (authoredFallbacks != null)
             {

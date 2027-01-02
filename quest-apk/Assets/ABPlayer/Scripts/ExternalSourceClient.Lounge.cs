@@ -178,6 +178,11 @@ namespace ABPlayer
             bool localProgressOnly;
             public string Key => endpoint.Id + "/" + mode.Id;
             public string Title => mode.DisplayName;
+            internal string EndpointId => endpoint?.Id ?? "";
+            internal string EndpointName => endpoint?.Name ?? "";
+            internal string EndpointOrigin => endpoint?.Origin ?? "";
+            internal string EndpointMediaOrigin => endpoint?.MediaOrigin ?? "";
+            internal string ModeId => mode?.Id ?? "";
             internal bool CanSearch => mode.HasCapability("search");
             internal bool CanLogin => endpoint.HasAuthUi;
             internal bool Login() => client.store.LaunchLocalAuth(endpoint, mode.Id);
@@ -250,11 +255,31 @@ namespace ABPlayer
                 yield return client.FetchDetail(mode.Id, item.Id, item.Extra, (d, e) => { detail = d; error = e; });
                 if (detail == null) { done(null, error); yield break; }
                 bool comic = item.Kind == LoungeKind.Comic;
+                string resolvedWorkId = !string.IsNullOrWhiteSpace(detail.ItemId) ? detail.ItemId : (item.Id ?? "");
+                string resolvedTitle = !string.IsNullOrWhiteSpace(detail.Title) ? detail.Title : item.Label;
+                string resolvedAuthor = !string.IsNullOrWhiteSpace(detail.Author) ? detail.Author : (item.Artist ?? "");
+                string resolvedCover = !string.IsNullOrWhiteSpace(detail.Cover) ? detail.Cover : (item.Cover?.Url ?? "");
+                string resolvedExtra = !string.IsNullOrWhiteSpace(detail.ExtraJson) ? detail.ExtraJson : (item.Extra ?? "");
                 var result = new LoungeDetail
                 {
                     Title = detail.Title, Description = detail.Description, ResumeRoute = detail.ResumeRouteId,
-                    ResumeChapter = detail.ResumeEpisodeIndex, ResumePage = detail.ResumePageIndex
+                    ResumeChapter = detail.ResumeEpisodeIndex, ResumePage = detail.ResumePageIndex,
+                    ItemId = resolvedWorkId, Author = resolvedAuthor, CoverUrl = resolvedCover, ExtraJson = resolvedExtra
                 };
+                ComicFavoriteEntry workFavorite = comic
+                    ? ComicFavoriteRules.CreateOnlineEntry(
+                        EndpointId,
+                        EndpointName,
+                        EndpointOrigin,
+                        EndpointMediaOrigin,
+                        ModeId,
+                        !string.IsNullOrWhiteSpace(item.SourceLabel) ? item.SourceLabel : Title,
+                        resolvedWorkId,
+                        resolvedTitle,
+                        resolvedAuthor,
+                        resolvedCover,
+                        resolvedExtra)
+                    : null;
                 foreach (var route in detail.Routes)
                 {
                     var items = new List<LoungeItem>();
@@ -265,12 +290,13 @@ namespace ABPlayer
                         items.Add(new LoungeItem
                         {
                             Source = this, Kind = comic ? LoungeKind.Chapter : LoungeKind.Track,
-                            Id = comic ? detail.ItemId : item.Id, Route = route.Id, Episode = episode.Id, Index = episode.Index,
+                            Id = comic ? resolvedWorkId : item.Id, Route = route.Id, Episode = episode.Id, Index = episode.Index,
                             Title = episode.Title, Artist = (string)extra?["artist"] ?? detail.Author,
                             Album = (string)extra?["album"] ?? item.Title, Entitlement = (string)extra?["entitlement"],
                             Seconds = episode.DurationSec, Cover = Media((string)extra?["cover"] ?? detail.Cover) ?? item.Cover,
                             Extra = episode.ExtraJson, ReadingMode = detail.ReadingMode, Direction = detail.ReadingDirection,
-                            CardExtra = detail.ExtraJson ?? item.Extra
+                            CardExtra = detail.ExtraJson ?? item.Extra, SourceLabel = item.SourceLabel,
+                            FavoriteTemplate = workFavorite
                         });
                     }
                     if (items.Count > 0) result.Routes.Add((route.Id, route.Name, items));

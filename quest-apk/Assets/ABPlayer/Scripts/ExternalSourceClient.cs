@@ -126,6 +126,8 @@ namespace ABPlayer
         public int TotalEpisodes;
         public string AuthorId = "";
         public string MediaKind, Album, Entitlement, Artist;
+        internal long DouyinLikes = -1;
+        internal bool HasPhotos;
     }
 
     internal sealed class ExternalAuthorProfile
@@ -196,6 +198,7 @@ namespace ABPlayer
             itemMeta.Clear();
             itemMetaOrder.Clear();
             playRequestSeq++;
+            douyinVersion++;
             cachedStoreVersion = store.StateVersion;
         }
 
@@ -297,7 +300,7 @@ namespace ABPlayer
             done?.Invoke(true, "");
         }
 
-        IEnumerator SendJson(string method, string pathAndQuery, string jsonBody, int timeoutSec, Action<JObject, long, string> done)
+        IEnumerator SendJson(string method, string pathAndQuery, string jsonBody, int timeoutSec, Action<JObject, long, string> done, Func<bool> isCancelled = null)
         {
             SyncVersion();
             var selected = store.ActiveEndpoint;
@@ -305,16 +308,27 @@ namespace ABPlayer
             bool playing = string.Equals(method, UnityWebRequest.kHttpVerbPOST, StringComparison.OrdinalIgnoreCase) &&
                            pathAndQuery == "/api/v1/play";
             int playRequest = playing ? ++playRequestSeq : 0;
+            bool Cancelled() => isCancelled != null && isCancelled();
             bool Superseded(ExternalSourceEndpoint current)
             {
                 bool endpointChanged = current != store.ActiveEndpoint || store.StateVersion != version;
                 bool trackEndpoint = playing || current?.Kind == ExternalEndpointKind.LocalBoundService;
-                return ExternalSourceRules.IsRequestSuperseded(trackEndpoint && endpointChanged, playing, playRequest, playRequestSeq);
+                return ExternalSourceRules.IsRequestSuperseded(trackEndpoint && endpointChanged, playing, playRequest, playRequestSeq, Cancelled());
+            }
+            if (Cancelled())
+            {
+                done?.Invoke(null, 0, "外部源请求已更新");
+                yield break;
             }
 
             ExternalSourceEndpoint ep = null;
             string readyErr = "";
             yield return EnsureReady((e, err) => { ep = e; readyErr = err; });
+            if (Cancelled())
+            {
+                done?.Invoke(null, 0, "外部源请求已更新");
+                yield break;
+            }
             if (ep == null)
             {
                 done?.Invoke(null, 0, readyErr);
@@ -351,7 +365,24 @@ namespace ABPlayer
                 req.redirectLimit = 0;
                 if (store.TryGetAuthHeader(ep, url, out var hName, out var hVal))
                     req.SetRequestHeader(hName, hVal);
-                yield return req.SendWebRequest();
+                if (isCancelled == null)
+                {
+                    yield return req.SendWebRequest();
+                }
+                else
+                {
+                    var op = req.SendWebRequest();
+                    while (!op.isDone)
+                    {
+                        if (Cancelled())
+                        {
+                            req.Abort();
+                            done?.Invoke(null, 0, "外部源请求已更新");
+                            yield break;
+                        }
+                        yield return null;
+                    }
+                }
 
                 if (lounge && ep != store.ActiveEndpoint)
                 {
@@ -534,7 +565,7 @@ namespace ABPlayer
             done?.Invoke(new List<ExternalModeInfo>(list), "");
         }
 
-        public IEnumerator FetchChannels(string modeId, bool forceRefresh, Action<List<ExternalChannelTab>, string> done)
+        public IEnumerator FetchChannels(string modeId, bool forceRefresh, Action<List<ExternalChannelTab>, string> done, Func<bool> isCancelled = null)
         {
             SyncVersion();
             if (string.IsNullOrEmpty(modeId))
@@ -550,7 +581,9 @@ namespace ABPlayer
             JObject json = null;
             string err = "";
             string path = $"/api/v1/modes/{Uri.EscapeDataString(modeId)}/channels";
-            yield return SendJson(UnityWebRequest.kHttpVerbGET, path, null, 10, (j, _, e) => { json = j; err = e; });
+            yield return SendJson(UnityWebRequest.kHttpVerbGET, path, null, 10, (j, _, e) => { json = j; err = e; }, isCancelled);
+            if (isCancelled != null && isCancelled())
+                yield break;
             if (!string.IsNullOrEmpty(err))
             {
                 done?.Invoke(new List<ExternalChannelTab>(), err);
@@ -631,14 +664,16 @@ namespace ABPlayer
 
         public IEnumerator FetchFeed(string modeId, string channelId, string cursor,
             IReadOnlyDictionary<string, string> selections, Action<CatalogPage, List<ExternalFilterGroup>> done,
-            Action<ExternalAuthorProfile> onAuthor = null)
+            Action<ExternalAuthorProfile> onAuthor = null, Func<bool> isCancelled = null)
         {
             SyncVersion();
             string path = ExternalSourceRules.FeedPath(modeId, channelId, cursor, selections);
             int version = store.StateVersion;
             JObject json = null;
             string err = "";
-            yield return SendJson(UnityWebRequest.kHttpVerbGET, path, null, WebSignedRequestTimeoutSec, (j, _, e) => { json = j; err = e; });
+            yield return SendJson(UnityWebRequest.kHttpVerbGET, path, null, WebSignedRequestTimeoutSec, (j, _, e) => { json = j; err = e; }, isCancelled);
+            if (isCancelled != null && isCancelled())
+                yield break;
             if (version != store.StateVersion)
             {
                 if (lounge) done?.Invoke(new CatalogPage { Message = "媒体源已变更，请重新选择" }, null);
@@ -704,7 +739,7 @@ namespace ABPlayer
                 : null);
         }
 
-        public IEnumerator Search(string modeId, string query, string cursor, Action<CatalogPage> done)
+        public IEnumerator Search(string modeId, string query, string cursor, Action<CatalogPage> done, Func<bool> isCancelled = null)
         {
             SyncVersion();
             var sb = new StringBuilder("/api/v1/search?q=").Append(Uri.EscapeDataString(query ?? ""));
@@ -717,7 +752,9 @@ namespace ABPlayer
             JObject json = null;
             string err = "";
             // Core search bounds itself to 12s internally; keep 15s here rather than stretching all sources.
-            yield return SendJson(UnityWebRequest.kHttpVerbGET, sb.ToString(), null, 15, (j, _, e) => { json = j; err = e; });
+            yield return SendJson(UnityWebRequest.kHttpVerbGET, sb.ToString(), null, 15, (j, _, e) => { json = j; err = e; }, isCancelled);
+            if (isCancelled != null && isCancelled())
+                yield break;
             if (version != store.StateVersion)
             {
                 if (lounge) done?.Invoke(new CatalogPage { Message = "媒体源已变更，请重新选择" });
@@ -829,8 +866,32 @@ namespace ABPlayer
             done?.Invoke(detail, "");
         }
 
-        public IEnumerator ResolveOnlineSource(CatalogMedia media, int partPage, string preferredQuality, Action<PlaybackSourceDescriptor> done, bool forceRefresh = false)
+        internal void RememberQualities(PlaybackSourceDescriptor desc)
         {
+            qualityIds.Clear();
+            qualityMode = desc.ExternalModeId;
+            // Keep the same first entry as the quality picker when aliases coincide.
+            foreach (var quality in desc.Qualities)
+                qualityIds.TryAdd(MyVulkanSurfacePlugin.NormalizeQualityKey(quality.Key), quality.Key);
+        }
+
+        public IEnumerator ResolveOnlineSource(CatalogMedia media, int partPage, string preferredQuality, Action<PlaybackSourceDescriptor> done, bool forceRefresh = false, bool preparing = false)
+        {
+            if (media != null && !string.IsNullOrEmpty(media.ExternalEndpointId))
+            {
+                var targetEp = store.FindById(media.ExternalEndpointId);
+                if (targetEp == null && store.HasAnyEndpoint)
+                {
+                    string epTitle = string.IsNullOrEmpty(media.ExternalEndpointName) ? media.ExternalEndpointId : media.ExternalEndpointName;
+                    done?.Invoke(new PlaybackSourceDescriptor { Error = $"未找到该视频所属的第三方源插件「{epTitle}」" });
+                    yield break;
+                }
+                if (targetEp != null && store.ActiveEndpoint != targetEp)
+                {
+                    if (preparing) yield break;
+                    store.SelectEndpoint(targetEp.Id);
+                }
+            }
             SyncVersion();
             if (media == null || !ExternalSourceRules.TryParseItemUri(media.Uri, out var modeId, out var itemId, out var uriRouteId, out int uriEpIndex))
             {
@@ -844,7 +905,23 @@ namespace ABPlayer
             var episode = knownEps?.Find(e => e.Index == epIndex);
             // A route can have gaps. Never send another episode's ID or playback parameters.
             bool matchingMeta = meta != null && (meta.EpisodeIndex < 0 || meta.EpisodeIndex == epIndex);
-            string epId = !string.IsNullOrEmpty(episode?.Id) ? episode.Id : matchingMeta ? meta.EpisodeId : "";
+            string epId = !string.IsNullOrEmpty(episode?.Id)
+                ? episode.Id
+                : matchingMeta && !string.IsNullOrEmpty(meta.EpisodeId)
+                    ? meta.EpisodeId
+                    : (uriEpIndex == epIndex && !string.IsNullOrEmpty(media.ExternalEpisodeId) ? media.ExternalEpisodeId : "");
+
+            if ((uriEpIndex >= 0 || partPage > 0) && string.IsNullOrEmpty(epId) && knownEps == null)
+            {
+                string detailExtra = !string.IsNullOrEmpty(media.ExternalCardExtraJson)
+                    ? media.ExternalCardExtraJson
+                    : (media.ExternalExtraJson ?? "");
+                yield return FetchDetail(modeId, itemId, detailExtra, (_, _) => { });
+                cachedEpisodes.TryGetValue(EpisodeCacheKey(modeId, itemId, routeId), out knownEps);
+                episode = knownEps?.Find(e => e.Index == epIndex);
+                if (!string.IsNullOrEmpty(episode?.Id))
+                    epId = episode.Id;
+            }
 
             var body = new JObject
             {
@@ -856,7 +933,11 @@ namespace ABPlayer
             if (!string.IsNullOrEmpty(epId)) body["episodeId"] = epId;
             string qualityId = ExternalSourceRules.ProviderQualityId(preferredQuality, modeId == qualityMode ? qualityIds : null);
             if (qualityId.Length > 0) body["quality"] = qualityId;
-            string extraToSend = !string.IsNullOrEmpty(episode?.ExtraJson) ? episode.ExtraJson : matchingMeta ? meta.ExtraJson : "";
+            string extraToSend = !string.IsNullOrEmpty(episode?.ExtraJson)
+                ? episode.ExtraJson
+                : matchingMeta && !string.IsNullOrEmpty(meta.ExtraJson)
+                    ? meta.ExtraJson
+                    : (media.ExternalExtraJson ?? "");
             if (!string.IsNullOrEmpty(extraToSend))
             {
                 try { body["extra"] = JObject.Parse(extraToSend); }
@@ -940,8 +1021,6 @@ namespace ABPlayer
                 AttachEndpointAuth(ep, audioUrl, desc.AudioTrack.Headers);
             }
 
-            qualityIds.Clear();
-            qualityMode = modeId;
             if (json?["qualities"] is JArray quals)
             {
                 for (int i = 0; i < quals.Count; i++)
@@ -951,8 +1030,6 @@ namespace ABPlayer
                     string qLbl = (string)q["label"] ?? qId;
                     bool active = (bool?)q["active"] == true;
                     if (string.IsNullOrEmpty(qId)) continue;
-                    // Keep the same first entry as the quality picker when aliases coincide.
-                    qualityIds.TryAdd(MyVulkanSurfacePlugin.NormalizeQualityKey(qId), qId);
                     desc.Qualities.Add(new PlaybackQualityOption
                     {
                         Key = qId,
@@ -1015,7 +1092,9 @@ namespace ABPlayer
                 }
             }
 
-            // tvcore-1 automatically closes/replaces the previous non-live session when KeepLive is false.
+            if (!isLive && DouyinSession.Supports(ep, modeId))
+                desc.Douyin = DouyinSession.Read(json, itemId, desc.ExternalAuthorId, douyinVersion);
+            if (!preparing) RememberQualities(desc);
             done?.Invoke(desc);
         }
 
@@ -1139,6 +1218,8 @@ namespace ABPlayer
                 ModeId = mode,
                 ItemId = id,
                 ExtraJson = extraObj != null && extraObj.HasValues ? extraObj.ToString(Formatting.None) : "",
+                DouyinLikes = mode == "douyin" && extraObj?["likes"] != null ? DouyinSession.Count(extraObj["likes"]) : -1,
+                HasPhotos = DouyinSession.Count(extraObj?["photoCount"]) > 0,
                 Aspect = aspect,
                 Badge = badge,
                 Subtitle = subtitle,
@@ -1152,18 +1233,23 @@ namespace ABPlayer
                 Album = album.Length > 0 ? album : null,
                 Entitlement = entitlement.Length > 0 ? entitlement : null
             };
+            var activeEp = store.ActiveEndpoint;
             return new CatalogMedia
             {
                 Source = ExternalSourceRules.SourceId,
                 Uri = ExternalSourceRules.BuildItemUri(mode, id),
+                ExternalEndpointId = activeEp?.Id,
+                ExternalEndpointName = activeEp?.Name,
                 ExternalCoverAspect = ExternalSourceRules.CoverAspect(aspect, isVertical),
                 ExternalAuthorChannel = ExternalSourceRules.TryParseAuthorCardChannel(id, authorId),
                 ExternalAuthorId = authorId,
                 ExternalModeId = mode,
                 ExternalRawAuthor = author,
+                ExternalExtraJson = meta.ExtraJson,
+                ExternalTotalEpisodes = totalEps,
                 Title = title.Length > 0 ? title : id,
                 Author = displayAuthor,
-                Cover = ExternalSourceRules.ResolveMediaUrl(origin, lounge ? store.ActiveEndpoint?.MediaOrigin : null, coverRaw),
+                Cover = ExternalSourceRules.ResolveMediaUrl(origin, lounge ? activeEp?.MediaOrigin : null, coverRaw),
                 Avatar = ExternalSourceRules.ResolveUrl(origin, avatarRaw),
                 Duration = durationSec,
                 Native = false,

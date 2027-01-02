@@ -23,7 +23,7 @@ android device product:panther model:Pixel_7 device:panther
 unknown device product:panther device:panther
 quest-phone device model:Phone device:eureka
 other device product:eureka_sim
-old device model:PICO_4_Ultra
+old device model:PICO_Neo_3
 emu device model:Quest_3 device:ranchu
 emulator-5554 device model:PICO_Space_Pro
 emulator-5556 device model:Quest_3
@@ -171,6 +171,34 @@ func TestSwanRequiresBrand(t *testing.T) {
 	}
 }
 
+func TestPico4Selection(t *testing.T) {
+	for _, tc := range []struct{ line, want string }{
+		{"product:Phoenix_ovs model:A8110 device:PICOA8110", "PICO 4"},
+		{"product:sparrow model:A9210 device:sparrow", "PICO 4 Ultra"},
+		{"model:A9210 device:PICOA9210", "PICO 4 Ultra"},
+	} {
+		d := ParseDevices("usb device " + tc.line)[0]
+		if d.OnlineHeadset() {
+			t.Fatal("unconfirmed numeric headset model accepted", d)
+		}
+		d.Brand = "Pico"
+		if !d.OnlineHeadset() || d.OnlineQuest() || d.PicoModel() != tc.want || d.DisplayModel() != tc.want || !(Device{Model: tc.want}).IsPico() {
+			t.Fatal("headset or saved identity mismatch", d)
+		}
+	}
+	for _, d := range ParseDevices("usb device model:PICO_4\nother device model:PICO_4_Ultra") {
+		if !d.OnlineHeadset() || !d.IsPico() {
+			t.Fatal(d)
+		}
+	}
+	for _, d := range ParseDevices("bad device model:A9210 device:panther\nphone device model:A8110 device:other\n192.0.2.1:5555 device model:PICO_4\nemulator-5554 device model:PICO_4_Ultra") {
+		d.Brand = "Pico"
+		if d.OnlineHeadset() {
+			t.Fatal(d)
+		}
+	}
+}
+
 func apkFixture(t *testing.T, libs ...string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "renamed Quest.apk")
@@ -195,7 +223,7 @@ func TestHeadsetInstall(t *testing.T) {
 	}
 	for _, tc := range []struct{ mode, serial, path, want string }{
 		{"pico", "p", pico, ""}, {"quest", "q", quest, ""},
-		{"wrong-pico", "p", quest, "PICO Space Pro 专用"}, {"wrong-quest", "q", pico, "Quest 专用"},
+		{"wrong-pico", "p", quest, "PICO 专用"}, {"wrong-quest", "q", pico, "Quest 专用"},
 		{"unplug", "p", pico, "未连接"}, {"ambiguous", "", pico, "未连接"},
 		{"downgrade", "p", pico, "拒绝降级"}, {"conflict", "p", pico, "同签名"},
 	} {

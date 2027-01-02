@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.SurfaceTexture;
 import android.hardware.display.DisplayManager;
 import android.opengl.*;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -20,21 +21,58 @@ import static android.opengl.GLES20.*;
 /** One EGL owner for both compositor windows. Each decoder has its own OES texture. */
 final class VideoOutput {
     interface Events {
+        default void swapVideoSurface(Input input, Surface surface, boolean customSurface) {}
+        default void nudgeSurfaceRestore(Input input) {}
         void inputReady(Input input, Surface surface);
         void prepared(Input input);
         void presented(Input input, boolean pano, long mediaMs, boolean switched);
         void presentedUnityRgb(Input input, long mediaMs, boolean switched);
         void depthStateChanged(Input owner, String state, String backend, String profile, String detail);
         void flatStereoPackingReady(int epoch);
+        default void chromaKeyFailed(String reason, int epoch) {}
+        default void rvmStateChanged(int epoch, String state, int tier, float progress,
+                                     String backend, float inferMs, int audioDelayMs, String detail) {}
+        default void rvmShaderFailed(String reason, int epoch) {}
         void failed(Input input, String reason);
     }
     static final class Input {
+        static final int DS_STANDARD_MASK = 0x3F << 16;
+        static final int DS_TRANSFER_MASK = 0x1F << 22;
+
+        static final class FrameMeta {
+            final long releaseNs, mediaMs, ptsUs;
+            final int sourceTransfer, codecTransfer, colorSpace, codecColorStandard, seekGen;
+            final String sampleMimeType, codecs, decoderName;
+            FrameMeta(long releaseNs, long mediaMs, long ptsUs, int sourceTransfer, int codecTransfer,
+                      String sampleMimeType, String codecs, int colorSpace, int codecColorStandard, String decoderName,
+                      int seekGen) {
+                this.releaseNs = releaseNs;
+                this.mediaMs = mediaMs;
+                this.ptsUs = ptsUs;
+                this.sourceTransfer = sourceTransfer;
+                this.codecTransfer = codecTransfer;
+                this.sampleMimeType = sampleMimeType != null ? sampleMimeType : "";
+                this.codecs = codecs != null ? codecs : "";
+                this.colorSpace = colorSpace;
+                this.codecColorStandard = codecColorStandard;
+                this.decoderName = decoderName != null ? decoderName : "";
+                this.seekGen = seekGen;
+            }
+        }
+
         final String track, content, session;
         volatile long requestedMs;
         volatile int layout, width, height;
         volatile float pixelRatio = 1;
-        private final ArrayDeque<long[]> times = new ArrayDeque<>();
-        int texture, hdrTransfer;
+        private final ArrayDeque<FrameMeta> times = new ArrayDeque<>();
+        int texture;
+        volatile int hdrTransfer, dataSpace;
+        volatile int sourceTransfer = -1, codecTransfer = -1, colorSpace = -1, codecColorStandard = -1;
+        volatile String sampleMimeType = "", codecs = "", currentDecoderName = "pending", frameDecoderName = "pending";
+        volatile boolean dvProfile5;
+        volatile boolean dv5RestoreBlocked;
+        boolean dv5FailureReported;
+        volatile int dv5InputMode = 1;
         private SurfaceTexture decoder;
         private Surface surface;
         final float[] matrix = new float[16];
@@ -45,10 +83,16 @@ final class VideoOutput {
         private boolean ready;
         private boolean awaitingSeekFrame;
         private boolean playerBuffering;
+        volatile int seekGen;
+        private int rendererSeekGen;
+        private boolean staleSurfaceFrame;
         private long seekBaselineSeq = -1L;
         private long seekTargetMs = -1L;
         private long seekStartedNs = 0L;
         private long seekReadyNs = 0L;
+        long surfaceTextureSeq = 0L; // GL thread only: increments solely on real SurfaceTexture.updateTexImage()
+        long awaitingSurfaceTextureSeq = -1L; // GL thread only: >=0 while awaiting post-swap SurfaceTexture frame
+        long surfaceRestoreEpoch = 0L; // GL thread only: monotonic generation per surface restore
 
         Input(String track, String content, String session, long position, int layout) {
             this.track = track;
@@ -58,21 +102,79 @@ final class VideoOutput {
             this.layout = layout;
         }
         String tag(String value) { return track + '\u001f' + content + '\u001f' + session + '\u001f' + value; }
-        // Codec metadata may arrive ahead of the image. Keep transfer and PTS together.
+        // Codec metadata may arrive ahead of the image. Keep transfer, codec, color standard, decoder, and microsecond PTS together.
         synchronized void metadata(long releaseNs, long ptsUs, int transfer) {
+            metadata(releaseNs, ptsUs, transfer, -1, sampleMimeType, codecs, colorSpace, codecColorStandard, currentDecoderName);
+        }
+        synchronized void metadata(long releaseNs, long ptsUs, int sourceXfer, int codecXfer,
+                                   String mime, String codecStr, int cs, int codecStd, String decoderName) {
             if (times.size() == 32) times.removeFirst();
-            times.addLast(new long[] {releaseNs, ptsUs / 1000, transfer});
+            times.addLast(new FrameMeta(releaseNs, ptsUs / 1000L, ptsUs, sourceXfer, codecXfer,
+                mime, codecStr, cs, codecStd, decoderName, rendererSeekGen));
+        }
+
+        /** Returns -1 if static DV5 ICtCp->SDR restore must not run; otherwise 1 (undo BT.2020 NCL OES) or 2 (undo BT.709 OES). */
+        static int detectDv5InputMode(String mime, String codecStr, int cs, int ds, int codecStd, int codecXfer,
+                                      String decoder, int sourceXfer) {
+            // Require explicit Profile 5 codec string; never guess on generic/empty video/dolby-vision (could be P7/P8.1).
+            if (!DecodeCapabilities.isDolbyVisionProfile5Codec(codecStr)) return -1;
+            // Require confirmed non-DV decoder identity (never guess while "pending" or empty, and never double-convert hardware DV decoders).
+            if (decoder == null || decoder.trim().isEmpty() || "pending".equalsIgnoreCase(decoder.trim())) return -1;
+            if (DecodeCapabilities.isHardwareDvDecoder(decoder)) return -1;
+            int dsStandard = ds & DS_STANDARD_MASK;
+            int dsTransfer = ds & DS_TRANSFER_MASK;
+            int stdBt709 = 1 << 16;
+            int stdBt2020 = 6 << 16;
+            int xferLinear = 1 << 22;
+            int xferSrgb = 2 << 22;
+            int xferSmpte170M = 3 << 22;
+            int xferSt2084 = 7 << 22;
+            int xferHlg = 8 << 22;
+            // Reject SDR, HLG, or Linear buffers/codec transfers so mapped outputs or HLG are never overwritten as PQ ICtCp.
+            if (codecXfer == android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                    || codecXfer == android.media.MediaFormat.COLOR_TRANSFER_HLG
+                    || codecXfer == android.media.MediaFormat.COLOR_TRANSFER_LINEAR
+                    || dsTransfer == xferSrgb
+                    || dsTransfer == xferSmpte170M
+                    || dsTransfer == xferHlg
+                    || dsTransfer == xferLinear) {
+                return -1;
+            }
+            // Require confirmed PQ transfer from the resolved buffer/codec/source transfer chain.
+            int effectiveTransfer = codecXfer > 0 ? codecXfer : sourceXfer;
+            if (dsTransfer != 0) {
+                effectiveTransfer = dsTransfer == xferSt2084
+                    ? android.media.MediaFormat.COLOR_TRANSFER_ST2084
+                    : (dsTransfer == xferHlg
+                        ? android.media.MediaFormat.COLOR_TRANSFER_HLG
+                        : android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+            }
+            if (effectiveTransfer != android.media.MediaFormat.COLOR_TRANSFER_ST2084) return -1;
+            // Require a known OES color standard. Only fall back to codecStd when DataSpace standard is UNSPECIFIED (0).
+            if (dsStandard != 0) {
+                if (dsStandard == stdBt709) return 2;
+                if (dsStandard == stdBt2020) return 1;
+                return -1;
+            }
+            if (codecStd == android.media.MediaFormat.COLOR_STANDARD_BT709) return 2;
+            if (codecStd == android.media.MediaFormat.COLOR_STANDARD_BT2020) return 1;
+            return -1;
         }
         synchronized void retargetRequestedMs(long positionMs) {
             requestedMs = Math.max(0L, positionMs);
             times.clear();
         }
-        synchronized void beginSeek(long targetMs) {
+        synchronized int beginSeek(long targetMs) {
+            seekGen++;
             awaitingSeekFrame = true;
             seekBaselineSeq = frameSeq;
             seekTargetMs = targetMs >= 0L ? targetMs : -1L;
             seekStartedNs = System.nanoTime();
             seekReadyNs = 0L;
+            return seekGen;
+        }
+        synchronized void onRendererSeek(int generation) {
+            rendererSeekGen = generation;
         }
         synchronized void markDiscontinuity() {
             long now = System.nanoTime();
@@ -123,6 +225,11 @@ final class VideoOutput {
             }
             return true;
         }
+        synchronized boolean consumeCurrentFrame(long mediaMs, long nowNs, int generation) {
+            if (generation != seekGen) return false;
+            onFrameConsumed(mediaMs, nowNs);
+            return true;
+        }
         synchronized void onFrameConsumed(long mediaMs, long nowNs) {
             frameMs = mediaMs;
             frameSeq++;
@@ -138,33 +245,66 @@ final class VideoOutput {
             seekReadyNs = 0L;
         }
         synchronized long takeTime(long timestamp) {
+            long[] res = takeTimeInternal(timestamp, 0, false);
+            return res != null ? (res[0] / 1000L) : -1L;
+        }
+        synchronized long[] takeTimePrecise(long timestamp, int imageDataSpace) {
+            return takeTimeInternal(timestamp, imageDataSpace, true);
+        }
+        private long[] takeTimeInternal(long timestamp, int overrideDataSpace, boolean useOverride) {
             // MediaCodec timestamps a timed surface release in nanoseconds. Some
             // codecs use media PTS for the immediate first (possibly paused) frame.
-            long[] nearest = null;
+            FrameMeta nearest = null;
             long error = Long.MAX_VALUE;
-            for (long[] t : times) {
-                long d = Math.min(Math.abs(timestamp-t[0]), Math.abs(timestamp-t[1]*1000000));
+            for (FrameMeta t : times) {
+                long ptsNs = t.ptsUs * 1000L;
+                long d = Math.min(Math.abs(timestamp - t.releaseNs), Math.abs(timestamp - ptsNs));
                 if (d < error) { nearest = t; error = d; }
             }
-            if (nearest == null || error > 50000000 && times.size() != 1) return -1;
+            if (nearest == null || error > 50_000_000L && times.size() != 1) return null;
             while (times.removeFirst() != nearest) { /* earlier codec frames were superseded */ }
+            if (!useOverride) staleSurfaceFrame = nearest.seekGen != seekGen;
+            if (nearest.seekGen != seekGen) return null;
             long now = System.nanoTime();
-            long relNs = nearest[0];
+            long relNs = nearest.releaseNs;
             frameReleaseNs = (relNs > 0L && Math.abs(now - relNs) <= 1_000_000_000L) ? relNs : now;
-            hdrTransfer = shaderTransfer((int) nearest[2]);
-            return nearest[1];
+            sourceTransfer = nearest.sourceTransfer;
+            codecTransfer = nearest.codecTransfer;
+            sampleMimeType = nearest.sampleMimeType;
+            codecs = nearest.codecs;
+            colorSpace = nearest.colorSpace;
+            codecColorStandard = nearest.codecColorStandard;
+            frameDecoderName = nearest.decoderName;
+            updateTransfer(overrideDataSpace, useOverride);
+            return new long[] { nearest.ptsUs, frameReleaseNs, hdrTransfer };
         }
-        private int shaderTransfer(int transfer) {
-            // A decoder that honoured the SDR request must bypass the shader conversion.
-            if (transfer == android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO) return 0;
+        private void updateTransfer(int overrideDataSpace, boolean useOverride) {
+            int transfer = codecTransfer > 0 ? codecTransfer : sourceTransfer;
             if (android.os.Build.VERSION.SDK_INT >= 33) {
-                int actual = android.hardware.DataSpace.getTransfer(decoder.getDataSpace());
-                if (actual != android.hardware.DataSpace.TRANSFER_UNSPECIFIED)
-                    return actual == android.hardware.DataSpace.TRANSFER_ST2084 ? 1 :
-                           actual == android.hardware.DataSpace.TRANSFER_HLG ? 2 : 0;
+                dataSpace = useOverride ? overrideDataSpace : (decoder != null ? decoder.getDataSpace() : 0);
+                int actual = android.hardware.DataSpace.getTransfer(dataSpace);
+                if (actual != android.hardware.DataSpace.TRANSFER_UNSPECIFIED) {
+                    transfer = actual == android.hardware.DataSpace.TRANSFER_ST2084 ?
+                            android.media.MediaFormat.COLOR_TRANSFER_ST2084 :
+                            actual == android.hardware.DataSpace.TRANSFER_HLG ?
+                            android.media.MediaFormat.COLOR_TRANSFER_HLG :
+                            android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO;
+                }
             }
-            return transfer == android.media.MediaFormat.COLOR_TRANSFER_ST2084 ? 1 :
-                   transfer == android.media.MediaFormat.COLOR_TRANSFER_HLG ? 2 : 0;
+            int detectedDv5 = detectDv5InputMode(
+                sampleMimeType, codecs, colorSpace, dataSpace, codecColorStandard, codecTransfer, frameDecoderName, sourceTransfer);
+            if (detectedDv5 >= 0) {
+                dvProfile5 = true;
+                dv5InputMode = detectedDv5;
+                hdrTransfer = 1;
+            } else {
+                dvProfile5 = false;
+                dv5RestoreBlocked = false;
+                dv5FailureReported = false;
+                // A decoder that honoured the SDR request must bypass the shader conversion.
+                hdrTransfer = transfer == android.media.MediaFormat.COLOR_TRANSFER_ST2084 ? 1 :
+                        transfer == android.media.MediaFormat.COLOR_TRANSFER_HLG ? 2 : 0;
+            }
         }
         float aspect() {
             return width * pixelRatio / Math.max(1, height) * (layout == 1 ? .5f : layout == 2 ? 2f : 1f);
@@ -187,15 +327,36 @@ final class VideoOutput {
     private HardwareFrames lighting;
     private NativeDepthPipeline depthPipeline;
     private NativeVideoEnhancePipeline enhancePipeline;
+    private VfiFrameRing vfiRing;
+    private Input vfiSwappedOwner;
+    private Surface vfiSwappedSurface;
+    private Input vfiBreakerOwner;
+    private int vfiBreakerW;
+    private int vfiBreakerH;
+    private boolean vfiVsyncScheduled;
+    private boolean vfiFallbackScheduled;
+    private long lastVfiVsyncNs;
+    private float vfiPlaybackSpeed = 1.0f;
+    private int appliedVfiAudioDelayMs = 0;
+    private VfiFrameRing.Slot activeVfiKeyframeSlot;
+    private int activeVfiSynthesizedTex;
+    private long activeVfiDisplayMediaMs = -1L;
+    private long lastVfiLightSeq = -1L;
+    private boolean vfiHasPresentedFrame = false;
+    private long lastRvmPresentedSlotSeq = -1L;
+    private int lastRvmPresentedMaskTex = 0;
+    private float lastRvmPresentedMix = -1f;
+    private float openXrRefreshHz = 0f;
     private static final String[] NAMES = {"uTexture","uAspectRatio","uCornerRNorm","uFeatherWidth","uCrop","uLayout",
         "uTexel","uTransform","uTransition","uOutput","uImmersive","uSliderValue","uPreviewMode","uPreviewHorizontalFov","uFlatten","uFxOriginOffset","uPanoDisparity","uPanoZoom","uRelightBlend",
         "uWarpMapTex","uCutGuardTex","uOnDevice3D","uDepthMix","uWarpScale","uWarpBias","uWarpTexSize",
         "uHeldFrame","uHeldY","uHeldUV","uSyncPulse","uSyncWave","uOutwardPad","uAlphaA","uAlphaB","uMonoHalf",
-        "uSrMode","uSrStrength","uSrLumaTex","uSaturation"};
+        "uSrMode","uSrStrength","uSrLumaTex","uSaturation","uPanoVerticalOffset","uChromaMode","uChromaParams","uEyeSwap"};
     private static final String FLAT_VERTEX_SHADER =
         "attribute vec2 aPosition; varying vec2 vTexCoord; void main(){gl_Position=vec4(aPosition,0.,1.); vTexCoord=vec2(aPosition.x,-aPosition.y)*0.5+0.5;}";
     private static final class FlatProgram {
-        final int id, position, blurLocation, hdrLocation;
+        final int id, position, blurLocation, hdrLocation, sharpenLocation, dv5InputModeLocation;
+        final int rvmMaskLocation, rvmParamsLocation, rvmMaskTexelLocation;
         final int[] uniform = new int[NAMES.length];
         FlatProgram(int id) {
             this.id = id;
@@ -203,14 +364,34 @@ final class VideoOutput {
             position = glGetAttribLocation(id, "aPosition");
             blurLocation = glGetUniformLocation(id, "uBlurStrength");
             hdrLocation = glGetUniformLocation(id, "uHdrTransfer");
+            sharpenLocation = glGetUniformLocation(id, "uPictureSharpen");
+            dv5InputModeLocation = glGetUniformLocation(id, "uDv5InputMode");
+            rvmMaskLocation = glGetUniformLocation(id, "uRvmMaskTex");
+            rvmParamsLocation = glGetUniformLocation(id, "uRvmParams");
+            rvmMaskTexelLocation = glGetUniformLocation(id, "uRvmMaskTexel");
         }
     }
-    private FlatProgram baseProgram, sgsrProgram;
-    private boolean sgsrProgramFailed;
+    private FlatProgram baseProgram, sgsrProgram, chromaProgram, rvmProgram, dv5Program, dv5ChromaProgram;
+    private boolean sgsrProgramFailed, chromaProgramFailed, rvmProgramFailed, dv5ProgramFailed, dv5ChromaProgramFailed;
+    private NativeRvmPipeline rvmPipeline;
+    private Input rvmOwner;
+    private int rvmConfigEpoch = 0;
+    private int rvmMaxAllowedTier = NativeRvmPipeline.TIER_BALANCED;
+    private long rvmBalancedMinIntervalMs = NativeRvmPipeline.QUEST_BALANCED_INTERVAL_MS;
+    private long rvmEcoMinIntervalMs = NativeRvmPipeline.QUEST_ECO_INTERVAL_MS;
+    private int rvmThermalModerateCapTier = NativeRvmPipeline.TIER_ECO;
+    private int rvmThermalSevereCapTier = NativeRvmPipeline.TIER_OFF;
+    private int rvmThermalExitLevel = 3;
+    private boolean rvmPumpScheduled;
+    private long rvmPumpDueNs;
+    private String cachedGlRenderer = "";
+    private final AtomicBoolean rvmWakeupPending = new AtomicBoolean(false);
+    private boolean lastDrawAborted;
     private int program;
     private String flatFragmentSource;
     private String hdrSource;
-    private Input active, candidate;
+    private volatile Input active;
+    private Input candidate;
     private Input depthOwner;
     private boolean panoMode, flatEnabled, unityRgbEnabled, unityRgbHighRes;
     private boolean flatMonoHalfAllowed, flatLastDrawnMonoHalf;
@@ -218,8 +399,16 @@ final class VideoOutput {
     private int unityRgbMaxW = 1280, unityRgbMaxH = 720;
     private int outputGeneration = 1;
     private int projection;
-    private float corner=.08f, feather=.084f, crop=.015f, panoDisparity=0f, panoZoom=1.0f, immersive, slider=.61146724f, relightBlend=0f, outwardPad=0f, blur, screenAspect;
+    private float corner=.08f, feather=.084f, crop=.015f, panoDisparity=0f, panoZoom=1.0f, panoVerticalOffset=0f, immersive, slider=.61146724f, relightBlend=0f, outwardPad=0f, blur, screenAspect;
     private float pictureSaturation = 1.0f;
+    private float pictureSharpen;
+    private static final int DRAW_SGSR = 1, DRAW_ANIME = 2, DRAW_RCAS = 4, DRAW_VFI = 8, DRAW_SHARPEN = 16;
+    private int drawSr;
+    volatile int renderedEnhancement = -1;
+    private int chromaMode = 0;
+    private float chromaTolerance = 0.26f, chromaSmoothness = 0.08f, chromaSpillSuppression = 0.65f;
+    private boolean stereoEyeSwap = false;
+    private boolean vfiSuppressedByNativeAlpha = false;
     private long transitionStart, transitionNs, requestedTransitionNs;
     private boolean unfolding;
     private float nativeEyeFlatten;
@@ -292,6 +481,52 @@ final class VideoOutput {
             gl.post(depthWakeupTask);
         }
     }
+    private final Runnable rvmPump = () -> {
+        rvmPumpScheduled = false;
+        rvmPumpDueNs = 0L;
+        tickRvmPipeline();
+    };
+    private final Runnable rvmWakeupTask = () -> {
+        rvmWakeupPending.set(false);
+        tickRvmPipeline();
+    };
+    private final Runnable rvmWakeupBridge = this::onRvmWakeupFromWorker;
+    private void onRvmWakeupFromWorker() {
+        if (rvmWakeupPending.compareAndSet(false, true)) {
+            gl.post(rvmWakeupTask);
+        }
+    }
+    private void resetRvmPresentTracking() {
+        lastRvmPresentedSlotSeq = -1L;
+        lastRvmPresentedMaskTex = 0;
+        lastRvmPresentedMix = -1f;
+    }
+
+    private static final String DEVICE = Build.DEVICE != null ? Build.DEVICE.toLowerCase(java.util.Locale.US) : "";
+    private static final String MODEL = Build.MODEL != null ? Build.MODEL.toLowerCase(java.util.Locale.US) : "";
+    static final boolean IS_QUEST_3_FAMILY = DEVICE.contains("eureka") || DEVICE.contains("panther") || MODEL.contains("quest 3");
+
+    private boolean isRvmSupportedHardware() {
+        String fp = Build.FINGERPRINT != null ? Build.FINGERPRINT.toLowerCase(java.util.Locale.US) : "";
+        String hw = Build.HARDWARE != null ? Build.HARDWARE.toLowerCase(java.util.Locale.US) : "";
+        String prod = Build.PRODUCT != null ? Build.PRODUCT.toLowerCase(java.util.Locale.US) : "";
+        if (fp.contains("generic") || fp.contains("emulator") || MODEL.contains("emulator")
+                || MODEL.contains("sdk_gphone") || hw.contains("goldfish") || hw.contains("ranchu")
+                || prod.contains("sdk_gphone") || prod.contains("emulator")) {
+            return false;
+        }
+        // Explicitly reject Quest 1 / Quest 2 / Quest Pro (XR2 Gen 1 / Adreno 650 class).
+        if (DEVICE.contains("hollywood") || DEVICE.contains("monterey") || DEVICE.contains("seacliff")
+                || MODEL.contains("quest 2") || MODEL.contains("quest pro")) {
+            return false;
+        }
+        // Allow Quest 3 (eureka), Quest 3S (panther), PICO Space Pro (b3110/swan), or Adreno 740+/8xx GPUs.
+        if (IS_QUEST_3_FAMILY || DEVICE.contains("b3110") || DEVICE.contains("swan") || MODEL.contains("space pro")) {
+            return true;
+        }
+        String glRend = cachedGlRenderer != null ? cachedGlRenderer.toLowerCase(java.util.Locale.US) : "";
+        return glRend.contains("adreno") && (glRend.contains("740") || glRend.contains("750") || glRend.contains("830") || glRend.contains("840"));
+    }
     private final Runnable presentHeld = () -> {
         heldPresentScheduled = false;
         onPresentHeld(System.nanoTime());
@@ -303,6 +538,14 @@ final class VideoOutput {
     private final Choreographer.FrameCallback heldVsyncCallback = frameTimeNanos -> {
         heldVsyncScheduled = false;
         onHeldVsync(frameTimeNanos);
+    };
+    private final Choreographer.FrameCallback vfiVsyncCallback = frameTimeNanos -> {
+        vfiVsyncScheduled = false;
+        onVfiVsync(frameTimeNanos);
+    };
+    private final Runnable vfiFallbackTick = () -> {
+        vfiFallbackScheduled = false;
+        onVfiVsync(System.nanoTime());
     };
     private final Runnable syncPulseTick = () -> {
         syncPulseScheduled = false;
@@ -347,26 +590,35 @@ final class VideoOutput {
         glCompileShader(id);
         int[] ok = new int[1];
         glGetShaderiv(id, GL_COMPILE_STATUS, ok, 0);
-        if (ok[0] == 0) throw new IllegalStateException(glGetShaderInfoLog(id));
+        if (ok[0] == 0) {
+            String log = glGetShaderInfoLog(id);
+            glDeleteShader(id);
+            throw new IllegalStateException(log);
+        }
         return id;
     }
     private FlatProgram linkFlatProgram(String fragmentSource) {
-        int vertex = shader(GL_VERTEX_SHADER, FLAT_VERTEX_SHADER);
-        int fragment = shader(GL_FRAGMENT_SHADER, fragmentSource);
-        int linked = glCreateProgram();
-        glAttachShader(linked, vertex);
-        glAttachShader(linked, fragment);
-        glLinkProgram(linked);
-        glDeleteShader(vertex);
-        glDeleteShader(fragment);
-        int[] result = new int[1];
-        glGetProgramiv(linked, GL_LINK_STATUS, result, 0);
-        if (result[0] == 0) {
-            String log = glGetProgramInfoLog(linked);
-            glDeleteProgram(linked);
-            throw new IllegalStateException(log);
+        int vertex = 0;
+        int fragment = 0;
+        try {
+            vertex = shader(GL_VERTEX_SHADER, FLAT_VERTEX_SHADER);
+            fragment = shader(GL_FRAGMENT_SHADER, fragmentSource);
+            int linked = glCreateProgram();
+            glAttachShader(linked, vertex);
+            glAttachShader(linked, fragment);
+            glLinkProgram(linked);
+            int[] result = new int[1];
+            glGetProgramiv(linked, GL_LINK_STATUS, result, 0);
+            if (result[0] == 0) {
+                String log = glGetProgramInfoLog(linked);
+                glDeleteProgram(linked);
+                throw new IllegalStateException(log);
+            }
+            return new FlatProgram(linked);
+        } finally {
+            if (vertex != 0) glDeleteShader(vertex);
+            if (fragment != 0) glDeleteShader(fragment);
         }
-        return new FlatProgram(linked);
     }
     private static String withShaderDefine(String source, String defineName) {
         int ext = source.indexOf("#extension");
@@ -388,6 +640,77 @@ final class VideoOutput {
         } catch (RuntimeException e) {
             sgsrProgramFailed = true;
             Log.w("VideoOutput", "Failed to compile inline SGSR flat shader, falling back to base shader", e);
+            return null;
+        }
+    }
+    private FlatProgram ensureChromaProgram() {
+        if (chromaProgram != null) return chromaProgram;
+        if (chromaProgramFailed || flatFragmentSource == null) return null;
+        try {
+            current(idle);
+            chromaProgram = linkFlatProgram(withShaderDefine(flatFragmentSource, "ABPLAYER_ENABLE_CHROMA_KEY"));
+            return chromaProgram;
+        } catch (RuntimeException e) {
+            boolean wasNativeAlpha = (chromaMode == 3) || vfiSuppressedByNativeAlpha;
+            chromaProgramFailed = true;
+            chromaMode = 0;
+            Log.w("VideoOutput", "Failed to compile chroma key flat shader, falling back to base shader", e);
+            if (wasNativeAlpha) {
+                gl.post(this::syncVfiSurfaceRoute);
+            }
+            events.chromaKeyFailed(e.getMessage() != null ? e.getMessage() : "chroma_shader_compile_failed", chromaConfigEpoch);
+            return null;
+        }
+    }
+    private FlatProgram ensureRvmProgram() {
+        if (rvmProgram != null) return rvmProgram;
+        if (rvmProgramFailed || flatFragmentSource == null) return null;
+        try {
+            current(idle);
+            rvmProgram = linkFlatProgram(withShaderDefine(flatFragmentSource, "ABPLAYER_ENABLE_RVM"));
+            return rvmProgram;
+        } catch (RuntimeException e) {
+            rvmProgramFailed = true;
+            Log.w("VideoOutput", "Failed to compile RVM matting flat shader, disabling RVM", e);
+            events.rvmShaderFailed(e.getMessage() != null ? e.getMessage() : "rvm_shader_compile_failed", rvmConfigEpoch);
+            if (rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+                rvmPipeline.disable(true, "rvm_shader_compile_failed");
+                rvmOwner = null;
+                gl.post(this::syncVfiSurfaceRoute);
+            }
+            return null;
+        }
+    }
+    private FlatProgram ensureDv5Program() {
+        if (dv5Program != null) return dv5Program;
+        if (dv5ProgramFailed || flatFragmentSource == null) return null;
+        try {
+            current(idle);
+            dv5Program = linkFlatProgram(withShaderDefine(flatFragmentSource, "ABPLAYER_ENABLE_DV5"));
+            return dv5Program;
+        } catch (RuntimeException e) {
+            dv5ProgramFailed = true;
+            Log.w("VideoOutput", "Failed to compile DV5 ICtCp->SDR flat shader, falling back to base shader", e);
+            return null;
+        }
+    }
+    private FlatProgram ensureDv5ChromaProgram() {
+        if (dv5ChromaProgram != null) return dv5ChromaProgram;
+        if (dv5ChromaProgramFailed || flatFragmentSource == null) return null;
+        try {
+            current(idle);
+            String src = withShaderDefine(withShaderDefine(flatFragmentSource, "ABPLAYER_ENABLE_CHROMA_KEY"), "ABPLAYER_ENABLE_DV5");
+            dv5ChromaProgram = linkFlatProgram(src);
+            return dv5ChromaProgram;
+        } catch (RuntimeException e) {
+            boolean wasNativeAlpha = (chromaMode == 3) || vfiSuppressedByNativeAlpha;
+            dv5ChromaProgramFailed = true;
+            chromaMode = 0;
+            Log.w("VideoOutput", "Failed to compile DV5+Chroma flat shader, disabling chroma key", e);
+            if (wasNativeAlpha) {
+                gl.post(this::syncVfiSurfaceRoute);
+            }
+            events.chromaKeyFailed(e.getMessage() != null ? e.getMessage() : "dv5_chroma_shader_compile_failed", chromaConfigEpoch);
             return null;
         }
     }
@@ -416,6 +739,8 @@ final class VideoOutput {
         check(egl != EGL_NO_CONTEXT, "create context");
         idle = eglCreatePbufferSurface(display,config,new int[]{EGL_WIDTH,1,EGL_HEIGHT,1,EGL_NONE},0);
         current(idle);
+        String rend = glGetString(GL_RENDERER);
+        cachedGlRenderer = rend != null ? rend : "";
         StringBuilder source = new StringBuilder();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(context.getAssets().open("abplayer/FlatVideo.frag"), "UTF-8"))) {
             for (String line; (line=reader.readLine())!=null;) source.append(line).append('\n');
@@ -426,7 +751,11 @@ final class VideoOutput {
         program = baseProgram.id;
         depthPipeline = new NativeDepthPipeline(context, isEs3, quad, hdrSource, (state, backend, profile, detail) ->
             events.depthStateChanged(depthOwner, state, backend, profile, detail), depthWakeupBridge);
+        depthPipeline.sharpenSource = flatFragmentSource.substring(
+            flatFragmentSource.indexOf("// BEGIN_PICTURE_SHARPEN"),
+            flatFragmentSource.indexOf("// END_PICTURE_SHARPEN"));
         enhancePipeline = new NativeVideoEnhancePipeline(isEs3, quad, hdrSource);
+        vfiRing = new VfiFrameRing(gl, this::onVfiFrameIngestedOnGl, this::onVfiZeroCopyFailedOnGl);
         refreshDisplayTiming();
         try {
             choreographer = Choreographer.getInstance();
@@ -440,27 +769,38 @@ final class VideoOutput {
     }
     private void refreshDisplayTiming() {
         float hz = 90f;
-        try {
-            DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
-            Display disp = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
-            if (disp != null) {
-                float r = disp.getRefreshRate();
-                if (Float.isFinite(r) && r >= 55f && r <= 145f) hz = r;
-            }
-        } catch (RuntimeException ignored) {}
+        if (Float.isFinite(openXrRefreshHz) && openXrRefreshHz >= 55f && openXrRefreshHz <= 245f) {
+            hz = openXrRefreshHz;
+        } else {
+            try {
+                DisplayManager dm = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
+                Display disp = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+                if (disp != null) {
+                    float r = disp.getRefreshRate();
+                    if (Float.isFinite(r) && r >= 55f && r <= 245f) hz = r;
+                }
+            } catch (RuntimeException ignored) {}
+        }
         displayRefreshHz = hz;
-        vsyncPeriodNs = Math.max(6_000_000L, Math.round(1_000_000_000.0 / hz));
+        vsyncPeriodNs = Math.max(4_000_000L, Math.round(1_000_000_000.0 / hz));
         int ticks = Math.max(4, (int) Math.round((DEFAULT_SYNC_DELAY_MS * 0.001) * hz));
         syncDelayNs = ticks * vsyncPeriodNs;
         syncDelayMs = (int) Math.round(syncDelayNs / 1_000_000.0);
         if (syncActive) {
-            SpatialAudio.setSyncDelayMs(syncDelayMs + (choreographer != null ? (int) VSYNC_GPU_PHASE_OFFSET_MS : 0));
+            applyGlobalAudioSyncDelayMs(syncDelayMs + (choreographer != null ? (int) VSYNC_GPU_PHASE_OFFSET_MS : 0));
         }
     }
 
-    /** Called when OpenXR display refresh rate changes (e.g. Cinema Match or thermal throttling). */
+    /** Called when OpenXR display refresh rate changes (e.g. VFI 72/96/100Hz, Cinema Match, or thermal throttling). */
     void refreshDisplayTimingAsync() {
+        refreshDisplayTimingAsync(0f);
+    }
+
+    void refreshDisplayTimingAsync(float hz) {
         gl.post(() -> {
+            if (Float.isFinite(hz) && hz >= 55f && hz <= 245f) {
+                openXrRefreshHz = hz;
+            }
             if (program == 0) return;
             refreshDisplayTiming();
             lastVsyncCallbackNs = 0L;
@@ -471,19 +811,74 @@ final class VideoOutput {
     }
 
     void setVideoEnhanceConfig(int srMode, float srStrength) {
+        int defaultTier = srMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN
+            ? Anime4kEngine.TIER_SMALL
+            : Anime4kEngine.TIER_OFF;
+        int currentVfi = enhancePipeline != null ? enhancePipeline.vfiMode() : NativeVideoEnhancePipeline.VFI_MODE_OFF;
+        setVideoEnhanceConfig(srMode, srStrength, defaultTier, currentVfi);
+    }
+
+    void setVideoEnhanceConfig(int srMode, float srStrength, int animeTier, int vfiMode) {
         gl.post(() -> {
             try {
                 initialize();
                 current(idle);
                 if (enhancePipeline == null) return;
-                enhancePipeline.configure(srMode, srStrength);
-                if (active != null && active.live && active.frameMs >= 0) {
+                enhancePipeline.configure(srMode, srStrength, animeTier, vfiMode);
+                if (vfiRing != null && (rvmPipeline == null || !rvmPipeline.isActiveOrExiting())) {
+                    vfiRing.setRequestedMode(enhancePipeline.vfiMode());
+                }
+                syncVfiSurfaceRoute();
+                if (active != null && active.live && active.frameMs >= 0
+                        && !isVfiRingRoutingActive() && !isRvmRingRoutingActive()) {
                     drawActive(false);
                 }
             } catch (Exception e) {
                 Log.w("VideoOutput", "setVideoEnhanceConfig failed", e);
             }
         });
+    }
+
+    void setPlaybackSpeed(float speed) {
+        final float clamped = (Float.isFinite(speed) && speed > 0.1f) ? speed : 1.0f;
+        gl.post(() -> {
+            if (Math.abs(vfiPlaybackSpeed - clamped) > 0.005f) {
+                vfiPlaybackSpeed = clamped;
+                if (vfiRing != null) vfiRing.setPlaybackSpeed(clamped);
+            }
+        });
+    }
+
+    String glActiveTrackId() {
+        Input a = active;
+        return (a != null && a.live) ? a.track : "";
+    }
+
+    boolean isActiveDv5() {
+        Input cur = active;
+        return cur != null && cur.live && cur.dvProfile5;
+    }
+
+    String getVideoEnhanceStatusSync() {
+        final String[] holder = { "eff=0|stepDown=0|hold=0|clash=0.000" };
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        gl.post(() -> {
+            try {
+                int eff = vfiRing != null ? vfiRing.effectiveMode() : 0;
+                int step = vfiRing != null ? (vfiRing.isBudgetTripped() ? 2 : (vfiRing.isSteppedDownTo72() ? 1 : 0)) : 0;
+                int hold = (enhancePipeline != null && enhancePipeline.isVfiHolding()) ? 1 : 0;
+                float clash = enhancePipeline != null ? enhancePipeline.lastClashRatio() : 0f;
+                int unavail = (vfiRing != null && vfiRing.isZeroCopyUnsupported()) ? 1 : 0;
+                int route = isVfiRingRoutingActive() ? 1 : 0;
+                holder[0] = String.format(java.util.Locale.US,
+                    "eff=%d|stepDown=%d|hold=%d|clash=%.3f|unavail=%d|route=%d", eff, step, hold, clash, unavail, route);
+            } finally {
+                latch.countDown();
+            }
+        });
+        try { latch.await(200, java.util.concurrent.TimeUnit.MILLISECONDS); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        return holder[0];
     }
     private void cancelHeldCallbacks() {
         if (heldPresentScheduled) {
@@ -524,7 +919,12 @@ final class VideoOutput {
                 initialize();
                 if (spherical) {
                     dropWindow(pano); pano=EGL_NO_SURFACE;
-                    if (surface != null) { pano=window(surface); panoWidth=dimension(pano,EGL_WIDTH); panoHeight=dimension(pano,EGL_HEIGHT); }
+                    if (surface != null) {
+                        pano = window(surface);
+                        panoWidth = dimension(pano, EGL_WIDTH);
+                        panoHeight = dimension(pano, EGL_HEIGHT);
+                        Log.i("VideoOutput", "Bound pano surface: " + panoWidth + "x" + panoHeight);
+                    }
                 } else {
                     dropWindow(flat); flat=EGL_NO_SURFACE; flatWidth=0; flatHeight=0;
                     flatLastDrawnMonoHalf = false;
@@ -597,6 +997,18 @@ final class VideoOutput {
         gl.post(() -> {
             panoMode=spherical; flatEnabled=enabled;
             if (spherical && syncActive) exitSyncImmediate(true);
+            if (rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+                if (projection == 2 || (spherical && !rvmPipeline.isVr180Enabled())) {
+                    rvmPipeline.disable(true, "projection_unsupported");
+                    rvmOwner = null;
+                } else if (active != null && active.live) {
+                    rvmPipeline.onDiscontinuity(outputGeneration, active.content + "|" + active.session,
+                        projection, active.layout, active.width, active.height);
+                }
+            }
+            syncVfiSurfaceRoute();
+            if (!syncPlaying) resubmitPausedFrameToRvmIfNeeded();
+            scheduleRvmPumpIfNeeded();
             drawActive();
         });
     }
@@ -623,10 +1035,25 @@ final class VideoOutput {
         gl.post(() -> {
             outputGeneration++;
             if (syncActive) flushSyncQueues(true);
+            if (vfiRing != null) vfiRing.flushFrames();
+            activeVfiKeyframeSlot = null;
+            activeVfiSynthesizedTex = 0;
+            activeVfiDisplayMediaMs = -1L;
+            resetRvmPresentTracking();
+            renderedEnhancement = -1;
             if (enhancePipeline != null) enhancePipeline.resetAllState();
             if (depthPipeline != null && depthPipeline.isActiveOrExiting()) {
                 depthPipeline.onDiscontinuity(outputGeneration);
                 scheduleDepthPumpIfNeeded();
+            }
+            if (rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+                if (active != null && active.live) {
+                    rvmPipeline.onDiscontinuity(outputGeneration, active.content + "|" + active.session,
+                        projection, active.layout, active.width, active.height);
+                } else {
+                    rvmPipeline.onDiscontinuity(outputGeneration, "", projection, 0, 0, 0);
+                }
+                scheduleRvmPumpIfNeeded();
             }
         });
     }
@@ -637,6 +1064,7 @@ final class VideoOutput {
             if (!playing) {
                 syncPausedAtNs = System.nanoTime();
                 cancelHeldCallbacks();
+                cancelVfiCallbacks();
             } else {
                 long now = System.nanoTime();
                 if (syncActive && held != null && syncPausedAtNs > 0L) {
@@ -644,12 +1072,35 @@ final class VideoOutput {
                     held.shiftQueuedDisplayTimes(delta);
                 }
                 syncPausedAtNs = 0L;
-                if (syncActive) {
+                if (vfiRing != null) vfiRing.resetClock();
+                if (isVfiRingRoutingActive() || isRvmRingRoutingActive()) {
+                    scheduleVfiVsync();
+                } else if (syncActive) {
                     scheduleHeldPresent();
+                } else if (active != null && active.live && active.awaitingSurfaceTextureSeq >= 0L) {
+                    scheduleSurfaceRestoreTimeout(active, active.surfaceRestoreEpoch);
                 }
             }
         });
     }
+    private void disableActive3DForDv5(Input owner) {
+        if (rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+            rvmPipeline.disable(true, "dv5_unsupported");
+            rvmOwner = null;
+        }
+        boolean had3d = (depthPipeline != null && depthPipeline.isActiveOrExiting()) || syncActive;
+        if (depthPipeline != null && depthPipeline.isActiveOrExiting()) {
+            depthPipeline.disable(true);
+        }
+        if (syncActive) {
+            exitSyncImmediate(true);
+        }
+        if (had3d && owner != null) {
+            depthOwner = null;
+            events.depthStateChanged(owner, "error", "None", "None", "dv5_unsupported");
+        }
+    }
+
     void setOnDevice3D(boolean enabled, boolean immediateExit, float strength, float convergence) {
         gl.post(() -> {
             try {
@@ -657,6 +1108,17 @@ final class VideoOutput {
                 current(idle);
                 if (enabled) {
                     cancelIdle3DRelease();
+                    if (rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+                        rvmPipeline.disable(true, "on_device_3d");
+                        rvmOwner = null;
+                    }
+                    if (active != null && active.dvProfile5) {
+                        if (depthPipeline != null && depthPipeline.isActiveOrExiting()) depthPipeline.disable(true);
+                        if (syncActive) exitSyncImmediate(true);
+                        depthOwner = null;
+                        events.depthStateChanged(active, "error", "None", "None", "dv5_unsupported");
+                        return;
+                    }
                     depthOwner = active;
                     if (!isEs3) {
                         exitSyncImmediate(true);
@@ -671,6 +1133,7 @@ final class VideoOutput {
                         depthOwner = null;
                         return;
                     }
+                    teardownVfiSurfaceRoute(true);
                     depthPipeline.enable(active, outputGeneration, strength, convergence);
                     updateSyncState();
                     if (active != null && active.live && active.frameMs >= 0) {
@@ -685,7 +1148,9 @@ final class VideoOutput {
                     } else {
                         stateDrew = updateSyncState();
                     }
-                    if (immediateDone && !stateDrew && !syncActive && active != null && active.live && active.frameMs >= 0) {
+                    syncVfiSurfaceRoute();
+                    if (immediateDone && !stateDrew && !syncActive && !isVfiRingRoutingActive()
+                            && active != null && active.live && active.frameMs >= 0) {
                         drawActive(false);
                     }
                 }
@@ -768,14 +1233,20 @@ final class VideoOutput {
     private void tickDepthPipeline() {
         if (program == 0) return;
         if (depthPipeline == null || !depthPipeline.isActiveOrExiting()) {
-            if (syncActive) updateSyncState();
+            if (syncActive) {
+                updateSyncState();
+                syncVfiSurfaceRoute();
+            }
             return;
         }
         try {
             current(idle);
             boolean redraw = depthPipeline.pump(active, outputGeneration, lastFlatSwapNs, syncActive && syncPlaying);
             boolean stateDrew = updateSyncState();
-            if (redraw && !stateDrew && active != null && active.live && active.frameMs >= 0) {
+            if (!depthPipeline.isActiveOrExiting()) {
+                syncVfiSurfaceRoute();
+            }
+            if (redraw && !stateDrew && !isVfiRingRoutingActive() && active != null && active.live && active.frameMs >= 0) {
                 drawActive(false);
             }
             scheduleDepthPumpIfNeeded();
@@ -785,9 +1256,21 @@ final class VideoOutput {
     }
     void onActiveSizeChanged() {
         gl.post(() -> {
-            if (program == 0 || !unityRgbHighRes || active == null || !active.live) return;
+            if (program == 0 || active == null || !active.live) return;
             try {
-                if (recreateLightingSurfaceIfNeeded(active) && active.frameMs >= 0) drawActive(true);
+                boolean vfiStreamChanged = (active != vfiBreakerOwner
+                    || active.width != vfiBreakerW
+                    || active.height != vfiBreakerH);
+                if (vfiStreamChanged) {
+                    vfiBreakerOwner = active;
+                    vfiBreakerW = active.width;
+                    vfiBreakerH = active.height;
+                    if (vfiRing != null) vfiRing.resetBudgetBreaker();
+                }
+                syncVfiSurfaceRoute();
+                if (unityRgbHighRes && recreateLightingSurfaceIfNeeded(active) && active.frameMs >= 0) {
+                    drawActive(true);
+                }
             } catch (RuntimeException e) { error(active, e); }
         });
     }
@@ -850,6 +1333,310 @@ final class VideoOutput {
             }
         });
     }
+    void setPanoVerticalOffset(float offset) {
+        final float clamped = (!Float.isNaN(offset) && !Float.isInfinite(offset))
+            ? Math.max(-0.04f, Math.min(0.04f, offset)) : 0f;
+        gl.post(() -> {
+            if (Math.abs(panoVerticalOffset - clamped) <= 0.00001f) return;
+            panoVerticalOffset = clamped;
+            if (active != null && active.live && active.frameMs >= 0) {
+                drawActive(false);
+            }
+        });
+    }
+    private int chromaConfigEpoch = 0;
+
+    void setChromaKeyConfig(int mode, float tolerance, float smoothness, float spillSuppression) {
+        setChromaKeyConfig(mode, tolerance, smoothness, spillSuppression, 0);
+    }
+    void setChromaKeyConfig(int mode, float tolerance, float smoothness, float spillSuppression, int requestEpoch) {
+        final int safeMode = (mode >= 0 && mode <= 3) ? mode : 0;
+        final float safeTol = (!Float.isNaN(tolerance) && !Float.isInfinite(tolerance))
+            ? Math.max(0.05f, Math.min(0.60f, tolerance)) : 0.26f;
+        final float safeSmooth = (!Float.isNaN(smoothness) && !Float.isInfinite(smoothness))
+            ? Math.max(0.01f, Math.min(0.30f, smoothness)) : 0.08f;
+        final float safeSpill = (!Float.isNaN(spillSuppression) && !Float.isInfinite(spillSuppression))
+            ? Math.max(0.0f, Math.min(1.0f, spillSuppression)) : 0.65f;
+        gl.post(() -> {
+            chromaConfigEpoch = requestEpoch;
+            if (safeMode != 0 && chromaProgramFailed) {
+                chromaMode = 0;
+                if (vfiSuppressedByNativeAlpha) {
+                    syncVfiSurfaceRoute();
+                }
+                events.chromaKeyFailed("chroma_shader_unavailable", requestEpoch);
+                return;
+            }
+            boolean nativeAlphaChanged = (chromaMode == 3) != (safeMode == 3);
+            if (chromaMode == safeMode &&
+                Math.abs(chromaTolerance - safeTol) <= 0.0005f &&
+                Math.abs(chromaSmoothness - safeSmooth) <= 0.0005f &&
+                Math.abs(chromaSpillSuppression - safeSpill) <= 0.0005f) {
+                if (vfiSuppressedByNativeAlpha && chromaMode != 3) {
+                    syncVfiSurfaceRoute();
+                }
+                return;
+            }
+            if (safeMode != 0 && rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+                rvmPipeline.disable(true, "chroma_key");
+                rvmOwner = null;
+                syncVfiSurfaceRoute();
+            }
+            chromaMode = safeMode;
+            chromaTolerance = safeTol;
+            chromaSmoothness = safeSmooth;
+            chromaSpillSuppression = safeSpill;
+            if (nativeAlphaChanged || (vfiSuppressedByNativeAlpha && chromaMode != 3)) {
+                syncVfiSurfaceRoute();
+            }
+            if (active != null && active.live && active.frameMs >= 0) {
+                drawActive(false);
+            }
+        });
+    }
+    void setRvmPlatformBudget(int maxTier, int balancedMinIntervalMs, int ecoMinIntervalMs,
+                              int moderateCapTier, int severeCapTier, int thermalExitLevel) {
+        gl.post(() -> {
+            rvmMaxAllowedTier = maxTier;
+            rvmBalancedMinIntervalMs = Math.max(0L, balancedMinIntervalMs);
+            rvmEcoMinIntervalMs = Math.max(0L, ecoMinIntervalMs);
+            rvmThermalModerateCapTier = moderateCapTier;
+            rvmThermalSevereCapTier = severeCapTier;
+            rvmThermalExitLevel = thermalExitLevel;
+            if (rvmPipeline != null) {
+                rvmPipeline.configurePlatformBudget(
+                    rvmMaxAllowedTier, rvmBalancedMinIntervalMs, rvmEcoMinIntervalMs,
+                    rvmThermalModerateCapTier, rvmThermalSevereCapTier, rvmThermalExitLevel);
+            }
+        });
+    }
+    void setRvmMattingConfig(boolean enabled, boolean immediateExit, float threshold, float edgeSoftness, float foregroundBoost,
+                             boolean vr180PopOut, String modelUrl, String modelSha256, int requestEpoch) {
+        gl.post(() -> {
+            rvmConfigEpoch = requestEpoch;
+            try {
+                initialize();
+                current(idle);
+                if (rvmPipeline == null) {
+                    if (enabled && isRvmSupportedHardware()) {
+                        rvmPipeline = new NativeRvmPipeline(context, isEs3, quad, hdrSource,
+                            (state, tier, progress, backend, inferMs, audioDelayMs, detail) ->
+                                events.rvmStateChanged(rvmConfigEpoch, state, tier, progress, backend, inferMs, audioDelayMs, detail),
+                            rvmWakeupBridge);
+                        rvmPipeline.configurePlatformBudget(
+                            rvmMaxAllowedTier, rvmBalancedMinIntervalMs, rvmEcoMinIntervalMs,
+                            rvmThermalModerateCapTier, rvmThermalSevereCapTier, rvmThermalExitLevel);
+                    } else {
+                        if (enabled) events.rvmStateChanged(requestEpoch, "error", 0, 0f, "None", 0f, 0, "device_unsupported");
+                        else events.rvmStateChanged(requestEpoch, "off", 0, 0f, "None", 0f, 0, "device_unsupported");
+                        return;
+                    }
+                }
+                rvmPipeline.configurePlatformBudget(
+                    rvmMaxAllowedTier, rvmBalancedMinIntervalMs, rvmEcoMinIntervalMs,
+                    rvmThermalModerateCapTier, rvmThermalSevereCapTier, rvmThermalExitLevel);
+                rvmPipeline.setParams(threshold, edgeSoftness, foregroundBoost, vr180PopOut);
+                if (modelUrl != null && !modelUrl.isEmpty()) {
+                    rvmPipeline.setModelManifest(modelUrl, modelSha256);
+                } else if (modelSha256 != null && !modelSha256.isEmpty()) {
+                    rvmPipeline.setModelManifest(null, modelSha256);
+                }
+                if (enabled) {
+                    if (rvmProgramFailed) {
+                        events.rvmShaderFailed("rvm_shader_unavailable", requestEpoch);
+                        rvmPipeline.disable(true, "rvm_shader_unavailable");
+                        rvmOwner = null;
+                        return;
+                    }
+                    if (!isRvmSupportedHardware()) {
+                        rvmPipeline.disable(true, "device_unsupported");
+                        rvmOwner = null;
+                        return;
+                    }
+                    if (projection == 2 || (projection == 1 && !vr180PopOut)) {
+                        rvmPipeline.disable(true, "projection_unsupported");
+                        rvmOwner = null;
+                        return;
+                    }
+                    if (active != null && active.dvProfile5) {
+                        rvmPipeline.disable(true, "dv5_unsupported");
+                        rvmOwner = null;
+                        events.rvmStateChanged(requestEpoch, "error", 0, 0f, "None", 0f, 0, "dv5_unsupported");
+                        return;
+                    }
+                    if (chromaMode != 0) chromaMode = 0;
+                    if (depthPipeline != null && depthPipeline.isActiveOrExiting()) {
+                        depthPipeline.disable(true);
+                        depthOwner = null;
+                        if (syncActive) exitSyncImmediate(true);
+                    }
+                    rvmOwner = active;
+                    int w = active != null ? active.width : 0;
+                    int h = active != null ? active.height : 0;
+                    int lay = active != null ? active.layout : 0;
+                    String key = active != null ? (active.content + "|" + active.session) : "";
+                    rvmPipeline.enable(outputGeneration, w, h, lay, projection, key);
+                    syncVfiSurfaceRoute();
+                    scheduleRvmPumpIfNeeded();
+                    if (active != null && active.live && active.frameMs >= 0 && !isRvmRingRoutingActive()
+                            && !active.staleSurfaceFrame && !active.isAwaitingSeekFrame(System.nanoTime())) {
+                        rvmPipeline.onFrameArrived(active.texture, active.matrix, active.hdrTransfer,
+                            active.width, active.height, active.layout, projection,
+                            active.frameSeq, active.frameMs, outputGeneration, key);
+                    }
+                } else {
+                    boolean immediateDone = rvmPipeline.disable(immediateExit, immediateExit ? "force_abort" : "user_off");
+                    if (immediateDone) {
+                        rvmOwner = null;
+                        syncVfiSurfaceRoute();
+                        if (active != null && active.live && active.frameMs >= 0) {
+                            drawActive(false);
+                        }
+                    } else {
+                        scheduleRvmPumpIfNeeded();
+                    }
+                }
+            } catch (Exception e) {
+                Log.w("VideoOutput", "setRvmMattingConfig failed", e);
+                if (rvmPipeline != null) {
+                    rvmPipeline.disable(true, "rvm_config_exception");
+                } else {
+                    events.rvmStateChanged(requestEpoch, enabled ? "error" : "off", 0, 0f, "None", 0f, 0, "rvm_config_exception");
+                }
+                rvmOwner = null;
+                syncVfiSurfaceRoute();
+            }
+        });
+    }
+    void setRvmMattingParams(float threshold, float edgeSoftness, float foregroundBoost, boolean vr180PopOut) {
+        gl.post(() -> {
+            if (rvmPipeline == null) return;
+            rvmPipeline.setParams(threshold, edgeSoftness, foregroundBoost, vr180PopOut);
+            if (rvmPipeline.isActiveOrExiting() && active != null && active.live && active.frameMs >= 0) {
+                scheduleGeometryDraw();
+            }
+        });
+    }
+    String getRvmMattingStatusSync() {
+        final String[] holder = { "state=off|tier=0|backend=None" };
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        gl.post(() -> {
+            try {
+                if (rvmPipeline != null) holder[0] = rvmPipeline.formatStatus();
+            } finally {
+                latch.countDown();
+            }
+        });
+        try { latch.await(250, java.util.concurrent.TimeUnit.MILLISECONDS); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        return holder[0];
+    }
+    private void scheduleRvmPumpIfNeeded() {
+        if (rvmPipeline == null || !rvmPipeline.needsPump()) return;
+        long delayMs = rvmPipeline.recommendedPumpDelayMs();
+        long targetDueNs = System.nanoTime() + delayMs * 1_000_000L;
+        if (rvmPumpScheduled) {
+            if (targetDueNs + 2_000_000L < rvmPumpDueNs) {
+                gl.removeCallbacks(rvmPump);
+                rvmPumpDueNs = targetDueNs;
+                gl.postDelayed(rvmPump, delayMs);
+            }
+            return;
+        }
+        rvmPumpScheduled = true;
+        rvmPumpDueNs = targetDueNs;
+        gl.postDelayed(rvmPump, delayMs);
+    }
+    boolean hasRvmMaskOnGl() {
+        return rvmPipeline != null && rvmPipeline.hasMaskInCurrentEpoch();
+    }
+    private void resubmitPausedFrameToRvmIfNeeded() {
+        if (rvmPipeline == null || !rvmPipeline.isActiveOrExiting() || rvmPipeline.hasMaskInCurrentEpoch()) return;
+        if (active == null || !active.live || active.frameMs < 0 || active.dvProfile5) return;
+        if (active.isAwaitingSeekFrame(System.nanoTime())) return;
+        String key = active.content + "|" + active.session;
+        if (isRvmRingRoutingActive()) {
+            VfiFrameRing.Slot slot = (activeVfiKeyframeSlot != null && activeVfiKeyframeSlot.state == VfiFrameRing.SLOT_READY)
+                ? activeVfiKeyframeSlot
+                : (vfiRing != null ? vfiRing.latestReadySlot() : null);
+            if (slot != null && slot.oesTex != 0 && !rvmPipeline.isLatestCapturedFrame(slot.seq, outputGeneration)) {
+                if (!syncPlaying) {
+                    activeVfiSynthesizedTex = 0;
+                    activeVfiKeyframeSlot = slot;
+                    activeVfiDisplayMediaMs = slot.mediaMs;
+                }
+                rvmPipeline.onFrameArrived(slot.oesTex, slot.matrix, slot.hdrTransfer,
+                    active.width, active.height, active.layout, projection,
+                    slot.seq, slot.mediaMs, outputGeneration, key);
+                vfiRing.markSlotSampledByGpu(slot);
+            }
+        } else if (!active.staleSurfaceFrame && active.texture != 0 && !rvmPipeline.isLatestCapturedFrame(active.frameSeq, outputGeneration)) {
+            rvmPipeline.onFrameArrived(active.texture, active.matrix, active.hdrTransfer,
+                active.width, active.height, active.layout, projection,
+                active.frameSeq, active.frameMs, outputGeneration, key);
+        }
+    }
+    private void tickRvmPipeline() {
+        if (program == 0 || rvmPipeline == null) return;
+        if (!rvmPipeline.needsPump()) {
+            if (vfiRing != null && vfiRing.isMattingHoldActive()) {
+                syncVfiSurfaceRoute();
+            }
+            return;
+        }
+        try {
+            current(idle);
+            boolean redraw = rvmPipeline.pump(outputGeneration, syncPlaying);
+            if (!rvmPipeline.isActiveOrExiting()) {
+                rvmOwner = null;
+                syncVfiSurfaceRoute();
+                if (active != null && active.live && active.frameMs >= 0) {
+                    drawActive(false);
+                }
+                return;
+            }
+            boolean justReady = rvmPipeline.consumeJustBecameReady();
+            if ((justReady || !syncPlaying) && !rvmPipeline.hasMaskInCurrentEpoch()) {
+                resubmitPausedFrameToRvmIfNeeded();
+            }
+            if (vfiRing != null && vfiRing.isMattingHoldActive()) {
+                vfiRing.setMattingHold(true, rvmPipeline.recommendedDelayNs());
+            } else if (rvmPipeline.isActiveOrExiting() && !isRvmRingRoutingActive()) {
+                syncVfiSurfaceRoute();
+            }
+            if (redraw && active != null && active.live && active.frameMs >= 0) {
+                if (isRvmRingRoutingActive() && syncPlaying) {
+                    scheduleVfiVsync();
+                } else {
+                    drawActive(false);
+                }
+            }
+            scheduleRvmPumpIfNeeded();
+        } catch (RuntimeException e) {
+            Log.w("VideoOutput", "tickRvmPipeline error, disabling RVM", e);
+            rvmPipeline.disable(true, "rvm_tick_error");
+            rvmOwner = null;
+            syncVfiSurfaceRoute();
+            if (active != null && active.live && active.frameMs >= 0) drawActive(false);
+        }
+    }
+    void setStereoEyeSwap(boolean swapped) {
+        gl.post(() -> {
+            if (stereoEyeSwap == swapped) return;
+            stereoEyeSwap = swapped;
+            if (active != null && active.live && active.frameMs >= 0) {
+                drawActive(false);
+            }
+        });
+    }
+    void setPictureSharpen(int value) {
+        final float amount = Math.max(0, Math.min(100, value)) / 100f;
+        gl.post(() -> {
+            if (pictureSharpen == amount) return;
+            pictureSharpen = amount;
+            scheduleGeometryDraw();
+        });
+    }
     void setPictureSaturation(float saturation) {
         final float clamped = (!Float.isNaN(saturation) && !Float.isInfinite(saturation))
             ? Math.max(0.0f, Math.min(2.0f, saturation)) : 1.0f;
@@ -868,7 +1655,23 @@ final class VideoOutput {
                 case 3: immersive=value; break;
                 case 4: slider=value; break;
                 case 5: blur=value; break;
-                case 6: projection=(int)value; break;
+                case 6: {
+                    int next = (int) value;
+                    if (projection == next) return;
+                    projection = next;
+                    if (rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+                        if (projection == 2 || (projection == 1 && !rvmPipeline.isVr180Enabled())) {
+                            rvmPipeline.disable(true, "projection_unsupported");
+                            rvmOwner = null;
+                        } else if (active != null && active.live) {
+                            rvmPipeline.onDiscontinuity(outputGeneration, active.content + "|" + active.session,
+                                projection, active.layout, active.width, active.height);
+                        }
+                    }
+                    syncVfiSurfaceRoute();
+                    scheduleRvmPumpIfNeeded();
+                    break;
+                }
                 case 7: screenAspect=value; break;
                 case 8: nativeEyeFlatten=value; break;
                 case 9: relightBlend=value; break;
@@ -920,8 +1723,20 @@ final class VideoOutput {
                 input.decoder=new SurfaceTexture(input.texture);
                 input.surface=new Surface(input.decoder);
                 input.decoder.setOnFrameAvailableListener(texture -> frame(input),gl);
-                if (primary) { active=input; transitionNs=0; unfolding=false; foldingStart=0; outputGeneration++; }
+                if (primary) {
+                    active=input; transitionNs=0; unfolding=false; foldingStart=0; outputGeneration++;
+                    resetRvmPresentTracking();
+                    if (rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+                        rvmOwner = input;
+                        rvmPipeline.onDiscontinuity(outputGeneration, input.content + "|" + input.session,
+                            projection, input.layout, input.width, input.height);
+                    }
+                }
                 events.inputReady(input,input.surface);
+                if (primary) {
+                    syncVfiSurfaceRoute();
+                    scheduleRvmPumpIfNeeded();
+                }
             } catch (Exception e) { error(input,e); }
         });
     }
@@ -931,14 +1746,39 @@ final class VideoOutput {
             current(idle);
             input.decoder.updateTexImage();
             input.decoder.getTransformMatrix(input.matrix);
+            int generation = input.seekGen;
             long mediaMs=input.takeTime(input.decoder.getTimestamp());
             if (mediaMs < 0 || input.width <= 0 || input.height <= 0) return;
-            input.onFrameConsumed(mediaMs, System.nanoTime());
+            if (!input.consumeCurrentFrame(mediaMs, System.nanoTime(), generation)) {
+                input.staleSurfaceFrame = true;
+                return;
+            }
+            input.surfaceTextureSeq++;
+            if (input.awaitingSurfaceTextureSeq >= 0L && input.surfaceTextureSeq > input.awaitingSurfaceTextureSeq) {
+                disarmSurfaceTextureRestoreWait(input);
+            }
             if (input != active && !input.ready && Math.abs(mediaMs-input.requestedMs) <= 250) {
                 input.ready=true;
                 events.prepared(input);
             }
             if (candidate!=null && switchIfAligned()) return;
+            if (input == active && input.dvProfile5) {
+                // DV5 streams carry raw ICtCp on OES; stop depth/3D, RVM & VFI prepass cleanly
+                // which expect YCbCr/SDR inputs, and render directly through dv5Program -> 8-bit SDR.
+                disableActive3DForDv5(input);
+                if (isVfiRingRoutingActive() || isRvmRingRoutingActive()) syncVfiSurfaceRoute();
+                drawActive();
+                return;
+            }
+            if (input == active && rvmPipeline != null && rvmPipeline.isActiveOrExiting() && !isRvmRingRoutingActive()) {
+                if (!input.isAwaitingSeekFrame(System.nanoTime())) {
+                    current(idle);
+                    rvmPipeline.onFrameArrived(input.texture, input.matrix, input.hdrTransfer,
+                        input.width, input.height, input.layout, projection,
+                        input.frameSeq, input.frameMs, outputGeneration, input.content + "|" + input.session);
+                    scheduleRvmPumpIfNeeded();
+                }
+            }
             if (input == active && input.layout == 0 && !panoMode && flatEnabled && pulsePhase == 0
                     && !syncActive
                     && depthPipeline != null && depthPipeline.isEnabled()) {
@@ -985,7 +1825,20 @@ final class VideoOutput {
         });
     }
     void promoteAdjacent(Input input) {
-        gl.post(() -> { active=input; candidate=null; transitionNs=0; unfolding=false; foldingStart=0; outputGeneration++; drawActive(); });
+        gl.post(() -> {
+            active=input; candidate=null; transitionNs=0; unfolding=false; foldingStart=0; outputGeneration++;
+            resetRvmPresentTracking();
+            if (input != null && input.dvProfile5) {
+                disableActive3DForDv5(input);
+            } else if (rvmPipeline != null && rvmPipeline.isActiveOrExiting() && input != null) {
+                rvmOwner = input;
+                rvmPipeline.onDiscontinuity(outputGeneration, input.content + "|" + input.session,
+                    projection, input.layout, input.width, input.height);
+            }
+            syncVfiSurfaceRoute();
+            scheduleRvmPumpIfNeeded();
+            drawActive();
+        });
     }
     void cancelCommit(Input input, String reason) {
         gl.post(() -> {
@@ -1009,10 +1862,26 @@ final class VideoOutput {
         // Publish identity only after the new texture AND its packing have been swapped successfully.
         outputGeneration++;
         if (syncActive) flushSyncQueues(true);
+        if (vfiRing != null) vfiRing.flushFrames();
+        activeVfiKeyframeSlot = null;
+        activeVfiSynthesizedTex = 0;
+        activeVfiDisplayMediaMs = -1L;
+        lastVfiLightSeq = -1L;
+        resetRvmPresentTracking();
+        vfiHasPresentedFrame = false;
         if (!present(next,true)) return false;
         foldingStart=0;
         forceCommitPending=false;
         active=next; candidate=null;
+        if (active.dvProfile5) {
+            disableActive3DForDv5(active);
+        } else if (rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+            rvmOwner = active;
+            rvmPipeline.onDiscontinuity(outputGeneration, active.content + "|" + active.session,
+                projection, active.layout, active.width, active.height);
+        }
+        syncVfiSurfaceRoute();
+        scheduleRvmPumpIfNeeded();
         if (unfolding) gl.postDelayed(this::tickDepth,16);
         return true;
     }
@@ -1026,9 +1895,13 @@ final class VideoOutput {
     }
     private void drawActive() { drawActive(true); }
     private void drawActive(boolean updateLighting) {
+        drawActiveResult(updateLighting);
+    }
+    private boolean drawActiveResult(boolean updateLighting) {
         if (active!=null && active.live && active.frameMs>=0) {
-            try { present(active,false,updateLighting); } catch (RuntimeException e) { error(active,e); }
+            try { return present(active,false,updateLighting); } catch (RuntimeException e) { error(active,e); }
         }
+        return false;
     }
     private boolean present(Input input, boolean switched) { return present(input, switched, true); }
     private boolean present(Input input, boolean switched, boolean updateLighting) {
@@ -1039,7 +1912,32 @@ final class VideoOutput {
         if (!drawCompositor && !drawUnityRgb) return false;
         if (geometryDrawScheduled) { gl.removeCallbacks(geometryRedraw); geometryDrawScheduled = false; }
         HeldFrames.Slot flatHeldSlot = null;
-        if (drawCompositor && !spherical && syncActive && input == active && input.layout == 0) {
+        boolean ringSwapped = vfiSwappedOwner == input && vfiSwappedSurface != null;
+        if (ringSwapped && isRvmRingRoutingActive() && syncPlaying && rvmPipeline != null
+                && rvmPipeline.shouldHoldForInitialEpochMask(outputGeneration, System.nanoTime())) {
+            return false;
+        }
+        boolean rvmDriving = isRvmRingRoutingActive() && input == active
+            && activeVfiKeyframeSlot != null && activeVfiKeyframeSlot.state == VfiFrameRing.SLOT_READY;
+        boolean vfiDriving = (isVfiRingRoutingActive() && input == active && !spherical
+            && (activeVfiSynthesizedTex != 0 || (activeVfiKeyframeSlot != null && activeVfiKeyframeSlot.state == VfiFrameRing.SLOT_READY))) || rvmDriving;
+        if (!vfiDriving && (input.staleSurfaceFrame || (rvmPipeline != null && rvmPipeline.isActiveOrExiting()
+                && input.isAwaitingSeekFrame(System.nanoTime())))) return false;
+        if (input.awaitingSurfaceTextureSeq >= 0L && input.surfaceTextureSeq <= input.awaitingSurfaceTextureSeq && !vfiDriving) {
+            return false;
+        }
+        if (vfiDriving && !rvmDriving && input.layout == 0 && depthPipeline != null && depthPipeline.isActiveOrExiting()) {
+            current(idle);
+            long dispMs = activeVfiDisplayMediaMs >= 0L ? activeVfiDisplayMediaMs : input.frameMs;
+            int guardYTex = enhancePipeline != null ? enhancePipeline.vfiBaseLumaATexture() : 0;
+            depthPipeline.prepareDisplay(
+                activeVfiSynthesizedTex != 0 ? -1L : (activeVfiKeyframeSlot != null ? activeVfiKeyframeSlot.seq : input.frameSeq),
+                dispMs, guardYTex,
+                VfiFrameRing.MAX_IMAGES, 2,
+                syncPresentedCount, syncDroppedCount, syncOverflowCount,
+                appliedVfiAudioDelayMs, SpatialAudio.syncAudioActive
+            );
+        } else if (drawCompositor && !spherical && syncActive && input == active && input.layout == 0) {
             current(idle);
             if (displayedSlot < 0) {
                 if (!switched && held != null && held.hasQueued()) {
@@ -1073,11 +1971,18 @@ final class VideoOutput {
                 }
             }
         }
+        if (input.dvProfile5 && input.dv5RestoreBlocked) {
+            return false;
+        }
         if (drawCompositor) {
             int w = spherical ? panoWidth : flatWidth, h = spherical ? panoHeight : flatHeight;
             boolean drewMonoHalf = draw(input, target, w, h, spherical ? 1 : 0, switched, flatHeldSlot);
+            if (lastDrawAborted) {
+                return false;
+            }
             if (frameListener != null) frameListener.onFrame(input, w, h, switched);
             check(eglSwapBuffers(display, target), "compositor swap");
+            renderedEnhancement = drawSr | (vfiDriving && !rvmDriving ? DRAW_VFI : 0);
             long nowNs = System.nanoTime();
             lastPresentNs = nowNs;
             if (!spherical) {
@@ -1099,7 +2004,9 @@ final class VideoOutput {
                     depthPipeline.recordFlatSwap(nowNs, prevSwapNs, flatHeldSlot != null ? flatHeldSlot.displayAtNs : -1L);
                 }
             }
-            long presentedMs = (flatHeldSlot != null && flatHeldSlot.mediaMs >= 0L) ? flatHeldSlot.mediaMs : input.frameMs;
+            long presentedMs = vfiDriving && activeVfiDisplayMediaMs >= 0L
+                ? activeVfiDisplayMediaMs
+                : ((flatHeldSlot != null && flatHeldSlot.mediaMs >= 0L) ? flatHeldSlot.mediaMs : input.frameMs);
             events.presented(input, spherical, presentedMs, switched);
         }
         boolean wantUnityExport = (drawCompositor && updateLighting) || drawUnityRgb;
@@ -1124,11 +2031,17 @@ final class VideoOutput {
             if (lighting != null && light != EGL_NO_SURFACE &&
                 lighting.begin(input, input.frameSeq, framePts, outputGeneration, unityRgbHighRes, unityOnly, switched, onPublished)) {
                 try {
-                    int outMode = spherical ? 3 : (unityRgbHighRes ? 4 : 2);
-                    draw(input, light, lighting.width, lighting.height, outMode, false, null);
-                    check(eglSwapBuffers(display, light), "lighting swap");
-                    lastLightingExportNs = System.nanoTime();
-                    unitySwapped = true;
+                    // Room occlusion needs both eyes packed for Unity's stereo shader.
+                    int outMode = spherical ? 3 : (unityRgbHighRes && input.layout == 0 ? 4 : 2);
+                    draw(input, light, lighting.width, lighting.height, outMode, false, null, unityOnly);
+                    if (lastDrawAborted) {
+                        lighting.cancelDraw();
+                    } else {
+                        check(eglSwapBuffers(display, light), "lighting swap");
+                        if (unityOnly) renderedEnhancement = drawSr | (vfiDriving && !rvmDriving ? DRAW_VFI : 0);
+                        lastLightingExportNs = System.nanoTime();
+                        unitySwapped = true;
+                    }
                 } catch (RuntimeException e) {
                     lighting.cancelDraw();
                     throw e;
@@ -1143,67 +2056,133 @@ final class VideoOutput {
             && pulsePhase == 0 && !unfolding && foldingStart == 0 && transitionNs == 0;
     }
     private boolean draw(Input input,EGLSurface target,int w,int h,int output,boolean switched,HeldFrames.Slot heldSlot) {
+        return draw(input, target, w, h, output, switched, heldSlot, false);
+    }
+    private boolean draw(Input input,EGLSurface target,int w,int h,int output,boolean switched,HeldFrames.Slot heldSlot,boolean unityOnly) {
+        lastDrawAborted = false;
         if (output == 0 && pulsePhase != 0) {
             sampleSyncPulseValues(System.nanoTime());
         }
-        boolean useHeld = output == 0 && syncActive && heldSlot != null && heldSlot.yTex != 0 && heldSlot.uvTex != 0;
-        if (useHeld && input.layout == 0 && projection == 0 && depthPipeline != null && depthPipeline.isRenderingActive()) {
+        boolean isDv5 = input.dvProfile5;
+        boolean rvmActiveNow = rvmPipeline != null && rvmPipeline.isVisualMixActive();
+        boolean vfiSynth = !isDv5 && !rvmActiveNow && output == 0 && chromaMode != 3 && isVfiRingRoutingActive() && input == active && activeVfiSynthesizedTex != 0;
+        VfiFrameRing.Slot vfiKeyframe = (!isDv5 && isRvmRingRoutingActive() && input == active
+                && activeVfiKeyframeSlot != null && activeVfiKeyframeSlot.state == VfiFrameRing.SLOT_READY)
+            ? activeVfiKeyframeSlot
+            : ((!isDv5 && output == 0 && chromaMode != 3 && isVfiRingRoutingActive() && input == active && !vfiSynth
+                    && activeVfiKeyframeSlot != null && activeVfiKeyframeSlot.state == VfiFrameRing.SLOT_READY)
+                ? activeVfiKeyframeSlot
+                : (!isDv5 && chromaMode != 3 && isVfiRingRoutingActive() && input == active
+                    && activeVfiKeyframeSlot != null && activeVfiKeyframeSlot.state == VfiFrameRing.SLOT_READY ? activeVfiKeyframeSlot : null));
+        if (vfiSwappedOwner == input && vfiSwappedSurface != null && !vfiSynth && vfiKeyframe == null) {
+            lastDrawAborted = true;
+            return false;
+        }
+        boolean useHeld = !isDv5 && !rvmActiveNow && output == 0 && !vfiSynth && vfiKeyframe == null
+            && syncActive && heldSlot != null && heldSlot.yTex != 0 && heldSlot.uvTex != 0;
+        // Never filter the key mask, RVM matte, depth input or an auxiliary lighting export.
+        float sharpen = chromaMode == 0 && !rvmActiveNow && (output < 2 || unityOnly) && (output != 0 || blur <= 0.0001f)
+            ? pictureSharpen : 0f;
+        drawSr = vfiSynth && enhancePipeline != null && enhancePipeline.hasFusedSharpness(activeVfiSynthesizedTex)
+            ? DRAW_RCAS : 0;
+        if (!isDv5 && output == 0 && chromaMode == 0 && input.layout == 0 && projection == 0 && depthPipeline != null && depthPipeline.isRenderingActive()
+                && (useHeld || vfiSynth)) {
             current(target);
             float aspect = screenAspect > 0 ? screenAspect : input.aspect();
             depthPipeline.drawForwardMeshStereo(
                 w, h, hasDepthBuffer,
-                heldSlot.yTex, heldSlot.uvTex,
+                useHeld ? heldSlot.yTex : 0, useHeld ? heldSlot.uvTex : 0,
+                vfiSynth ? activeVfiSynthesizedTex : 0,
                 1f / Math.max(1, input.width), 1f / Math.max(1, input.height),
                 aspect, corner, feather, crop,
                 immersive, slider, relightBlend, outwardPad, blur, syncPulse, syncWave,
-                pictureSaturation
+                pictureSaturation, sharpen
             );
+            if (sharpen > 0f) drawSr |= DRAW_SHARPEN;
             return false;
         }
         boolean useMonoHalf = canUseFlatMonoHalf(output, input, useHeld) && w >= 4;
         int drawW = useMonoHalf ? (w / 2) : w;
         int activeSrMode = 0;
         float activeSrStrength = 0f;
-        boolean animeLumaReady = false;
-        if (output == 0 && enhancePipeline != null && enhancePipeline.srMode() > 0 && projection == 0 && blur <= 0.0001f) {
+        if (!isDv5 && !rvmActiveNow && chromaMode == 0 && output == 0 && enhancePipeline != null && enhancePipeline.srMode() > 0 && projection == 0 && blur <= 0.0001f) {
             activeSrMode = enhancePipeline.srMode();
             activeSrStrength = enhancePipeline.srStrength();
-            // On high-pixel-count targets (e.g. PICO Space Pro 7680x2160 = 16.6M px), running 12-tap OES
-            // SGSR directly per fragment costs ~199M OES YUV->RGB fetches/frame (>21ms, dropping 90->22 FPS).
-            // Run SR once at capped source/1080p resolution into an RGBA8 FBO, then sample 1 tap per pixel.
             boolean highPixelTarget = (long) drawW * h > 6_000_000L;
-            if (useHeld) {
+            if (vfiSynth) {
+                // VFI already synthesized an SDR RGB frame at source resolution (with fused RCAS on highPixelTarget)
+                activeSrMode = highPixelTarget
+                    ? NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB
+                    : NativeVideoEnhancePipeline.SR_MODE_SGSR;
+            } else if (useHeld) {
                 if (highPixelTarget) {
                     activeSrMode = NativeVideoEnhancePipeline.SR_MODE_OFF;
                 } else if (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN) {
                     activeSrMode = NativeVideoEnhancePipeline.SR_MODE_SGSR;
                 }
-            } else if (highPixelTarget) {
+            } else if (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN) {
+                // Genuine Anime4K v4.0.1 Mode B outputs an upscaled SDR RGBA8 texture once per video frame;
+                // FlatVideo.frag samples it via SR_MODE_PREPASS_RGB (1 tap, baseProgram, zero SGSR bloat).
                 current(idle);
-                if (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN && input.layout == 0) {
-                    animeLumaReady = enhancePipeline.prepareAnimeLuma(input, outputGeneration);
-                    if (animeLumaReady && enhancePipeline.prepareAnimePrepassRgb(input, outputGeneration)) {
-                        activeSrMode = NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB;
-                    } else if (enhancePipeline.preparePrepassRgb(input, outputGeneration, activeSrStrength)) {
-                        activeSrMode = NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB;
-                    } else {
-                        activeSrMode = NativeVideoEnhancePipeline.SR_MODE_OFF;
-                    }
-                } else {
-                    activeSrMode = enhancePipeline.preparePrepassRgb(input, outputGeneration, activeSrStrength)
+                if (vfiKeyframe == null && input.layout == 0 && enhancePipeline.prepareAnime4kRgb(input, outputGeneration)) {
+                    activeSrMode = NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB;
+                } else if (highPixelTarget) {
+                    activeSrMode = enhancePipeline.preparePrepassRgb(input, vfiKeyframe, outputGeneration, activeSrStrength)
                         ? NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB
                         : NativeVideoEnhancePipeline.SR_MODE_OFF;
+                } else {
+                    activeSrMode = NativeVideoEnhancePipeline.SR_MODE_SGSR;
                 }
-            } else if (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN && input.layout == 0) {
+            } else if (highPixelTarget) {
                 current(idle);
-                animeLumaReady = enhancePipeline.prepareAnimeLuma(input, outputGeneration);
-                if (!animeLumaReady) activeSrMode = NativeVideoEnhancePipeline.SR_MODE_SGSR;
+                activeSrMode = enhancePipeline.preparePrepassRgb(input, vfiKeyframe, outputGeneration, activeSrStrength)
+                    ? NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB
+                    : NativeVideoEnhancePipeline.SR_MODE_OFF;
             }
         }
-        boolean useInlineSgsr = activeSrMode == NativeVideoEnhancePipeline.SR_MODE_SGSR
-            || activeSrMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN;
+        boolean useChroma = chromaMode != 0 && output < 2;
+        boolean useRvm = !isDv5 && !useChroma && rvmActiveNow && input == active && output < 2;
+        boolean useInlineSgsr = !isDv5 && !useChroma && !useRvm && (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_SGSR
+            || activeSrMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN);
+        if ((useChroma || useRvm) && (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_SGSR
+                || activeSrMode == NativeVideoEnhancePipeline.SR_MODE_ANIME_CNN)) {
+            activeSrMode = NativeVideoEnhancePipeline.SR_MODE_OFF;
+        }
         FlatProgram activeProgram = baseProgram;
-        if (useInlineSgsr) {
+        if (isDv5) {
+            FlatProgram dv5 = useChroma ? ensureDv5ChromaProgram() : ensureDv5Program();
+            if (dv5 == null && useChroma) {
+                useChroma = false;
+                dv5 = ensureDv5Program();
+            }
+            if (dv5 == null) {
+                // Never swap un-restored ICtCp pixels into the SDR display surface after DV5 shader failure.
+                lastDrawAborted = true;
+                if (output < 2 || unityOnly) {
+                    input.dv5RestoreBlocked = true;
+                    if (!input.dv5FailureReported) {
+                        input.dv5FailureReported = true;
+                        events.failed(input, "DV5_SHADER_COMPILE_FAILED");
+                    }
+                }
+                return false;
+            }
+            activeProgram = dv5;
+        } else if (useChroma) {
+            FlatProgram chroma = ensureChromaProgram();
+            if (chroma != null) {
+                activeProgram = chroma;
+            } else {
+                useChroma = false;
+            }
+        } else if (useRvm) {
+            FlatProgram rvm = ensureRvmProgram();
+            if (rvm != null) {
+                activeProgram = rvm;
+            } else {
+                useRvm = false;
+            }
+        } else if (useInlineSgsr) {
             FlatProgram sgsr = ensureSgsrProgram();
             if (sgsr != null) {
                 activeProgram = sgsr;
@@ -1211,17 +2190,23 @@ final class VideoOutput {
                 activeSrMode = NativeVideoEnhancePipeline.SR_MODE_OFF;
             }
         }
+        int boundOesTex = (vfiKeyframe != null && vfiKeyframe.oesTex != 0) ? vfiKeyframe.oesTex : input.texture;
+        float[] boundMatrix = (vfiKeyframe != null) ? vfiKeyframe.matrix : input.matrix;
+        int boundHdr = (vfiKeyframe != null) ? vfiKeyframe.hdrTransfer : input.hdrTransfer;
         int[] uniform = activeProgram.uniform;
         current(target); glViewport(0,0,drawW,h); glUseProgram(activeProgram.id);
-        glUniform1f(activeProgram.hdrLocation, (useHeld || activeSrMode == NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB) ? 0f : input.hdrTransfer);
-        glActiveTexture(GL_TEXTURE0); glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,input.texture);
+        glUniform1f(activeProgram.hdrLocation, (isDv5 || vfiSynth || useHeld || activeSrMode == NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB) ? 0f : boundHdr);
+        if (activeProgram.dv5InputModeLocation >= 0) {
+            glUniform1f(activeProgram.dv5InputModeLocation, input.dv5InputMode);
+        }
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, boundOesTex);
         glVertexAttribPointer(activeProgram.position,2,GL_FLOAT,false,0,quad); glEnableVertexAttribArray(activeProgram.position);
         glUniform1i(uniform[0],0);
         float aspect=projection!=0 ? 14f/9f : input.aspect();
         glUniform1f(uniform[1],output==0 && screenAspect>0 ? screenAspect : aspect);
         glUniform1f(uniform[2],corner); glUniform1f(uniform[3],feather); glUniform1f(uniform[4],crop);
         glUniform1f(uniform[5],input.layout); glUniform2f(uniform[6],1f/input.width,1f/input.height);
-        glUniformMatrix4fv(uniform[7],1,false,input.matrix,0);
+        glUniformMatrix4fv(uniform[7],1,false,boundMatrix,0);
         float t=transitionNs>0 ? Math.min(1f,(float)(System.nanoTime()-transitionStart)/transitionNs) : 1f;
         float flatten=foldingStart!=0 && input==active ? Math.min(1f,(float)(System.nanoTime()-foldingStart)/Math.max(1L,requestedTransitionNs)) : unfolding ? 1f-t : 0f;
         glUniform1f(uniform[8],1f); if (t>=1f) { transitionNs=0; unfolding=false; }
@@ -1244,7 +2229,7 @@ final class VideoOutput {
         if (uniform[24] >= 0) glUniform1f(uniform[24], 0f);
         if (uniform[25] >= 0 && depthPipeline != null) glUniform2f(uniform[25], depthPipeline.warpWidth(), depthPipeline.warpHeight());
         int fallbackTex = depthPipeline != null ? depthPipeline.whiteGuardTexture() : 0;
-        if (uniform[26] >= 0) glUniform1f(uniform[26], useHeld ? 1f : 0f);
+        if (uniform[26] >= 0) glUniform1f(uniform[26], vfiSynth ? 2f : (useHeld ? 1f : 0f));
         if (uniform[27] >= 0) {
             glActiveTexture(GL_TEXTURE3);
             glBindTexture(GL_TEXTURE_2D, useHeld ? heldSlot.yTex : fallbackTex);
@@ -1277,19 +2262,52 @@ final class VideoOutput {
         if (uniform[34] >= 0) glUniform1f(uniform[34], useMonoHalf ? 1f : 0f);
         if (uniform[35] >= 0) glUniform1f(uniform[35], activeSrMode);
         if (uniform[36] >= 0) glUniform1f(uniform[36], activeSrStrength);
+        // Keep the slider live on a paused SR/VFI frame without rebuilding its cached texture.
+        if (activeProgram.sharpenLocation >= 0) glUniform1f(activeProgram.sharpenLocation, sharpen);
         if (uniform[37] >= 0) {
             glActiveTexture(GL_TEXTURE5);
-            int srTex = (activeSrMode == NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB && enhancePipeline != null)
-                ? enhancePipeline.prepassRgbTexture()
-                : (animeLumaReady && enhancePipeline != null ? enhancePipeline.animeLumaTexture() : fallbackTex);
+            int srTex = vfiSynth
+                ? activeVfiSynthesizedTex
+                : ((activeSrMode == NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB && enhancePipeline != null)
+                    ? enhancePipeline.prepassRgbTexture()
+                    : fallbackTex);
             glBindTexture(GL_TEXTURE_2D, srTex);
             glUniform1i(uniform[37], 5);
         }
         // Apply saturation only to direct compositor layers (0=flat, 1=pano); Unity RGB/lighting
         // outputs (output >= 2) stay neutral so Unity shaders apply _VideoSaturation once without doubling.
         if (uniform[38] >= 0) glUniform1f(uniform[38], output < 2 ? pictureSaturation : 1.0f);
+        if (uniform[39] >= 0) glUniform1f(uniform[39], panoVerticalOffset);
+        if (uniform[40] >= 0) glUniform1f(uniform[40], useChroma ? chromaMode : 0f);
+        if (uniform[41] >= 0) glUniform4f(uniform[41], chromaTolerance, chromaSmoothness, chromaSpillSuppression, 0f);
+        if (activeProgram.rvmMaskLocation >= 0 && rvmPipeline != null) {
+            long displayPtsUs = (vfiKeyframe != null && vfiKeyframe.ptsUs >= 0L)
+                ? vfiKeyframe.ptsUs
+                : (input.frameMs >= 0L ? input.frameMs * 1000L : -1L);
+            glActiveTexture(GL_TEXTURE6);
+            glBindTexture(GL_TEXTURE_2D, rvmPipeline.selectMaskTexture(displayPtsUs, outputGeneration, syncPlaying));
+            glUniform1i(activeProgram.rvmMaskLocation, 6);
+        }
+        if (activeProgram.rvmMaskTexelLocation >= 0 && rvmPipeline != null) {
+            glUniform2f(activeProgram.rvmMaskTexelLocation, rvmPipeline.maskTexelX(), rvmPipeline.maskTexelY());
+        }
+        if (activeProgram.rvmParamsLocation >= 0 && rvmPipeline != null) {
+            glUniform4f(activeProgram.rvmParamsLocation,
+                rvmPipeline.threshold(),
+                rvmPipeline.edgeSoftness(),
+                rvmPipeline.foregroundBoost(),
+                useRvm ? rvmPipeline.currentMixWeight() : 0f);
+        }
+        if (uniform[42] >= 0) glUniform1f(uniform[42], stereoEyeSwap ? 1f : 0f);
         glActiveTexture(GL_TEXTURE0);
         glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        if (useInlineSgsr && activeProgram == sgsrProgram && uniform[35] >= 0) drawSr |= DRAW_SGSR;
+        if (!vfiSynth && uniform[35] >= 0 && uniform[37] >= 0 &&
+                activeSrMode == NativeVideoEnhancePipeline.SR_MODE_PREPASS_RGB)
+            drawSr = enhancePipeline.prepassIsAnime() ? DRAW_ANIME : DRAW_RCAS;
+        if (sharpen > 0f && activeProgram.sharpenLocation >= 0) drawSr |= DRAW_SHARPEN;
+        // Retire the ImageReader buffer only after the last draw that sampled its OES texture.
+        if (vfiKeyframe != null) vfiRing.markSlotSampledByGpu(vfiKeyframe);
         if (useMonoHalf && drawW < w) {
             // Clear a 4px transparent guard strip right past the left-half seam so compositor
             // bilinear/supersample filtering at u=0.5 never bleeds untouched right-half memory.
@@ -1308,12 +2326,35 @@ final class VideoOutput {
     void close(Input input) {
         gl.post(() -> {
             if (candidate==input) candidate=null;
+            if (vfiBreakerOwner == input) {
+                vfiBreakerOwner = null;
+                vfiBreakerW = 0;
+                vfiBreakerH = 0;
+            }
+            if (vfiSwappedOwner == input) {
+                vfiSwappedOwner = null;
+                vfiSwappedSurface = null;
+                cancelVfiCallbacks();
+                if (vfiRing != null) {
+                    vfiRing.setMattingHold(false, 0L);
+                    vfiRing.releaseReaderAndSlots(false, true);
+                }
+                activeVfiKeyframeSlot = null;
+                activeVfiSynthesizedTex = 0;
+                activeVfiDisplayMediaMs = -1L;
+                resetRvmPresentTracking();
+                resetVfiAudioDelayIfNeeded();
+            }
             if (active==input) {
                 active=null;
                 if (geometryDrawScheduled) { gl.removeCallbacks(geometryRedraw); geometryDrawScheduled = false; }
                 cancelIdle3DRelease();
                 if (syncActive || pulsePhase != 0 || (held != null && held.count > 0)) exitSyncImmediate(true);
                 if (depthPipeline != null) depthPipeline.releaseIdleResources();
+                if (rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+                    rvmPipeline.disable(true, "input_closed");
+                    rvmOwner = null;
+                }
             }
             if (input.decoder==null) return;
             current(idle);
@@ -1328,17 +2369,30 @@ final class VideoOutput {
             if (depthPumpScheduled) { gl.removeCallbacks(depthPump); depthPumpScheduled = false; depthPumpDueNs = 0L; }
             gl.removeCallbacks(depthWakeupTask);
             depthWakeupPending.set(false);
+            if (rvmPumpScheduled) { gl.removeCallbacks(rvmPump); rvmPumpScheduled = false; rvmPumpDueNs = 0L; }
+            gl.removeCallbacks(rvmWakeupTask);
+            rvmWakeupPending.set(false);
             cancelHeldCallbacks();
+            cancelVfiCallbacks();
             cancelIdle3DRelease();
             if (syncPulseScheduled) { gl.removeCallbacks(syncPulseTick); syncPulseScheduled = false; }
             if (egl!=EGL_NO_CONTEXT) {
                 current(idle);
                 exitSyncImmediate(true);
+                if (vfiRing != null) { vfiRing.close(); vfiRing = null; }
                 if (held != null) { held.releasePrograms(); held = null; }
                 if (enhancePipeline != null) { enhancePipeline.dispose(); enhancePipeline = null; }
                 if (depthPipeline!=null) { depthPipeline.dispose(); depthPipeline=null; }
+                if (rvmPipeline != null) { rvmPipeline.releaseGlAndNative(); rvmPipeline = null; }
                 dropWindow(flat); dropWindow(pano); dropWindow(light);
                 if (lighting!=null) lighting.close();
+                if (dv5ChromaProgram != null && dv5ChromaProgram.id != 0) { glDeleteProgram(dv5ChromaProgram.id); dv5ChromaProgram = null; }
+                dv5ChromaProgramFailed = false;
+                if (dv5Program != null && dv5Program.id != 0) { glDeleteProgram(dv5Program.id); dv5Program = null; }
+                dv5ProgramFailed = false;
+                if (rvmProgram != null && rvmProgram.id != 0) { glDeleteProgram(rvmProgram.id); rvmProgram = null; }
+                rvmProgramFailed = false;
+                if (chromaProgram != null && chromaProgram.id != 0) { glDeleteProgram(chromaProgram.id); chromaProgram = null; }
                 if (sgsrProgram != null && sgsrProgram.id != 0) { glDeleteProgram(sgsrProgram.id); sgsrProgram = null; }
                 if (baseProgram != null && baseProgram.id != 0) { glDeleteProgram(baseProgram.id); baseProgram = null; }
                 program = 0;
@@ -1568,9 +2622,26 @@ final class VideoOutput {
         exitSync(clearPulse, true);
     }
 
+    private int lastGlobalAudioSyncDelayMs = 0;
+
+    private void applyGlobalAudioSyncDelayMs(int delayMs) {
+        int clamped = Math.max(0, delayMs);
+        lastGlobalAudioSyncDelayMs = clamped;
+        SpatialAudio.setSyncDelayMs(clamped);
+        if (clamped == 0) {
+            appliedVfiAudioDelayMs = 0;
+        }
+    }
+
     private void exitSync(boolean clearPulse, boolean releasePool) {
         syncActive = false;
-        SpatialAudio.setSyncDelayMs(0);
+        // Preserve active zero-copy VFI/RVM ring audio delay when exiting an unused 3D sync path
+        // (e.g. SetStereoLayout calling setOnDevice3D(false, true) while RVM is active).
+        if (!isRvmRingRoutingActive() && !isVfiRingRoutingActive()) {
+            applyGlobalAudioSyncDelayMs(0);
+        } else if (appliedVfiAudioDelayMs != lastGlobalAudioSyncDelayMs) {
+            appliedVfiAudioDelayMs = lastGlobalAudioSyncDelayMs;
+        }
         cancelHeldCallbacks();
         lastVsyncCallbackNs = 0L;
         displayedSlot = -1;
@@ -1609,7 +2680,7 @@ final class VideoOutput {
             if (held == null) held = new HeldFrames();
             held.ensure(active.width, active.height);
             syncActive = true;
-            SpatialAudio.setSyncDelayMs(syncDelayMs + (choreographer != null ? (int) VSYNC_GPU_PHASE_OFFSET_MS : 0));
+            applyGlobalAudioSyncDelayMs(syncDelayMs + (choreographer != null ? (int) VSYNC_GPU_PHASE_OFFSET_MS : 0));
             displayedSlot = held.snapshotFromOes(active);
             lastArrivedMs = active.frameMs;
             syncPresentedCount = 0L;
@@ -1644,9 +2715,10 @@ final class VideoOutput {
 
     private boolean updateSyncState() {
         boolean depthWantEnter = depthPipeline != null && depthPipeline.isEnabled()
-            && active != null && active.live && active.frameMs >= 0 && active.layout == 0 && !panoMode && flatEnabled
+            && !isVfiRingRoutingActive()
+            && active != null && active.live && !active.dvProfile5 && active.frameMs >= 0 && active.layout == 0 && !panoMode && flatEnabled
             && active.width >= 64 && active.height >= 64;
-        boolean depthAlive = depthPipeline != null && depthPipeline.isActiveOrExiting();
+        boolean depthAlive = depthPipeline != null && depthPipeline.isActiveOrExiting() && !isVfiRingRoutingActive();
 
         if (depthWantEnter) {
             if (!syncActive) {
@@ -1732,6 +2804,453 @@ final class VideoOutput {
         if (pulsePhase != 0) {
             scheduleSyncPulseTick();
         }
+    }
+
+    private boolean isVfiRingRoutingActive() {
+        return vfiRing != null && vfiSwappedOwner != null && vfiSwappedOwner == active
+            && vfiSwappedSurface != null && vfiRing.effectiveMode() > 0;
+    }
+
+    private boolean isRvmRingRoutingActive() {
+        return vfiRing != null && vfiSwappedOwner != null && vfiSwappedOwner == active
+            && vfiSwappedSurface != null && vfiRing.isMattingHoldActive()
+            && vfiRing.effectiveMode() == VfiFrameRing.MODE_OFF;
+    }
+
+    private void cancelVfiCallbacks() {
+        if (vfiVsyncScheduled && choreographer != null) {
+            choreographer.removeFrameCallback(vfiVsyncCallback);
+            vfiVsyncScheduled = false;
+        }
+        if (vfiFallbackScheduled) {
+            gl.removeCallbacks(vfiFallbackTick);
+            vfiFallbackScheduled = false;
+        }
+        lastVfiVsyncNs = 0L;
+    }
+
+    private void scheduleVfiVsync() {
+        if ((!isVfiRingRoutingActive() && !isRvmRingRoutingActive()) || !syncPlaying) return;
+        if (choreographer != null) {
+            if (!vfiVsyncScheduled) {
+                vfiVsyncScheduled = true;
+                choreographer.postFrameCallback(vfiVsyncCallback);
+            }
+        } else if (!vfiFallbackScheduled) {
+            vfiFallbackScheduled = true;
+            long delayMs = Math.max(8L, vsyncPeriodNs / 1_000_000L);
+            gl.postDelayed(vfiFallbackTick, delayMs);
+        }
+    }
+
+    private void resetVfiAudioDelayIfNeeded() {
+        if (appliedVfiAudioDelayMs != 0 || (!syncActive && lastGlobalAudioSyncDelayMs != 0)) {
+            appliedVfiAudioDelayMs = 0;
+            if (!syncActive) applyGlobalAudioSyncDelayMs(0);
+            if (rvmPipeline != null) rvmPipeline.setAppliedAudioDelayMs(0);
+        }
+    }
+
+    private void armSurfaceTextureRestoreWait(Input owner) {
+        if (owner == null || !owner.live) return;
+        final long epoch = ++owner.surfaceRestoreEpoch;
+        owner.awaitingSurfaceTextureSeq = owner.surfaceTextureSeq;
+        gl.postDelayed(() -> {
+            if (!owner.live || owner != active || owner.surfaceRestoreEpoch != epoch || owner.awaitingSurfaceTextureSeq < 0L) {
+                return;
+            }
+            events.nudgeSurfaceRestore(owner);
+        }, 220L);
+        scheduleSurfaceRestoreTimeout(owner, epoch);
+    }
+
+    private void scheduleSurfaceRestoreTimeout(Input owner, long epoch) {
+        gl.postDelayed(() -> {
+            if (!owner.live || owner != active || owner.surfaceRestoreEpoch != epoch || owner.awaitingSurfaceTextureSeq < 0L) {
+                return;
+            }
+            if (syncPlaying && !isVfiRingRoutingActive() && !isRvmRingRoutingActive()) {
+                disarmSurfaceTextureRestoreWait(owner);
+                events.failed(owner, "SURFACE_RESTORE_TIMEOUT");
+            }
+        }, 1800L);
+    }
+
+    private void disarmSurfaceTextureRestoreWait(Input owner) {
+        if (owner == null) return;
+        owner.surfaceRestoreEpoch++;
+        owner.awaitingSurfaceTextureSeq = -1L;
+    }
+
+    private void teardownVfiSurfaceRoute(boolean restoreOwnerSurface) {
+        cancelVfiCallbacks();
+        activeVfiKeyframeSlot = null;
+        activeVfiSynthesizedTex = 0;
+        activeVfiDisplayMediaMs = -1L;
+        lastVfiLightSeq = -1L;
+        resetRvmPresentTracking();
+        vfiHasPresentedFrame = false;
+        boolean hadSwappedOwner = (vfiSwappedOwner != null)
+            || (vfiRing != null && vfiRing.boundOwner() != null);
+        boolean swappedBackToOwner = false;
+        if (vfiSwappedOwner != null) {
+            Input prevOwner = vfiSwappedOwner;
+            vfiSwappedOwner = null;
+            vfiSwappedSurface = null;
+            if (restoreOwnerSurface && prevOwner.live) {
+                if (prevOwner.surface != null && prevOwner.surface.isValid()) {
+                    armSurfaceTextureRestoreWait(prevOwner);
+                    events.swapVideoSurface(prevOwner, prevOwner.surface, false);
+                    swappedBackToOwner = true;
+                } else {
+                    events.failed(prevOwner, "SURFACE_SWAP_INVALID");
+                }
+            }
+        }
+        // Always serialize ImageReader teardown through main Looper while an owner was bound so
+        // BufferQueue is never abandoned mid ExoPlayer.release() / MediaCodec.flush().
+        if (vfiRing != null) {
+            vfiRing.setMattingHold(false, 0L);
+            vfiRing.releaseReaderAndSlots(false, swappedBackToOwner || hadSwappedOwner);
+        }
+        resetVfiAudioDelayIfNeeded();
+    }
+
+    void onSurfaceSwapFailed(Input input, Surface attemptedSurface) {
+        gl.post(() -> {
+            if (input != null) {
+                disarmSurfaceTextureRestoreWait(input);
+            }
+            if (vfiSwappedOwner == input && vfiSwappedSurface == attemptedSurface) {
+                vfiSwappedOwner = null;
+                vfiSwappedSurface = null;
+                cancelVfiCallbacks();
+                if (vfiRing != null) vfiRing.releaseReaderAndSlots(false, true);
+                resetVfiAudioDelayIfNeeded();
+            }
+        });
+    }
+
+    private void syncVfiSurfaceRoute() {
+        if (vfiRing == null || enhancePipeline == null) return;
+        vfiSuppressedByNativeAlpha = (chromaMode == 3);
+        boolean wantRvmRing = isEs3
+            && isRvmSupportedHardware()
+            && chromaMode == 0
+            && rvmPipeline != null && rvmPipeline.isActiveOrExiting()
+            && (depthPipeline == null || !depthPipeline.isActiveOrExiting())
+            && active != null && active.live && !active.dvProfile5
+            && (projection == 0 || (projection == 1 && rvmPipeline.isVr180Enabled()))
+            && (flatEnabled || panoMode)
+            && active.width >= 64 && active.height >= 64
+            && active.width <= 4096 && active.height <= 4096;
+
+        if (wantRvmRing) {
+            if (syncActive) {
+                exitSync(false, true);
+            }
+            vfiRing.setRequestedMode(VfiFrameRing.MODE_OFF);
+            vfiRing.setPlaybackSpeed(vfiPlaybackSpeed);
+            vfiRing.setMattingHold(true, rvmPipeline.recommendedDelayNs());
+            if (vfiRing.ensureReader(active, active.width, active.height)) {
+                Surface targetSurf = vfiRing.surface();
+                if (vfiSwappedOwner != active || vfiSwappedSurface != targetSurf) {
+                    if (vfiSwappedOwner != null && vfiSwappedOwner != active && vfiSwappedOwner.live && vfiSwappedOwner.surface != null) {
+                        events.swapVideoSurface(vfiSwappedOwner, vfiSwappedOwner.surface, false);
+                    }
+                    vfiSwappedOwner = active;
+                    vfiSwappedSurface = targetSurf;
+                    activeVfiKeyframeSlot = null;
+                    activeVfiSynthesizedTex = 0;
+                    activeVfiDisplayMediaMs = -1L;
+                    lastVfiLightSeq = -1L;
+                    resetRvmPresentTracking();
+                    vfiHasPresentedFrame = false;
+                    events.swapVideoSurface(active, targetSurf, false);
+                }
+                vfiRing.flushPendingClosesAfterMainSwap();
+                scheduleVfiVsync();
+                return;
+            }
+            vfiRing.setMattingHold(false, 0L);
+        } else {
+            vfiRing.setMattingHold(false, 0L);
+        }
+
+        boolean wantVfi = isEs3
+            && chromaMode != 3
+            && (rvmPipeline == null || !rvmPipeline.isActiveOrExiting())
+            && enhancePipeline.vfiMode() > 0
+            && vfiRing.effectiveMode() > 0
+            && (depthPipeline == null || !depthPipeline.isActiveOrExiting())
+            && active != null && active.live && !active.dvProfile5
+            && !panoMode && flatEnabled && projection == 0
+            && active.width >= 64 && active.height >= 64
+            && active.width <= 4096 && active.height <= 4096;
+
+        if (wantVfi) {
+            if (syncActive) {
+                // Zero-copy VfiFrameRing replaces HeldFrames Y/UV copying while feeding NativeDepthPipeline directly
+                exitSync(false, true);
+            }
+            vfiRing.setPlaybackSpeed(vfiPlaybackSpeed);
+            if (vfiRing.ensureReader(active, active.width, active.height)) {
+                vfiBreakerOwner = active;
+                vfiBreakerW = active.width;
+                vfiBreakerH = active.height;
+                Surface targetSurf = vfiRing.surface();
+                if (vfiSwappedOwner != active || vfiSwappedSurface != targetSurf) {
+                    if (vfiSwappedOwner != null && vfiSwappedOwner != active && vfiSwappedOwner.live && vfiSwappedOwner.surface != null) {
+                        events.swapVideoSurface(vfiSwappedOwner, vfiSwappedOwner.surface, false);
+                    }
+                    vfiSwappedOwner = active;
+                    vfiSwappedSurface = targetSurf;
+                    activeVfiKeyframeSlot = null;
+                    activeVfiSynthesizedTex = 0;
+                    activeVfiDisplayMediaMs = -1L;
+                    lastVfiLightSeq = -1L;
+                    vfiHasPresentedFrame = false;
+                    events.swapVideoSurface(active, targetSurf, false);
+                }
+                vfiRing.flushPendingClosesAfterMainSwap();
+                scheduleVfiVsync();
+                return;
+            }
+        }
+
+        // Tear down VFI zero-copy surface route and restore decoder's native SurfaceTexture
+        teardownVfiSurfaceRoute(true);
+        updateSyncState();
+    }
+
+    private void onVfiZeroCopyFailedOnGl() {
+        Log.w("VideoOutput", "Zero-copy VFI binding failed, restoring SurfaceTexture route");
+        syncVfiSurfaceRoute();
+    }
+
+    private void onVfiFrameIngestedOnGl() {
+        boolean rvmRouting = isRvmRingRoutingActive();
+        if ((!isVfiRingRoutingActive() && !rvmRouting) || active == null || !active.live) return;
+        current(idle);
+        VfiFrameRing.Slot latest = vfiRing.latestReadySlot();
+        if (latest != null && active.dvProfile5) {
+            if (rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+                rvmPipeline.disable(true, "dv5_unsupported");
+                rvmOwner = null;
+            }
+            syncVfiSurfaceRoute();
+            return;
+        }
+        if (rvmRouting) {
+            boolean blockedBySeek = active.isAwaitingSeekFrame(System.nanoTime());
+            if (!blockedBySeek && latest != null && rvmPipeline != null && rvmPipeline.isActiveOrExiting()) {
+                rvmPipeline.onFrameArrived(latest.oesTex, latest.matrix, latest.hdrTransfer,
+                    active.width, active.height, active.layout, projection,
+                    latest.seq, latest.mediaMs, outputGeneration, active.content + "|" + active.session);
+                vfiRing.markSlotSampledByGpu(latest);
+                scheduleRvmPumpIfNeeded();
+            }
+            if (!syncPlaying && latest != null) {
+                if (!blockedBySeek) {
+                    activeVfiSynthesizedTex = 0;
+                    activeVfiKeyframeSlot = latest;
+                    activeVfiDisplayMediaMs = latest.mediaMs;
+                    drawActive(true);
+                } else {
+                    scheduleRvmPumpIfNeeded();
+                }
+            } else {
+                scheduleVfiVsync();
+            }
+            return;
+        }
+        if (latest != null && active.layout == 0 && depthPipeline != null && depthPipeline.isActiveOrExiting()) {
+            int origTex = active.texture;
+            int origHdr = active.hdrTransfer;
+            float[] savedMat = new float[16];
+            System.arraycopy(active.matrix, 0, savedMat, 0, 16);
+            try {
+                active.texture = latest.oesTex;
+                active.hdrTransfer = latest.hdrTransfer;
+                System.arraycopy(latest.matrix, 0, active.matrix, 0, 16);
+                depthPipeline.onFrameArrived(active, outputGeneration);
+                vfiRing.markSlotSampledByGpu(latest);
+            } finally {
+                active.texture = origTex;
+                active.hdrTransfer = origHdr;
+                System.arraycopy(savedMat, 0, active.matrix, 0, 16);
+            }
+            scheduleDepthPumpIfNeeded();
+        }
+        boolean depthActive = active.layout == 0 && depthPipeline != null && depthPipeline.isActiveOrExiting();
+        if (!syncPlaying && latest != null) {
+            if (depthActive && enhancePipeline != null
+                    && enhancePipeline.bakeVfiKeyframeRgb(latest, active.width, active.height, active.layout)) {
+                activeVfiSynthesizedTex = enhancePipeline.vfiRgbTexture();
+            } else {
+                activeVfiSynthesizedTex = 0;
+            }
+            activeVfiKeyframeSlot = latest;
+            activeVfiDisplayMediaMs = latest.mediaMs;
+            if (depthActive) vfiRing.markSlotSampledByGpu(latest);
+            drawActive(true);
+        } else {
+            if (latest != null && enhancePipeline != null) {
+                long nextVsyncNs = Math.max(lastVfiVsyncNs + vsyncPeriodNs, System.nanoTime());
+                VfiFrameRing.Selection pair = vfiRing.pairForPrewarm(
+                        nextVsyncNs, vsyncPeriodNs, vfiPlaybackSpeed, depthActive ? syncDelayNs : 0L);
+                if (pair != null && enhancePipeline.prewarmVfiPair(
+                        pair.slotA, pair.slotB, active.width, active.height, active.layout, outputGeneration)) {
+                    vfiRing.markSlotSampledByGpu(pair.slotA);
+                    vfiRing.markSlotSampledByGpu(pair.slotB);
+                }
+            }
+            scheduleVfiVsync();
+        }
+    }
+
+    private void onVfiVsync(long frameTimeNanos) {
+        if (active == null || !active.live) return;
+        long now = System.nanoTime();
+        long refNs = Math.abs(frameTimeNanos - now) <= 200_000_000L ? frameTimeNanos : now;
+        long vsyncDeltaNs = lastVfiVsyncNs > 0L ? (refNs - lastVfiVsyncNs) : vsyncPeriodNs;
+        if (vfiHasPresentedFrame && vsyncDeltaNs > 0L && vsyncDeltaNs < (vsyncPeriodNs * 55L) / 100L) {
+            scheduleVfiVsync();
+            return;
+        }
+        lastVfiVsyncNs = refNs;
+        boolean canSkipRedundantSwap = vfiHasPresentedFrame && pulsePhase == 0
+            && !geometryDrawScheduled && transitionNs == 0 && foldingStart == 0;
+
+        if (isRvmRingRoutingActive()) {
+            current(idle);
+            long rvmDelayNs = rvmPipeline != null ? rvmPipeline.recommendedDelayNs() : 55_000_000L;
+            vfiRing.setMattingHold(true, rvmDelayNs);
+            VfiFrameRing.Selection sel = vfiRing.selectForDisplay(refNs, vsyncPeriodNs, vfiPlaybackSpeed, rvmDelayNs, syncPlaying);
+            if (sel == null || sel.slotA == null) {
+                scheduleVfiVsync();
+                return;
+            }
+            if (Math.abs(sel.audioLeadMs - appliedVfiAudioDelayMs) >= 4 || lastGlobalAudioSyncDelayMs != appliedVfiAudioDelayMs) {
+                appliedVfiAudioDelayMs = sel.audioLeadMs;
+                applyGlobalAudioSyncDelayMs(appliedVfiAudioDelayMs);
+            }
+            if (active.isAwaitingSeekFrame(refNs)) {
+                scheduleVfiVsync();
+                return;
+            }
+            if (rvmPipeline != null) {
+                rvmPipeline.setAppliedAudioDelayMs(appliedVfiAudioDelayMs);
+                rvmPipeline.recordVsyncTelemetry(vsyncDeltaNs, vsyncPeriodNs);
+                if (syncPlaying && rvmPipeline.shouldHoldForInitialEpochMask(outputGeneration, refNs)) {
+                    scheduleVfiVsync();
+                    return;
+                }
+            }
+            VfiFrameRing.Slot prevKey = activeVfiKeyframeSlot;
+            long prevSeq = lastRvmPresentedSlotSeq;
+            boolean rvmVisualActive = rvmPipeline != null && rvmPipeline.isVisualMixActive();
+            int nextMaskTex = rvmVisualActive
+                ? rvmPipeline.peekMaskTexture(sel.slotA.ptsUs, outputGeneration, syncPlaying)
+                : 0;
+            float nextMix = rvmVisualActive ? rvmPipeline.currentMixWeight() : 0f;
+            boolean rvmVisualChanged = nextMaskTex != lastRvmPresentedMaskTex
+                || Math.abs(nextMix - lastRvmPresentedMix) > 0.002f;
+            boolean fading = rvmPipeline != null && (rvmPipeline.state() == NativeRvmPipeline.STATE_EXITING || rvmPipeline.isFadeAnimating());
+            activeVfiSynthesizedTex = 0;
+            activeVfiKeyframeSlot = sel.slotA;
+            activeVfiDisplayMediaMs = sel.displayMediaMs;
+            if (!fading && !rvmVisualChanged && canSkipRedundantSwap && prevKey == sel.slotA && prevSeq == sel.slotA.seq) {
+                scheduleVfiVsync();
+                return;
+            }
+            boolean needLight = (lastVfiLightSeq != active.frameSeq);
+            if (needLight) lastVfiLightSeq = active.frameSeq;
+            if (drawActiveResult(needLight)) {
+                lastRvmPresentedSlotSeq = sel.slotA.seq;
+                lastRvmPresentedMaskTex = nextMaskTex;
+                lastRvmPresentedMix = nextMix;
+                vfiHasPresentedFrame = true;
+            }
+            scheduleVfiVsync();
+            return;
+        }
+
+        if (!isVfiRingRoutingActive()) return;
+        boolean depthActive = active.layout == 0 && depthPipeline != null && depthPipeline.isActiveOrExiting();
+        long extraDelayNs = depthActive ? syncDelayNs : 0L;
+        current(idle);
+        VfiFrameRing.Selection sel = vfiRing.selectForDisplay(refNs, vsyncPeriodNs, vfiPlaybackSpeed, extraDelayNs, syncPlaying);
+        if (sel == null || sel.slotA == null) {
+            scheduleVfiVsync();
+            return;
+        }
+        if (Math.abs(sel.audioLeadMs - appliedVfiAudioDelayMs) >= 4 || lastGlobalAudioSyncDelayMs != appliedVfiAudioDelayMs) {
+            appliedVfiAudioDelayMs = sel.audioLeadMs;
+            applyGlobalAudioSyncDelayMs(appliedVfiAudioDelayMs);
+        }
+
+        VfiFrameRing.Slot prevKey = activeVfiKeyframeSlot;
+        int prevSynthTex = activeVfiSynthesizedTex;
+
+        if (!sel.interpolate && !depthActive && canSkipRedundantSwap && prevSynthTex == 0 && prevKey == sel.slotA) {
+            vfiRing.recordSkippedCadenceVsync(vsyncDeltaNs, vsyncPeriodNs);
+            scheduleVfiVsync();
+            return;
+        }
+
+        long workStartNs = System.nanoTime();
+        activeVfiDisplayMediaMs = sel.displayMediaMs;
+        if (sel.interpolate && sel.slotB != null && enhancePipeline != null) {
+            int effectiveFlatW = (canUseFlatMonoHalf(0, active, false) && flatWidth >= 4) ? (flatWidth / 2) : flatWidth;
+            boolean highPixelTarget = (long) effectiveFlatW * flatHeight > 6_000_000L;
+            float fusedRcas = (chromaMode == 0 && highPixelTarget && enhancePipeline.srMode() > 0) ? enhancePipeline.srStrength() : 0f;
+            boolean ok = enhancePipeline.synthesizeVfiFrame(
+                sel.slotA, sel.slotB,
+                active.width, active.height, active.layout, outputGeneration,
+                sel.phase, false, fusedRcas
+            );
+            vfiRing.markSlotSampledByGpu(sel.slotA);
+            vfiRing.markSlotSampledByGpu(sel.slotB);
+            if (ok) {
+                activeVfiSynthesizedTex = enhancePipeline.vfiRgbTexture();
+                activeVfiKeyframeSlot = sel.slotA;
+            } else {
+                VfiFrameRing.Slot chosen = sel.phase < 0.5f ? sel.slotA : sel.slotB;
+                if (!depthActive && canSkipRedundantSwap && prevSynthTex == 0 && prevKey == chosen) {
+                    vfiRing.recordSkippedCadenceVsync(vsyncDeltaNs, vsyncPeriodNs);
+                    scheduleVfiVsync();
+                    return;
+                }
+                activeVfiKeyframeSlot = chosen;
+                activeVfiSynthesizedTex = (depthActive && enhancePipeline.bakeVfiKeyframeRgb(chosen, active.width, active.height, active.layout))
+                    ? enhancePipeline.vfiRgbTexture()
+                    : 0;
+            }
+        } else {
+            activeVfiKeyframeSlot = sel.slotA;
+            activeVfiSynthesizedTex = (depthActive && enhancePipeline != null
+                    && enhancePipeline.bakeVfiKeyframeRgb(sel.slotA, active.width, active.height, active.layout))
+                ? enhancePipeline.vfiRgbTexture()
+                : 0;
+            if (depthActive) vfiRing.markSlotSampledByGpu(sel.slotA);
+        }
+        long vfiWorkNs = System.nanoTime() - workStartNs;
+        boolean needLight = (lastVfiLightSeq != active.frameSeq);
+        if (needLight) lastVfiLightSeq = active.frameSeq;
+        drawActive(needLight);
+        vfiHasPresentedFrame = true;
+        vfiRing.recordRenderTelemetry(
+            vfiWorkNs, vsyncDeltaNs, vsyncPeriodNs,
+            enhancePipeline != null && enhancePipeline.isVfiHolding(),
+            enhancePipeline != null ? enhancePipeline.lastClashRatio() : 0f,
+            depthActive ? "oes-zipdepth" : "oes-zero-copy"
+        );
+        if (vfiRing.effectiveMode() == VfiFrameRing.MODE_OFF) {
+            syncVfiSurfaceRoute();
+            return;
+        }
+        scheduleVfiVsync();
     }
 
     private static boolean canSupportHeldFrameSize(int w, int h) {
@@ -1822,22 +3341,27 @@ final class VideoOutput {
         }
 
         private int link(String vsSrc, String fsSrc) {
-            int vs = shader(GL_VERTEX_SHADER, vsSrc);
-            int fs = shader(GL_FRAGMENT_SHADER, fsSrc);
-            int p = glCreateProgram();
-            glAttachShader(p, vs);
-            glAttachShader(p, fs);
-            glLinkProgram(p);
-            glDeleteShader(vs);
-            glDeleteShader(fs);
-            int[] ok = new int[1];
-            glGetProgramiv(p, GL_LINK_STATUS, ok, 0);
-            if (ok[0] == 0) {
-                String log = glGetProgramInfoLog(p);
-                glDeleteProgram(p);
-                throw new IllegalStateException("HeldFrames shader link failed: " + log);
+            int vs = 0;
+            int fs = 0;
+            try {
+                vs = shader(GL_VERTEX_SHADER, vsSrc);
+                fs = shader(GL_FRAGMENT_SHADER, fsSrc);
+                int p = glCreateProgram();
+                glAttachShader(p, vs);
+                glAttachShader(p, fs);
+                glLinkProgram(p);
+                int[] ok = new int[1];
+                glGetProgramiv(p, GL_LINK_STATUS, ok, 0);
+                if (ok[0] == 0) {
+                    String log = glGetProgramInfoLog(p);
+                    glDeleteProgram(p);
+                    throw new IllegalStateException("HeldFrames shader link failed: " + log);
+                }
+                return p;
+            } finally {
+                if (vs != 0) glDeleteShader(vs);
+                if (fs != 0) glDeleteShader(fs);
             }
-            return p;
         }
 
         boolean canSupport(int w, int h) {
